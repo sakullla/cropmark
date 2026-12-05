@@ -15,23 +15,26 @@
   border-radius: var(--radius-window);
   overflow: hidden;
   /* 画布绘制裁剪遮罩/美化阴影只认颜色字符串,经 resolveCanvasColor 读这两个令牌。 */
-  --crop-dim: rgba(2, 6, 23, 0.55);
-  --beautify-shadow: rgba(15, 23, 42, 0.38);
-  --stage: #e6e8e9;
+  --crop-dim: rgba(11, 16, 30, 0.56);
+  --beautify-shadow: rgba(15, 23, 42, 0.36);
+  --stage: #e9ecf2;
+  --stage-dot: rgba(17, 20, 28, 0.08);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .preview-root {
-    --crop-dim: rgba(0, 0, 0, 0.62);
-    --beautify-shadow: rgba(0, 0, 0, 0.55);
-    --stage: #0b0d0e;
+    --crop-dim: rgba(0, 0, 0, 0.64);
+    --beautify-shadow: rgba(0, 0, 0, 0.58);
+    --stage: #0a0c11;
+    --stage-dot: rgba(255, 255, 255, 0.06);
   }
 }
 
 :root[data-theme="dark"] .preview-root {
-  --crop-dim: rgba(0, 0, 0, 0.62);
-  --beautify-shadow: rgba(0, 0, 0, 0.55);
-  --stage: #0b0d0e;
+  --crop-dim: rgba(0, 0, 0, 0.64);
+  --beautify-shadow: rgba(0, 0, 0, 0.58);
+  --stage: #0a0c11;
+  --stage-dot: rgba(255, 255, 255, 0.06);
 }
 
 .preview-titlebar {
@@ -318,10 +321,12 @@
   display: inline-flex;
   align-items: stretch;
   height: 28px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line);
   border-radius: var(--radius-control);
+  background: var(--control-fill);
   /* 裁切会把「保存」的自绘提示锁在胶囊里。两端圆角改由按钮自己收。 */
   overflow: visible;
+  transition: var(--control-transition);
 }
 
 .preview-save-split > button {
@@ -341,7 +346,7 @@
   min-width: 24px;
   min-height: 24px;
   padding: 0;
-  border-left: 1px solid var(--line-strong);
+  border-left: 1px solid var(--line);
   border-radius: 0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;
 }
 
@@ -352,7 +357,12 @@
 
 .preview-save-split:hover,
 .preview-save-split:focus-within {
-  border-color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+.preview-save-split:hover > .preview-save-caret,
+.preview-save-split:focus-within > .preview-save-caret {
+  border-left-color: var(--line-strong);
 }
 
 .preview-quality-panel {
@@ -457,6 +467,7 @@
 
 .preview-rail button.annotation-chrome,
 .preview-rail .preview-named {
+  position: relative;
   width: 32px;
   min-width: 32px;
   height: 32px;
@@ -464,6 +475,21 @@
   padding: 0;
   border: 0;
   color: var(--muted);
+}
+
+.preview-rail button.annotation-chrome::before,
+.preview-rail .preview-named::before {
+  content: "";
+  position: absolute;
+  left: -5px;
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  opacity: 0;
+  transform: scaleY(0.4);
+  transition: opacity 140ms var(--ease-out), transform 160ms var(--ease-out);
 }
 
 .preview-rail button.annotation-chrome:hover:not(:disabled):not(.active),
@@ -475,6 +501,12 @@
 .preview-rail .preview-named.active {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.preview-rail button.annotation-chrome.active::before,
+.preview-rail .preview-named.active::before {
+  opacity: 1;
+  transform: scaleY(1);
 }
 
 /* 工具轨和选项条有滚动,伪元素气泡会被裁,改由脚本定位的单枚气泡承接。 */
@@ -539,18 +571,134 @@
   visibility: hidden;
 }
 
-/* 窄窗里选项从它底下滑过,撤销始终够得到。 */
-.preview-context-history {
+/* 窄窗里选项从它底下滑过,美化快捷开关与撤销始终够得到。 */
+.preview-context-right {
   position: sticky;
   right: -8px;
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
   margin-left: auto;
   padding: 0 8px 0 10px;
   margin-right: -8px;
-  background: var(--panel);
+  background: linear-gradient(to right, transparent, var(--panel) 10px);
+}
+
+.preview-beautify-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.preview-beautify-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: var(--control-transition);
+}
+
+.preview-beautify-toggle svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.preview-beautify-toggle:hover:not(:disabled):not(.active),
+.preview-beautify-toggle:focus-visible:not(:disabled):not(.active) {
+  background: var(--control-hover-bg);
+  color: var(--ink);
+}
+
+.preview-beautify-toggle.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+  font-weight: 600;
+}
+
+.preview-beautify-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--card);
+}
+
+.preview-beautify-swatch {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  min-height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--preset-swatch);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.16);
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out), box-shadow 120ms var(--ease-out);
+}
+
+.preview-beautify-swatch[data-quick-beautify-preset="paper"] {
+  --preset-swatch: #f4f1ea;
+}
+
+.preview-beautify-swatch[data-quick-beautify-preset="slate"] {
+  --preset-swatch: #334155;
+}
+
+.preview-beautify-swatch[data-quick-beautify-preset="ink"] {
+  --preset-swatch: #0b1220;
+}
+
+.preview-beautify-swatch[data-quick-beautify-preset="dawn"] {
+  --preset-swatch: linear-gradient(to bottom right, #fde68a, #fb7185);
+}
+
+.preview-beautify-swatch[data-quick-beautify-preset="ocean"] {
+  --preset-swatch: linear-gradient(to bottom right, #38bdf8, #1e3a8a);
+}
+
+.preview-beautify-swatch[data-quick-beautify-preset="dusk"] {
+  --preset-swatch: linear-gradient(to bottom right, #312e81, #f472b6);
+}
+
+.preview-beautify-swatch:hover:not(:disabled) {
+  transform: scale(1.16);
+}
+
+.preview-beautify-swatch.active {
+  box-shadow:
+    0 0 0 1.5px var(--card),
+    0 0 0 3px var(--accent),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.14);
+}
+
+.preview-context-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+  flex: 0 0 auto;
+}
+
+.preview-context-history {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .preview-context-history button.annotation-chrome {
@@ -685,7 +833,9 @@
   display: flex;
   align-items: stretch;
   justify-content: flex-start;
-  background: var(--stage);
+  background-color: var(--stage);
+  background-image: radial-gradient(var(--stage-dot) 1px, transparent 1px);
+  background-size: 16px 16px;
   padding: 14px;
   gap: 10px;
 }
@@ -806,6 +956,17 @@
   cursor: copy;
 }
 
+/* 放大浏览时按住 Space 或中键拖移视口,手形光标清晰提示当前模式。 */
+.preview-root.is-pan-ready .preview-frame,
+.preview-root.is-pan-ready .preview-frame canvas {
+  cursor: grab !important;
+}
+
+.preview-root.is-panning .preview-frame,
+.preview-root.is-panning .preview-frame canvas {
+  cursor: grabbing !important;
+}
+
 /* 状态栏:左边是这张图的事实,右边是怎么看它。 */
 .preview-statusbar {
   flex: 0 0 auto;
@@ -885,8 +1046,8 @@
 }
 
 .preview-zoom-value {
-  min-width: 38px;
-  color: var(--ink);
+  min-width: 42px;
+  color: var(--ink) !important;
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
@@ -1043,7 +1204,9 @@
     padding: 8px;
   }
 
-  .preview-context .style-label {
+  .preview-context .style-label,
+  .preview-beautify-toggle span,
+  .preview-beautify-presets {
     display: none;
   }
 

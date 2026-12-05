@@ -19,6 +19,7 @@ import { icons } from "../icons";
 import { mountOcrModel, type OcrDocument, type OcrModel } from "../ocr";
 import { REGION_TOOL_FIELDS, type RegionTools } from "../settings/region-tools";
 import { mountQrModel, type QrModel } from "../qr";
+import { onThemeChanged } from "../theme";
 import { mountOcrLayout } from "./ocr-layout";
 import "./preview.css";
 
@@ -67,7 +68,16 @@ const PREVIEW_TOOL_DEFAULTS: RegionTools = {
 /** 裁剪确认条离画面边缘的间距,与样式里的 12px 悬浮一致。 */
 const CROP_BAR_INSET = 12;
 /** 与 app.css 亮色 --accent 一致;令牌缺失时的最终回退。 */
-const FALLBACK_CROP_EDGE = "#0a7a6d";
+const FALLBACK_CROP_EDGE = "#3154e8";
+
+const QUICK_BEAUTIFY_PRESETS: Array<{ id: string; labelKey: CatalogKey }> = [
+  { id: "paper", labelKey: "settings.export.preset.paper" },
+  { id: "slate", labelKey: "settings.export.preset.slate" },
+  { id: "ink", labelKey: "settings.export.preset.ink" },
+  { id: "dawn", labelKey: "settings.export.preset.dawn" },
+  { id: "ocean", labelKey: "settings.export.preset.ocean" },
+  { id: "dusk", labelKey: "settings.export.preset.dusk" },
+];
 
 type NoteKind = "success" | "feedback" | "error" | "plain";
 
@@ -136,7 +146,19 @@ export function mountPreview(root: HTMLElement): () => void {
       <div class="preview-workspace">
         <div class="preview-context preview-toolbar" data-preview-toolbar data-preview-context data-tauri-drag-region="false">
           <div class="preview-context-style" data-preview-style></div>
-          <div class="preview-context-history" data-preview-history></div>
+          <div class="preview-context-right">
+            <div class="preview-beautify-bar" data-beautify-bar>
+              <button type="button" class="preview-beautify-toggle" data-action="toggle-beautify" aria-pressed="false" data-i18n-title="preview.beautify.toggle_title" data-i18n-aria-label="preview.beautify.toggle_title">${icons.beautify}<span data-i18n="preview.beautify.toggle">美化</span></button>
+              <div class="preview-beautify-presets" data-quick-beautify-presets hidden>
+                ${QUICK_BEAUTIFY_PRESETS.map(
+                  ({ id, labelKey }) =>
+                    `<button type="button" class="preview-beautify-swatch" data-quick-beautify-preset="${id}" aria-pressed="false" data-i18n-title="preview.beautify.preset_title" data-i18n-title-params='{"preset":"${t(labelKey)}"}' aria-label="${t(labelKey)}"></button>`,
+                ).join("")}
+              </div>
+            </div>
+            <span class="preview-context-sep" aria-hidden="true"></span>
+            <div class="preview-context-history" data-preview-history></div>
+          </div>
         </div>
         <div class="preview-stage">
           <div class="preview-image-pane">
@@ -171,10 +193,11 @@ export function mountPreview(root: HTMLElement): () => void {
         <span class="preview-shortcut"><kbd>${commandKeyLabel()}</kbd><kbd>S</kbd><span data-i18n="preview.shortcuts.save">保存</span></span>
         <span class="preview-shortcut"><kbd>I</kbd><span data-i18n="preview.shortcuts.pin">贴图</span></span>
         <span class="preview-shortcut"><kbd>V</kbd><span data-i18n="preview.shortcuts.crop">裁剪</span></span>
+        <span class="preview-shortcut preview-shortcut-pan" data-pan-hint hidden><kbd>Space</kbd><span data-i18n="preview.shortcuts.pan">空格拖移</span></span>
       </div>
       <div class="preview-zoom" role="group" data-i18n-aria-label="preview.zoom.label">
         <button type="button" class="preview-zoom-step" data-zoom-step="-1" data-i18n-title="preview.zoom.out" data-i18n-aria-label="preview.zoom.out" aria-label="缩小">${icons.minus}</button>
-        <span class="preview-zoom-value" data-zoom-value aria-live="polite"></span>
+        <button type="button" class="preview-zoom-value" data-zoom-value data-i18n-title="preview.zoom.toggle_title" aria-live="polite"></button>
         <button type="button" class="preview-zoom-step" data-zoom-step="1" data-i18n-title="preview.zoom.in" data-i18n-aria-label="preview.zoom.in" aria-label="放大">${icons.plus}</button>
         <span class="preview-zoom-sep" aria-hidden="true"></span>
         <button type="button" data-preview-zoom="fit" aria-pressed="true" data-i18n="preview.zoom.fit" data-i18n-title="preview.zoom.fit_title" data-i18n-aria-label="preview.zoom.fit_title">适应窗口</button>
@@ -192,6 +215,9 @@ export function mountPreview(root: HTMLElement): () => void {
   const toolbarEl = root.querySelector("[data-annotation-toolbar]");
   const styleDockEl = root.querySelector("[data-preview-style]");
   const historyDockEl = root.querySelector("[data-preview-history]");
+  const beautifyToggleBtn = root.querySelector("[data-action=toggle-beautify]");
+  const quickBeautifyPresetsEl = root.querySelector("[data-quick-beautify-presets]");
+  const panHintEl = root.querySelector("[data-pan-hint]");
   const zoomValueEl = root.querySelector("[data-zoom-value]");
   const copyAllBtn = root.querySelector("[data-action=copy-ocr-all]");
   const ocrBtn = root.querySelector("[data-tool=ocr]");
@@ -220,7 +246,10 @@ export function mountPreview(root: HTMLElement): () => void {
     !(toolbarEl instanceof HTMLElement) ||
     !(styleDockEl instanceof HTMLElement) ||
     !(historyDockEl instanceof HTMLElement) ||
-    !(zoomValueEl instanceof HTMLElement) ||
+    !(beautifyToggleBtn instanceof HTMLButtonElement) ||
+    !(quickBeautifyPresetsEl instanceof HTMLElement) ||
+    !(panHintEl instanceof HTMLElement) ||
+    !(zoomValueEl instanceof HTMLButtonElement) ||
     !(copyAllBtn instanceof HTMLButtonElement) ||
     !(ocrBtn instanceof HTMLButtonElement) ||
     !(qrBtn instanceof HTMLButtonElement) ||
@@ -271,30 +300,34 @@ export function mountPreview(root: HTMLElement): () => void {
   // R9:美化只包在显示层外:画布位图保持冻帧尺寸,标注坐标不平移。
   let applyBeautify = false;
   let beautifyOptions: BeautifyOptions = { ...DEFAULT_BEAUTIFY };
+  let storedFilenameTemplate = "";
+  let storedUseFilenameTemplate = false;
+  let beautifySaving = false;
   // R6:预览旋转/裁剪。裁剪为画布拖选 + 确认/取消;变换由 Rust 按同一仿射
   // 重基帧、标注与取字;撤销/重做在标注编辑器栈为空时回退会话级快照。
   let cropping = false;
   let cropDragging = false;
   let cropStart: Point | null = null;
   let cropCurrent: Point | null = null;
+  // 放大浏览时的手抓拖移(Space + 左键 或 中键拖移)。
+  let spacePanReady = false;
+  let panDrag: { startX: number; startY: number; scrollLeft: number; scrollTop: number } | null = null;
   // R7:长截图预览提供「再来一次」;随 `get_preview_context` 判定并跟随功能开关。
   let longCaptureAgain = false;
   // R2:录制内容不做旋转/裁剪变换;随会话模式判定,禁用时给出原因词条。
   let recordingContent = false;
   let transformUndo = false;
   let transformRedo = false;
-  const cropEdgeColor = resolveCanvasColor(
-    getComputedStyle(root).getPropertyValue("--accent"),
-    FALLBACK_CROP_EDGE,
-  );
-  const cropDimColor = resolveCanvasColor(
-    getComputedStyle(root).getPropertyValue("--crop-dim"),
-    "rgba(2, 6, 23, 0.55)",
-  );
-  const beautifyShadowColor = resolveCanvasColor(
-    getComputedStyle(root).getPropertyValue("--beautify-shadow"),
-    "rgba(15, 23, 42, 0.38)",
-  );
+  // 主题/强调色可能随时在设置窗切换:按需读取当前令牌,画布绘制实时跟随。
+  const resolveCropEdgeColor = (): string =>
+    resolveCanvasColor(getComputedStyle(root).getPropertyValue("--accent"), FALLBACK_CROP_EDGE);
+  const resolveCropDimColor = (): string =>
+    resolveCanvasColor(getComputedStyle(root).getPropertyValue("--crop-dim"), "rgba(2, 6, 23, 0.55)");
+  const resolveBeautifyShadowColor = (): string =>
+    resolveCanvasColor(
+      getComputedStyle(root).getPropertyValue("--beautify-shadow"),
+      "rgba(15, 23, 42, 0.38)",
+    );
 
   // 画布工具标记:裁剪 > 取字 > 二维码 > 标注当前工具(与按钮高亮一致)。
   const syncToolDataset = (): void => {
@@ -322,13 +355,13 @@ export function mountPreview(root: HTMLElement): () => void {
     return { x: left, y: top, width: right - left, height: bottom - top };
   };
 
-  // 裁剪遮罩:未拖选时整幅压暗,拖选后仅保留选区明亮并描边。
+  // 裁剪遮罩:未拖选时整幅压暗,拖选后保留选区明亮、绘裁切角标与三分参考线。
   const paintCropOverlay = (): void => {
     if (!cropping) {
       return;
     }
     ctx.save();
-    ctx.fillStyle = cropDimColor;
+    ctx.fillStyle = resolveCropDimColor();
     const rect = cropRect();
     if (!rect) {
       ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -337,11 +370,31 @@ export function mountPreview(root: HTMLElement): () => void {
       ctx.fillRect(0, rect.y, rect.x, rect.height);
       ctx.fillRect(rect.x + rect.width, rect.y, canvas.width - rect.x - rect.width, rect.height);
       ctx.fillRect(0, rect.y + rect.height, canvas.width, canvas.height - rect.y - rect.height);
-      const line = Math.max(1, canvas.width / 900);
+      const line = Math.max(1.25, canvas.width / 820);
       const tooSmall = rect.width < MIN_CROP_EDGE || rect.height < MIN_CROP_EDGE;
-      ctx.strokeStyle = tooSmall
-        ? resolveCanvasColor(getComputedStyle(root).getPropertyValue("--danger"), "#b42318")
-        : cropEdgeColor;
+      const edgeColor = tooSmall
+        ? resolveCanvasColor(getComputedStyle(root).getPropertyValue("--danger"), "#cf303e")
+        : resolveCropEdgeColor();
+      // 三分构图参考细线:仅在有效且足够大的裁剪框内轻柔绘制。
+      if (!tooSmall && rect.width >= 48 && rect.height >= 48) {
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.32)";
+        ctx.lineWidth = Math.max(1, line * 0.75);
+        ctx.beginPath();
+        const x1 = rect.x + rect.width / 3;
+        const x2 = rect.x + (rect.width * 2) / 3;
+        const y1 = rect.y + rect.height / 3;
+        const y2 = rect.y + (rect.height * 2) / 3;
+        ctx.moveTo(x1, rect.y);
+        ctx.lineTo(x1, rect.y + rect.height);
+        ctx.moveTo(x2, rect.y);
+        ctx.lineTo(x2, rect.y + rect.height);
+        ctx.moveTo(rect.x, y1);
+        ctx.lineTo(rect.x + rect.width, y1);
+        ctx.moveTo(rect.x, y2);
+        ctx.lineTo(rect.x + rect.width, y2);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = edgeColor;
       ctx.lineWidth = line;
       // 线宽大于选区时不要向内收成负宽，红边仍贴在裁剪框上。
       const inset = Math.min(line / 2, rect.width / 2, rect.height / 2);
@@ -351,6 +404,33 @@ export function mountPreview(root: HTMLElement): () => void {
         Math.max(rect.width - inset * 2, 1),
         Math.max(rect.height - inset * 2, 1),
       );
+      // 四角裁切标记:呼应 Cropmark 品牌标识,清晰界定裁剪角点。
+      const arm = Math.min(Math.max(10, line * 8), rect.width * 0.35, rect.height * 0.35);
+      if (arm >= 4) {
+        const bracketWidth = Math.max(2.5, line * 2.2);
+        const half = Math.min(bracketWidth / 2, rect.width / 2, rect.height / 2);
+        const l = rect.x + half;
+        const tY = rect.y + half;
+        const r = rect.x + rect.width - half;
+        const b = rect.y + rect.height - half;
+        ctx.strokeStyle = edgeColor;
+        ctx.lineWidth = bracketWidth;
+        ctx.lineCap = "square";
+        ctx.beginPath();
+        ctx.moveTo(l, tY + arm);
+        ctx.lineTo(l, tY);
+        ctx.lineTo(l + arm, tY);
+        ctx.moveTo(r - arm, tY);
+        ctx.lineTo(r, tY);
+        ctx.lineTo(r, tY + arm);
+        ctx.moveTo(l, b - arm);
+        ctx.lineTo(l, b);
+        ctx.lineTo(l + arm, b);
+        ctx.moveTo(r - arm, b);
+        ctx.lineTo(r, b);
+        ctx.lineTo(r, b - arm);
+        ctx.stroke();
+      }
     }
     ctx.restore();
   };
@@ -703,6 +783,7 @@ export function mountPreview(root: HTMLElement): () => void {
       canvas.style.borderRadius = "";
       canvas.style.boxShadow = "";
       placeCropBar();
+      syncPanCursor();
       return;
     }
     const layout = beautifyLayout(frame.width, frame.height, beautifyOptions);
@@ -723,11 +804,79 @@ export function mountPreview(root: HTMLElement): () => void {
     if (beautifyOptions.shadow && layout.shadowMargin > 0) {
       const blur = Math.max(1, layout.shadowMargin * 0.45) * scale;
       const offsetY = Math.max(1, layout.shadowMargin * 0.2) * scale;
-      canvas.style.boxShadow = `0 ${offsetY}px ${blur}px ${beautifyShadowColor}`;
+      canvas.style.boxShadow = `0 ${offsetY}px ${blur}px ${resolveBeautifyShadowColor()}`;
     } else {
       canvas.style.boxShadow = "none";
     }
     placeCropBar();
+    syncPanCursor();
+  };
+
+  onThemeChanged(() => {
+    chromeLayoutKey = "";
+    redraw();
+  });
+
+  const isFrameScrollable = (): boolean =>
+    actualSize &&
+    (frameEl.scrollWidth > frameEl.clientWidth + 1 || frameEl.scrollHeight > frameEl.clientHeight + 1);
+
+  const syncPanCursor = (): void => {
+    const canPan = isFrameScrollable();
+    panHintEl.hidden = !canPan;
+    root.classList.toggle("is-pan-ready", spacePanReady && canPan && panDrag === null);
+    root.classList.toggle("is-panning", panDrag !== null);
+  };
+
+  const syncBeautifyBar = (): void => {
+    beautifyToggleBtn.classList.toggle("active", applyBeautify);
+    beautifyToggleBtn.setAttribute("aria-pressed", String(applyBeautify));
+    beautifyToggleBtn.disabled = beautifySaving;
+    quickBeautifyPresetsEl.hidden = !applyBeautify;
+    quickBeautifyPresetsEl
+      .querySelectorAll<HTMLButtonElement>("[data-quick-beautify-preset]")
+      .forEach((button) => {
+        const active = button.dataset.quickBeautifyPreset === beautifyOptions.preset;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+        button.disabled = beautifySaving;
+      });
+  };
+
+  const saveBeautifyQuick = async (
+    nextApply: boolean,
+    nextPreset: string = beautifyOptions.preset,
+  ): Promise<void> => {
+    if (beautifySaving) {
+      return;
+    }
+    const prevApply = applyBeautify;
+    const prevPreset = beautifyOptions.preset;
+    applyBeautify = nextApply;
+    beautifyOptions = { ...beautifyOptions, preset: nextPreset };
+    beautifySaving = true;
+    chromeLayoutKey = "";
+    syncBeautifyBar();
+    applyBeautifyChrome();
+    try {
+      await invoke("set_export_appearance", {
+        appearance: {
+          beautify: beautifyOptions,
+          filenameTemplate: storedFilenameTemplate,
+          applyBeautify,
+          useFilenameTemplate: storedUseFilenameTemplate,
+        },
+      });
+    } catch (error) {
+      applyBeautify = prevApply;
+      beautifyOptions = { ...beautifyOptions, preset: prevPreset };
+      chromeLayoutKey = "";
+      applyBeautifyChrome();
+      setNote(invokeError(error, t("preview.error.action", { message: "" })), "error");
+    } finally {
+      beautifySaving = false;
+      syncBeautifyBar();
+    }
   };
 
   /** null 表示适应窗口。 */
@@ -743,7 +892,11 @@ export function mountPreview(root: HTMLElement): () => void {
       option.setAttribute("aria-pressed", String(pressed));
     });
     applyBeautifyChrome();
+    syncPanCursor();
   };
+  zoomValueEl.addEventListener("click", () => {
+    setZoom(actualSize ? null : 1);
+  });
   // 从当前实际倍率出发:适应窗口时放大一档,落在比当前倍率大的第一档上。
   const stepZoom = (direction: 1 | -1): void => {
     const next =
@@ -957,10 +1110,16 @@ export function mountPreview(root: HTMLElement): () => void {
     enabledTools: [],
     frame: () => frame,
     redraw,
-    // R2/R4/R6:取字、二维码与裁剪任一激活时画布输入只走对应宿主分支,
-    // 标注编辑暂停。裁剪拖选不得绘制/移动/放置标注,确认与取消保持列表不变。
+    // R2/R4/R6:取字、二维码、裁剪与空格拖移任一激活时画布输入不进入标注。
     isEditable: () =>
-      !busy && !loading && source !== null && !cropping && ocrModel?.active !== true && qrModel?.active !== true,
+      !busy &&
+      !loading &&
+      source !== null &&
+      !cropping &&
+      !spacePanReady &&
+      panDrag === null &&
+      ocrModel?.active !== true &&
+      qrModel?.active !== true,
     onToolHint: (hint) => {
       if (hint) {
         setNoteKey(hint.key, hint.params);
@@ -1673,9 +1832,34 @@ export function mountPreview(root: HTMLElement): () => void {
       });
   };
 
+  // 放大态手抓拖移:Space + 左键 或 中键拖移视口,不必去瞄准滚动条。
+  frameEl.addEventListener(
+    "mousedown",
+    (event) => {
+      if (!isFrameScrollable()) {
+        return;
+      }
+      const middlePan = event.button === 1;
+      const spacePan = event.button === 0 && spacePanReady;
+      if (!middlePan && !spacePan) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      panDrag = {
+        startX: event.clientX,
+        startY: event.clientY,
+        scrollLeft: frameEl.scrollLeft,
+        scrollTop: frameEl.scrollTop,
+      };
+      syncPanCursor();
+    },
+    { capture: true },
+  );
+
   // 裁剪拖选优先;取字/二维码识别期间交给共享模型,画布不接受标注输入。
   canvas.addEventListener("mousedown", (event) => {
-    if (event.button !== 0 || !frame || busy) {
+    if (event.button !== 0 || !frame || busy || spacePanReady || panDrag !== null) {
       return;
     }
     if (cropping) {
@@ -1700,6 +1884,11 @@ export function mountPreview(root: HTMLElement): () => void {
   });
 
   window.addEventListener("mousemove", (event) => {
+    if (panDrag !== null) {
+      frameEl.scrollLeft = panDrag.scrollLeft - (event.clientX - panDrag.startX);
+      frameEl.scrollTop = panDrag.scrollTop - (event.clientY - panDrag.startY);
+      return;
+    }
     if (cropping) {
       if (!cropDragging || !cropStart || busy) {
         return;
@@ -1716,6 +1905,11 @@ export function mountPreview(root: HTMLElement): () => void {
   });
 
   window.addEventListener("mouseup", (event) => {
+    if (panDrag !== null) {
+      panDrag = null;
+      syncPanCursor();
+      return;
+    }
     if (cropping) {
       if (event.button !== 0 || !cropDragging || busy) {
         return;
@@ -1734,8 +1928,18 @@ export function mountPreview(root: HTMLElement): () => void {
   });
 
   window.addEventListener("blur", () => {
-    // 在窗口外松开或切换应用后,普通鼠标移动不得继续改变选框。
+    // 在窗口外松开或切换应用后,普通鼠标移动不得继续改变选框或保持拖移态。
     cropDragging = false;
+    spacePanReady = false;
+    panDrag = null;
+    syncPanCursor();
+  });
+
+  window.addEventListener("keyup", (event) => {
+    if (event.code === "Space" && spacePanReady) {
+      spacePanReady = false;
+      syncPanCursor();
+    }
   });
 
   cropBar.addEventListener("click", (event) => {
@@ -1796,6 +2000,15 @@ export function mountPreview(root: HTMLElement): () => void {
     }
     if (button.dataset.action === "toggle-quality") {
       toggleQualityPanel();
+      return;
+    }
+    if (button.dataset.action === "toggle-beautify") {
+      void saveBeautifyQuick(!applyBeautify);
+      return;
+    }
+    const quickPreset = button.dataset.quickBeautifyPreset;
+    if (quickPreset && quickPreset !== beautifyOptions.preset) {
+      void saveBeautifyQuick(true, quickPreset);
       return;
     }
     if (button.dataset.action === "copy") {
@@ -1989,6 +2202,14 @@ export function mountPreview(root: HTMLElement): () => void {
     ) {
       return;
     }
+    if (event.code === "Space" && isFrameScrollable()) {
+      event.preventDefault();
+      if (!spacePanReady) {
+        spacePanReady = true;
+        syncPanCursor();
+      }
+      return;
+    }
     const key = event.key.toLowerCase();
     if (key === "o") {
       if (ocrBtn.hidden) {
@@ -2061,9 +2282,16 @@ export function mountPreview(root: HTMLElement): () => void {
   };
 
   const readBeautify = (settings: {
-    export?: { beautify?: Partial<BeautifyOptions>; applyBeautify?: boolean };
+    export?: {
+      beautify?: Partial<BeautifyOptions>;
+      applyBeautify?: boolean;
+      filenameTemplate?: string;
+      useFilenameTemplate?: boolean;
+    };
   }): void => {
     applyBeautify = settings.export?.applyBeautify === true;
+    storedFilenameTemplate = settings.export?.filenameTemplate ?? storedFilenameTemplate;
+    storedUseFilenameTemplate = settings.export?.useFilenameTemplate === true;
     const stored = settings.export?.beautify;
     beautifyOptions = {
       preset: typeof stored?.preset === "string" && stored.preset.length > 0 ? stored.preset : DEFAULT_BEAUTIFY.preset,
@@ -2071,11 +2299,17 @@ export function mountPreview(root: HTMLElement): () => void {
       radius: typeof stored?.radius === "number" ? stored.radius : DEFAULT_BEAUTIFY.radius,
       shadow: stored?.shadow !== false,
     };
+    syncBeautifyBar();
   };
 
   const reloadAppearance = (): void => {
     void invoke<{
-      export?: { beautify?: Partial<BeautifyOptions>; applyBeautify?: boolean };
+      export?: {
+        beautify?: Partial<BeautifyOptions>;
+        applyBeautify?: boolean;
+        filenameTemplate?: string;
+        useFilenameTemplate?: boolean;
+      };
     }>("get_ui_settings")
       .then((settings) => {
         readBeautify(settings);
@@ -2517,6 +2751,16 @@ export function mountPreview(root: HTMLElement): () => void {
         button.dataset.tooltip = t(option.titleKey);
       }
     });
+    quickBeautifyPresetsEl
+      .querySelectorAll<HTMLButtonElement>("[data-quick-beautify-preset]")
+      .forEach((button) => {
+        const preset = QUICK_BEAUTIFY_PRESETS.find((item) => item.id === button.dataset.quickBeautifyPreset);
+        if (preset) {
+          const name = t(preset.labelKey);
+          button.setAttribute("aria-label", name);
+          button.dataset.tooltip = t("preview.beautify.preset_title", { preset: name });
+        }
+      });
   };
 
   syncSaveQuality();

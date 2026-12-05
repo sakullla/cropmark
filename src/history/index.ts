@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { NOTICE_AUTO_HIDE_MS } from "../feedback";
-import { localeTag, t, type CatalogKey } from "../i18n";
+import { commandKeyLabel, isApplePlatform, localeTag, t, type CatalogKey } from "../i18n";
 import { icons } from "../icons";
 import "./history.css";
 
@@ -216,6 +216,7 @@ export function mountHistory(root: HTMLElement): () => void {
           <label class="history-search-wrap" data-search-wrap>
             ${icons.search}
             <input class="history-search" data-filter="note" type="search" autocomplete="off" data-i18n-aria-label="history.filter.note_label" data-i18n-placeholder="history.filter.note_placeholder" aria-label="搜索备注" placeholder="搜索备注" />
+            <kbd class="search-kbd" aria-hidden="true">${isApplePlatform() ? `${commandKeyLabel()}F` : `${commandKeyLabel()}+F`}</kbd>
           </label>
           <button type="button" class="history-filter-clear" data-action="clear-filters" data-i18n="history.filter.clear" hidden>清除筛选</button>
           <span class="history-count" data-count data-tauri-drag-region hidden></span>
@@ -236,6 +237,7 @@ export function mountHistory(root: HTMLElement): () => void {
             <p class="history-undo" data-undo role="status" hidden>
               <span class="history-undo-text" data-undo-text></span>
               <button type="button" class="history-undo-btn" data-undo-action data-i18n="history.undo.action">撤销</button>
+              <span class="history-undo-bar" data-undo-bar aria-hidden="true"></span>
             </p>
             <div class="history-confirm" data-confirm role="alertdialog" data-i18n-aria-label="history.confirm_group" aria-label="确认操作" hidden>
               <p class="history-confirm-text" data-confirm-text></p>
@@ -345,6 +347,12 @@ export function mountHistory(root: HTMLElement): () => void {
       { count: pending.count },
     );
     undoEl.hidden = false;
+    const undoBar = undoEl.querySelector<HTMLElement>("[data-undo-bar]");
+    if (undoBar) {
+      undoBar.style.animation = "none";
+      void undoBar.offsetWidth;
+      undoBar.style.animation = `history-undo-drain ${Math.max(100, Math.round(remaining))}ms linear forwards`;
+    }
     undoTimer = window.setTimeout(hideUndo, remaining);
   };
 
@@ -1206,6 +1214,15 @@ export function mountHistory(root: HTMLElement): () => void {
   searchEl.addEventListener("input", () => {
     noteQuery = searchEl.value;
     rerender();
+  });
+  searchEl.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && searchEl.value.length > 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      searchEl.value = "";
+      noteQuery = "";
+      rerender();
+    }
   });
 
   clearFiltersEl.addEventListener("click", () => {

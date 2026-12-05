@@ -21,33 +21,33 @@ use crate::capture::error::CaptureError;
 use crate::capture::geometry::PhysicalRect;
 use crate::i18n;
 
-// ---- 配色:中性浮层 + 与选区描边相同的品牌青绿,和网页窗口同一套令牌。只有一个实心主动作。----
+// ---- 配色:冷雾中性浮层 + 与选区描边相同的工作室钴蓝,和网页窗口同一套令牌。只有一个实心主动作。----
 
 /// 复制按钮、手柄环、放大镜准星。与浅色选区描边同色,全产品只有一套强调色。
-pub const ACCENT: [u8; 4] = [0x0A, 0x7A, 0x6D, 255];
-/// 选区描边浅色,与网页 `--accent` 相同(#0a7a6d)。系统配色不可用时用此值。
-const ACCENT_LIGHT: [u8; 4] = [0x0A, 0x7A, 0x6D, 255];
-/// 选区描边深色,与网页暗色 `--accent` 相同(#4ee3c8)。
-const ACCENT_DARK: [u8; 4] = [0x4E, 0xE3, 0xC8, 255];
+pub const ACCENT: [u8; 4] = [0x31, 0x54, 0xE8, 255];
+/// 选区描边浅色,与网页 `--accent` 相同(#3154e8)。系统配色不可用时用此值。
+const ACCENT_LIGHT: [u8; 4] = [0x31, 0x54, 0xE8, 255];
+/// 选区描边深色,与网页暗色 `--accent` 相同(#7ca4ff)。
+const ACCENT_DARK: [u8; 4] = [0x7C, 0xA4, 0xFF, 255];
 /// 选区晕边浅色,与网页 `--focus-gap` 相同(#ffffff)。
 const HALO_LIGHT: [u8; 4] = [255, 255, 255, 255];
-/// 选区晕边深色,与网页暗色 `--focus-gap` 相同(#15181a)。
-const HALO_DARK: [u8; 4] = [0x15, 0x18, 0x1A, 255];
-/// 悬停文字与图标,与网页 `--accent-strong` 相同(#08665b),压在淡底上仍清楚。
-const ACCENT_DEEP: [u8; 4] = [0x08, 0x66, 0x5B, 255];
+/// 选区晕边深色,与网页暗色 `--focus-gap` 相同(#141720)。
+const HALO_DARK: [u8; 4] = [0x14, 0x17, 0x20, 255];
+/// 悬停文字与图标,与网页 `--accent-strong` 相同(#2341c4),压在淡底上仍清楚。
+const ACCENT_DEEP: [u8; 4] = [0x23, 0x41, 0xC4, 255];
 /// 实心强调按钮上的字形,与网页浅色 `--on-accent` 相同(#ffffff)。
 /// 横条始终铺浅色强调填充,不改用深色 `--on-accent`。
 const ON_ACCENT: [u8; 4] = [0xFF, 0xFF, 0xFF, 255];
-/// 浮层底 #fafafa,与网页 `--panel` 相同。
-const CHROME_BG: [u8; 4] = [0xFA, 0xFA, 0xFA, 255];
-/// 正文 #15191c,与网页 `--ink` 相同。
-const CHROME_TEXT: [u8; 4] = [0x15, 0x19, 0x1C, 255];
-/// 1px 边 rgba(21,25,28,0.16),让面板在杂乱画面上仍有边。
-const CHROME_BORDER: [u8; 4] = [21, 25, 28, 41];
+/// 浮层底 #f9fafc,与网页 `--panel` 相同。
+const CHROME_BG: [u8; 4] = [0xF9, 0xFA, 0xFC, 255];
+/// 正文 #11141c,与网页 `--ink` 相同。
+const CHROME_TEXT: [u8; 4] = [0x11, 0x14, 0x1C, 255];
+/// 1px 边 rgba(17,20,28,0.16),让面板在杂乱画面上仍有边。
+const CHROME_BORDER: [u8; 4] = [17, 20, 28, 41];
 /// 底部 2px 偏移,模拟浮层阴影。
-const CHROME_SHADOW: [u8; 4] = [21, 25, 28, 72];
+const CHROME_SHADOW: [u8; 4] = [17, 20, 28, 72];
 /// 悬停软底,约 14% 的强调色。
-const ACTIVE_BG: [u8; 4] = [0x0A, 0x7A, 0x6D, 36];
+const ACTIVE_BG: [u8; 4] = [0x31, 0x54, 0xE8, 36];
 /// 手柄白芯(亮暗背景均可见的双圆结构内芯)。
 const HANDLE_CORE: [u8; 4] = [255, 255, 255, 255];
 /// 暗幕保留 52% 亮度,对齐现 Windows 原生路径。
@@ -4444,8 +4444,8 @@ mod tests {
         assert_eq!(accent_for_scheme(None), ACCENT_LIGHT);
         assert_eq!(accent_for_scheme(Some(false)), ACCENT_LIGHT);
         assert_eq!(accent_for_scheme(Some(true)), ACCENT_DARK);
-        assert_eq!(ACCENT_LIGHT, [0x0A, 0x7A, 0x6D, 255]);
-        assert_eq!(ACCENT_DARK, [0x4E, 0xE3, 0xC8, 255]);
+        assert_eq!(ACCENT_LIGHT, [0x31, 0x54, 0xE8, 255]);
+        assert_eq!(ACCENT_DARK, [0x7C, 0xA4, 0xFF, 255]);
         assert_eq!(ACCENT_LIGHT, ACCENT);
         assert_ne!(ACCENT_DARK, ACCENT);
         let live = selection_accent();
@@ -4454,7 +4454,7 @@ mod tests {
         assert_eq!(halo_for_scheme(Some(false)), HALO_LIGHT);
         assert_eq!(halo_for_scheme(Some(true)), HALO_DARK);
         assert_eq!(HALO_LIGHT, [255, 255, 255, 255]);
-        assert_eq!(HALO_DARK, [0x15, 0x18, 0x1A, 255]);
+        assert_eq!(HALO_DARK, [0x14, 0x17, 0x20, 255]);
     }
 
     #[test]
@@ -4514,10 +4514,10 @@ mod tests {
 
     #[test]
     fn chrome_palette_uses_neutral_surface_and_shared_accent() {
-        assert_eq!(CHROME_BG, [0xFA, 0xFA, 0xFA, 255]);
-        assert_eq!(CHROME_TEXT, [0x15, 0x19, 0x1C, 255]);
-        assert_eq!(CHROME_BORDER, [21, 25, 28, 41]);
-        assert_eq!(ACTIVE_BG, [0x0A, 0x7A, 0x6D, 36]);
+        assert_eq!(CHROME_BG, [0xF9, 0xFA, 0xFC, 255]);
+        assert_eq!(CHROME_TEXT, [0x11, 0x14, 0x1C, 255]);
+        assert_eq!(CHROME_BORDER, [17, 20, 28, 41]);
+        assert_eq!(ACTIVE_BG, [0x31, 0x54, 0xE8, 36]);
         assert_eq!(ACCENT, ACCENT_LIGHT);
         assert_eq!(ON_ACCENT, [0xFF, 0xFF, 0xFF, 255]);
         // 压暗系数保持 52%。

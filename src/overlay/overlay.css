@@ -564,10 +564,10 @@
   padding: 4px 10px 4px 8px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: var(--radius-pill);
-  background: rgba(14, 16, 19, 0.82);
+  background: rgba(14, 16, 22, 0.86);
   -webkit-backdrop-filter: blur(12px) saturate(1.4);
   backdrop-filter: blur(12px) saturate(1.4);
-  color: #f4f6f8;
+  color: #eef1f7;
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 600;
@@ -588,7 +588,7 @@
 }
 
 .size-badge.is-too-small {
-  background: rgba(14, 16, 19, 0.82);
+  background: rgba(14, 16, 22, 0.86);
   color: var(--danger);
 }
 

@@ -32,45 +32,48 @@
   max-width: calc(100% - 12px);
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 4px;
-  /* 不铺实底条；默认让开主图，悬停或焦点才浮出。 */
-  background: transparent;
-  box-shadow: none;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+  /* 统一成一枚深色玻璃胶囊,静止时隐去,悬停或焦点柔和浮出。 */
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-pop);
   opacity: 0;
-  transition: opacity 120ms ease;
+  transform: translateY(-2px);
+  transition: opacity 120ms var(--ease-out), transform 140ms var(--ease-out);
 }
 
 .pin-root:hover .pin-toolbar,
 .pin-toolbar:focus-within,
 .pin-stage:focus-visible ~ .pin-toolbar {
   opacity: 1;
+  transform: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .pin-toolbar {
     transition: none;
+    transform: none;
   }
 }
 
-/* 覆于图像之上:静止态用接近实底的提示色,浅色画面上图标才站得住。
-   hover 改实底 accent/danger(--accent-soft 在照片上不可辨)。 */
+/* 覆于图像之上:外层胶囊统一承托玻璃底,按钮本身干净克制。 */
 .pin-toolbar button {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  min-width: 28px;
-  height: 28px;
-  min-height: 28px;
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+  min-height: 26px;
   padding: 0;
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: var(--radius-control-sm);
-  /* 贴图内容任意。深色玻璃底 + 背景模糊,浅色或深色画面上图标都站得住。 */
-  background: var(--glass);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
+  background: transparent;
   color: var(--ink);
-  box-shadow: var(--shadow-soft);
   cursor: pointer;
   transition: var(--control-transition);
 }
@@ -158,8 +161,8 @@
 .pin-root[aria-busy="true"] .pin-toolbar button:not(.pin-close):not(.is-copied):hover,
 .pin-root[aria-busy="true"] .pin-toolbar button:not(.pin-close):not(.is-copied):focus-visible,
 .pin-root[aria-busy="true"] .pin-toolbar button:not(.pin-close):not(.is-copied):active {
-  background: rgba(17, 20, 24, 0.8);
-  color: #f3f4f6;
+  background: transparent;
+  color: var(--ink);
   filter: none;
 }
 
@@ -305,11 +308,11 @@
   border-radius: var(--radius-control);
   /* 点击穿透后这是唯一的恢复说明，必须压在任意画面上都读得清。
      描边用 border:本条 overflow 会裁掉向外的阴影。 */
-  background: rgba(17, 20, 24, 0.88);
+  background: var(--glass);
   -webkit-backdrop-filter: blur(12px) saturate(1.4);
   backdrop-filter: blur(12px) saturate(1.4);
-  color: #f3f4f6;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
   /* 点击穿透后这是唯一的恢复说明，12px 细字压在照片上不好认。 */
   font: 650 13px/1.4 var(--font-ui);
   /* 锚在 bottom:8px，增高向上长。短成功句仍是一行。点击穿透的恢复说明

@@ -1,11 +1,11 @@
-/* 壁纸安全例外：保存等结果提示会盖在任意壁纸上，不用主题面板色。
+/* 壁纸安全例外：保存等结果提示会盖在任意壁纸上，不用浅色面板色。
    #app 的透明底优先级更高，浅色文字会直接铺在亮背景上。
-   因此固定深色实底 + 浅色字，不收编为全局主题令牌，确保对比不随壁纸变化。 */
+   因此固定黑曜石深色实底 + 浅色字，确保对比不随壁纸变化，徽标仍跟随主题强调色。 */
 html[data-view="toast"],
 html[data-view="toast"] body,
 html[data-view="toast"] #app {
-  background: #16191d;
-  color: #f5f7f9;
+  background: #141720;
+  color: #eef1f7;
 }
 
 .toast-root {
@@ -20,11 +20,11 @@ html[data-view="toast"] #app {
   user-select: none;
   /* 窗高固定 62px（Rust 侧 TOAST_HEIGHT）：超长文案在窗内截断而非撑出圆角边界。 */
   overflow: hidden;
-  background: #16191d;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #141720;
+  border: 1px solid rgba(255, 255, 255, 0.11);
   border-radius: var(--radius-window);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-  animation: toast-in 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 26px rgba(0, 0, 0, 0.4);
+  animation: toast-in 260ms var(--ease-out);
 }
 
 @keyframes toast-in {
@@ -47,7 +47,7 @@ html[data-view="toast"] #app {
 .toast-message {
   margin: 0;
   max-width: 100%;
-  color: #f7f8fa;
+  color: #eef1f7;
   font: inherit;
   font-size: 12.5px;
   font-weight: 500;
@@ -61,11 +61,22 @@ html[data-view="toast"] #app {
   overflow: hidden;
 }
 
-/* 品牌标记让系统级提示一眼认出来自 Cropmark,不和其它应用的通知混淆。 */
+/* 品牌标记与主窗口 .mark 同源,矢量渲染随主题强调色联动。 */
 .toast-mark {
+  position: relative;
   flex: 0 0 auto;
   width: 24px;
   height: 24px;
   border-radius: 6px;
-  background: url("../../src-tauri/icons/v2/128x128.png") center / contain no-repeat;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--brand-bg) 82%, var(--accent)), var(--brand-bg));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+.toast-mark::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--brand-fg);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Cg fill='none' stroke='black' stroke-width='11' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M28 49V28h21M79 28h21v21M28 79v21h21M79 100h21V79'/%3E%3C/g%3E%3Crect x='44' y='47' width='40' height='34' rx='7' fill='black'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Cg fill='none' stroke='black' stroke-width='11' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M28 49V28h21M79 28h21v21M28 79v21h21M79 100h21V79'/%3E%3C/g%3E%3Crect x='44' y='47' width='40' height='34' rx='7' fill='black'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
 }

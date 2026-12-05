@@ -55,15 +55,19 @@ html[data-view="guide"] body {
   align-items: center;
   gap: 6px;
   margin-top: 10px;
-  color: var(--muted);
-  font-size: 12px;
+  padding: 3px 10px 3px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 11.5px;
+  font-weight: 550;
 }
 
 .guide-offline-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--ok);
+  background: currentColor;
 }
 
 .guide-quickstart h2,
@@ -152,26 +156,34 @@ html[data-view="guide"] body {
 .guide-feature-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px 24px;
+  gap: 10px;
 }
 
 .guide-feature {
   display: flex;
   gap: 10px;
   min-width: 0;
+  padding: 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+  background: var(--card);
 }
 
 .guide-icon {
   flex: 0 0 auto;
-  width: 18px;
-  height: 18px;
-  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-control);
+  background: var(--accent-soft);
   color: var(--accent);
 }
 
 .guide-icon svg {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   display: block;
 }
 

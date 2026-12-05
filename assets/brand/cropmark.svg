@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Cropmark">
-  <rect width="128" height="128" rx="28" fill="#134E4A"/>
-  <g fill="none" stroke="#5EEAD4" stroke-width="10" stroke-linecap="square">
+  <rect width="128" height="128" rx="28" fill="#1B2F7A"/>
+  <g fill="none" stroke="#93B4FF" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
     <path d="M28 48 V28 H48"/>
     <path d="M80 28 H100 V48"/>
     <path d="M28 80 V100 H48"/>
     <path d="M80 100 H100 V80"/>
   </g>
-  <rect x="40" y="40" width="48" height="48" rx="8" fill="none" stroke="#99F6E4" stroke-width="4"/>
+  <rect x="44" y="47" width="40" height="34" rx="7" fill="#93B4FF"/>
 </svg>

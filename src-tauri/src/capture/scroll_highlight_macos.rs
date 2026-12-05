@@ -338,9 +338,9 @@ fn draw_highlight() {
     dim.setFill();
     fill_outside(paint.view_w, paint.view_h, paint.region);
     let border = NSColor::colorWithSRGBRed_green_blue_alpha(
-        0x1D as f64 / 255.0,
-        0x4E as f64 / 255.0,
-        0xD8 as f64 / 255.0,
+        0x31 as f64 / 255.0,
+        0x54 as f64 / 255.0,
+        0xE8 as f64 / 255.0,
         1.0,
     );
     border.setStroke();

@@ -3686,5 +3686,69 @@
   "history.group.earlier": {
     "zh-CN": "更早",
     "en": "Earlier"
+  },
+  "settings.appearance.accent_label": {
+    "zh-CN": "主题色",
+    "en": "Accent color"
+  },
+  "settings.appearance.accent_hint": {
+    "zh-CN": "调整主操作、选中态与品牌徽标的强调色，立即同步到全部窗口。",
+    "en": "Customize the accent color used for primary actions, selections, and brand marks across all windows."
+  },
+  "settings.appearance.accent.cobalt": {
+    "zh-CN": "钴蓝",
+    "en": "Cobalt"
+  },
+  "settings.appearance.accent.iris": {
+    "zh-CN": "鸢尾",
+    "en": "Iris"
+  },
+  "settings.appearance.accent.amber": {
+    "zh-CN": "琥珀",
+    "en": "Amber"
+  },
+  "settings.appearance.accent.jade": {
+    "zh-CN": "翡翠",
+    "en": "Jade"
+  },
+  "settings.appearance.accent.graphite": {
+    "zh-CN": "石墨",
+    "en": "Graphite"
+  },
+  "settings.region_tools.count": {
+    "zh-CN": "已启用 {enabled}/{total}",
+    "en": "{enabled}/{total} enabled"
+  },
+  "settings.region_tools.reset": {
+    "zh-CN": "恢复默认",
+    "en": "Reset defaults"
+  },
+  "settings.export.template_preview": {
+    "zh-CN": "示例：{example}",
+    "en": "Preview: {example}"
+  },
+  "settings.export.template_insert_title": {
+    "zh-CN": "点击插入 {token}",
+    "en": "Insert {token}"
+  },
+  "preview.beautify.toggle": {
+    "zh-CN": "美化",
+    "en": "Beautify"
+  },
+  "preview.beautify.toggle_title": {
+    "zh-CN": "切换导出美化效果（背景、圆角与阴影）",
+    "en": "Toggle export beautify (backdrop, rounded corners, and shadow)"
+  },
+  "preview.beautify.preset_title": {
+    "zh-CN": "切换美化背景：{preset}",
+    "en": "Beautify backdrop: {preset}"
+  },
+  "preview.zoom.toggle_title": {
+    "zh-CN": "点击切换适应窗口 / 100%",
+    "en": "Click to toggle fit / 100%"
+  },
+  "preview.shortcuts.pan": {
+    "zh-CN": "空格拖移",
+    "en": "Space drag"
   }
 }

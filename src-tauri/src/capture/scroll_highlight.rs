@@ -293,7 +293,7 @@ fn stroke_rect(rgba: &mut [u8], width: u32, height: u32, region: &RegionSelectio
     let y0 = region.y as i32;
     let x1 = x0 + region.width as i32 - 1;
     let y1 = y0 + region.height as i32 - 1;
-    let color = [0x1D, 0x4E, 0xD8, 255];
+    let color = [0x31, 0x54, 0xE8, 255];
     for t in 0..BORDER {
         hline(rgba, width, height, x0 - t, x1 + t, y0 - t, color);
         hline(rgba, width, height, x0 - t, x1 + t, y1 + t, color);
@@ -338,7 +338,7 @@ fn paint_label(
         y,
         box_w,
         box_h,
-        [0x1C, 0x21, 0x28, 230],
+        [0x14, 0x17, 0x20, 234],
     );
     draw_label(
         rgba,

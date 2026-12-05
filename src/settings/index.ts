@@ -7,9 +7,18 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { handleRadioGroupKeydown } from "../a11y";
 import { autostartHelp, hotkeyErrorText } from "../errors";
 import { NOTICE_AUTO_HIDE_MS } from "../feedback";
-import { currentLanguage, isApplePlatform, t, type CatalogKey } from "../i18n";
+import { commandKeyLabel, currentLanguage, isApplePlatform, t, type CatalogKey } from "../i18n";
 import { icons } from "../icons";
-import { getTheme, setTheme, type ThemeSetting } from "../theme";
+import {
+  ACCENT_PRESETS,
+  getAccent,
+  getTheme,
+  onThemeChanged,
+  setAccent,
+  setTheme,
+  type AccentSetting,
+  type ThemeSetting,
+} from "../theme";
 import "./settings.css";
 
 export type CaptureMode = "region" | "window" | "fullscreen";
@@ -177,6 +186,36 @@ const LANGUAGE_OPTIONS: Array<{ value: LanguageSetting; labelKey: CatalogKey }> 
   { value: "en", labelKey: "language.en" },
 ];
 
+const ACCENT_OPTIONS: Array<{ value: AccentSetting; labelKey: CatalogKey }> = [
+  { value: "cobalt", labelKey: "settings.appearance.accent.cobalt" },
+  { value: "iris", labelKey: "settings.appearance.accent.iris" },
+  { value: "amber", labelKey: "settings.appearance.accent.amber" },
+  { value: "jade", labelKey: "settings.appearance.accent.jade" },
+  { value: "graphite", labelKey: "settings.appearance.accent.graphite" },
+];
+
+const TEMPLATE_TOKENS = ["{date}", "{time}", "{datetime}", "{mode}", "{seq}"] as const;
+
+const DEFAULT_REGION_TOOLS: RegionTools = {
+  arrow: true,
+  rect: true,
+  ellipse: true,
+  highlighter: true,
+  mosaic: true,
+  text: true,
+  number: false,
+  spotlight: false,
+  magnifier: false,
+  bubble: false,
+  sticker: false,
+  erase: false,
+  line: false,
+  blur: false,
+  pin: false,
+  ocr: true,
+  qr: false,
+};
+
 /** 搜索的最小单位:一行设置或一个工具组。 */
 const SEARCH_ITEMS = ".setting-row, .hotkey-row, .setting-stack";
 
@@ -253,6 +292,7 @@ export function mountSettings(root: HTMLElement): () => void {
         <label class="settings-search">
           ${icons.search}
           <input type="search" data-settings-search autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.search.placeholder" data-i18n-aria-label="settings.search.placeholder" placeholder="${t("settings.search.placeholder")}" aria-label="${t("settings.search.placeholder")}" />
+          <kbd class="search-kbd" aria-hidden="true">${isApplePlatform() ? `${commandKeyLabel()}F` : `${commandKeyLabel()}+F`}</kbd>
         </label>
         <nav class="settings-nav" role="tablist" aria-orientation="vertical" data-settings-nav data-i18n-aria-label="settings.nav.aria_label" aria-label="设置分类">
           ${SECTIONS.map(
@@ -315,7 +355,11 @@ export function mountSettings(root: HTMLElement): () => void {
                 </div>
               </section>
               <section class="block" aria-labelledby="region-tools-title">
-                <h2 id="region-tools-title" data-i18n="settings.region_tools.title">选区工具</h2>
+                <div class="block-head">
+                  <h2 id="region-tools-title" data-i18n="settings.region_tools.title">选区工具</h2>
+                  <span class="block-meta" data-region-tools-count></span>
+                  <button type="button" class="block-action" data-action="reset-region-tools" data-i18n="settings.region_tools.reset" hidden>恢复默认</button>
+                </div>
                 <p class="hint" data-i18n="settings.region_tools.hint">决定绘制工具、取字和二维码是否出现。贴图、复制、保存和取消始终保留。直线跟着箭头，模糊跟着马赛克。</p>
                 <div class="group">
                   <div class="setting-stack">
@@ -426,14 +470,20 @@ export function mountSettings(root: HTMLElement): () => void {
                       <div class="label" id="padding-label" data-i18n="settings.export.padding_label">留白</div>
                       <p class="hint" data-i18n="settings.export.padding_hint">0–240 像素，输出四周各加这么多留白。</p>
                     </div>
-                    <span class="input-wrap" data-tooltip-wrap><input type="number" class="number-input" data-beautify-padding min="0" max="240" step="1" inputmode="numeric" aria-labelledby="padding-label" aria-describedby="export-error" /><span class="input-suffix" data-i18n="settings.unit.px">像素</span></span>
+                    <div class="range-control">
+                      <input type="range" class="range-input" data-beautify-padding-range min="0" max="240" step="2" aria-labelledby="padding-label" />
+                      <span class="input-wrap" data-tooltip-wrap><input type="number" class="number-input" data-beautify-padding min="0" max="240" step="1" inputmode="numeric" aria-labelledby="padding-label" aria-describedby="export-error" /><span class="input-suffix" data-i18n="settings.unit.px">像素</span></span>
+                    </div>
                   </div>
                   <div class="setting-row">
                     <div>
                       <div class="label" id="radius-label" data-i18n="settings.export.radius_label">圆角</div>
                       <p class="hint" data-i18n="settings.export.radius_hint">0–160 像素。阴影边距由圆角推导。</p>
                     </div>
-                    <span class="input-wrap" data-tooltip-wrap><input type="number" class="number-input" data-beautify-radius min="0" max="160" step="1" inputmode="numeric" aria-labelledby="radius-label" aria-describedby="export-error" /><span class="input-suffix" data-i18n="settings.unit.px">像素</span></span>
+                    <div class="range-control">
+                      <input type="range" class="range-input" data-beautify-radius-range min="0" max="160" step="2" aria-labelledby="radius-label" />
+                      <span class="input-wrap" data-tooltip-wrap><input type="number" class="number-input" data-beautify-radius min="0" max="160" step="1" inputmode="numeric" aria-labelledby="radius-label" aria-describedby="export-error" /><span class="input-suffix" data-i18n="settings.unit.px">像素</span></span>
+                    </div>
                   </div>
                   <p class="error" id="export-error" data-export-error role="alert" hidden></p>
                   <div class="setting-row">
@@ -459,6 +509,13 @@ export function mountSettings(root: HTMLElement): () => void {
                     <div class="label" id="template-label" data-i18n="settings.export.template_label">文件名模板</div>
                     <p class="hint" data-i18n="settings.export.template_hint">占位符：{date}、{time}、{datetime}、{mode}、{seq}。只影响本地保存的默认文件名。</p>
                     <span class="input-wrap template-wrap" data-tooltip-wrap><input type="text" class="number-input" data-filename-template maxlength="180" spellcheck="false" aria-labelledby="template-label" data-i18n-placeholder="settings.export.template_placeholder" placeholder="例如 shot_{date}_{mode}_{seq}" /></span>
+                    <div class="template-tokens" data-template-tokens role="group" aria-labelledby="template-label">
+                      ${TEMPLATE_TOKENS.map(
+                        (token) =>
+                          `<button type="button" class="template-token" data-insert-token="${token}" data-i18n-title="settings.export.template_insert_title" data-i18n-title-params='{"token":"${token}"}'>${token}</button>`,
+                      ).join("")}
+                    </div>
+                    <p class="hint template-preview" data-template-preview></p>
                     <p class="error template-notice" id="template-notice" data-template-notice role="status" hidden></p>
                   </div>
                 </div>
@@ -481,6 +538,18 @@ export function mountSettings(root: HTMLElement): () => void {
                       <button type="button" class="choice" role="radio" data-theme-value="system" aria-checked="false" data-i18n="settings.appearance.system">跟随系统</button>
                       <button type="button" class="choice" role="radio" data-theme-value="light" aria-checked="false" data-i18n="settings.appearance.light">浅色</button>
                       <button type="button" class="choice" role="radio" data-theme-value="dark" aria-checked="false" data-i18n="settings.appearance.dark">深色</button>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="label" id="accent-label" data-i18n="settings.appearance.accent_label">主题色</div>
+                      <p class="hint" data-i18n="settings.appearance.accent_hint">调整主操作、选中态与品牌徽标的强调色，立即同步到全部窗口。</p>
+                    </div>
+                    <div class="choices accent-choices" data-accent-choice role="radiogroup" aria-labelledby="accent-label">
+                      ${ACCENT_OPTIONS.map(
+                        ({ value, labelKey }) =>
+                          `<button type="button" class="choice accent-pill" role="radio" data-accent-value="${value}" aria-checked="false"><span class="accent-dot" aria-hidden="true"></span><span data-i18n="${labelKey}">${t(labelKey)}</span></button>`,
+                      ).join("")}
                     </div>
                   </div>
                   <div class="setting-row">
@@ -621,10 +690,14 @@ export function mountSettings(root: HTMLElement): () => void {
   const historyOpenEl = root.querySelector("[data-action=open-history]");
   const useFilenameTemplateEl = root.querySelector("[data-export-option=useFilenameTemplate]");
   const templateEl = root.querySelector("[data-filename-template]");
+  const templateTokensEl = root.querySelector("[data-template-tokens]");
+  const templatePreviewEl = root.querySelector("[data-template-preview]");
   const templateNoticeEl = root.querySelector("[data-template-notice]");
   const applyBeautifyEl = root.querySelector("[data-export-option=applyBeautify]");
   const presetRoot = root.querySelector("[data-beautify-presets]");
+  const paddingRangeEl = root.querySelector("[data-beautify-padding-range]");
   const paddingEl = root.querySelector("[data-beautify-padding]");
+  const radiusRangeEl = root.querySelector("[data-beautify-radius-range]");
   const radiusEl = root.querySelector("[data-beautify-radius]");
   const exportErrorEl = root.querySelector("[data-export-error]");
   const shadowEl = root.querySelector("[data-beautify-shadow=shadow]");
@@ -635,6 +708,8 @@ export function mountSettings(root: HTMLElement): () => void {
   const recordingFpsEl = root.querySelector("[data-recording-fps]");
   const recordingUnavailableEl = root.querySelector("[data-recording-unavailable]");
   const regionToolsEl = root.querySelector("[data-region-tools]");
+  const regionToolsCountEl = root.querySelector("[data-region-tools-count]");
+  const resetRegionToolsEl = root.querySelector("[data-action=reset-region-tools]");
   const openGuideEl = root.querySelector("[data-action=open-guide]");
   const logPathEl = root.querySelector("[data-log-path]");
   const openLogsEl = root.querySelector("[data-action=open-logs]");
@@ -644,6 +719,7 @@ export function mountSettings(root: HTMLElement): () => void {
   const updateStatusEl = root.querySelector("[data-update-status]");
   const languageRoot = root.querySelector("[data-language]");
   const themeRoot = root.querySelector("[data-theme-choice]");
+  const accentRoot = root.querySelector("[data-accent-choice]");
   const versionEl = root.querySelector("[data-version]");
   if (
     !(noticeEl instanceof HTMLElement) ||
@@ -669,10 +745,14 @@ export function mountSettings(root: HTMLElement): () => void {
     !(historyOpenEl instanceof HTMLButtonElement) ||
     !(useFilenameTemplateEl instanceof HTMLButtonElement) ||
     !(templateEl instanceof HTMLInputElement) ||
+    !(templateTokensEl instanceof HTMLElement) ||
+    !(templatePreviewEl instanceof HTMLElement) ||
     !(templateNoticeEl instanceof HTMLElement) ||
     !(applyBeautifyEl instanceof HTMLButtonElement) ||
     !(presetRoot instanceof HTMLElement) ||
+    !(paddingRangeEl instanceof HTMLInputElement) ||
     !(paddingEl instanceof HTMLInputElement) ||
+    !(radiusRangeEl instanceof HTMLInputElement) ||
     !(radiusEl instanceof HTMLInputElement) ||
     !(exportErrorEl instanceof HTMLElement) ||
     !(shadowEl instanceof HTMLButtonElement) ||
@@ -682,6 +762,8 @@ export function mountSettings(root: HTMLElement): () => void {
     !(recordingFpsEl instanceof HTMLElement) ||
     !(recordingUnavailableEl instanceof HTMLElement) ||
     !(regionToolsEl instanceof HTMLElement) ||
+    !(regionToolsCountEl instanceof HTMLElement) ||
+    !(resetRegionToolsEl instanceof HTMLButtonElement) ||
     !(openGuideEl instanceof HTMLButtonElement) ||
     !(logPathEl instanceof HTMLElement) ||
     !(openLogsEl instanceof HTMLButtonElement) ||
@@ -691,7 +773,8 @@ export function mountSettings(root: HTMLElement): () => void {
     !(updateOpenEl instanceof HTMLButtonElement) ||
     !(updateStatusEl instanceof HTMLElement) ||
     !(languageRoot instanceof HTMLElement) ||
-    !(themeRoot instanceof HTMLElement)
+    !(themeRoot instanceof HTMLElement) ||
+    !(accentRoot instanceof HTMLElement)
   ) {
     return () => undefined;
   }
@@ -976,20 +1059,38 @@ export function mountSettings(root: HTMLElement): () => void {
         ? (document.activeElement.dataset.regionTool ?? null)
         : null;
     regionToolsEl.replaceChildren();
+    let enabledCount = 0;
+    let matchesDefaults = true;
     for (const field of REGION_TOOL_FIELDS) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "choice";
       button.dataset.regionTool = field.id;
       const name = document.createElement("span");
+      name.className = "tool-grid-label";
       name.textContent = t(field.labelKey);
+      const check = document.createElement("span");
+      check.className = "tool-grid-check";
+      check.setAttribute("aria-hidden", "true");
+      check.innerHTML = icons.check;
       button.innerHTML = icons[field.id];
-      button.append(name);
+      button.append(name, check);
       const on = tools[field.id];
+      if (on) {
+        enabledCount += 1;
+      }
+      if (on !== DEFAULT_REGION_TOOLS[field.id]) {
+        matchesDefaults = false;
+      }
       button.setAttribute("aria-pressed", on ? "true" : "false");
       button.classList.toggle("selected", on);
       regionToolsEl.append(button);
     }
+    regionToolsCountEl.textContent = t("settings.region_tools.count", {
+      enabled: enabledCount,
+      total: REGION_TOOL_FIELDS.length,
+    });
+    resetRegionToolsEl.hidden = matchesDefaults;
     if (active) {
       regionToolsEl.querySelector<HTMLButtonElement>(`[data-region-tool="${active}"]`)?.focus();
     }
@@ -1144,7 +1245,20 @@ export function mountSettings(root: HTMLElement): () => void {
       button.tabIndex = selected ? 0 : -1;
     });
   };
+  const renderAccent = (accent: AccentSetting): void => {
+    accentRoot.querySelectorAll<HTMLButtonElement>("[data-accent-value]").forEach((button) => {
+      const selected = button.dataset.accentValue === accent;
+      button.setAttribute("aria-checked", selected ? "true" : "false");
+      button.classList.toggle("selected", selected);
+      button.tabIndex = selected ? 0 : -1;
+    });
+  };
   renderTheme(getTheme());
+  renderAccent(getAccent());
+  onThemeChanged(() => {
+    renderTheme(getTheme());
+    renderAccent(getAccent());
+  });
 
   const render = (settings: UiSettings): void => {
     lastSettings = settings;
@@ -1346,6 +1460,9 @@ export function mountSettings(root: HTMLElement): () => void {
     const templateSaved = exportAppearance.filenameTemplate;
     showFieldValue(templateEl, templateSaved, (draft) => draft === templateSaved);
     templateEl.disabled = !exportAppearance.useFilenameTemplate;
+    templateTokensEl.querySelectorAll<HTMLButtonElement>("[data-insert-token]").forEach((button) => {
+      button.disabled = !exportAppearance.useFilenameTemplate;
+    });
     // 能编辑时提示只重复「文件名模板」，还会盖住下面的美化标题。原因只在禁用时出现。
     if (exportAppearance.useFilenameTemplate) {
       templateEl.parentElement?.removeAttribute("data-tooltip");
@@ -1362,6 +1479,10 @@ export function mountSettings(root: HTMLElement): () => void {
     showFieldValue(radiusEl, radiusSaved, (draft) => draft.trim() === radiusSaved);
     paddingEl.disabled = !exportAppearance.applyBeautify;
     radiusEl.disabled = !exportAppearance.applyBeautify;
+    paddingRangeEl.disabled = !exportAppearance.applyBeautify;
+    radiusRangeEl.disabled = !exportAppearance.applyBeautify;
+    syncRangeControl(paddingRangeEl, clampInt(Number(paddingEl.value), 0, 240, exportAppearance.beautify.padding), 240);
+    syncRangeControl(radiusRangeEl, clampInt(Number(radiusEl.value), 0, 160, exportAppearance.beautify.radius), 160);
     shadowEl.disabled = !exportAppearance.applyBeautify;
     // 禁用的开关收不到悬停，原因挂在整行上，点标题或灰开关都能看到。
     delete shadowEl.dataset.tooltip;
@@ -1425,20 +1546,29 @@ export function mountSettings(root: HTMLElement): () => void {
     syncBeautifySample();
   };
 
-  // 样张跟随当前背景、留白、圆角与阴影;未开启套用美化时显示原图的样子。
-  const syncBeautifySample = (): void => {
+  const syncRangeControl = (range: HTMLInputElement, value: number, max: number): void => {
+    const clamped = clampInt(value, 0, max, 0);
+    range.value = String(clamped);
+    const pct = max > 0 ? Math.round((clamped / max) * 1000) / 10 : 0;
+    range.style.setProperty("--range-pct", `${pct}%`);
+  };
+
+  // 样张跟随当前背景、留白、圆角与阴影;拖动滑块或键入数字时可传入草稿实时预览。
+  const syncBeautifySample = (override?: { padding?: number; radius?: number }): void => {
     const sample = root.querySelector<HTMLElement>("[data-beautify-sample]");
     if (!sample) {
       return;
     }
     const { beautify, applyBeautify } = exportAppearance;
     const preset = BEAUTIFY_PRESETS.find((item) => item.id === beautify.preset) ?? BEAUTIFY_PRESETS[0];
+    const padding = override?.padding ?? beautify.padding;
+    const radius = override?.radius ?? beautify.radius;
     const scaled = (value: number): string =>
       `${Math.min(SAMPLE_MAX, Math.round(value * SAMPLE_SCALE))}px`;
     sample.classList.toggle("is-off", !applyBeautify);
     sample.style.setProperty("--sample-bg", preset.swatch);
-    sample.style.setProperty("--sample-padding", scaled(beautify.padding));
-    sample.style.setProperty("--sample-radius", scaled(beautify.radius));
+    sample.style.setProperty("--sample-padding", scaled(padding));
+    sample.style.setProperty("--sample-radius", scaled(radius));
     sample.style.setProperty(
       "--sample-shadow",
       beautify.shadow ? "0 10px 22px -8px rgba(15, 23, 42, 0.55)" : "none",
@@ -1717,6 +1847,14 @@ export function mountSettings(root: HTMLElement): () => void {
     void applyRegionTools({ ...regionTools, [id]: !regionTools[id] });
   });
 
+  resetRegionToolsEl.addEventListener("click", () => {
+    if (applying) {
+      replayClick(resetRegionToolsEl);
+      return;
+    }
+    void applyRegionTools({ ...DEFAULT_REGION_TOOLS });
+  });
+
   const commitHistoryLimit = (): void => {
     const raw = historyLimitEl.value.trim();
     if (!/^\d+$/.test(raw)) {
@@ -1938,6 +2076,10 @@ export function mountSettings(root: HTMLElement): () => void {
     templateEl.classList.toggle("is-unsafe", unsafe);
     templateEl.classList.toggle("is-trimmed", trimmed);
     templateEl.classList.toggle("is-reserved", reserved);
+    templatePreviewEl.classList.toggle("is-muted", !active);
+    templatePreviewEl.textContent = t("settings.export.template_preview", {
+      example: previewFilename(active ? templateEl.value : ""),
+    });
     const templateNotice = unsafe
       ? t("settings.export.template_unsafe")
       : reserved
@@ -1962,6 +2104,33 @@ export function mountSettings(root: HTMLElement): () => void {
       templateEl.removeAttribute("aria-describedby");
     }
   };
+
+  templateTokensEl.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element) || templateEl.disabled) {
+      return;
+    }
+    const button = target.closest("[data-insert-token]");
+    if (!(button instanceof HTMLButtonElement) || button.disabled) {
+      return;
+    }
+    const token = button.dataset.insertToken;
+    if (!token) {
+      return;
+    }
+    const start = templateEl.selectionStart ?? templateEl.value.length;
+    const end = templateEl.selectionEnd ?? start;
+    const before = templateEl.value.slice(0, start);
+    const after = templateEl.value.slice(end);
+    const combined = `${before}${token}${after}`.slice(0, templateEl.maxLength);
+    templateEl.value = combined;
+    const caret = Math.min(start + token.length, combined.length);
+    templateEl.focus();
+    templateEl.setSelectionRange(caret, caret);
+    rememberFieldDraft(templateEl);
+    syncTemplateLimit();
+    commitFieldWhenIdle(templateEl, commitTemplate);
+  });
 
   templateEl.addEventListener("beforeinput", (event) => {
     if (templateEl.disabled || templateEl.value.length < templateEl.maxLength) {
@@ -2008,14 +2177,60 @@ export function mountSettings(root: HTMLElement): () => void {
     });
   };
 
+  const previewLiveBeautify = (): void => {
+    const pad = Number(paddingEl.value.trim());
+    const rad = Number(radiusEl.value.trim());
+    const validPad = /^\d+$/.test(paddingEl.value.trim()) && pad >= 0 && pad <= 240;
+    const validRad = /^\d+$/.test(radiusEl.value.trim()) && rad >= 0 && rad <= 160;
+    if (validPad) {
+      syncRangeControl(paddingRangeEl, pad, 240);
+    }
+    if (validRad) {
+      syncRangeControl(radiusRangeEl, rad, 160);
+    }
+    syncBeautifySample({
+      padding: validPad ? pad : exportAppearance.beautify.padding,
+      radius: validRad ? rad : exportAppearance.beautify.radius,
+    });
+  };
+
+  paddingRangeEl.addEventListener("input", () => {
+    const value = clampInt(Number(paddingRangeEl.value), 0, 240, 0);
+    paddingEl.value = String(value);
+    rememberFieldDraft(paddingEl);
+    syncRangeControl(paddingRangeEl, value, 240);
+    syncBeautifySample({
+      padding: value,
+      radius: clampInt(Number(radiusEl.value), 0, 160, exportAppearance.beautify.radius),
+    });
+  });
+  paddingRangeEl.addEventListener("change", () => {
+    commitFieldWhenIdle(paddingEl, () => commitBeautifyNumber(paddingEl, "padding", 240));
+  });
+  radiusRangeEl.addEventListener("input", () => {
+    const value = clampInt(Number(radiusRangeEl.value), 0, 160, 0);
+    radiusEl.value = String(value);
+    rememberFieldDraft(radiusEl);
+    syncRangeControl(radiusRangeEl, value, 160);
+    syncBeautifySample({
+      padding: clampInt(Number(paddingEl.value), 0, 240, exportAppearance.beautify.padding),
+      radius: value,
+    });
+  });
+  radiusRangeEl.addEventListener("change", () => {
+    commitFieldWhenIdle(radiusEl, () => commitBeautifyNumber(radiusEl, "radius", 160));
+  });
+
   paddingEl.addEventListener("input", () => {
     rememberFieldDraft(paddingEl);
+    previewLiveBeautify();
   });
   paddingEl.addEventListener("change", () => {
     commitFieldWhenIdle(paddingEl, () => commitBeautifyNumber(paddingEl, "padding", 240));
   });
   radiusEl.addEventListener("input", () => {
     rememberFieldDraft(radiusEl);
+    previewLiveBeautify();
   });
   radiusEl.addEventListener("change", () => {
     commitFieldWhenIdle(radiusEl, () => commitBeautifyNumber(radiusEl, "radius", 160));
@@ -2196,6 +2411,25 @@ export function mountSettings(root: HTMLElement): () => void {
   });
   themeRoot.addEventListener("keydown", (event) => {
     handleRadioGroupKeydown(event, themeRoot, "[data-theme-value]");
+  });
+  accentRoot.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    const button = target.closest("[data-accent-value]");
+    if (!(button instanceof HTMLButtonElement)) {
+      return;
+    }
+    const value = button.dataset.accentValue as AccentSetting | undefined;
+    if (!value || !ACCENT_PRESETS.includes(value) || value === getAccent()) {
+      return;
+    }
+    setAccent(value);
+    renderAccent(value);
+  });
+  accentRoot.addEventListener("keydown", (event) => {
+    handleRadioGroupKeydown(event, accentRoot, "[data-accent-value]");
   });
   presetRoot.addEventListener("keydown", (event) => {
     handleRadioGroupKeydown(event, presetRoot, "[data-beautify-preset]");
@@ -2529,6 +2763,35 @@ function reservedFilenameStem(template: string): boolean {
     return false;
   }
   return RESERVED_FILENAME_STEMS.has(base.toUpperCase());
+}
+
+/** 与后端 filename_template 规则一致的实时示例名,让用户所见即所得。 */
+function previewFilename(template: string): string {
+  const now = new Date();
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const time = `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+  const datetime = `${date}_${time}`;
+  const fallback = `Cropmark_${datetime}.png`;
+  const raw = template.trim();
+  if (!raw) {
+    return fallback;
+  }
+  const expanded = raw
+    .replaceAll("{date}", date)
+    .replaceAll("{time}", time)
+    .replaceAll("{datetime}", datetime)
+    .replaceAll("{mode}", "region")
+    .replaceAll("{seq}", "001");
+  let cleaned = expanded.replace(/[<>:"/\\|?*]/g, "_").replace(/^[ .]+|[ .]+$/g, "");
+  if (!cleaned) {
+    return fallback;
+  }
+  const stem = cleaned.split(".")[0] ?? "";
+  if (RESERVED_FILENAME_STEMS.has(stem.toUpperCase())) {
+    cleaned = `${cleaned}_`;
+  }
+  return `${cleaned}.png`;
 }
 
 type ModifierKind = "ctrl" | "alt" | "shift" | "meta";

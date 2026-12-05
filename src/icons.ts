@@ -120,6 +120,9 @@ export const icons = {
     `<path d="M10.3 4.6 3.4 16.8A2 2 0 0 0 5.1 19.8h13.8a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0Z"/><path d="M12 9.4v4.2"/><circle cx="12" cy="16.4" r="0.9" fill="currentColor" stroke="none"/>`,
   ),
   power: svg(`<path d="M12 3.8v7.4"/><path d="M7.4 6.6a7.2 7.2 0 1 0 9.2 0"/>`),
+  beautify: svg(
+    `<rect x="3.8" y="4.8" width="16.4" height="14.4" rx="3"/><rect x="7.4" y="8.2" width="9.2" height="7.6" rx="1.6"/>`,
+  ),
   trash: svg(
     `<path d="M5.2 7.4h13.6"/><path d="M9.4 7.4V5.6A1.6 1.6 0 0 1 11 4h2a1.6 1.6 0 0 1 1.6 1.6v1.8"/><path d="M8 7.4 8.8 19.2A1.7 1.7 0 0 0 10.5 20.8h3a1.7 1.7 0 0 0 1.7-1.6L16 7.4"/><path d="M10.4 10.6v6.2M13.6 10.6v6.2"/>`,
   ),
