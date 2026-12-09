@@ -1203,6 +1203,10 @@
     "zh-CN": "语言已切换",
     "en": "Language switched"
   },
+  "notice.appearance_applied": {
+    "zh-CN": "外观已更新",
+    "en": "Appearance updated"
+  },
   "notice.onboarding_applied": {
     "zh-CN": "已关闭首次引导",
     "en": "First-run guide dismissed"
