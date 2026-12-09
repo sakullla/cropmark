@@ -3,15 +3,19 @@ mod autostart;
 mod beautify;
 mod capture;
 mod clipboard;
+mod context;
 mod dock;
+mod events;
 mod export;
 mod filename_template;
 mod front;
 mod history;
+mod host;
 mod hotkeys;
 mod i18n;
 mod logging;
 mod ocr;
+mod paths;
 mod pin;
 mod pin_store;
 mod qr;
@@ -314,6 +318,10 @@ pub fn run() {
 
             let stored = settings::load_from_app(app.handle());
             let hotkeys = stored.hotkeys.clone();
+            // 迁移期上下文：路径与启动设置先于窗口/托盘就绪，旧壳通过
+            // TauriUi 继续使用现有 WebView 窗口。
+            let _ = context::install(paths::AppPaths::platform(), stored.clone());
+            let _ = context::set_ui(Box::new(host::TauriUi::new(app.handle().clone())));
             app.manage(settings::SessionState::from_stored(stored));
             // R12:托盘安装前先解析界面语言,保证首帧托盘菜单即为当前语言。
             settings::apply_language(app.handle());
@@ -388,6 +396,7 @@ pub fn run() {
             settings::get_ui_settings,
             settings::get_language,
             settings::set_language,
+            settings::set_ui_appearance,
             settings::set_hotkey,
             settings::set_pin_clipboard_hotkey,
             settings::set_autostart_enabled,

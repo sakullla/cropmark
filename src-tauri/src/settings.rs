@@ -416,6 +416,12 @@ pub struct StoredSettings {
     /// 界面语言(R12):`system | zh-CN | en`;未知值按 system 处理。
     #[serde(default = "default_language_setting")]
     pub language: String,
+    /// 界面主题：`system | light | dark`；未知值按 system 处理。
+    #[serde(default = "default_theme_setting")]
+    pub theme: String,
+    /// 主题强调色：`cobalt | iris | amber | jade | graphite`；未知值按 cobalt。
+    #[serde(default = "default_accent_setting")]
+    pub accent: String,
     /// 首次引导窗口已关闭。默认 false;关闭引导后写 true,之后不再自动打开。
     /// 旧配置缺少该字段时按未完成处理(R9:引导开关移除,只看该标记)。
     #[serde(default)]
@@ -427,6 +433,33 @@ pub struct StoredSettings {
 
 pub fn default_language_setting() -> String {
     i18n::SYSTEM_LANGUAGE.to_string()
+}
+
+pub const DEFAULT_THEME: &str = "system";
+pub const DEFAULT_ACCENT: &str = "cobalt";
+
+pub fn default_theme_setting() -> String {
+    DEFAULT_THEME.to_string()
+}
+
+pub fn default_accent_setting() -> String {
+    DEFAULT_ACCENT.to_string()
+}
+
+/// 主题值合法化：只接受 system/light/dark，其余回退默认。
+pub fn sanitize_theme(value: &str) -> String {
+    match value.trim() {
+        "system" | "light" | "dark" => value.trim().to_string(),
+        _ => DEFAULT_THEME.to_string(),
+    }
+}
+
+/// 强调色合法化：只接受五种预设，其余回退默认。
+pub fn sanitize_accent(value: &str) -> String {
+    match value.trim() {
+        "cobalt" | "iris" | "amber" | "jade" | "graphite" => value.trim().to_string(),
+        _ => DEFAULT_ACCENT.to_string(),
+    }
 }
 
 /// 语言设置值的合法化:只接受三种取值,其余(含空值)回退 system。
@@ -482,6 +515,8 @@ pub struct UiSettings {
     pub region_tools: RegionTools,
     pub tray: TrayState,
     pub language: String,
+    pub theme: String,
+    pub accent: String,
     pub resolved_language: Language,
 }
 
@@ -501,6 +536,8 @@ pub struct SessionState {
     pub last_region: Mutex<Option<LastRegion>>,
     pub tray: Mutex<TrayState>,
     pub language: Mutex<String>,
+    pub theme: Mutex<String>,
+    pub accent: Mutex<String>,
     pub onboarding_done: Mutex<bool>,
     pub chrome_revision: Mutex<u32>,
 }
@@ -525,6 +562,8 @@ impl SessionState {
             last_region: Mutex::new(stored.last_region.and_then(LastRegion::sanitized)),
             tray: Mutex::new(TrayState::available()),
             language: Mutex::new(sanitize_language(&stored.language)),
+            theme: Mutex::new(sanitize_theme(&stored.theme)),
+            accent: Mutex::new(sanitize_accent(&stored.accent)),
             onboarding_done: Mutex::new(stored.onboarding_done),
             chrome_revision: Mutex::new(stored.chrome_revision),
         }
@@ -775,6 +814,9 @@ pub fn load_from_path(path: &std::path::Path) -> StoredSettings {
         }
         Err(_) => {
             let mut stored = StoredSettings::default();
+            stored.language = default_language_setting();
+            stored.theme = default_theme_setting();
+            stored.accent = default_accent_setting();
             migrate_chrome_defaults(&mut stored);
             stored
         }
@@ -938,6 +980,23 @@ pub fn set_language(app: AppHandle, language: String) -> UiSettings {
     snapshot(&app)
 }
 
+/// 切换主题与强调色：写入设置并持久化，广播事件让所有窗口即时重绘。
+#[tauri::command]
+pub fn set_ui_appearance(app: AppHandle, theme: String, accent: String) -> UiSettings {
+    let theme = sanitize_theme(&theme);
+    let accent = sanitize_accent(&accent);
+    {
+        let state = app.state::<SessionState>();
+        *lock(&state.theme) = theme.clone();
+        *lock(&state.accent) = accent.clone();
+    }
+    let applied = i18n::t("notice.appearance_applied");
+    persist_settings(&app, &applied);
+    let _ = tauri::Emitter::emit(&app, "theme-changed", theme);
+    let _ = tauri::Emitter::emit(&app, "accent-changed", accent);
+    snapshot(&app)
+}
+
 pub fn snapshot(app: &AppHandle) -> UiSettings {
     let state = app.state::<SessionState>();
     let hotkeys = lock(&state.hotkeys).clone();
@@ -955,6 +1014,8 @@ pub fn snapshot(app: &AppHandle) -> UiSettings {
     let region_tools = *lock(&state.region_tools);
     let tray = lock(&state.tray).clone();
     let language = lock(&state.language).clone();
+    let theme = lock(&state.theme).clone();
+    let accent = lock(&state.accent).clone();
     let resolved_language = i18n::resolve_setting(&language);
     UiSettings {
         hotkeys,
@@ -971,6 +1032,8 @@ pub fn snapshot(app: &AppHandle) -> UiSettings {
         region_tools,
         tray,
         language,
+        theme,
+        accent,
         resolved_language,
     }
 }
@@ -1134,6 +1197,8 @@ fn stored_from_state(state: &SessionState) -> StoredSettings {
         region_tools: *lock(&state.region_tools),
         last_region: *lock(&state.last_region),
         language: lock(&state.language).clone(),
+        theme: lock(&state.theme).clone(),
+        accent: lock(&state.accent).clone(),
         onboarding_done: *lock(&state.onboarding_done),
         chrome_revision: *lock(&state.chrome_revision),
     }
@@ -1144,6 +1209,9 @@ fn persist_settings(app: &AppHandle, applied: &str) {
     let stored = stored_from_state(&state);
     match save_to_path(&settings_path(app), &stored) {
         Ok(()) => {
+            if let Some(ctx) = crate::context::get() {
+                ctx.replace_settings(stored.clone());
+            }
             log::info!("settings persisted");
             *lock(&state.notice) = None;
         }
@@ -1158,6 +1226,9 @@ fn persist_settings(app: &AppHandle, applied: &str) {
 }
 
 fn settings_path(app: &AppHandle) -> PathBuf {
+    if let Some(ctx) = crate::context::get() {
+        return ctx.paths.settings_file();
+    }
     app.path()
         .app_config_dir()
         .unwrap_or_else(|_| std::env::temp_dir())
@@ -1243,6 +1314,8 @@ mod tests {
                 height: 200,
             }),
             language: "en".into(),
+            theme: "dark".into(),
+            accent: "jade".into(),
             onboarding_done: true,
             chrome_revision: CHROME_REVISION,
         };
@@ -1290,6 +1363,8 @@ mod tests {
         assert!(text.contains("\"recording\""));
         assert!(text.contains("\"format\": \"mp4\"") || text.contains("\"format\":\"mp4\""));
         assert_eq!(loaded.language, "en");
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(loaded.accent, "jade");
         assert!(loaded.onboarding_done);
         assert!(text.contains("\"onboardingDone\""));
         assert_eq!(
@@ -1532,6 +1607,8 @@ mod tests {
             region_tools: RegionTools::default(),
             tray: TrayState::available(),
             language: i18n::SYSTEM_LANGUAGE.to_string(),
+            theme: DEFAULT_THEME.to_string(),
+            accent: DEFAULT_ACCENT.to_string(),
             resolved_language: Language::ZhCn,
         };
         ui.autostart = result.clone();
@@ -2032,6 +2109,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(serialized["language"], "zh-CN");
+    }
+
+    #[test]
+    fn theme_and_accent_default_and_sanitize() {
+        let parsed: StoredSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.theme, DEFAULT_THEME);
+        assert_eq!(parsed.accent, DEFAULT_ACCENT);
+        assert_eq!(sanitize_theme("dark"), "dark");
+        assert_eq!(sanitize_theme("neon"), DEFAULT_THEME);
+        assert_eq!(sanitize_accent("jade"), "jade");
+        assert_eq!(sanitize_accent("magenta"), DEFAULT_ACCENT);
     }
 
     #[test]

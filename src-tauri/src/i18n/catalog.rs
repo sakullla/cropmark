@@ -24,7 +24,7 @@ static CATALOG: OnceLock<Table> = OnceLock::new();
 
 fn catalog() -> &'static Table {
     CATALOG.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../src/i18n/catalog.json"))
+        serde_json::from_str(include_str!("../../i18n/catalog.json"))
             .expect("i18n catalog must be valid JSON")
     })
 }
@@ -102,6 +102,14 @@ mod tests {
     fn catalog_covers_every_supported_language() {
         assert!(key_count() > 0);
         assert_eq!(missing_translations(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn bundled_catalog_matches_frontend_catalog_during_migration() {
+        // 迁移期前端仍读取 src/i18n/catalog.json；cutover 删除前端后此断言随之移除。
+        let frontend = include_str!("../../../src/i18n/catalog.json");
+        let rust = include_str!("../../i18n/catalog.json");
+        assert_eq!(frontend, rust);
     }
 
     #[test]
