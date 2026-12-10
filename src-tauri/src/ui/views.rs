@@ -19,6 +19,9 @@ use super::history::{self, HistoryCommand, HistoryOutcome, HistoryView};
 use super::icons::{Icon, IconCache};
 use super::pin::{self as pin_view, PinCommand, PinOutcome, PinView};
 use super::preview::{self as preview_view, PreviewCommand, PreviewOutcome, PreviewView};
+use super::record::border::{self as record_border, BorderView};
+use super::record::{self as record_view, RecordCommand, RecordOutcome, RecordView};
+use super::scroll::{self as scroll_view, ScrollCommand, ScrollOutcome, ScrollView};
 use super::settings::{self, SettingsCommand, SettingsOutcome, SettingsView};
 use super::theme::{Accent, Theme, ThemeMode};
 use super::toast::{ToastOutcome, ToastView};
@@ -34,6 +37,8 @@ pub enum ViewRequest {
     History(Vec<HistoryCommand>),
     Pin(Vec<PinCommand>),
     Preview(Vec<PreviewCommand>),
+    Scroll(Vec<ScrollCommand>),
+    Record(Vec<RecordCommand>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +199,9 @@ pub enum WindowView {
     Error(ErrorView),
     Pin(PinView),
     Preview(PreviewView),
+    Scroll(ScrollView),
+    Record(RecordView),
+    RecordBorder(BorderView),
 }
 
 impl WindowView {
@@ -213,6 +221,11 @@ impl WindowView {
                 crate::pin::native_options(settings.pin.restore, crate::context::tray_available()),
             )),
             WindowKey::Preview => Self::Preview(PreviewView::new(settings)),
+            WindowKey::Scroll => Self::Scroll(ScrollView::new()),
+            WindowKey::RecordControl => Self::Record(RecordView::new(settings.recording)),
+            WindowKey::RecordOverlay => Self::RecordBorder(BorderView::new()),
+            // 所有现有窗口都有专属视图；保留骨架兜底，新增窗口键时默认可用。
+            #[allow(unreachable_patterns)]
             _ => Self::Shell(ShellView::new(theme.mode, theme.accent)),
         }
     }
@@ -235,6 +248,8 @@ impl WindowView {
                 crate::context::tray_available(),
             )),
             Self::Preview(view) => view.sync(settings),
+            Self::Record(view) => view.set_settings(settings.recording),
+            Self::Scroll(_) | Self::RecordBorder(_) => {}
             // 提示窗口的文案每帧从 i18n 解析，不需要快照；主题由 egui 上下文提供。
             Self::Toast(_) | Self::Delay(_) | Self::Error(_) => {}
         }
@@ -251,6 +266,9 @@ impl WindowView {
             Self::Error(view) => view.take_dirty(),
             Self::Pin(view) => view.take_dirty(),
             Self::Preview(view) => view.take_dirty(),
+            Self::Scroll(view) => view.take_dirty(),
+            Self::Record(view) => view.take_dirty(),
+            Self::RecordBorder(view) => view.take_dirty(),
         }
     }
 
@@ -299,6 +317,27 @@ impl WindowView {
     pub fn preview(&mut self) -> Option<&mut PreviewView> {
         match self {
             Self::Preview(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn scroll(&mut self) -> Option<&mut ScrollView> {
+        match self {
+            Self::Scroll(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn record(&mut self) -> Option<&mut RecordView> {
+        match self {
+            Self::Record(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn record_border(&mut self) -> Option<&mut BorderView> {
+        match self {
+            Self::RecordBorder(view) => Some(view),
             _ => None,
         }
     }
@@ -357,6 +396,32 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
             PreviewOutcome::Commands(commands) => Some(ViewRequest::Preview(commands)),
             PreviewOutcome::Close => Some(ViewRequest::Close(WindowKey::Preview)),
         },
+        WindowView::Scroll(view) => {
+            match egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(root, |ui| scroll_view::scroll_ui(ui, view))
+                .inner
+            {
+                ScrollOutcome::None => None,
+                ScrollOutcome::Commands(commands) => Some(ViewRequest::Scroll(commands)),
+            }
+        }
+        WindowView::Record(view) => {
+            match egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(root, |ui| record_view::record_ui(ui, view))
+                .inner
+            {
+                RecordOutcome::None => None,
+                RecordOutcome::Commands(commands) => Some(ViewRequest::Record(commands)),
+                RecordOutcome::Close => Some(ViewRequest::Close(WindowKey::RecordControl)),
+            }
+        }
+        WindowView::RecordBorder(view) => egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(root, |ui| record_border::border_ui(ui, view))
+            .inner
+            .map(ViewRequest::Record),
     }
 }
 
@@ -637,6 +702,18 @@ mod tests {
         assert!(matches!(
             WindowView::new(WindowKey::Pin(2), &settings, theme),
             WindowView::Pin(_)
+        ));
+        assert!(matches!(
+            WindowView::new(WindowKey::Scroll, &settings, theme),
+            WindowView::Scroll(_)
+        ));
+        assert!(matches!(
+            WindowView::new(WindowKey::RecordControl, &settings, theme),
+            WindowView::Record(_)
+        ));
+        assert!(matches!(
+            WindowView::new(WindowKey::RecordOverlay, &settings, theme),
+            WindowView::RecordBorder(_)
         ));
     }
 

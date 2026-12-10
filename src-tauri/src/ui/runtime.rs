@@ -293,6 +293,12 @@ struct NativeApp {
     monitor_signature: String,
     /// 会话内已知新版本；由更新检查线程经进程级状态同步到托盘菜单。
     known_update: Option<String>,
+    /// 录制标注模式：控制条切换，边框窗口据此打开命中测试。
+    record_interactive: bool,
+    /// 降级平台在标注绘制期间自动暂停录制；退出标注时只恢复这次暂停。
+    record_paused_for_draw: bool,
+    /// 托盘菜单的录屏状态镜像：会话开始/结束时即时刷新。
+    record_active: bool,
 }
 
 impl NativeApp {
@@ -332,12 +338,14 @@ impl NativeApp {
             next_monitor_check: Instant::now(),
             monitor_signature: String::new(),
             known_update: None,
+            record_interactive: false,
+            record_paused_for_draw: false,
+            record_active: false,
         }
     }
 
     /// 当前 native 菜单状态：设置快照 + winit 显示器 + 运行时标志。
     fn menu_state(&mut self, event_loop: &ActiveEventLoop) -> MenuState {
-        let previous = menu::state();
         let mut state = MenuState::from_settings(&self.settings);
         let mut monitor_geoms = Vec::new();
         state.monitors = event_loop
@@ -365,9 +373,9 @@ impl NativeApp {
             })
             .collect();
         crate::host::set_native_monitors(monitor_geoms);
-        // 录屏状态保持最近一次记录；贴图穿透以核心实际状态为准，避免
-        // 托盘菜单在参数/显示器刷新后显示过期的「退出穿透」。
-        state.recording_active = previous.recording_active;
+        // 录屏状态以核心会话为准：开始/停止控制条后托盘同步切换「停止并保存」。
+        state.recording_active =
+            crate::capture::session::recording_active(&crate::capture::CaptureHost);
         state.click_through = crate::pin::has_click_through();
         state.known_update = self.known_update.clone();
         menu::set_state(state.clone());
@@ -422,7 +430,8 @@ impl NativeApp {
         let previous = menu::state();
         let mut state = MenuState::from_settings(&self.settings);
         state.monitors = previous.monitors;
-        state.recording_active = previous.recording_active;
+        state.recording_active =
+            crate::capture::session::recording_active(&crate::capture::CaptureHost);
         state.click_through = crate::pin::has_click_through();
         state.known_update = self.known_update.clone();
         menu::set_state(state.clone());
@@ -432,8 +441,17 @@ impl NativeApp {
         }
     }
 
-    fn apply_hotkeys(&mut self) {
-        let proxy = self.proxy.clone();
+    /// 录屏开始/结束时即时切换托盘「停止并保存」项，不等下一次显示器轮询。
+    fn refresh_tray_recording(&mut self, active: bool) {
+        let mut state = menu::state();
+        state.recording_active = active;
+        menu::set_state(state.clone());
+        if let Some(Err(error)) = self.tray.as_ref().map(|tray| tray.refresh(&state)) {
+            self.report_tray_unavailable(error);
+        }
+    }
+
+    fn apply_hotkeys(&mut self) {        let proxy = self.proxy.clone();
         let dispatcher: Arc<dyn Fn(HotkeyTarget) + Send + Sync> = Arc::new(move |target| {
             let command = match target {
                 HotkeyTarget::Capture(mode) => MenuCommand::Capture {
@@ -656,9 +674,10 @@ impl NativeApp {
             fonts: &self.fonts,
         };
         let renderer = match self.gpu.as_ref() {
-            Some(gpu) => WindowRenderer::new(gpu, window.clone(), &init)?,
+            Some(gpu) => WindowRenderer::new(gpu, window.clone(), &init, spec.transparent)?,
             None => {
-                let (renderer, gpu) = WindowRenderer::create_first(window.clone(), &init)?;
+                let (renderer, gpu) =
+                    WindowRenderer::create_first(window.clone(), &init, spec.transparent)?;
                 self.gpu = Some(gpu);
                 renderer
             }
@@ -680,10 +699,27 @@ impl NativeApp {
         if key == WindowKey::Preview {
             self.seed_preview_view(key);
         }
+        if key == WindowKey::Scroll {
+            place_scroll_control(&window);
+            self.sync_scroll_view(key);
+        }
+        if key == WindowKey::RecordControl {
+            place_record_control(&window);
+            self.sync_record_view(key);
+        }
+        if key == WindowKey::RecordOverlay {
+            place_record_overlay(&window);
+            self.sync_record_border(key);
+            let _ = window.set_cursor_hittest(!self.record_interactive);
+        }
         self.manager.created(key);
         if key == WindowKey::Toast {
             place_toast_bottom_right(&window, event_loop);
-        } else if placement.is_none() && !matches!(key, WindowKey::Pin(_)) {
+        } else if placement.is_none()
+            && !matches!(key, WindowKey::Pin(_) | WindowKey::RecordOverlay)
+            && !(key == WindowKey::Scroll && crate::ui::scroll::placement().is_some())
+            && !(key == WindowKey::RecordControl && crate::ui::record::control_bounds().is_some())
+        {
             center_on_current_monitor(&window);
         }
         window.set_visible(true);
@@ -981,7 +1017,7 @@ impl NativeApp {
 
     fn reveal_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
         if let Some(renderer) = self.renderers.get(&key) {
-            let window = renderer.window();
+            let window = renderer.window().clone();
             window.set_minimized(false);
             window.set_visible(true);
             crate::host::set_native_window_visible(key, true);
@@ -1005,6 +1041,19 @@ impl NativeApp {
             }
             if key == WindowKey::Preview {
                 self.seed_preview_view(key);
+            }
+            if key == WindowKey::Scroll {
+                place_scroll_control(&window);
+                self.sync_scroll_view(key);
+            }
+            if key == WindowKey::RecordControl {
+                place_record_control(&window);
+                self.sync_record_view(key);
+            }
+            if key == WindowKey::RecordOverlay {
+                place_record_overlay(&window);
+                self.sync_record_border(key);
+                let _ = window.set_cursor_hittest(!self.record_interactive);
             }
             return;
         }
@@ -1103,7 +1152,444 @@ impl NativeApp {
         }
     }
 
+    fn sync_scroll_view(&mut self, key: WindowKey) {
+        let status = crate::capture::scroll::get_scroll_status();
+        let Some(view) = self.views.get_mut(&key).and_then(WindowView::scroll) else {
+            return;
+        };
+        view.apply_status(status);
+        // 控制窗首次拿到状态即视为可交互；核心据此开始自动滚动宽限计时。
+        if view.take_ready_signal() {
+            crate::capture::scroll::scroll_control_ready();
+        }
+    }
+
+    fn scroll_note(&mut self, text: impl Into<String>, is_error: bool) {
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::Scroll)
+            .and_then(WindowView::scroll)
+        {
+            view.note(text, is_error);
+        }
+        self.request_redraw(WindowKey::Scroll);
+    }
+
+    fn sync_record_view(&mut self, key: WindowKey) {
+        let status = crate::capture::session::with_recording(
+            &crate::capture::CaptureHost,
+            |recording| recording.status(),
+        );
+        let active = status.is_some();
+        if active != self.record_active {
+            self.record_active = active;
+            self.refresh_tray_recording(active);
+        }
+        let pending = crate::ui::record::pending_views(&crate::record::pending_recordings());
+        let settings = self.settings.recording;
+        let interactive = self.record_interactive;
+        let parked = crate::ui::record::parked_preview();
+        let capabilities = crate::record::hud::capabilities_for(crate::record::hud::current_platform());
+        let Some(view) = self.views.get_mut(&key).and_then(WindowView::record) else {
+            return;
+        };
+        view.set_capabilities(capabilities);
+        view.sync(status, pending, interactive, settings);
+        if let Some(output) = parked {
+            view.set_preview(crate::ui::record::preview_info(&output));
+        }
+    }
+
+    fn sync_record_border(&mut self, key: WindowKey) {        let region = crate::ui::record::hud_region();
+        let phase = crate::capture::session::with_recording(
+            &crate::capture::CaptureHost,
+            |recording| recording.status().phase,
+        );
+        let interactive = self.record_interactive;
+        let Some(view) = self.views.get_mut(&key).and_then(WindowView::record_border) else {
+            return;
+        };
+        view.set_context(region);
+        view.set_phase(phase);
+        view.set_interactive(interactive);
+    }
+
+    fn record_note(&mut self, text: impl Into<String>, is_error: bool) {
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::RecordControl)
+            .and_then(WindowView::record)
+        {
+            view.note(text, is_error);
+        }
+        self.request_redraw(WindowKey::RecordControl);
+    }
+
+    fn record_clear_notice(&mut self) {
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::RecordControl)
+            .and_then(WindowView::record)
+        {
+            view.clear_notice();
+        }
+        self.request_redraw(WindowKey::RecordControl);
+    }
+
+    fn handle_scroll_commands(&mut self, commands: Vec<super::scroll::ScrollCommand>) {
+        use super::scroll::ScrollCommand;
+        for command in commands {
+            let result = match command {
+                ScrollCommand::Start => crate::capture::scroll::start_scroll_capture(),
+                ScrollCommand::Undo => crate::capture::scroll::undo_scroll_segment(),
+                ScrollCommand::Finish => crate::capture::scroll::finish_scroll_capture(),
+                ScrollCommand::Cancel => {
+                    crate::capture::scroll::cancel_scroll_capture();
+                    Ok(())
+                }
+                ScrollCommand::SetAxis(axis) => crate::capture::scroll::set_scroll_axis(axis),
+            };
+            if let Err(error) = result {
+                if !error.is_cancelled() {
+                    let fallback = match command {
+                        ScrollCommand::Start => "scroll.action.start_failed",
+                        ScrollCommand::Undo => "scroll.action.undo_failed",
+                        ScrollCommand::Finish => "scroll.action.finish_failed",
+                        ScrollCommand::Cancel => "scroll.action.cancel_failed",
+                        ScrollCommand::SetAxis(_) => "scroll.action.axis_failed",
+                    };
+                    let message = error.user_message();
+                    let message = if message.trim().is_empty() {
+                        i18n::t(fallback)
+                    } else {
+                        message
+                    };
+                    self.scroll_note(message, true);
+                }
+            }
+        }
+        self.request_redraw(WindowKey::Scroll);
+    }
+
+    fn handle_record_commands(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        commands: Vec<super::record::RecordCommand>,
+    ) {
+        use super::record::RecordCommand;
+        for command in commands {
+            match command {
+                RecordCommand::Start => self.record_begin(),
+                RecordCommand::Pause => self.record_pause(),
+                RecordCommand::Resume => self.record_resume(),
+                RecordCommand::Stop => self.record_stop(event_loop),
+                RecordCommand::ToggleExpanded => {
+                    if let Some(view) = self
+                        .views
+                        .get_mut(&WindowKey::RecordControl)
+                        .and_then(WindowView::record)
+                    {
+                        view.toggle_expanded();
+                    }
+                    self.request_redraw(WindowKey::RecordControl);
+                }
+                RecordCommand::Annotate(interactive) => {
+                    self.set_record_annotating(interactive);
+                }
+                RecordCommand::SetAnnotations(annotations) => {
+                    let _ = crate::capture::session::with_recording(
+                        &crate::capture::CaptureHost,
+                        |recording| recording.set_annotations(annotations),
+                    );
+                }
+                RecordCommand::SavePreview => {
+                    if let Some(output) = crate::ui::record::take_parked_preview() {
+                        self.save_record_output(event_loop, output, false);
+                    } else if let Some(recording) =
+                        crate::capture::session::take_recording_session(&crate::capture::CaptureHost)
+                    {
+                        // 自动停止后状态已是 Finished：stop() 立即取回产物。
+                        match recording.stop() {
+                            Ok(output) => self.save_record_output(event_loop, output, false),
+                            Err(error) => self.record_note(error.user_message(), true),
+                        }
+                    } else {
+                        self.record_note(i18n::t("error.record.not_running"), true);
+                    }
+                }
+                RecordCommand::DiscardPreview => {
+                    if let Some(output) = crate::ui::record::take_parked_preview() {
+                        crate::record::discard_recording(&output);
+                    }
+                    if let Some(view) = self
+                        .views
+                        .get_mut(&WindowKey::RecordControl)
+                        .and_then(WindowView::record)
+                    {
+                        view.clear_preview();
+                    }
+                    self.close_record_if_idle(event_loop);
+                }
+                RecordCommand::RetrySave(path) => {
+                    if let Some(output) =
+                        crate::record::remove_pending_recording(std::path::Path::new(&path))
+                    {
+                        self.save_record_output(event_loop, output, true);
+                    }
+                }
+                RecordCommand::DiscardPending(path) => {
+                    if let Some(output) =
+                        crate::record::remove_pending_recording(std::path::Path::new(&path))
+                    {
+                        crate::record::discard_recording(&output);
+                    }
+                    self.close_record_if_idle(event_loop);
+                }
+                RecordCommand::Close => {
+                    self.set_record_annotating(false);
+                    self.close_window(event_loop, WindowKey::RecordOverlay);
+                    self.close_window(event_loop, WindowKey::RecordControl);
+                }
+            }
+        }
+    }
+
+    fn handle_record_overlay_commands(&mut self, commands: Vec<super::record::RecordCommand>) {
+        use super::record::RecordCommand;
+        for command in commands {
+            match command {
+                RecordCommand::Annotate(interactive) => self.set_record_annotating(interactive),
+                RecordCommand::SetAnnotations(annotations) => {
+                    let _ = crate::capture::session::with_recording(
+                        &crate::capture::CaptureHost,
+                        |recording| recording.set_annotations(annotations),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_begin(&mut self) {
+        self.record_interactive = false;
+        self.record_paused_for_draw = false;
+        let result = crate::capture::session::with_recording(
+            &crate::capture::CaptureHost,
+            |recording| recording.begin(),
+        );
+        match result {
+            Some(Ok(_)) => self.record_clear_notice(),
+            Some(Err(error)) => self.record_note(error.user_message(), true),
+            None => self.record_note(i18n::t("error.record.not_running"), true),
+        }
+    }
+
+    fn record_pause(&mut self) {
+        let result = crate::capture::session::with_recording(
+            &crate::capture::CaptureHost,
+            |recording| recording.pause(),
+        );
+        match result {
+            Some(Ok(_)) => self.record_clear_notice(),
+            Some(Err(error)) => self.record_note(error.user_message(), true),
+            None => self.record_note(i18n::t("error.record.not_running"), true),
+        }
+    }
+
+    fn record_resume(&mut self) {
+        if self.record_paused_for_draw {
+            self.record_paused_for_draw = false;
+        }
+        let result = crate::capture::session::with_recording(
+            &crate::capture::CaptureHost,
+            |recording| recording.resume(),
+        );
+        match result {
+            Some(Ok(_)) => self.record_clear_notice(),
+            Some(Err(error)) => self.record_note(error.user_message(), true),
+            None => self.record_note(i18n::t("error.record.not_running"), true),
+        }
+    }
+
+    fn record_stop(&mut self, event_loop: &ActiveEventLoop) {
+        self.record_interactive = false;
+        self.record_paused_for_draw = false;
+        let phase = crate::capture::session::with_recording(
+            &crate::capture::CaptureHost,
+            |recording| recording.status().phase,
+        );
+        if matches!(
+            phase,
+            Some(crate::record::RecordingPhase::Ready)
+                | Some(crate::record::RecordingPhase::Countdown)
+        ) {
+            if let Some(recording) =
+                crate::capture::session::take_recording_session(&crate::capture::CaptureHost)
+            {
+                recording.cancel();
+            }
+            crate::ui::record::clear_hud_context();
+            crate::ui::record::clear_parked_preview();
+            if let Some(view) = self
+                .views
+                .get_mut(&WindowKey::RecordControl)
+                .and_then(WindowView::record)
+            {
+                view.clear_preview();
+            }
+            self.close_record_windows(event_loop);
+            return;
+        }
+        if phase.is_none() {
+            self.record_note(i18n::t("error.record.not_running"), true);
+            return;
+        }
+        // 停止耗时在后台线程；产物回到 UI 线程后由 `present_recording_preview`
+        // 暂存并唤起控制条。
+        crate::capture::stop_recording_core(crate::capture::CaptureHost);
+    }
+
+    fn set_record_annotating(&mut self, interactive: bool) {
+        if self.record_interactive == interactive {
+            return;
+        }
+        let phase = crate::capture::session::with_recording(
+            &crate::capture::CaptureHost,
+            |recording| recording.status().phase,
+        );
+        let capabilities = crate::record::hud::capabilities_for(crate::record::hud::current_platform());
+        self.record_interactive = interactive;
+        if interactive && !capabilities.live_overlay && phase == Some(crate::record::RecordingPhase::Recording)
+        {
+            let paused = crate::capture::session::with_recording(
+                &crate::capture::CaptureHost,
+                |recording| recording.pause().is_ok(),
+            )
+            .unwrap_or(false);
+            self.record_paused_for_draw = paused;
+        } else if !interactive && self.record_paused_for_draw {
+            let _ = crate::capture::session::with_recording(
+                &crate::capture::CaptureHost,
+                |recording| recording.resume(),
+            );
+            self.record_paused_for_draw = false;
+        }
+        let hittest = !interactive;
+        if let Some(renderer) = self.renderers.get(&WindowKey::RecordOverlay) {
+            let _ = renderer.window().set_cursor_hittest(hittest);
+            renderer.window().request_redraw();
+        }
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::RecordOverlay)
+            .and_then(WindowView::record_border)
+        {
+            view.set_interactive(interactive);
+        }
+        self.request_redraw(WindowKey::RecordControl);
+        self.request_redraw(WindowKey::RecordOverlay);
+    }
+
+    /// 原生保存对话框。`retry` 时失败/取消要放回待保存列表；首次保存取消
+    /// 则把产物重新暂存为预览，用户仍可再次保存或丢弃。
+    fn save_record_output(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        output: crate::record::RecordingOutput,
+        retry: bool,
+    ) {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter(
+                i18n::t("dialog.recordings_filter"),
+                &[output.format.extension()],
+            )
+            .set_file_name(crate::export::default_capture_file_name(
+                output.format.extension(),
+            ))
+            .set_title(i18n::t("dialog.save_recording_title"));
+        if let Some(directory) = self.settings.export.existing_directory() {
+            dialog = dialog.set_directory(directory);
+        }
+        let Some(file) = dialog.save_file() else {
+            if retry {
+                crate::record::keep_pending_recording(output);
+            } else {
+                crate::ui::record::park_preview(output);
+            }
+            self.request_redraw(WindowKey::RecordControl);
+            return;
+        };
+        let target = crate::filename_template::unique_path(&crate::record::resolve_recording_target(
+            file,
+            output.format,
+        ));
+        match crate::record::move_output_atomic(&output, &target) {
+            Ok(()) => {
+                let name = target
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("cropmark")
+                    .to_owned();
+                crate::capture::ui::show_toast_key_params(
+                    &crate::capture::CaptureHost,
+                    "toast.saved",
+                    &[("name", &name)],
+                );
+                if let Some(directory) = target.parent() {
+                    let mut settings = self.settings.clone();
+                    settings.export.last_dir = Some(directory.to_string_lossy().into_owned());
+                    self.apply_settings(settings, true);
+                }
+                if let Some(view) = self
+                    .views
+                    .get_mut(&WindowKey::RecordControl)
+                    .and_then(WindowView::record)
+                {
+                    view.clear_preview();
+                }
+                self.close_record_if_idle(event_loop);
+            }
+            Err(message) => {
+                crate::record::keep_pending_recording(output);
+                if let Some(view) = self
+                    .views
+                    .get_mut(&WindowKey::RecordControl)
+                    .and_then(WindowView::record)
+                {
+                    view.clear_preview();
+                }
+                self.record_note(message, true);
+            }
+        }
+        self.request_redraw(WindowKey::RecordControl);
+    }
+
+    fn close_record_if_idle(&mut self, event_loop: &ActiveEventLoop) {
+        let busy = crate::ui::record::parked_preview().is_some()
+            || !crate::record::pending_recordings().is_empty()
+            || crate::capture::session::with_recording(
+                &crate::capture::CaptureHost,
+                |_| true,
+            )
+            .unwrap_or(false);
+        if !busy {
+            self.set_record_annotating(false);
+            self.close_record_windows(event_loop);
+        }
+    }
+
+    fn close_record_windows(&mut self, event_loop: &ActiveEventLoop) {
+        self.close_window(event_loop, WindowKey::RecordOverlay);
+        self.close_window(event_loop, WindowKey::RecordControl);
+    }
+
     fn redraw(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
+        match key {
+            WindowKey::Scroll => self.sync_scroll_view(key),
+            WindowKey::RecordControl => self.sync_record_view(key),
+            WindowKey::RecordOverlay => self.sync_record_border(key),
+            _ => {}
+        }
         let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
@@ -1121,6 +1607,7 @@ impl NativeApp {
             views::window_ui(root, key, view)
         });
         let toast_size = view.toast().and_then(|toast| toast.take_size_request());
+        let record_size = view.record().and_then(|record| record.take_size_request());
         let dirty = view.take_dirty();
         let repaint_delay = outcome.repaint_delay.take();
         let repaint = dirty || outcome.repaint;
@@ -1158,12 +1645,33 @@ impl NativeApp {
                         self.handle_preview_commands(event_loop, commands);
                     }
                 }
+                ViewRequest::Scroll(commands) => {
+                    if key == WindowKey::Scroll {
+                        self.handle_scroll_commands(commands);
+                    }
+                }
+                ViewRequest::Record(commands) => match key {
+                    WindowKey::RecordControl => {
+                        self.handle_record_commands(event_loop, commands);
+                    }
+                    WindowKey::RecordOverlay => {
+                        self.handle_record_overlay_commands(commands);
+                    }
+                    _ => {}
+                },
             }
         }
 
         // Toast 的三行截断到期后需要展开全文：视图给出目标内尺寸，宿主改变
         // 窗口大小；Resized 到达时再按新的窗口高度重新锚定右下角。
         if let Some(size) = toast_size {
+            if let Some(renderer) = self.renderers.get(&key) {
+                let _ = renderer
+                    .window()
+                    .request_inner_size(LogicalSize::new(f64::from(size.x), f64::from(size.y)));
+            }
+        }
+        if let Some(size) = record_size {
             if let Some(renderer) = self.renderers.get(&key) {
                 let _ = renderer
                     .window()
@@ -2076,7 +2584,8 @@ impl NativeApp {
         let previous = menu::state();
         let mut state = MenuState::from_settings(&self.settings);
         state.monitors = previous.monitors;
-        state.recording_active = previous.recording_active;
+        state.recording_active =
+            crate::capture::session::recording_active(&crate::capture::CaptureHost);
         state.click_through = crate::pin::has_click_through();
         state.known_update = self.known_update.clone();
         menu::set_state(state.clone());
@@ -3069,6 +3578,9 @@ struct WindowRenderer {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: egui_wgpu::Renderer,
+    /// 透明窗口（录制边框）清屏为透明；其余窗口仍用主题背景，避免读屏/截图
+    /// 在普通窗口上看到桌面。
+    transparent: bool,
 }
 
 struct RenderOutcome {
@@ -3089,11 +3601,12 @@ impl WindowRenderer {
     fn create_first(
         window: Arc<Window>,
         init: &RenderInit<'_>,
+        transparent: bool,
     ) -> Result<(Self, GpuShared), NativeError> {
         let instance = wgpu::Instance::default();
         let surface = create_surface(&instance, &window)?;
         let gpu = GpuShared::new(instance, &surface)?;
-        let renderer = Self::build(&gpu, surface, window, init)?;
+        let renderer = Self::build(&gpu, surface, window, init, transparent)?;
         Ok((renderer, gpu))
     }
 
@@ -3101,9 +3614,10 @@ impl WindowRenderer {
         gpu: &GpuShared,
         window: Arc<Window>,
         init: &RenderInit<'_>,
+        transparent: bool,
     ) -> Result<Self, NativeError> {
         let surface = create_surface(&gpu.instance, &window)?;
-        Self::build(gpu, surface, window, init)
+        Self::build(gpu, surface, window, init, transparent)
     }
 
     fn build(
@@ -3111,6 +3625,7 @@ impl WindowRenderer {
         surface: wgpu::Surface<'static>,
         window: Arc<Window>,
         init: &RenderInit<'_>,
+        transparent: bool,
     ) -> Result<Self, NativeError> {
         let size = window.inner_size();
         let mut config = surface
@@ -3118,7 +3633,16 @@ impl WindowRenderer {
             .ok_or_else(|| NativeError("窗口 surface 不支持任何格式".into()))?;
         config.present_mode = wgpu::PresentMode::Fifo;
         config.desired_maximum_frame_latency = 2;
-        config.alpha_mode = wgpu::CompositeAlphaMode::Auto;
+        config.alpha_mode = if transparent {
+            let supported = surface.get_capabilities(&gpu.adapter).alpha_modes;
+            if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+                wgpu::CompositeAlphaMode::PreMultiplied
+            } else {
+                wgpu::CompositeAlphaMode::Auto
+            }
+        } else {
+            wgpu::CompositeAlphaMode::Auto
+        };
         surface.configure(&gpu.device, &config);
 
         let context = egui::Context::default();
@@ -3149,6 +3673,7 @@ impl WindowRenderer {
             surface,
             config,
             renderer,
+            transparent,
         })
     }
 
@@ -3219,7 +3744,11 @@ impl WindowRenderer {
         }
 
         let palette = theme.palette(system_dark);
-        let clear = egui::Rgba::from(palette.bg);
+        let clear = if self.transparent {
+            egui::Rgba::TRANSPARENT
+        } else {
+            egui::Rgba::from(palette.bg)
+        };
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -3338,6 +3867,36 @@ fn place_toast_bottom_right(window: &Window, event_loop: &ActiveEventLoop) {
         TOAST_MARGIN as f64,
     );
     window.set_outer_position(LogicalPosition::new(x, y));
+}
+
+/// 把录制边框窗口摆到确认区域上（逻辑坐标，左上原点）。
+fn place_record_overlay(window: &Window) {
+    let Some((x, y, width, height)) = crate::ui::record::overlay_bounds() else {
+        return;
+    };
+    window.set_outer_position(LogicalPosition::new(x, y));
+    let _ = window.request_inner_size(LogicalSize::new(width.max(1.0), height.max(1.0)));
+}
+
+/// 长截图控制窗按旧壳给出的放置参数落在选区旁。
+fn place_scroll_control(window: &Window) {
+    let Some(placement) = crate::ui::scroll::placement() else {
+        return;
+    };
+    window.set_outer_position(LogicalPosition::new(placement.logical_x, placement.logical_y));
+    let _ = window.request_inner_size(LogicalSize::new(
+        placement.width.max(1.0),
+        placement.height.max(1.0),
+    ));
+}
+
+/// 录屏控制条优先停在录制区域下方，放不下时换到上方，并钳在显示器内。
+fn place_record_control(window: &Window) {
+    let Some((x, y, width, height)) = crate::ui::record::control_bounds() else {
+        return;
+    };
+    window.set_outer_position(LogicalPosition::new(x, y));
+    let _ = window.request_inner_size(LogicalSize::new(width.max(1.0), height.max(1.0)));
 }
 
 /// 右下角锚点（逻辑坐标）。负坐标显示器同样适用，窗口不会被推到工作区外。

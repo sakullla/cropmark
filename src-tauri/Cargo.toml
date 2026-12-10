@@ -46,6 +46,9 @@ pollster = "0.4"
 # 文本/系统字体/位图解码,只保留矢量渲染。
 resvg = { version = "0.51", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# R10/ADR-7:录制预览的纯 Rust WebP 解码(有损 VP8 + 无损 VP8L + 动画帧)。
+# 与 image/tauri 已锁定的 image-webp 同版本,不引入新的 C 依赖。
+image-webp = "0.2.4"
 rfd = "0.17.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

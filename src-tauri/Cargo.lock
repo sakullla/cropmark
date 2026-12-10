@@ -1161,6 +1161,7 @@ dependencies = [
  "gif",
  "global-hotkey",
  "image",
+ "image-webp",
  "ksni",
  "libc",
  "log",

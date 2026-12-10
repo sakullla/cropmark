@@ -12,7 +12,9 @@ pub mod history;
 pub mod icons;
 pub mod manager;
 pub mod pin;
+pub mod record;
 pub mod runtime;
+pub mod scroll;
 pub mod settings;
 pub mod theme;
 pub mod views;
@@ -25,6 +27,7 @@ pub mod ocr;
 pub mod preview;
 pub mod qr;
 pub mod toast;
+pub mod video;
 
 pub use dispatch::{
     DispatchError, MainThreadDispatch, NativeEvent, NativeUi, UiCommand, UiDispatcher, UiTask,

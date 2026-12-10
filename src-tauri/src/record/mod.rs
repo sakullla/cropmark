@@ -12,7 +12,7 @@
 //! - 无音轨;编码全部离线(GIF/WebP 复用现有依赖,MP4 构建期内置 openh264);
 //! - 录制产物只写临时文件,不经过 `history::record_capture`,不进入截图历史。
 
-mod encoder;
+pub(crate) mod encoder;
 pub mod hud;
 mod save;
 mod save_dialog;
@@ -36,7 +36,8 @@ use crate::settings;
 pub use encoder::RecordFormat;
 pub use save::{
     discard_recording, keep_pending_recording, move_output_atomic, pending_recordings,
-    sweep_stale_temp_files_on_startup, take_pending_recordings, RecordSaveResult,
+    remove_pending_recording, resolve_recording_target, sweep_stale_temp_files_on_startup,
+    take_pending_recordings, RecordSaveResult,
 };
 pub use save_dialog::save_recording_with_dialog;
 

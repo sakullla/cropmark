@@ -152,7 +152,9 @@ impl WindowKey {
                 close_behavior: CloseBehavior::Destroy,
             },
             Self::Scroll => WindowSpec {
-                initial_size: (260.0, 64.0),
+                // 与 `capture::scroll` 的控制窗逻辑尺寸一致；旧壳的放置结果会
+                // 再次覆盖内尺寸，这里只是初始值/独立打开时的兜底。
+                initial_size: (320.0, 232.0),
                 min_size: None,
                 resizable: false,
                 decorations: false,
@@ -164,7 +166,7 @@ impl WindowKey {
                 close_behavior: CloseBehavior::Destroy,
             },
             Self::RecordControl => WindowSpec {
-                initial_size: (280.0, 72.0),
+                initial_size: (420.0, 96.0),
                 min_size: None,
                 resizable: false,
                 decorations: false,
@@ -180,7 +182,8 @@ impl WindowKey {
                 min_size: None,
                 resizable: false,
                 decorations: false,
-                transparent: false,
+                // 只画边框与标注；透明背景让录制区域本身保持可见。
+                transparent: true,
                 always_on_top: true,
                 skip_taskbar: true,
                 focus_on_create: false,

@@ -1,0 +1,204 @@
+use egui_kittest::{kittest::Queryable, Harness};
+
+use super::*;
+
+type TestState = (ScrollView, Vec<ScrollCommand>);
+
+fn fonts() -> egui::FontDefinitions {
+    static FONTS: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
+    FONTS
+        .get_or_init(|| crate::ui::fonts::font_definitions().0)
+        .clone()
+}
+
+fn harness(view: ScrollView) -> Harness<'static, TestState> {
+    Harness::builder()
+        .with_context_setup(|context| context.set_fonts(fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                if let ScrollOutcome::Commands(commands) = scroll_ui(ui, &mut state.0) {
+                    state.1.extend(commands);
+                }
+            },
+            (view, Vec::new()),
+        )
+}
+
+fn status(
+    state: &str,
+    axis: CaptureAxis,
+    width: u32,
+    height: u32,
+    appended: u32,
+    can_undo: bool,
+) -> ScrollStatus {
+    ScrollStatus {
+        state: state.into(),
+        axis,
+        width,
+        height,
+        appended,
+        can_undo,
+        segment_count: if can_undo { 2 } else { 1 },
+    }
+}
+
+#[test]
+fn ready_window_starts_and_switches_axis() {
+    let mut view = ScrollView::new();
+    view.apply_status(Some(status(
+        "ready",
+        CaptureAxis::Vertical,
+        800,
+        600,
+        0,
+        false,
+    )));
+    let mut harness = harness(view);
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("scroll.axis.horizontal"))
+        .click();
+    harness.run();
+    assert_eq!(
+        harness.state().1.last(),
+        Some(&ScrollCommand::SetAxis(CaptureAxis::Horizontal))
+    );
+
+    harness.get_by_label(&i18n::t("scroll.start")).click();
+    harness.run();
+    assert_eq!(harness.state().1.last(), Some(&ScrollCommand::Start));
+}
+
+#[test]
+fn running_window_locks_axis_and_offers_finish_undo_cancel() {
+    let mut view = ScrollView::new();
+    view.apply_status(Some(status(
+        "running",
+        CaptureAxis::Vertical,
+        800,
+        1400,
+        800,
+        true,
+    )));
+    let mut harness = harness(view);
+    harness.run();
+    assert!(harness.query_by_label(&i18n::t("scroll.start")).is_none());
+
+    // 已开始后方向单选禁用，点击不产生命令。
+    harness
+        .get_by_label(&i18n::t("scroll.axis.horizontal"))
+        .click();
+    harness.run();
+    assert!(harness.state().1.is_empty());
+
+    harness.get_by_label(&i18n::t("scroll.undo")).click();
+    harness.get_by_label(&i18n::t("scroll.finish")).click();
+    harness.get_by_label(&i18n::t("scroll.cancel")).click();
+    harness.run();
+    assert_eq!(
+        harness.state().1,
+        vec![
+            ScrollCommand::Undo,
+            ScrollCommand::Finish,
+            ScrollCommand::Cancel
+        ]
+    );
+}
+
+#[test]
+fn finishing_disables_actions_and_shows_segment_progress() {
+    let mut view = ScrollView::new();
+    view.apply_status(Some(status(
+        "finishing",
+        CaptureAxis::Vertical,
+        800,
+        2400,
+        1800,
+        true,
+    )));
+    let mut harness = harness(view);
+    harness.run();
+    assert!(harness
+        .query_by_label(&i18n::t("scroll.status.finishing_segments"))
+        .is_none());
+    // 文案带段数参数，按完整句子匹配。
+    let finished_text = i18n::tp("scroll.status.finishing_segments", &[("count", "2")]);
+    assert!(harness.query_by_label(&finished_text).is_some());
+
+    harness.get_by_label(&i18n::t("scroll.finish")).click();
+    harness.get_by_label(&i18n::t("scroll.cancel")).click();
+    harness.run();
+    assert!(harness.state().1.is_empty());
+}
+
+#[test]
+fn status_and_error_notice_are_readable() {
+    let mut view = ScrollView::new();
+    view.apply_status(Some(status(
+        "no_match",
+        CaptureAxis::Horizontal,
+        4200,
+        900,
+        600,
+        true,
+    )));
+    view.note(i18n::t("scroll.action.finish_failed"), true);
+    let mut harness = harness(view);
+    harness.run();
+    assert!(harness
+        .query_by_label(&i18n::t("scroll.status.no_match"))
+        .is_some());
+    assert!(harness
+        .query_by_label(&i18n::t("scroll.action.finish_failed"))
+        .is_some());
+}
+
+#[test]
+fn ready_signal_is_emitted_once_per_status_window() {
+    let mut view = ScrollView::new();
+    assert!(!view.take_ready_signal());
+    view.apply_status(Some(status("ready", CaptureAxis::Vertical, 1, 1, 0, false)));
+    assert!(view.take_ready_signal());
+    assert!(!view.take_ready_signal());
+    view.apply_status(None);
+    assert!(!view.take_ready_signal());
+}
+
+#[test]
+fn placement_is_shared_with_the_native_host() {
+    let expected = ScrollPlacement {
+        logical_x: 12.0,
+        logical_y: 34.0,
+        width: 440.0,
+        height: 132.0,
+    };
+    set_placement(expected);
+    assert_eq!(placement(), Some(expected));
+}
+
+#[test]
+fn progress_uses_the_same_stitch_cap_as_the_core() {
+    let width = 1000;
+    let cap = crate::capture::scroll::stitch_cap_height(width);
+    let mut view = ScrollView::new();
+    view.apply_status(Some(status(
+        "running",
+        CaptureAxis::Vertical,
+        width,
+        cap / 2,
+        cap / 2,
+        true,
+    )));
+    assert!((view.progress().expect("progress") - 0.5).abs() < 0.01);
+    view.apply_status(Some(status(
+        "running",
+        CaptureAxis::Vertical,
+        width,
+        cap,
+        cap,
+        true,
+    )));
+    assert_eq!(view.progress(), Some(1.0));
+}

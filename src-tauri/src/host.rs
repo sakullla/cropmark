@@ -482,7 +482,15 @@ pub fn open_recording_hud(region: RecordRegion, monitor: MonitorGeom) {
     if let Some(app) = legacy_app() {
         crate::record::hud::open(app, region, monitor);
     } else {
-        log::debug!("native recording HUD pending scroll-record task");
+        // native：控制条与边框是独立 winit 窗口；区域/显示器先落到共享上下文，
+        // 窗口创建后由 runtime 摆放边框并开始轮询会话状态。
+        // 上一段未保存的预览不能丢：转入待保存列表，新录制仍可开始。
+        if let Some(output) = crate::ui::record::take_parked_preview() {
+            crate::record::keep_pending_recording(output);
+        }
+        crate::ui::record::set_hud_context(region, monitor);
+        dispatch_ui(UiCommand::Open(WindowKey::RecordControl));
+        dispatch_ui(UiCommand::Open(WindowKey::RecordOverlay));
     }
 }
 
@@ -490,13 +498,18 @@ pub fn present_recording_preview(output: crate::record::RecordingOutput) {
     if let Some(app) = legacy_app() {
         crate::record::hud::present_preview(app, output);
     } else {
-        log::debug!("native recording preview pending scroll-record task");
+        // 停止线程不碰窗口：暂存临时成片，UI 线程唤起控制条后按需解码播放。
+        crate::ui::record::park_preview(output);
+        dispatch_ui(UiCommand::Open(WindowKey::RecordControl));
     }
 }
 
 pub fn reset_recording_hud() {
     if let Some(app) = legacy_app() {
         crate::record::hud::reset_after_session_end(app);
+    } else {
+        crate::ui::record::clear_hud_context();
+        dispatch_ui(UiCommand::Close(WindowKey::RecordOverlay));
     }
 }
 
@@ -570,6 +583,12 @@ pub fn open_scroll_control(placement: &ScrollControlPlacement) -> Result<(), Cap
     if let Some(app) = legacy_app() {
         legacy_open_scroll_control(app, placement).map(|_| ())
     } else {
+        crate::ui::scroll::set_placement(crate::ui::scroll::ScrollPlacement {
+            logical_x: placement.logical_x,
+            logical_y: placement.logical_y,
+            width: placement.width,
+            height: placement.height,
+        });
         dispatch_ui(UiCommand::Open(WindowKey::Scroll));
         Ok(())
     }
