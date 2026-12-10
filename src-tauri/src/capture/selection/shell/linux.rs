@@ -31,14 +31,15 @@
 //! keysym→字符回退,选择/确认/取消不受影响。
 //!
 //! 接线说明:经 `capture/native_overlay.rs` 的 `#[path]` 分发挂入编译
-//! (ADR-008);session.rs 的 Linux `capture_region` 按会话类型分派——
-//! 非 Wayland 且 `$DISPLAY` 可用(含 XWayland)时调 `pick_workspace`,
-//! Wayland 维持 Web 覆盖层路径(portal 抓屏不变)。
+//! (ADR-008)。本文件只实现 X11 壳;Wayland 由同目录 `linux_wayland.rs`
+//! 提供(合成器支持 `zwlr_layer_shell_v1` 时自绘 layer-shell,否则门户
+//! 交互截图),由 `native_overlay::linux_workspace_shell()` 分流。会话层
+//! 的 Linux 入口目前仍按 `$DISPLAY`/`WAYLAND_DISPLAY` 决定是否进原生壳,
+//! 消费 `linux_workspace_shell()`/`portal_interactive_screenshot` 的接线
+//! 属于 capture-host 的后续改动。
 //!
-//! Wayland 处置:纯 Rust 无工具链建原生窗成本高,按 ADR-008 的执行期
-//! 修订定为文档化平台行为,Wayland 区域选择沿用 Web 覆盖层,原生窗列为
-//! 后续独立工作。注意:本模块只能在 Linux 编译;Windows/macOS 主机上的
-//! 离线核对以 windows.rs 逐块对照 + probe crate 交叉 cargo check 为准。
+//! 注意:本模块只能在 Linux 编译;Windows/macOS 主机上的离线核对以
+//! windows.rs 逐块对照 + probe crate 交叉 cargo check 为准。
 //!
 //! 吸附:命中在 `SnapWorker` 上执行,worker 使用自己的 X11 连接。本泵用
 //! `poll` 同时等壳连接、XIM 与结果管道,超时很短;结果到达后应用并重绘。
@@ -1427,8 +1428,8 @@ pub fn pick_workspace(
                 .with_scale(frame.scale)
                 .with_workspace(request)
                 .with_annotation_options(annotation_options)
-                // R7:只记录能力。命中在 worker 上执行;不可用时请求得到空栈,
-                // Wayland 不进本壳,仍由会话层自由框选。
+                // R7:只记录能力。命中在 worker 上执行;不可用时请求得到空栈。
+                // Wayland 不走本壳(见 linux_wayland.rs),由各自路径处理。
                 .with_snap(crate::capture::snap::platform_provider(), snap_context),
             composer,
             scratch: vec![0; bytes],

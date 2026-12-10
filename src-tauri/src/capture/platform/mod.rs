@@ -210,6 +210,14 @@ pub fn capture_portal_desktop() -> Result<Frame, CaptureError> {
     linux::capture_portal_desktop()
 }
 
+/// 不支持 `zwlr_layer_shell_v1` 的 Wayland 会话:门户交互截图。会话层在
+/// `native_overlay::linux_workspace_shell()` 判定为 Portal 后调用,拿到帧
+/// 直接进入预览;与 `capture_portal_desktop` 同源,只是要求用户交互选区。
+#[cfg(target_os = "linux")]
+pub fn portal_interactive_screenshot() -> Result<Frame, CaptureError> {
+    linux::portal_interactive_screenshot()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +265,16 @@ mod tests {
             merge_cursor_outcome(CursorOutcome::Included, CursorOutcome::Unavailable),
             CursorOutcome::Included
         );
+    }
+
+    /// 编译期回归(overlay-engine P1):门户交互截图既要在平台边界重新导出,
+    /// 也要能从 `native_overlay` 的门户入口解析。Linux 上缺任一符号,本测试
+    /// 目标直接编译失败;其它平台由 cfg 排除(该路径本就不存在)。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_portal_interactive_entry_resolves_through_both_layers() {
+        let _platform: fn() -> Result<Frame, CaptureError> = portal_interactive_screenshot;
+        let _overlay: fn() -> Result<Frame, CaptureError> =
+            crate::capture::native_overlay::portal_interactive_screenshot;
     }
 }
