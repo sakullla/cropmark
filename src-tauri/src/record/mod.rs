@@ -15,6 +15,7 @@
 mod encoder;
 pub mod hud;
 mod save;
+mod save_dialog;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +24,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::AppHandle;
 
 use crate::annotate::{rasterize_lenient, Annotation};
 use crate::capture::buffer::{crop_rgba, Frame};
@@ -36,9 +36,9 @@ use crate::settings;
 pub use encoder::RecordFormat;
 pub use save::{
     discard_recording, keep_pending_recording, move_output_atomic, pending_recordings,
-    save_recording_with_dialog, sweep_stale_temp_files_on_startup, take_pending_recordings,
-    RecordSaveResult,
+    sweep_stale_temp_files_on_startup, take_pending_recordings, RecordSaveResult,
 };
+pub use save_dialog::save_recording_with_dialog;
 
 /// 默认目标帧率:固定帧率抓帧,与现有平台单帧抓取 API 的能力一致。
 pub const DEFAULT_FPS: u32 = 10;
@@ -106,14 +106,22 @@ impl Default for RecordConfig {
 }
 
 impl RecordConfig {
-    /// 从当前设置读取质量记忆和帧率。没选过帧率时按格式取默认档。
-    pub fn from_settings(app: &AppHandle, format: RecordFormat) -> Self {
-        let export = settings::current_export(app);
-        let recording = settings::current_recording(app);
+    /// 从当前设置快照读取质量记忆和帧率。没选过帧率时按格式取默认档。
+    ///
+    /// `_host` 保留旧调用点的 `&AppHandle` 形状;设置值来自进程上下文,
+    /// native 宿主与旧 Tauri 壳共用同一份持久化快照。
+    pub fn from_settings<H: ?Sized>(_host: &H, format: RecordFormat) -> Self {
+        let (quality, fps) = match crate::context::get() {
+            Some(ctx) => {
+                let stored = ctx.settings();
+                (stored.export.quality, stored.recording.fps)
+            }
+            None => (settings::ExportQuality::High, None),
+        };
         Self {
             format,
-            fps: resolve_recording_fps(format, recording.fps),
-            quality: export.quality.value(),
+            fps: resolve_recording_fps(format, fps),
+            quality: quality.value(),
             max_duration_ms: MAX_RECORDING_MS,
         }
     }

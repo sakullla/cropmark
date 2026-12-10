@@ -66,23 +66,15 @@ pub fn catalog() -> Vec<StickerInfo> {
         .collect()
 }
 
-/// 前端素材选择列表:只回传 id 与尺寸,图像字节按需另取。
-#[tauri::command]
-pub fn get_sticker_catalog() -> Vec<StickerInfo> {
-    catalog()
-}
+mod webview;
 
-/// 前端画布用素材原图(PNG 字节)。前端解码后缓存为图片对象,
-/// 与 Rust 栅格化共用同一份编译期嵌入素材。
-#[tauri::command]
-pub fn get_sticker_image(id: String) -> Result<tauri::ipc::Response, String> {
-    let bytes = STICKERS
-        .iter()
-        .find(|(sticker_id, _)| *sticker_id == id)
-        .map(|(_, bytes)| *bytes)
-        .ok_or_else(|| crate::i18n::tp("error.capture.sticker_missing", &[("id", &id)]))?;
-    Ok(tauri::ipc::Response::new(bytes.to_vec()))
-}
+pub use webview::{get_sticker_catalog, get_sticker_image};
+// `tauri::generate_handler!` 在 `annotate::stickers::` 路径下查找命令宏。
+#[allow(unused_imports)]
+pub(crate) use webview::{
+    __cmd__get_sticker_catalog, __cmd__get_sticker_image, __tauri_command_name_get_sticker_catalog,
+    __tauri_command_name_get_sticker_image,
+};
 
 #[cfg(test)]
 mod tests {

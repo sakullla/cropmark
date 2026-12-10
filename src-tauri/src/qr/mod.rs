@@ -5,11 +5,20 @@
 use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
 
-use crate::capture::session;
+use crate::capture::buffer::Frame;
 use crate::clipboard;
 use crate::i18n;
+
+mod webview;
+
+pub use webview::{copy_qr_content, recognize_qr_preview};
+// `tauri::generate_handler!` 在 `qr::` 路径下查找命令宏。
+#[allow(unused_imports)]
+pub(crate) use webview::{
+    __cmd__copy_qr_content, __cmd__recognize_qr_preview, __tauri_command_name_copy_qr_content,
+    __tauri_command_name_recognize_qr_preview,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QrError {
@@ -84,33 +93,15 @@ impl QrRuntime {
     }
 }
 
-/// 当前冻结帧(工作区覆盖层)或预览帧的二维码解码入口。帧是同一会话的
-/// 冻结画面:选区壳触发时已是裁剪后的区域,预览按钮触发时是预览帧。
-#[tauri::command]
-pub async fn recognize_qr_preview(app: AppHandle) -> Result<QrPayload, String> {
-    let frame =
-        session::current_preview_frame(&app).map_err(|_| QrError::NoPreview.user_message())?;
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || recognize_blocking(&app, &frame))
-        .await
-        .map_err(|_| QrError::Failed.user_message())?
-}
-
-fn recognize_blocking(
-    app: &AppHandle,
-    frame: &crate::capture::buffer::Frame,
-) -> Result<QrPayload, String> {
+/// 对已取到的冻结帧/预览帧做二维码识别,并把结果写入运行时。
+pub fn recognize(runtime: &QrRuntime, frame: &Frame) -> Result<QrPayload, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        recognize_blocking_inner(app, frame)
+        recognize_inner(runtime, frame)
     }))
     .unwrap_or_else(|_| Err(QrError::Failed.user_message()))
 }
 
-fn recognize_blocking_inner(
-    app: &AppHandle,
-    frame: &crate::capture::buffer::Frame,
-) -> Result<QrPayload, String> {
-    let runtime = app.state::<QrRuntime>();
+fn recognize_inner(runtime: &QrRuntime, frame: &Frame) -> Result<QrPayload, String> {
     match decode_frame(frame) {
         Ok(codes) => {
             let contents = codes
@@ -136,16 +127,14 @@ fn recognize_blocking_inner(
 
 /// 面板「复制」:只接受本次识别结果中的原文(不做空白裁剪,保留网址与
 /// 大小写)。空串、过期结果与不属于本次识别的文本都不写剪贴板。
-#[tauri::command]
-pub fn copy_qr_content(app: AppHandle, text: String) -> Result<String, String> {
+pub fn copy_content(runtime: &QrRuntime, text: &str) -> Result<String, String> {
     let accepted = {
-        let runtime = app.state::<QrRuntime>();
         let inner = runtime.lock();
         let contents = inner
             .last
             .as_ref()
             .ok_or_else(|| QrError::NoResult.user_message())?;
-        accepted_copy(contents, &text)
+        accepted_copy(contents, text)
             .map_err(|error| error.user_message())?
             .to_string()
     };

@@ -26,10 +26,31 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::capture::buffer::{decode_png, encode_png, fit_display, resize_rgba, Frame};
 use crate::i18n;
+
+mod webview;
+
+pub use webview::{
+    clear_history, copy_history_entry, delete_history_entry, get_history, get_history_thumbnail,
+    open_history, open_window, pin_history_entry, prune_async, record_capture,
+    reedit_history_entry, set_history_favorite, set_history_note, sweep_on_exit, sweep_on_startup,
+    undo_history_delete,
+};
+// `tauri::generate_handler!` 在 `history::` 路径下查找命令宏。
+#[allow(unused_imports)]
+pub(crate) use webview::{
+    __cmd__clear_history, __cmd__copy_history_entry, __cmd__delete_history_entry,
+    __cmd__get_history, __cmd__get_history_thumbnail, __cmd__open_history,
+    __cmd__pin_history_entry, __cmd__reedit_history_entry, __cmd__set_history_favorite,
+    __cmd__set_history_note, __cmd__undo_history_delete, __tauri_command_name_clear_history,
+    __tauri_command_name_copy_history_entry, __tauri_command_name_delete_history_entry,
+    __tauri_command_name_get_history, __tauri_command_name_get_history_thumbnail,
+    __tauri_command_name_open_history, __tauri_command_name_pin_history_entry,
+    __tauri_command_name_reedit_history_entry, __tauri_command_name_set_history_favorite,
+    __tauri_command_name_set_history_note, __tauri_command_name_undo_history_delete,
+};
 
 /// 历史窗口标签:与 capabilities 的 windows 清单和隐藏清单保持同源。
 pub const HISTORY_WINDOW: &str = crate::capture::ui::HISTORY;
@@ -147,11 +168,12 @@ fn lock_store() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub fn history_dir(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("cropmark"))
-        .join("history")
+/// 历史目录:沿用 0.3.48 的 `app_data_dir/history/`;路径来自进程上下文,
+/// 未安装上下文(测试/极早期)时退回临时目录,与旧实现一致。
+pub fn history_dir() -> PathBuf {
+    crate::context::get()
+        .map(|ctx| ctx.paths.history_dir())
+        .unwrap_or_else(|| std::env::temp_dir().join("cropmark").join("history"))
 }
 
 fn now_millis() -> u64 {
@@ -506,6 +528,15 @@ fn find_entry(dir: &Path, id: &str) -> Result<HistoryEntry, String> {
         .ok_or_else(|| i18n::t("error.history.missing"))
 }
 
+fn friendly(error: crate::capture::error::CaptureError) -> String {
+    let message = error.user_message();
+    if message.is_empty() {
+        i18n::t("error.history.failed")
+    } else {
+        message
+    }
+}
+
 /// 再编辑用的原图帧:只读,不改索引或文件名。尺寸以 PNG 为准,缩放沿用索引。
 pub fn load_entry_frame(dir: &Path, id: &str) -> Result<Frame, String> {
     let (entry, png) = read_entry(dir, id)?;
@@ -643,228 +674,6 @@ pub fn clear_entries(dir: &Path) -> Result<(), String> {
             Err(error)
         }
     }
-}
-
-/// 完成路径调用:仅当 history.enabled 时把最终帧交给后台线程落盘,
-/// 编码与缩略图生成都在 spawn_blocking 内,不阻塞完成路径。
-/// `mode` 由调用方在会话仍在时取好,避免后台线程读到已清空的会话。
-/// `png` 为同一帧的现成编码(完成路径已编码过),后台直接落盘,避免二次编码。
-pub fn record_capture(
-    app: &AppHandle,
-    frame: Frame,
-    mode: Option<crate::hotkeys::CaptureMode>,
-    png: Option<Vec<u8>>,
-) {
-    let settings = crate::settings::current_history(app);
-    if !settings.enabled {
-        log::debug!("history skipped kind=disabled");
-        return;
-    }
-    let mode = mode
-        .map(crate::export::capture_mode_token)
-        .map(str::to_string);
-    let dir = history_dir(app);
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Err(error) = record_frame(
-            &dir,
-            &frame,
-            settings.limit,
-            now_millis(),
-            mode.as_deref(),
-            png.as_deref(),
-        ) {
-            log::warn!("history write failed kind=io");
-            eprintln!("Cropmark: 无法写入截图历史：{error}");
-            crate::capture::ui::show_toast_key(&app, "toast.history_write_failed");
-        }
-    });
-}
-
-/// 设置页调低上限后异步裁剪,不阻塞设置窗口。
-pub fn prune_async(app: &AppHandle, limit: u32) {
-    let dir = history_dir(app);
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Err(error) = prune_to_limit(&dir, limit) {
-            log::warn!("history prune failed kind=io");
-            eprintln!("Cropmark: 无法裁剪历史记录：{error}");
-        }
-    });
-}
-
-fn list_payload(app: &AppHandle) -> HistoryListPayload {
-    let dir = history_dir(app);
-    let (entries, notice) = list_views(&dir);
-    let pending_undo = {
-        let _guard = lock_store();
-        load_pending(&dir)
-            .filter(|pending| now_millis() < pending.deadline)
-            .map(|pending| PendingUndoPayload {
-                kind: pending.kind,
-                count: pending.entries.len(),
-                expires_at: pending.deadline,
-            })
-    };
-    HistoryListPayload {
-        entries,
-        notice,
-        tools_enabled: true,
-        pending_undo,
-    }
-}
-
-fn friendly(error: crate::capture::error::CaptureError) -> String {
-    let message = error.user_message();
-    if message.is_empty() {
-        i18n::t("error.history.failed")
-    } else {
-        message
-    }
-}
-
-#[tauri::command]
-pub fn get_history(app: AppHandle) -> HistoryListPayload {
-    list_payload(&app)
-}
-
-#[tauri::command]
-pub fn get_history_thumbnail(app: AppHandle, id: String) -> Result<tauri::ipc::Response, String> {
-    read_thumbnail(&history_dir(&app), &id).map(tauri::ipc::Response::new)
-}
-
-/// 复制一条历史:读盘、解码与剪贴板写入都在阻塞线程(与 `reedit_history_entry`
-/// 同一约定),主线程不被大图 IO/像素工作占用。
-#[tauri::command]
-pub async fn copy_history_entry(app: AppHandle, id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking({
-        let app = app.clone();
-        move || {
-            let (_, png) = read_entry(&history_dir(&app), &id)?;
-            let frame = decode_png(&png).map_err(friendly)?;
-            crate::clipboard::copy_frame_with_png(&frame, &png).map_err(friendly)
-        }
-    })
-    .await
-    .map_err(|_| i18n::t("error.history.failed"))?
-}
-
-/// 再编辑:把该条历史图像装入现有预览,不写回贴图,也不改历史目录。
-#[tauri::command]
-pub async fn reedit_history_entry(app: AppHandle, id: String) -> Result<(), String> {
-    let frame = tauri::async_runtime::spawn_blocking({
-        let app = app.clone();
-        move || load_entry_frame(&history_dir(&app), &id)
-    })
-    .await
-    .map_err(|_| i18n::t("error.history.failed"))??;
-    crate::pin::finish_pin_edit(&app);
-    crate::capture::session::adopt_history_frame(&app, frame.clone()).map_err(friendly)?;
-    crate::capture::ui::open_preview(&app, &frame)
-        .map_err(friendly)
-        .map(|_| ())
-}
-
-#[tauri::command]
-pub async fn pin_history_entry(app: AppHandle, id: String) -> Result<(), String> {
-    let (entry, png) = tauri::async_runtime::spawn_blocking({
-        let app = app.clone();
-        move || read_entry(&history_dir(&app), &id)
-    })
-    .await
-    .map_err(|_| i18n::t("error.pin.thread_pin"))??;
-    crate::pin::open_pin_from_frame(&app, png, entry.width, entry.height, entry.scale)
-}
-
-#[tauri::command]
-pub fn set_history_favorite(
-    app: AppHandle,
-    id: String,
-    favorite: bool,
-) -> Result<HistoryListPayload, String> {
-    set_favorite(&history_dir(&app), &id, favorite)?;
-    Ok(list_payload(&app))
-}
-
-#[tauri::command]
-pub fn set_history_note(
-    app: AppHandle,
-    id: String,
-    note: String,
-) -> Result<HistoryListPayload, String> {
-    set_note(&history_dir(&app), &id, &note)?;
-    Ok(list_payload(&app))
-}
-
-#[tauri::command]
-pub fn delete_history_entry(app: AppHandle, id: String) -> Result<HistoryListPayload, String> {
-    delete_entry(&history_dir(&app), &id)?;
-    Ok(list_payload(&app))
-}
-
-#[tauri::command]
-pub fn clear_history(app: AppHandle) -> Result<HistoryListPayload, String> {
-    clear_entries(&history_dir(&app))?;
-    Ok(list_payload(&app))
-}
-
-/// R6:撤销最近一次删除/清空。窗口已过或无待撤销批时为无害空操作,
-/// 返回的列表如实反映当前状态。
-#[tauri::command]
-pub fn undo_history_delete(app: AppHandle) -> Result<HistoryListPayload, String> {
-    undo_pending_delete(&history_dir(&app))?;
-    Ok(list_payload(&app))
-}
-
-/// R6 启动兜底:后台线程清理异常退出遗留的 pending-delete,不在启动路径
-/// 同步做历史 IO(R15)。
-pub fn sweep_on_startup(app: &AppHandle) {
-    let dir = history_dir(app);
-    tauri::async_runtime::spawn_blocking(move || sweep_pending(&dir));
-}
-
-/// R6 退出兜底:窗口期内退出时条目与文件最终删除,重启不复活。
-pub fn sweep_on_exit(app: &AppHandle) {
-    sweep_pending(&history_dir(app));
-}
-
-/// 打开(或唤出)历史窗口;托盘与设置页入口共用。窗口按需创建,
-/// 不在启动路径做任何历史 IO(R15)。已存在的窗口在显示后收到
-/// `history-refresh`,避免截取期间被隐藏后列表停留在旧数据。
-pub fn open_window(app: &AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(HISTORY_WINDOW) {
-        crate::front::reveal(app, &window);
-        let _ = window.emit("history-refresh", ());
-        return Ok(());
-    }
-    let window = WebviewWindowBuilder::new(
-        app,
-        HISTORY_WINDOW,
-        WebviewUrl::App("index.html?view=history".into()),
-    )
-    .title("Cropmark")
-    .inner_size(1000.0, 700.0)
-    .min_inner_size(560.0, 420.0)
-    .resizable(true)
-    .maximizable(false)
-    .minimizable(false)
-    .decorations(false)
-    .transparent(true)
-    .shadow(false)
-    .skip_taskbar(true)
-    .always_on_top(false)
-    .visible(true)
-    .center()
-    .build()
-    .map_err(|error| error.to_string())?;
-    crate::front::reveal(app, &window);
-    Ok(())
-}
-
-/// 从设置页打开历史窗口。async 与 `pin_current` 同因:窗口构建需要泵
-/// 平台消息,同步 command 会占住主线程。
-#[tauri::command]
-pub async fn open_history(app: AppHandle) -> Result<(), String> {
-    open_window(&app)
 }
 
 #[cfg(test)]

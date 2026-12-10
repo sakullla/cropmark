@@ -1,19 +1,15 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
 
 use crate::annotate::{rasterize, Annotation};
 use crate::beautify;
 use crate::capture::buffer::{encode_jpeg, encode_png, encode_webp, Frame};
 use crate::capture::error::CaptureError;
-use crate::capture::session;
-use crate::capture::ui;
-use crate::clipboard;
 use crate::filename_template::{self, NameParts};
 use crate::hotkeys::CaptureMode;
 use crate::i18n;
-use crate::settings::{self, ExportFormat, ExportQuality};
+use crate::settings::ExportFormat;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,8 +47,9 @@ fn fail(err: CaptureError) -> String {
     }
 }
 
-fn annotated_frame(app: &AppHandle, annotations: &[Annotation]) -> Result<Frame, String> {
-    let frame = session::current_preview_frame(app).map_err(fail)?;
+/// 对已取到的预览帧做标注栅格化。帧的读取(会话/宿主状态)留给调用方,
+/// 保证核心逻辑与 Tauri 会话解耦。
+pub(crate) fn annotated_frame(frame: Frame, annotations: &[Annotation]) -> Result<Frame, String> {
     rasterize(&frame, annotations).map_err(fail)
 }
 
@@ -115,13 +112,15 @@ pub(crate) fn partial_path(path: &Path) -> PathBuf {
 
 /// 预览复制、预览保存与静默保存共用。静默完成的剪贴板写入对帧副本调用
 /// 同一个 `beautify::compose_frame`。R9:「套用美化」普通选项关闭时原帧原样返回。
-fn compose_output(app: &AppHandle, frame: Frame) -> Result<Frame, String> {
-    let export = settings::current_export(app);
+pub(crate) fn compose_output(
+    frame: Frame,
+    export: &crate::settings::ExportSettings,
+) -> Result<Frame, String> {
     if !export.apply_beautify {
         return Ok(frame);
     }
-    let options = export.beautify;
-    beautify::compose_frame(frame, true, &options).map_err(fail)
+    let options = &export.beautify;
+    beautify::compose_frame(frame, true, options).map_err(fail)
 }
 
 /// 预览保存套用文件名模板;静默保存保持时间戳命名。两者都不覆盖已有文件。
@@ -157,9 +156,9 @@ pub fn capture_mode_token(mode: CaptureMode) -> &'static str {
     }
 }
 
-fn suggested_file_name(
-    app: &AppHandle,
-    export: &settings::ExportSettings,
+pub(crate) fn suggested_file_name(
+    export: &crate::settings::ExportSettings,
+    mode: Option<CaptureMode>,
     naming: FileNaming,
     extension: &str,
 ) -> String {
@@ -170,9 +169,7 @@ fn suggested_file_name(
             &default_capture_file_name(extension),
         );
     }
-    let mode = session::current_capture_mode(app)
-        .map(capture_mode_token)
-        .unwrap_or("region");
+    let mode = mode.map(capture_mode_token).unwrap_or("region");
     filename_template::suggest_with(
         export.existing_directory(),
         true,
@@ -217,81 +214,16 @@ pub fn resolve_target(path: PathBuf, fallback: ExportFormat) -> (PathBuf, Export
     (adjusted, fallback)
 }
 
-/// 预览「复制」:整帧光栅化/美化/编码与剪贴板写入都在阻塞线程执行,
-/// 主线程不被 4K 像素工作占用(与 `save_preview_png` 同一约定)。
-#[tauri::command]
-pub async fn copy_preview_png(app: AppHandle, annotations: Vec<Annotation>) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let frame = session::current_preview_frame(&app).map_err(fail)?;
-        let rendered = rasterize(&frame, &annotations).map_err(fail)?;
-        let output = compose_output(&app, rendered)?;
-        clipboard::copy_frame(&output).map_err(fail)
-    })
-    .await
-    .map_err(|_| i18n::t("error.pin.thread_copy"))?
-}
+mod legacy;
 
-/// 预览保存:目标格式由保存对话框返回的扩展名推导,缺失/未知回退设置的
-/// 上次格式;成功后写入格式、目录与质量档位记忆。写盘失败返回明确错误,
-/// 预览会话与标注不回滚。
-#[tauri::command]
-pub async fn save_preview_png(
-    app: AppHandle,
-    annotations: Vec<Annotation>,
-    quality: Option<ExportQuality>,
-) -> Result<SaveResult, String> {
-    let frame = annotated_frame(&app, &annotations)?;
-    let mut export = settings::current_export(&app);
-    if let Some(quality) = quality {
-        export.quality = quality;
-    }
-    let parent = app.get_webview_window(ui::PREVIEW);
-    save_frame_with_dialog(&app, frame, export, parent.as_ref(), FileNaming::Preview).await
-}
-
-/// 预览保存与静默保存共用的对话框与写盘流程;静默路径无父窗口(parent=None)。
-pub async fn save_frame_with_dialog(
-    app: &AppHandle,
-    frame: Frame,
-    export: settings::ExportSettings,
-    parent: Option<&tauri::WebviewWindow>,
-    naming: FileNaming,
-) -> Result<SaveResult, String> {
-    let fallback = export.last_format;
-    let mut dialog = rfd::AsyncFileDialog::new()
-        .add_filter(
-            i18n::t("dialog.images_filter"),
-            &["png", "jpg", "jpeg", "webp"],
-        )
-        .set_file_name(suggested_file_name(
-            app,
-            &export,
-            naming,
-            fallback.extension(),
-        ))
-        .set_title(i18n::t("dialog.save_capture_title"));
-    if let Some(directory) = export.existing_directory() {
-        dialog = dialog.set_directory(directory);
-    }
-    if let Some(window) = parent {
-        dialog = dialog.set_parent(window);
-    }
-    let Some(file) = dialog.save_file().await else {
-        return Ok(SaveResult::cancelled(fallback));
-    };
-    // 用户确认后才合成,取消不付出美化成本。编码失败发生在写盘之前。
-    let frame = compose_output(app, frame)?;
-    let (path, format) = resolve_target(file.path().to_path_buf(), fallback);
-    let path = filename_template::unique_path(&path);
-    write_export(&path, &frame, format, export.quality.value())?;
-    session::mark_preview_file_written(app);
-    settings::remember_export(app, format, export.quality, path.parent());
-    Ok(SaveResult {
-        saved: true,
-        format,
-        path: Some(path.to_string_lossy().into_owned()),
-    })
-}
+pub use legacy::{copy_preview_png, save_frame_with_dialog, save_preview_png};
+// `tauri::generate_handler!` 在 `export::` 路径下查找命令宏;命令定义移到
+// legacy 子模块后,把宏再导出到本模块,保持 lib.rs 的调用路径不变。
+#[allow(unused_imports)]
+pub(crate) use legacy::{
+    __cmd__copy_preview_png, __cmd__save_preview_png, __tauri_command_name_copy_preview_png,
+    __tauri_command_name_save_preview_png,
+};
 
 #[cfg(test)]
 mod tests {

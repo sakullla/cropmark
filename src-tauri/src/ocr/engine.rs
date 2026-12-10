@@ -1,13 +1,11 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use crate::capture::buffer::Frame;
 use image::RgbImage;
 use paddle_ocr_rs::ocr_lite::OcrLite;
 use paddle_ocr_rs::ocr_result::TextBlock;
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
-
-use crate::capture::buffer::Frame;
 
 use super::hit::{aabb, all_indices, expand_for_selection, join_spans, Orientation, TextSpan};
 use super::{OcrDocument, OcrError};
@@ -285,13 +283,15 @@ pub fn models_present(dir: &Path) -> bool {
     MODEL_FILES.iter().all(|name| dir.join(name).is_file())
 }
 
-pub fn resolve_model_dir(app: &AppHandle) -> PathBuf {
+/// 在资源目录、可执行文件目录与编译期源码目录中查找随包模型。
+/// 宿主负责查询平台目录(迁移期是 Tauri `path()`,native 入口自行传入)。
+pub fn resolve_model_dir(resource_dir: Option<&Path>, executable_dir: Option<&Path>) -> PathBuf {
     let mut candidates = Vec::new();
-    if let Ok(dir) = app.path().resource_dir() {
+    if let Some(dir) = resource_dir {
         candidates.push(dir.join("models"));
-        candidates.push(dir);
+        candidates.push(dir.to_path_buf());
     }
-    if let Ok(dir) = app.path().executable_dir() {
+    if let Some(dir) = executable_dir {
         candidates.push(dir.join("models"));
     }
     candidates.push(crate_model_dir());

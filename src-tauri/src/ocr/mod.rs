@@ -1,19 +1,35 @@
 mod engine;
 pub mod hit;
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
 
-use crate::capture::session;
+use crate::capture::buffer::Frame;
 use crate::clipboard;
 use crate::i18n;
 
-use engine::{resolve_model_dir, Engine, OcrStage};
+use engine::{Engine, OcrStage};
+
+mod webview;
+
+pub use webview::{
+    copy_ocr_all, copy_ocr_fragment, copy_ocr_point, copy_ocr_rect, last_document,
+    recognize_preview, search_ocr_panel, set_last_document,
+};
+// `tauri::generate_handler!` 在 `ocr::` 路径下查找命令宏。
 use hit::{
     all_indices, hit_point, hit_rect, join_spans, panel_matches, panel_text_for, PanelMatch, Rect,
     TextSpan,
+};
+#[allow(unused_imports)]
+pub(crate) use webview::{
+    __cmd__copy_ocr_all, __cmd__copy_ocr_fragment, __cmd__copy_ocr_point, __cmd__copy_ocr_rect,
+    __cmd__recognize_preview, __cmd__search_ocr_panel, __tauri_command_name_copy_ocr_all,
+    __tauri_command_name_copy_ocr_fragment, __tauri_command_name_copy_ocr_point,
+    __tauri_command_name_copy_ocr_rect, __tauri_command_name_recognize_preview,
+    __tauri_command_name_search_ocr_panel,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,16 +93,13 @@ pub fn remap_document(
 }
 
 /// 最近一次识别结果(预览变换快照与重映射共用)。
-pub fn last_document(app: &AppHandle) -> Option<OcrDocument> {
-    let runtime = app.state::<OcrRuntime>();
-    let doc = lock(&runtime.last).doc.clone();
-    doc
+pub fn document_snapshot(runtime: &OcrRuntime) -> Option<OcrDocument> {
+    lock(&runtime.last).doc.clone()
 }
 
 /// 撤销/重做预览变换时恢复同一坐标基准下的识别结果。写入递增代数:
 /// 识别期间发生过重基后,进行中的识别结果不再覆盖重基后的文档。
-pub fn set_last_document(app: &AppHandle, doc: Option<OcrDocument>) {
-    let runtime = app.state::<OcrRuntime>();
+pub fn store_document(runtime: &OcrRuntime, doc: Option<OcrDocument>) {
     let mut last = lock(&runtime.last);
     last.doc = doc;
     last.revision += 1;
@@ -129,46 +142,30 @@ pub fn copy_recognized_text(text: &str, empty: OcrError) -> Result<String, OcrEr
     Ok(text.to_string())
 }
 
-#[tauri::command]
-pub async fn recognize_preview(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
-) -> Result<OcrDocument, String> {
-    let frame =
-        session::current_preview_frame(&app).map_err(|_| OcrError::NoPreview.user_message())?;
-    let app = app.clone();
-    // R7:阶段事件只发给发起识别的窗口(预览/冻结帧工作区覆盖层共用本命令)。
-    let label = window.label().to_string();
-    tauri::async_runtime::spawn_blocking(move || recognize_blocking(&app, &label, &frame))
-        .await
-        .map_err(|_| OcrError::Failed.user_message())?
-}
-
-fn recognize_blocking(
-    app: &AppHandle,
-    label: &str,
-    frame: &crate::capture::buffer::Frame,
+/// 识别整帧并写回最近结果。阶段回调由宿主转发到自己的窗口/事件;
+/// 模型目录由宿主解析后传入,核心不再查询平台路径。
+pub fn recognize(
+    runtime: &OcrRuntime,
+    frame: &Frame,
+    model_dir: &Path,
+    on_stage: &mut dyn FnMut(OcrStage),
 ) -> Result<OcrDocument, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        recognize_blocking_inner(app, label, frame)
+        recognize_inner(runtime, frame, model_dir, on_stage)
     }))
     .unwrap_or_else(|_| Err(OcrError::Failed.user_message()))
 }
 
-fn recognize_blocking_inner(
-    app: &AppHandle,
-    label: &str,
-    frame: &crate::capture::buffer::Frame,
+fn recognize_inner(
+    runtime: &OcrRuntime,
+    frame: &Frame,
+    model_dir: &Path,
+    on_stage: &mut dyn FnMut(OcrStage),
 ) -> Result<OcrDocument, String> {
-    // 事件发送失败不阻断识别:前端丢失事件时保持「识别中」常驻兜底。
-    let mut emit_stage = |stage: OcrStage| {
-        let _ = app.emit_to(label, "ocr-progress", stage);
-    };
     // R19:旧 ocrOrientation 开关按常开语义移除,方向纠正保持开启;
     // 引擎按每次识别读取的固定值走同一路径(无需重载模型)。
     // R7:引擎懒加载属 preparing 阶段(首次识别包含模型装载,耗时最长)。
-    emit_stage(OcrStage::Preparing);
-    let runtime = app.state::<OcrRuntime>();
+    on_stage(OcrStage::Preparing);
     // 识别开始时的文档代数:完成后仅当期间无重基写入时才更新最近结果,
     // 旧帧坐标不覆盖重基后的文档(R6:文档与帧同源)。
     let revision = lock(&runtime.last).revision;
@@ -176,14 +173,14 @@ fn recognize_blocking_inner(
     let engine = {
         let mut slot = lock(&runtime.engine);
         if slot.is_none() {
-            match Engine::load(&resolve_model_dir(app)) {
+            match Engine::load(model_dir) {
                 Ok(engine) => {
                     log::info!("ocr loaded");
                     *slot = Some(Arc::new(Mutex::new(engine)));
                 }
                 Err(error) => {
                     log::warn!("ocr load failed kind={}", error.key());
-                    store_recognized(&runtime, revision, None);
+                    store_recognized(runtime, revision, None);
                     return Err(error.user_message());
                 }
             }
@@ -193,7 +190,7 @@ fn recognize_blocking_inner(
     let width = frame.width;
     let height = frame.height;
     let mut engine = lock(&engine);
-    let outcome = engine.recognize_reporting(frame, true, &mut emit_stage);
+    let outcome = engine.recognize_reporting(frame, true, on_stage);
     // 结果写回在引擎锁释放前完成:并发识别后完成者后写入,与拆锁前的
     // 单锁串行顺序一致。
     match outcome {
@@ -203,12 +200,12 @@ fn recognize_blocking_inner(
                 doc.spans.len(),
                 doc.full_text.chars().count()
             );
-            store_recognized(&runtime, revision, Some(doc.clone()));
+            store_recognized(runtime, revision, Some(doc.clone()));
             Ok(doc)
         }
         Err(error) => {
             log::warn!("ocr failed kind={}", error.key());
-            store_recognized(&runtime, revision, None);
+            store_recognized(runtime, revision, None);
             Err(error.user_message())
         }
     }
@@ -223,33 +220,28 @@ fn store_recognized(runtime: &OcrRuntime, revision: u64, doc: Option<OcrDocument
     }
 }
 
-#[tauri::command]
-pub fn copy_ocr_point(app: AppHandle, x: f64, y: f64) -> Result<String, String> {
-    let runtime = app.state::<OcrRuntime>();
-    let inner = lock(&runtime.last);
-    let doc = inner
+fn current_document(runtime: &OcrRuntime) -> Result<OcrDocument, String> {
+    lock(&runtime.last)
         .doc
-        .as_ref()
-        .ok_or_else(|| OcrError::NoText.user_message())?;
+        .clone()
+        .ok_or_else(|| OcrError::NoText.user_message())
+}
+
+pub fn copy_point(runtime: &OcrRuntime, x: f64, y: f64) -> Result<String, String> {
+    let doc = current_document(runtime)?;
     let index = hit_point(&doc.spans, x, y).ok_or_else(|| OcrError::NoSelection.user_message())?;
     copy_recognized_text(&doc.spans[index].text, OcrError::NoSelection)
         .map_err(|e| e.user_message())
 }
 
-#[tauri::command]
-pub fn copy_ocr_rect(
-    app: AppHandle,
+pub fn copy_rect(
+    runtime: &OcrRuntime,
     x: f64,
     y: f64,
     width: f64,
     height: f64,
 ) -> Result<String, String> {
-    let runtime = app.state::<OcrRuntime>();
-    let inner = lock(&runtime.last);
-    let doc = inner
-        .doc
-        .as_ref()
-        .ok_or_else(|| OcrError::NoText.user_message())?;
+    let doc = current_document(runtime)?;
     let hits = hit_rect(
         &doc.spans,
         Rect {
@@ -263,42 +255,28 @@ pub fn copy_ocr_rect(
     copy_recognized_text(&text, OcrError::NoSelection).map_err(|e| e.user_message())
 }
 
-#[tauri::command]
-pub fn copy_ocr_all(app: AppHandle) -> Result<String, String> {
-    let runtime = app.state::<OcrRuntime>();
-    let inner = lock(&runtime.last);
-    let doc = inner
-        .doc
-        .as_ref()
-        .ok_or_else(|| OcrError::NoText.user_message())?;
-    let text = recognized_text(doc);
+pub fn copy_all(runtime: &OcrRuntime) -> Result<String, String> {
+    let doc = current_document(runtime)?;
+    let text = recognized_text(&doc);
     copy_recognized_text(&text, OcrError::NoText).map_err(|e| e.user_message())
 }
 
 /// 面板复制选中片段或搜索命中的整行。空白、以及不属于本次识别结果的文本都不写入剪贴板。
-#[tauri::command]
-pub fn copy_ocr_fragment(app: AppHandle, text: String) -> Result<String, String> {
+pub fn copy_fragment(runtime: &OcrRuntime, text: &str) -> Result<String, String> {
     let fragment = {
-        let runtime = app.state::<OcrRuntime>();
-        let inner = lock(&runtime.last);
-        let doc = inner
-            .doc
-            .as_ref()
-            .ok_or_else(|| OcrError::NoText.user_message())?;
-        accepted_fragment(&recognized_text(doc), &text).map_err(|error| error.user_message())?
+        let doc = current_document(runtime)?;
+        accepted_fragment(&recognized_text(&doc), text).map_err(|error| error.user_message())?
     };
     copy_recognized_text(&fragment, OcrError::NoSelection).map_err(|error| error.user_message())
 }
 
 /// 在最近一次识别全文中搜索。无结果或空查询返回空列表,不改写已保存的识别文本。
-#[tauri::command]
-pub fn search_ocr_panel(app: AppHandle, query: String) -> Vec<PanelMatch> {
-    let runtime = app.state::<OcrRuntime>();
+pub fn search(runtime: &OcrRuntime, query: &str) -> Vec<PanelMatch> {
     let inner = lock(&runtime.last);
     let Some(doc) = inner.doc.as_ref() else {
         return Vec::new();
     };
-    panel_matches(&recognized_text(doc), &query)
+    panel_matches(&recognized_text(doc), query)
 }
 
 fn recognized_text(doc: &OcrDocument) -> String {

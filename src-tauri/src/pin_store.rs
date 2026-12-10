@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
 
 use crate::capture::buffer::{decode_png, Frame};
 
@@ -121,11 +120,12 @@ pub fn io_lock() -> std::sync::MutexGuard<'static, ()> {
     IO.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub fn dir(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("cropmark"))
-        .join(PIN_DIR_NAME)
+/// 贴图持久化目录:沿用 0.3.48 的 `app_data_dir/pins/`。路径来自进程上下文,
+/// 未安装上下文(测试/极早期)时退回临时目录,与旧实现一致。
+pub fn dir() -> PathBuf {
+    crate::context::get()
+        .map(|ctx| ctx.paths.pins_dir())
+        .unwrap_or_else(|| std::env::temp_dir().join("cropmark").join(PIN_DIR_NAME))
 }
 
 /// 读取索引并逐条合法化;缺文件/损坏/更高版本都按空索引(不恢复)。
