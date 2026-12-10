@@ -44,10 +44,10 @@ use crate::capture::session::{
 use crate::platform::window_effects;
 
 pub const USAGE: &str = "\
-cropmark-native — Cropmark 原生窗口骨架
+cropmark — Cropmark 截图工具
 
 用法:
-  cropmark-native [--window <label>]... [--demo] [--no-windows] [--exit-when-empty]
+  cropmark [--window <label>]... [--demo] [--no-windows] [--exit-when-empty]
 
 选项:
   --window <label>      打开指定窗口，可重复：settings、preview、history、guide、
@@ -93,7 +93,7 @@ impl NativeOptions {
                         .next()
                         .ok_or_else(|| "`--window` 需要一个 label".to_owned())?;
                     let key = WindowKey::from_label(&label).ok_or_else(|| {
-                        format!("未知窗口 label `{label}`；可用值见 `cropmark-native --help`")
+                        format!("未知窗口 label `{label}`；可用值见 `cropmark --help`")
                     })?;
                     if !options.initial_windows.contains(&key) {
                         options.initial_windows.push(key);

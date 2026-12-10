@@ -24,7 +24,7 @@ if [ -f /etc/apt/apt-mirrors.txt ]; then
 fi
 
 # Image extras (Azure CLI / Microsoft prod / Chrome) are unused by the
-# Tauri build and independently stall apt-get update on the same runners.
+# Rust-only build and independently stall apt-get update on the same runners.
 sudo rm -f \
   /etc/apt/sources.list.d/azure-cli.list \
   /etc/apt/sources.list.d/azure-cli.sources \
