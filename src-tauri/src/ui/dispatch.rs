@@ -11,6 +11,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::events::AppEvent;
 use crate::host::UiHost;
+use crate::system::menu::MenuCommand;
 
 use super::window::WindowKey;
 
@@ -43,6 +44,8 @@ impl fmt::Debug for UiCommand {
 /// winit 事件循环收到的原生事件。
 pub enum NativeEvent {
     Command(UiCommand),
+    /// 托盘/Dock/热键产生的宿主无关菜单动作。
+    Menu(MenuCommand),
     AccessKit(egui_winit::accesskit_winit::Event),
     RedrawAll,
 }
@@ -51,6 +54,7 @@ impl fmt::Debug for NativeEvent {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Command(command) => formatter.debug_tuple("Command").field(command).finish(),
+            Self::Menu(command) => formatter.debug_tuple("Menu").field(command).finish(),
             Self::AccessKit(event) => formatter
                 .debug_tuple("AccessKit")
                 .field(&event.window_event)

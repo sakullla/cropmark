@@ -1,12 +1,24 @@
-use std::collections::HashMap;
-use std::sync::MutexGuard;
+//! 全局热键（R6）。
+//!
+//! 保留 0.3.48 的解析/校验/冲突文案，注册层从 `tauri-plugin-global-shortcut`
+//! 换成独立的 `global-hotkey`：四个槽位（区域/窗口/全屏/剪贴板贴图）、符号键
+//! 按物理键码注册、注销后重注册，注册失败回写设置页错误。
+//!
+//! 事件接收线程只做一次：读取 `GlobalHotKeyEvent`，按 id 找到动作后调用当前
+//! 宿主安装的分发器。legacy 分发器使用 `AppHandle`，native 分发器投递
+//! winit 用户事件。
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri::Manager;
 
 use crate::i18n;
-use crate::settings::SessionState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,7 +65,6 @@ impl Hotkeys {
             CaptureMode::Region => &self.region,
             CaptureMode::Window => &self.window,
             CaptureMode::Fullscreen => &self.fullscreen,
-            // 长截图与录屏不参与热键计划:调用方只用 ALL 中的模式。
             CaptureMode::LongCapture | CaptureMode::Recording => "",
         }
     }
@@ -116,6 +127,18 @@ impl HotkeyErrors {
             pin_clipboard: self.pin_clipboard.as_deref().map(i18n::t),
         }
     }
+
+    pub fn failed_count(&self) -> usize {
+        [
+            self.region.is_some(),
+            self.window.is_some(),
+            self.fullscreen.is_some(),
+            self.pin_clipboard.is_some(),
+        ]
+        .iter()
+        .filter(|failed| **failed)
+        .count()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -150,30 +173,68 @@ impl ParsedHotkey {
         parts.join("+")
     }
 
-    pub fn to_plugin(&self) -> String {
-        let mut parts = Vec::new();
-        if self.ctrl {
-            parts.push("control");
-        }
-        if self.alt {
-            parts.push("alt");
-        }
-        if self.shift {
-            parts.push("shift");
-        }
-        if self.meta {
-            parts.push("meta");
-        }
-        parts.push(plugin_key(&self.key));
-        parts.join("+")
+    /// 转换为 `global-hotkey` 的物理键码。符号键按其 US 布局物理位置映射，
+    /// 因此 `[`、`]` 等键在非 US 布局上仍能触发同一物理按键。
+    pub fn to_hotkey(&self) -> Option<HotKey> {
+        let key = code_for_key(&self.key)?;
+        let mods = modifiers_for(self);
+        Some(HotKey::new(Some(mods), key))
     }
+}
+
+fn modifiers_for(parsed: &ParsedHotkey) -> Modifiers {
+    let mut mods = Modifiers::empty();
+    if parsed.ctrl {
+        mods |= Modifiers::CONTROL;
+    }
+    if parsed.alt {
+        mods |= Modifiers::ALT;
+    }
+    if parsed.shift {
+        mods |= Modifiers::SHIFT;
+    }
+    if parsed.meta {
+        mods |= Modifiers::SUPER;
+    }
+    mods
+}
+
+fn code_for_key(key: &str) -> Option<Code> {
+    let code = match key {
+        "[" => Code::BracketLeft,
+        "]" => Code::BracketRight,
+        ";" => Code::Semicolon,
+        "'" => Code::Quote,
+        "," => Code::Comma,
+        "." => Code::Period,
+        "/" => Code::Slash,
+        "\\" => Code::Backslash,
+        "-" => Code::Minus,
+        "=" => Code::Equal,
+        "`" => Code::Backquote,
+        "Space" => Code::Space,
+        "PrintScreen" => Code::PrintScreen,
+        "Esc" => Code::Escape,
+        "Up" => Code::ArrowUp,
+        "Down" => Code::ArrowDown,
+        "Left" => Code::ArrowLeft,
+        "Right" => Code::ArrowRight,
+        other if other.len() == 1 && other.chars().all(|ch| ch.is_ascii_alphabetic()) => {
+            format!("Key{}", other.to_ascii_uppercase()).parse().ok()?
+        }
+        other if other.len() == 1 && other.chars().all(|ch| ch.is_ascii_digit()) => {
+            format!("Digit{other}").parse().ok()?
+        }
+        other => other.parse().ok()?,
+    };
+    Some(code)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedBinding {
     pub target: HotkeyTarget,
     pub display: String,
-    pub plugin_shortcut: Option<String>,
+    pub hotkey: Option<HotKey>,
     pub error: Option<String>,
 }
 
@@ -267,13 +328,13 @@ fn plan_binding(
         Ok(parsed) if is_system_screenshot(&parsed) => PlannedBinding {
             target,
             display,
-            plugin_shortcut: None,
+            hotkey: None,
             error: Some("error.hotkey.system".to_string()),
         },
         Ok(parsed) if !parsed.has_modifier() => PlannedBinding {
             target,
             display,
-            plugin_shortcut: None,
+            hotkey: None,
             error: Some(modifier_error_key().to_string()),
         },
         Ok(parsed) => {
@@ -281,23 +342,31 @@ fn plan_binding(
                 return PlannedBinding {
                     target,
                     display,
-                    plugin_shortcut: None,
+                    hotkey: None,
                     error: Some("error.hotkey.conflict".to_string()),
                 };
             }
-            let plugin = parsed.to_plugin();
+            let hotkey = parsed.to_hotkey();
+            if hotkey.is_none() {
+                return PlannedBinding {
+                    target,
+                    display,
+                    hotkey: None,
+                    error: Some("error.hotkey.invalid".to_string()),
+                };
+            }
             seen.insert(parsed, target);
             PlannedBinding {
                 target,
                 display,
-                plugin_shortcut: Some(plugin),
+                hotkey,
                 error: None,
             }
         }
         Err(error) => PlannedBinding {
             target,
             display,
-            plugin_shortcut: None,
+            hotkey: None,
             error: Some(error),
         },
     }
@@ -305,7 +374,7 @@ fn plan_binding(
 
 pub fn finalize_plan(
     plan: Vec<PlannedBinding>,
-    mut register: impl FnMut(&str) -> Result<(), String>,
+    mut register: impl FnMut(HotKey) -> Result<(), String>,
 ) -> HotkeyErrors {
     let mut errors = HotkeyErrors::default();
     for item in plan {
@@ -313,74 +382,172 @@ pub fn finalize_plan(
             errors.set(item.target, Some(error));
             continue;
         }
-        let Some(shortcut) = item.plugin_shortcut.as_deref() else {
+        let Some(hotkey) = item.hotkey else {
             continue;
         };
-        if let Err(_error) = register(shortcut) {
+        if register(hotkey).is_err() {
             errors.set(item.target, Some("error.hotkey.register".to_string()));
         }
     }
     errors
 }
 
-pub fn apply_to_app(app: &AppHandle, hotkeys: &Hotkeys) -> HotkeyErrors {
+type Dispatcher = Arc<dyn Fn(HotkeyTarget) + Send + Sync + 'static>;
+
+static MANAGER: Mutex<Option<GlobalHotKeyManager>> = Mutex::new(None);
+static ACTIVE: Mutex<Vec<HotKey>> = Mutex::new(Vec::new());
+static TARGETS: Mutex<Vec<(u32, HotkeyTarget)>> = Mutex::new(Vec::new());
+static DISPATCHER: Mutex<Option<Dispatcher>> = Mutex::new(None);
+static LISTENER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 注册/重注册全部槽位。先注销上一轮热键，再按计划注册；失败项写入错误表。
+pub fn apply_with(hotkeys: &Hotkeys, dispatcher: Dispatcher) -> HotkeyErrors {
+    *lock(&DISPATCHER) = Some(dispatcher);
+    ensure_listener();
+
     let plan = plan_bindings(hotkeys);
-    let _ = app.global_shortcut().unregister_all();
-    let errors = finalize_plan(plan, |shortcut| {
-        let target =
-            target_for_shortcut(hotkeys, shortcut).ok_or_else(|| "unknown shortcut".to_string())?;
-        app.global_shortcut()
-            .on_shortcut(shortcut, move |app, _, event| {
-                if event.state == ShortcutState::Pressed {
-                    dispatch_target(app, target);
-                }
-            })
-            .map_err(|error| error.to_string())
+    let manager_ready = {
+        let mut slot = lock(&MANAGER);
+        if slot.is_none() {
+            match GlobalHotKeyManager::new() {
+                Ok(manager) => *slot = Some(manager),
+                Err(error) => log::warn!("global hotkey manager unavailable: {error}"),
+            }
+        }
+        slot.is_some()
+    };
+    if !manager_ready {
+        return finalize_plan(plan, |_| {
+            Err("global hotkey manager unavailable".to_string())
+        });
+    }
+
+    let manager_slot = lock(&MANAGER);
+    let manager = manager_slot.as_ref().expect("manager checked above");
+    let previous = std::mem::take(&mut *lock(&ACTIVE));
+    if !previous.is_empty() {
+        if let Err(error) = manager.unregister_all(&previous) {
+            log::warn!("global hotkey unregister failed: {error}");
+        }
+    }
+
+    let mut registered = Vec::new();
+    let errors = finalize_plan(plan, |hotkey| {
+        manager
+            .register(hotkey)
+            .map_err(|error| error.to_string())?;
+        registered.push(hotkey);
+        Ok(())
     });
 
-    if let Some(state) = app.try_state::<SessionState>() {
-        *lock_mutex(&state.hotkeys) = hotkeys.clone();
-        *lock_mutex(&state.hotkey_errors) = errors.clone();
+    let mut targets = Vec::new();
+    for hotkey in &registered {
+        if let Some(target) = target_for_hotkey(hotkeys, hotkey) {
+            targets.push((hotkey.id(), target));
+        }
     }
-    let failed = [
-        errors.region.is_some(),
-        errors.window.is_some(),
-        errors.fullscreen.is_some(),
-        errors.pin_clipboard.is_some(),
-    ]
-    .iter()
-    .filter(|failed| **failed)
-    .count();
-    log::info!("hotkeys applied failed={failed}");
+    *lock(&ACTIVE) = registered;
+    *lock(&TARGETS) = targets;
     errors
+}
+
+fn ensure_listener() {
+    if LISTENER_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("cropmark-hotkeys".into())
+        .spawn(|| {
+            let receiver = GlobalHotKeyEvent::receiver();
+            while let Ok(event) = receiver.recv() {
+                if event.state != HotKeyState::Pressed {
+                    continue;
+                }
+                let target = lock(&TARGETS)
+                    .iter()
+                    .find(|(id, _)| *id == event.id)
+                    .map(|(_, target)| *target);
+                let dispatcher = lock(&DISPATCHER).clone();
+                if let (Some(target), Some(dispatcher)) = (target, dispatcher) {
+                    dispatcher(target);
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        log::warn!("global hotkey listener unavailable: {error}");
+    }
+}
+
+/// legacy Tauri 壳：注册后把按下事件映射回现有采集/贴图入口。
+pub fn apply_to_app(app: &tauri::AppHandle, hotkeys: &Hotkeys) -> HotkeyErrors {
+    let dispatch_app = app.clone();
+    let dispatcher: Dispatcher = Arc::new(move |target| dispatch_target(&dispatch_app, target));
+    let errors = apply_with(hotkeys, dispatcher);
+
+    if let Some(state) = app.try_state::<crate::settings::SessionState>() {
+        *lock_settings(&state.hotkeys) = hotkeys.clone();
+        *lock_settings(&state.hotkey_errors) = errors.clone();
+    }
+    log::info!("hotkeys applied failed={}", errors.failed_count());
+    errors
+}
+
+fn lock_settings<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// 快捷键按下后的动作分发:R8 剪贴板贴图走开关感知入口(关闭时静默失效),
 /// 其余仍走既有采集链路。
-fn dispatch_target(app: &AppHandle, target: HotkeyTarget) {
+fn dispatch_target(app: &tauri::AppHandle, target: HotkeyTarget) {
     match target {
         HotkeyTarget::Capture(mode) => crate::dispatch_capture(app, mode),
         HotkeyTarget::ClipboardPin => crate::pin::pin_from_clipboard(app),
     }
 }
 
-fn target_for_shortcut(hotkeys: &Hotkeys, shortcut: &str) -> Option<HotkeyTarget> {
-    let plugin_of = |raw: &str| parse_hotkey(raw).ok().map(|parsed| parsed.to_plugin());
+fn target_for_hotkey(hotkeys: &Hotkeys, hotkey: &HotKey) -> Option<HotkeyTarget> {
     for mode in CaptureMode::ALL {
-        if plugin_of(hotkeys.get(mode)).as_deref() == Some(shortcut) {
+        if parse_hotkey(hotkeys.get(mode))
+            .ok()
+            .and_then(|parsed| parsed.to_hotkey())
+            .as_ref()
+            == Some(hotkey)
+        {
             return Some(HotkeyTarget::Capture(mode));
         }
     }
-    if plugin_of(hotkeys.pin_clipboard()).as_deref() == Some(shortcut) {
+    if parse_hotkey(hotkeys.pin_clipboard())
+        .ok()
+        .and_then(|parsed| parsed.to_hotkey())
+        .as_ref()
+        == Some(hotkey)
+    {
         return Some(HotkeyTarget::ClipboardPin);
     }
     None
 }
 
-fn lock_mutex<T>(mutex: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// 退出时释放全部注册；失败只记日志。
+pub fn unregister_active() {
+    let slot = lock(&MANAGER);
+    let Some(manager) = slot.as_ref() else {
+        return;
+    };
+    let previous = std::mem::take(&mut *lock(&ACTIVE));
+    if !previous.is_empty() {
+        if let Err(error) = manager.unregister_all(&previous) {
+            log::warn!("global hotkey unregister on exit failed: {error}");
+        }
+    }
+    lock(&TARGETS).clear();
 }
 
 enum Token {
@@ -475,54 +642,6 @@ pub fn menu_item_title(title: &str, shortcut: &str) -> String {
     title.to_string()
 }
 
-fn plugin_key(key: &str) -> &str {
-    match key {
-        "A" => "KeyA",
-        "B" => "KeyB",
-        "C" => "KeyC",
-        "D" => "KeyD",
-        "E" => "KeyE",
-        "F" => "KeyF",
-        "G" => "KeyG",
-        "H" => "KeyH",
-        "I" => "KeyI",
-        "J" => "KeyJ",
-        "K" => "KeyK",
-        "L" => "KeyL",
-        "M" => "KeyM",
-        "N" => "KeyN",
-        "O" => "KeyO",
-        "P" => "KeyP",
-        "Q" => "KeyQ",
-        "R" => "KeyR",
-        "S" => "KeyS",
-        "T" => "KeyT",
-        "U" => "KeyU",
-        "V" => "KeyV",
-        "W" => "KeyW",
-        "X" => "KeyX",
-        "Y" => "KeyY",
-        "Z" => "KeyZ",
-        "0" => "Digit0",
-        "1" => "Digit1",
-        "2" => "Digit2",
-        "3" => "Digit3",
-        "4" => "Digit4",
-        "5" => "Digit5",
-        "6" => "Digit6",
-        "7" => "Digit7",
-        "8" => "Digit8",
-        "9" => "Digit9",
-        "PrintScreen" => "PrintScreen",
-        "Esc" => "Escape",
-        "Up" => "ArrowUp",
-        "Down" => "ArrowDown",
-        "Left" => "ArrowLeft",
-        "Right" => "ArrowRight",
-        other => other,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,22 +722,50 @@ mod tests {
     }
 
     #[test]
-    fn display_and_plugin_roundtrip() {
+    fn display_and_hotkey_roundtrip() {
         let parsed = parse_hotkey("alt+shift+a").unwrap();
         assert_eq!(parsed.to_display(), "Alt+Shift+A");
-        assert_eq!(parsed.to_plugin(), "alt+shift+KeyA");
-        let again = parse_hotkey(&parsed.to_plugin()).unwrap();
+        let hotkey = parsed.to_hotkey().expect("global hotkey");
+        assert_eq!(hotkey.mods, Modifiers::ALT | Modifiers::SHIFT);
+        assert_eq!(hotkey.key, Code::KeyA);
+        let again = parse_hotkey(&hotkey.to_string()).unwrap();
         assert_eq!(parsed, again);
     }
 
     #[test]
-    fn default_plugin_strings_parse_in_global_shortcut() {
-        for accel in ["Alt+Shift+A", "Alt+Shift+W", "Alt+Shift+S"] {
-            let plugin = parse_hotkey(accel).unwrap().to_plugin();
-            plugin
-                .parse::<tauri_plugin_global_shortcut::Shortcut>()
-                .unwrap_or_else(|error| panic!("{plugin} should parse: {error}"));
+    fn symbol_keys_map_to_physical_codes() {
+        let cases = [
+            ("Ctrl+[", Code::BracketLeft),
+            ("Ctrl+]", Code::BracketRight),
+            ("Ctrl+;", Code::Semicolon),
+            ("Ctrl+'", Code::Quote),
+            ("Ctrl+,", Code::Comma),
+            ("Ctrl+.", Code::Period),
+            ("Ctrl+/", Code::Slash),
+            ("Ctrl+-", Code::Minus),
+            ("Ctrl+=", Code::Equal),
+        ];
+        for (accelerator, expected) in cases {
+            let hotkey = parse_hotkey(accelerator)
+                .unwrap_or_else(|error| panic!("{accelerator}: {error}"))
+                .to_hotkey()
+                .unwrap_or_else(|| panic!("{accelerator} should map to a key code"));
+            assert_eq!(hotkey.key, expected, "{accelerator}");
+            assert_eq!(hotkey.mods, Modifiers::CONTROL, "{accelerator}");
         }
+    }
+
+    #[test]
+    fn default_accelerators_convert_to_global_hotkeys() {
+        let hotkeys = Hotkeys::default();
+        assert_eq!(
+            parse_hotkey(&hotkeys.region).unwrap().to_hotkey().unwrap(),
+            HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyA)
+        );
+        assert_eq!(
+            parse_hotkey(&hotkeys.window).unwrap().to_hotkey().unwrap(),
+            HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyW)
+        );
     }
 
     #[test]
@@ -635,7 +782,7 @@ mod tests {
             .find(|item| item.target == HotkeyTarget::Capture(CaptureMode::Window))
             .unwrap();
         assert!(i18n::t(window.error.as_deref().unwrap()).contains("冲突"));
-        assert!(window.plugin_shortcut.is_none());
+        assert!(window.hotkey.is_none());
         let region = plan
             .iter()
             .find(|item| item.target == HotkeyTarget::Capture(CaptureMode::Region))
@@ -646,8 +793,8 @@ mod tests {
     #[test]
     fn registrar_conflict_records_error_and_does_not_panic() {
         let plan = plan_bindings(&Hotkeys::default());
-        let errors = finalize_plan(plan, |shortcut| {
-            if shortcut.ends_with("KeyA") {
+        let errors = finalize_plan(plan, |hotkey| {
+            if hotkey.key == Code::KeyA {
                 Err("already registered".into())
             } else {
                 Ok(())
@@ -681,7 +828,7 @@ mod tests {
             .find(|item| item.target == HotkeyTarget::Capture(CaptureMode::Region))
             .unwrap();
         assert!(i18n::t(region.error.as_deref().unwrap()).contains("系统截图"));
-        assert!(region.plugin_shortcut.is_none());
+        assert!(region.hotkey.is_none());
     }
 
     #[test]
@@ -692,7 +839,6 @@ mod tests {
         assert!(plan
             .iter()
             .all(|item| item.target != HotkeyTarget::ClipboardPin));
-        // 未绑定不产生错误,也不占用冲突表。
         let errors = finalize_plan(plan, |_| Ok(()));
         assert!(errors.pin_clipboard.is_none());
     }
@@ -708,10 +854,16 @@ mod tests {
             .find(|item| item.target == HotkeyTarget::ClipboardPin)
             .expect("bound clipboard shortcut is planned");
         assert_eq!(item.display, "Ctrl+Alt+P");
-        assert_eq!(item.plugin_shortcut.as_deref(), Some("control+alt+KeyP"));
+        assert_eq!(
+            item.hotkey,
+            Some(HotKey::new(
+                Some(Modifiers::CONTROL | Modifiers::ALT),
+                Code::KeyP
+            ))
+        );
         assert!(item.error.is_none());
         assert_eq!(
-            target_for_shortcut(&hotkeys, "control+alt+KeyP"),
+            target_for_hotkey(&hotkeys, &item.hotkey.unwrap()),
             Some(HotkeyTarget::ClipboardPin)
         );
     }
@@ -725,9 +877,8 @@ mod tests {
             .iter()
             .find(|item| item.target == HotkeyTarget::ClipboardPin)
             .unwrap();
-        // 与区域快捷键重复:计划里报冲突且不注册。
         assert!(i18n::t(item.error.as_deref().unwrap()).contains("冲突"));
-        assert!(item.plugin_shortcut.is_none());
+        assert!(item.hotkey.is_none());
 
         hotkeys.set_pin_clipboard("PrintScreen".into());
         let item = plan_bindings(&hotkeys)

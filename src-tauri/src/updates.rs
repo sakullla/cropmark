@@ -17,7 +17,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
@@ -327,9 +326,7 @@ pub fn open_release_page(app: AppHandle) -> Result<(), String> {
     let url = known_update(&app)
         .map(|known| known.url)
         .unwrap_or_else(|| RELEASES_PAGE.to_string());
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|error| error.to_string())
+    crate::system::opener::open_url(&url)
 }
 
 /// 启动静默检查:等启动路径结束再联网;失败只记日志,不打扰。

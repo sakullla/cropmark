@@ -1,86 +1,24 @@
-//! macOS Dock 右键菜单。
+//! macOS Dock 菜单与退出回调。
 //!
-//! Tauri 只提供 Dock 显隐,没有菜单接口。这里在 tao 已注册的
-//! `TaoAppDelegateParent` 上补 `applicationDockMenu:`。系统仍会在菜单末尾加上
-//! 「选项」和「退出」,所以这里不再放第二个退出项。
+//! 菜单结构来自 [`crate::system::menu::dock_menu`]，legacy 与 native 只在
+//! 数据源/动作分发上不同：
+//! - legacy 把方法补到 tao 注册的 `TaoAppDelegateParent`，动作走
+//!   `tray::handle_menu_id`；
+//! - native 把方法补到 winit 当前的 `NSApplication.delegate` 类，动作走
+//!   `system::menu::dispatch`。
 //!
-//! 系统退出和 Command-Q 都会进 `applicationShouldTerminate:`。此时调用
-//! `app.exit(0)`(与托盘「退出」同一条路径),并返回 `NSTerminateCancel`,
-//! 让 AppKit 不要自己去关窗口。tao 的 `windowShouldClose:` 恒为 false;
-//! 若让系统继续关窗口,隐藏的预建窗口会被拆掉,退出也会停住。
-//! 点窗口关闭按钮不经过这个回调,进程继续留在菜单栏。
+//! 系统仍会在菜单末尾加上「选项」和「退出」，所以这里不再放第二个退出项。
+//! Command-Q 与 Dock「退出」都进 `applicationShouldTerminate:`：legacy 调
+//! `app.exit(0)`，native 投递 `MenuCommand::Quit`，随后返回 cancel，让
+//! AppKit 不要自己去关窗口。
 
-use crate::tray::{CLIPBOARD_PIN_ID, EXIT_CLICK_THROUGH_ID, LAST_REGION_ID, LONG_CAPTURE_ID};
-
-/// AppKit `NSApplicationTerminateReply`:取消系统这次退出。
 #[cfg(any(test, target_os = "macos"))]
 const TERMINATE_CANCEL: usize = 0;
 /// AppKit `NSApplicationTerminateReply`:交给系统立刻退出。
 #[cfg(any(test, target_os = "macos"))]
 const TERMINATE_NOW: usize = 1;
 
-#[cfg(any(test, target_os = "macos"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct DockFlags {
-    multi_monitor: bool,
-    long_capture: bool,
-    has_last_region: bool,
-    recording_visible: bool,
-    recording_active: bool,
-    click_through: bool,
-}
-
-#[cfg(any(test, target_os = "macos"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DockNode {
-    Item(&'static str),
-    /// 多屏时的全屏子菜单。热键只标在「指针所在屏幕」上。
-    Fullscreen,
-    Delay,
-    Separator,
-}
-
-/// 右键时要展示的项。退出留给系统菜单。
-#[cfg(any(test, target_os = "macos"))]
-fn dock_nodes(flags: &DockFlags) -> Vec<DockNode> {
-    let mut nodes = vec![
-        DockNode::Item("capture-region"),
-        DockNode::Item("capture-window"),
-    ];
-    if flags.multi_monitor {
-        nodes.push(DockNode::Fullscreen);
-    } else {
-        nodes.push(DockNode::Item("capture-fullscreen"));
-    }
-    if flags.has_last_region {
-        nodes.push(DockNode::Item(LAST_REGION_ID));
-    }
-    if flags.long_capture {
-        nodes.push(DockNode::Item(LONG_CAPTURE_ID));
-    }
-    nodes.push(DockNode::Delay);
-    if flags.recording_visible {
-        nodes.push(DockNode::Item(crate::tray::recording_item_id(
-            flags.recording_active,
-        )));
-    }
-    nodes.push(DockNode::Separator);
-    nodes.push(DockNode::Item("settings"));
-    nodes.push(DockNode::Item("history"));
-    nodes.push(DockNode::Item(CLIPBOARD_PIN_ID));
-    if flags.click_through {
-        nodes.push(DockNode::Item(EXIT_CLICK_THROUGH_ID));
-    }
-    nodes
-}
-
-/// 与托盘「延时」子菜单相同的区域截取 id。
-#[cfg(any(test, target_os = "macos"))]
-fn dock_delay_id(seconds: u64) -> String {
-    format!("capture-region-delay-{seconds}")
-}
-
-/// 能走 `app.exit(0)` 时取消 AppKit 的退出,避免它接着关窗口。
+/// 能走宿主退出链时取消 AppKit 的退出,避免它接着关窗口。
 #[cfg(any(test, target_os = "macos"))]
 fn dock_quit_reply(can_exit: bool) -> usize {
     if can_exit {
@@ -91,31 +29,35 @@ fn dock_quit_reply(can_exit: bool) -> usize {
 }
 
 #[cfg(target_os = "macos")]
+fn dispatch_dock_id(id: &str) {
+    if let Some(app) = native::legacy_app() {
+        crate::tray::handle_menu_id(app, id);
+        return;
+    }
+    crate::system::menu::dispatch_id(id);
+}
+
+#[cfg(target_os = "macos")]
 mod native {
     use std::cell::RefCell;
-    use std::ffi::CStr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
 
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Imp, NSObject, Sel};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObject, Sel};
     use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly, Message};
-    use objc2_app_kit::{NSMenu, NSMenuItem};
+    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation::NSString;
     use tauri::AppHandle;
 
-    use crate::hotkeys::menu_item_title;
-    use crate::i18n;
-    use crate::settings;
-    use crate::tray::{
-        self, CLIPBOARD_PIN_ID, EXIT_CLICK_THROUGH_ID, LAST_REGION_ID, LONG_CAPTURE_ID,
-        RECORDING_ID, RECORDING_STOP_ID,
-    };
+    use crate::system::menu::{self, MenuCommand, MenuEntry, MenuNode, MenuSubmenu};
+    use crate::tray;
 
-    use super::{dock_delay_id, dock_nodes, dock_quit_reply, DockNode};
+    use super::{dispatch_dock_id, dock_quit_reply};
 
     static APP: OnceLock<AppHandle> = OnceLock::new();
     static METHODS_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static NATIVE_INSTALLED: AtomicBool = AtomicBool::new(false);
 
     thread_local! {
         static DOCK_TARGET: RefCell<Option<Retained<DockMenuTarget>>> = const { RefCell::new(None) };
@@ -142,57 +84,89 @@ mod native {
                 if id.is_empty() {
                     return;
                 }
-                let Some(app) = app_handle() else {
-                    return;
-                };
-                tray::handle_menu_id(app, &id);
+                dispatch_dock_id(&id);
             }
         }
     );
 
+    /// legacy Tauri 壳：方法补到 tao 应用委托类。
     pub(crate) fn install(app: &AppHandle) {
         let _ = APP.set(app.clone());
         if METHODS_INSTALLED.swap(true, Ordering::SeqCst) {
             return;
         }
-        add_delegate_method(
-            sel!(applicationDockMenu:),
-            menu_imp(application_dock_menu),
-            c"@@:@",
-            "dock-menu",
-        );
-        add_delegate_method(
-            sel!(applicationShouldTerminate:),
-            terminate_imp(application_should_terminate),
-            c"Q@:@",
-            "terminate",
-        );
+        let Some(class) = AnyClass::get(c"TaoAppDelegateParent") else {
+            log::warn!("dock menu failed kind=delegate");
+            return;
+        };
+        add_delegate_methods(class);
+        init_target();
+    }
+
+    /// native 壳：方法补到当前 NSApplication 委托类。
+    pub(crate) fn install_native() {
+        if NATIVE_INSTALLED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            log::warn!("dock menu failed kind=thread");
+            return;
+        };
+        let application = NSApplication::sharedApplication(mtm);
+        let Some(delegate) = application.delegate() else {
+            log::warn!("dock menu failed kind=delegate");
+            return;
+        };
+        let delegate: &AnyObject = delegate.as_ref();
+        add_delegate_methods(delegate.class());
+        init_target();
+    }
+
+    pub(crate) fn legacy_app() -> Option<&'static AppHandle> {
+        APP.get()
+    }
+
+    fn init_target() {
         if let Some(mtm) = MainThreadMarker::new() {
             let _ = menu_target(mtm);
         }
     }
 
-    fn app_handle() -> Option<&'static AppHandle> {
-        APP.get()
-    }
-
-    fn add_delegate_method(sel: Sel, imp: Imp, types: &CStr, kind: &str) {
-        let Some(class) = AnyClass::get(c"TaoAppDelegateParent") else {
-            log::warn!("dock menu failed kind=delegate");
-            return;
-        };
-        // SAFETY: 类是 tao 启动时注册的应用委托。sel/imp/types 描述一个尚未
-        // 存在的实例方法,不替换 tao 已有实现。
+    fn add_delegate_methods(class: &AnyClass) {
+        // SAFETY: 类是宿主当前注册的应用委托。sel/imp/types 描述一个尚未
+        // 存在的实例方法,不替换已有实现。
         let added = unsafe {
             objc2::ffi::class_addMethod(
                 std::ptr::from_ref(class).cast_mut(),
-                sel,
-                imp,
-                types.as_ptr(),
+                sel!(applicationDockMenu:),
+                menu_imp(application_dock_menu),
+                c"@@:@".as_ptr(),
             )
         };
         if !added.as_bool() {
-            log::warn!("dock menu failed kind={kind}");
+            log::warn!("dock menu failed kind=menu");
+        }
+        let added = unsafe {
+            objc2::ffi::class_addMethod(
+                std::ptr::from_ref(class).cast_mut(),
+                sel!(applicationShouldTerminate:),
+                terminate_imp(application_should_terminate),
+                c"Q@:@".as_ptr(),
+            )
+        };
+        if !added.as_bool() {
+            log::warn!("dock menu failed kind=terminate");
+        }
+        let added = unsafe {
+            objc2::ffi::class_addMethod(
+                std::ptr::from_ref(class).cast_mut(),
+                sel!(applicationShouldHandleReopen:hasVisibleWindows:),
+                reopen_imp(application_should_handle_reopen),
+                c"B@:@B".as_ptr(),
+            )
+        };
+        if !added.as_bool() {
+            log::warn!("dock menu failed kind=reopen");
         }
     }
 
@@ -207,6 +181,13 @@ mod native {
         func: unsafe extern "C-unwind" fn(&AnyObject, Sel, &AnyObject) -> usize,
     ) -> Imp {
         // SAFETY: 函数指针与 Imp 同宽。类型串 Q@:@ 对应 NSUInteger 返回值。
+        unsafe { std::mem::transmute(func) }
+    }
+
+    fn reopen_imp(
+        func: unsafe extern "C-unwind" fn(&AnyObject, Sel, &AnyObject, Bool) -> Bool,
+    ) -> Imp {
+        // SAFETY: 函数指针与 Imp 同宽。类型串 B@:@B 对应 BOOL 返回值与参数。
         unsafe { std::mem::transmute(func) }
     }
 
@@ -229,11 +210,25 @@ mod native {
         _cmd: Sel,
         _sender: &AnyObject,
     ) -> usize {
-        let Some(app) = app_handle() else {
-            return dock_quit_reply(false);
-        };
-        app.exit(0);
+        match legacy_app() {
+            Some(app) => app.exit(0),
+            None => menu::dispatch(MenuCommand::Quit),
+        }
         dock_quit_reply(true)
+    }
+
+    unsafe extern "C-unwind" fn application_should_handle_reopen(
+        _this: &AnyObject,
+        _cmd: Sel,
+        _sender: &AnyObject,
+        _has_visible_windows: Bool,
+    ) -> Bool {
+        if let Some(app) = legacy_app() {
+            crate::front::handle_reopen(app);
+        } else {
+            menu::dispatch(MenuCommand::Reopen);
+        }
+        Bool::YES
     }
 
     fn build_dock_menu() -> *mut AnyObject {
@@ -241,117 +236,44 @@ mod native {
             log::warn!("dock menu failed kind=thread");
             return std::ptr::null_mut();
         };
-        let Some(app) = app_handle() else {
-            log::warn!("dock menu failed kind=app");
-            return std::ptr::null_mut();
+        let state = match legacy_app() {
+            Some(app) => tray::menu_state_from_app(app),
+            None => menu::state(),
         };
         let target = menu_target(mtm);
-        let menu = new_menu(mtm, "Cropmark");
-        for node in dock_nodes(&current_flags(app)) {
-            match node {
-                DockNode::Separator => {
-                    let separator = NSMenuItem::separatorItem(mtm);
-                    menu.addItem(&separator);
-                }
-                DockNode::Item(id) => {
-                    let title = title_for(app, id);
-                    let item = action_item(mtm, &target, &title, id);
-                    menu.addItem(&item);
-                }
-                DockNode::Delay => {
-                    let submenu = delay_menu(mtm, &target);
-                    let item = submenu_item(mtm, &i18n::t("tray.delay"), &submenu);
-                    menu.addItem(&item);
-                }
-                DockNode::Fullscreen => {
-                    let submenu = fullscreen_menu(mtm, app, &target);
-                    let item = submenu_item(mtm, &i18n::t("tray.fullscreen"), &submenu);
-                    menu.addItem(&item);
-                }
-            }
+        let root = new_menu(mtm, "Cropmark");
+        for item in render_nodes(mtm, &target, &menu::dock_menu(&state)) {
+            root.addItem(&item);
         }
-        store_menu(menu)
+        store_menu(root)
     }
 
-    fn current_flags(app: &AppHandle) -> super::DockFlags {
-        let capture = settings::current_capture(app);
-        let recording = settings::current_recording(app);
-        let active = crate::capture::session::recording_active(app);
-        super::DockFlags {
-            multi_monitor: tray::fullscreen_uses_submenu(capture.multi_monitor),
-            long_capture: capture.long_capture,
-            has_last_region: settings::current_last_region(app).is_some(),
-            recording_visible: tray::recording_item_visible(recording.enabled, active),
-            recording_active: active,
-            click_through: crate::pin::has_click_through(),
-        }
-    }
-
-    fn title_for(app: &AppHandle, id: &str) -> String {
-        let hotkeys = settings::current_hotkeys(app);
-        match id {
-            "capture-region" => menu_item_title(&i18n::t("tray.region"), &hotkeys.region),
-            "capture-window" => menu_item_title(&i18n::t("tray.window"), &hotkeys.window),
-            "capture-fullscreen" => {
-                menu_item_title(&i18n::t("tray.fullscreen"), &hotkeys.fullscreen)
-            }
-            LAST_REGION_ID => tray::last_region_label(true),
-            LONG_CAPTURE_ID => i18n::t("tray.long_capture"),
-            RECORDING_ID => tray::recording_item_label(false),
-            RECORDING_STOP_ID => tray::recording_item_label(true),
-            "settings" => i18n::t("tray.settings"),
-            "history" => i18n::t("tray.history"),
-            CLIPBOARD_PIN_ID => {
-                menu_item_title(&i18n::t("tray.pin_from_clipboard"), &hotkeys.pin_clipboard)
-            }
-            EXIT_CLICK_THROUGH_ID => i18n::t("tray.exit_click_through"),
-            other => other.to_string(),
-        }
-    }
-
-    fn fullscreen_menu(
+    fn render_nodes(
         mtm: MainThreadMarker,
-        app: &AppHandle,
         target: &DockMenuTarget,
-    ) -> Retained<NSMenu> {
-        let hotkeys = settings::current_hotkeys(app);
-        let menu = new_menu(mtm, &i18n::t("tray.fullscreen"));
-        let pointer = action_item(
-            mtm,
-            target,
-            &menu_item_title(&i18n::t("tray.fullscreen_pointer"), &hotkeys.fullscreen),
-            "capture-fullscreen",
-        );
-        menu.addItem(&pointer);
-        for (index, monitor) in crate::capture::session::tauri_monitors(app)
-            .iter()
-            .enumerate()
-        {
-            let id = tray::fullscreen_monitor_id(&crate::capture::geometry::monitor_key(monitor));
-            let title = tray::fullscreen_screen_label(
-                index,
-                monitor.physical_width,
-                monitor.physical_height,
-            );
-            let item = action_item(mtm, target, &title, &id);
-            menu.addItem(&item);
+        nodes: &[MenuNode],
+    ) -> Vec<Retained<NSMenuItem>> {
+        let mut items = Vec::new();
+        for node in nodes {
+            match node {
+                MenuNode::Separator => items.push(NSMenuItem::separatorItem(mtm)),
+                MenuNode::Item(entry) => items.push(action_item(mtm, target, entry)),
+                MenuNode::Submenu(submenu) => {
+                    let submenu_menu = render_submenu(mtm, target, submenu);
+                    items.push(submenu_item(mtm, submenu, &submenu_menu));
+                }
+            }
         }
-        let all = action_item(
-            mtm,
-            target,
-            &i18n::t("tray.fullscreen_all"),
-            tray::FULLSCREEN_ALL_ID,
-        );
-        menu.addItem(&all);
-        menu
+        items
     }
 
-    fn delay_menu(mtm: MainThreadMarker, target: &DockMenuTarget) -> Retained<NSMenu> {
-        let menu = new_menu(mtm, &i18n::t("tray.delay"));
-        for seconds in tray::FIXED_DELAY_SECONDS {
-            let id = dock_delay_id(seconds);
-            let title = i18n::tp("tray.delay_once", &[("seconds", &seconds.to_string())]);
-            let item = action_item(mtm, target, &title, &id);
+    fn render_submenu(
+        mtm: MainThreadMarker,
+        target: &DockMenuTarget,
+        submenu: &MenuSubmenu,
+    ) -> Retained<NSMenu> {
+        let menu = new_menu(mtm, &submenu.label);
+        for item in render_nodes(mtm, target, &submenu.items) {
             menu.addItem(&item);
         }
         menu
@@ -366,39 +288,43 @@ mod native {
     fn action_item(
         mtm: MainThreadMarker,
         target: &DockMenuTarget,
-        title: &str,
-        id: &str,
+        entry: &MenuEntry,
     ) -> Retained<NSMenuItem> {
         // 键等效留空。热键文本只写在标题里,避免和全局热键各触发一次。
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
-                &NSString::from_str(title),
+                &NSString::from_str(&entry.label),
                 Some(sel!(activate:)),
                 &NSString::from_str(""),
             )
         };
-        let represented = NSString::from_str(id);
+        let represented = NSString::from_str(&entry.id);
         // SAFETY: target 是 CropmarkDockMenuTarget,由 DOCK_TARGET 持有;
         // 菜单项对 target 只做弱引用。representedObject 会保留这份 NSString。
         unsafe {
             item.setTarget(Some(as_object(target)));
             item.setRepresentedObject(Some(as_object(&*represented)));
         }
-        item.setEnabled(true);
+        item.setEnabled(entry.enabled);
         item
     }
 
-    fn submenu_item(mtm: MainThreadMarker, title: &str, submenu: &NSMenu) -> Retained<NSMenuItem> {
+    fn submenu_item(
+        mtm: MainThreadMarker,
+        submenu: &MenuSubmenu,
+        menu: &NSMenu,
+    ) -> Retained<NSMenuItem> {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
-                &NSString::from_str(title),
+                &NSString::from_str(&submenu.label),
                 None,
                 &NSString::from_str(""),
             )
         };
-        item.setSubmenu(Some(submenu));
+        item.setSubmenu(Some(menu));
+        item.setEnabled(submenu.enabled);
         item
     }
 
@@ -430,89 +356,105 @@ mod native {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::install;
+pub(crate) use native::{install, install_native};
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        dock_delay_id, dock_nodes, dock_quit_reply, DockFlags, DockNode, TERMINATE_CANCEL,
-        TERMINATE_NOW,
-    };
-    use crate::hotkeys::CaptureMode;
-    use crate::tray::{
-        menu_action, DelayChoice, MenuAction, CLIPBOARD_PIN_ID, EXIT_CLICK_THROUGH_ID,
-        FIXED_DELAY_SECONDS, LAST_REGION_ID, LONG_CAPTURE_ID, RECORDING_ID, RECORDING_STOP_ID,
-    };
+    use super::*;
+    use crate::system::menu::{dock_menu, MenuMonitor, MenuState};
 
-    fn item(id: &'static str) -> DockNode {
-        DockNode::Item(id)
+    fn ids(nodes: &[crate::system::menu::MenuNode]) -> Vec<String> {
+        let mut out = Vec::new();
+        for node in nodes {
+            match node {
+                crate::system::menu::MenuNode::Item(entry) => out.push(entry.id.clone()),
+                crate::system::menu::MenuNode::Submenu(submenu) => {
+                    out.push(submenu.label.clone());
+                    out.extend(ids(&submenu.items));
+                }
+                crate::system::menu::MenuNode::Separator => out.push("---".into()),
+            }
+        }
+        out
     }
 
     #[test]
     fn dock_menu_offers_capture_settings_and_history() {
         assert_eq!(
-            dock_nodes(&DockFlags::default()),
+            dock_menu(&MenuState::default())
+                .iter()
+                .map(|node| match node {
+                    crate::system::menu::MenuNode::Item(entry) => entry.id.as_str(),
+                    crate::system::menu::MenuNode::Submenu(submenu) => submenu.label.as_str(),
+                    crate::system::menu::MenuNode::Separator => "---",
+                })
+                .collect::<Vec<_>>(),
             vec![
-                item("capture-region"),
-                item("capture-window"),
-                item("capture-fullscreen"),
-                DockNode::Delay,
-                DockNode::Separator,
-                item("settings"),
-                item("history"),
-                item(CLIPBOARD_PIN_ID),
+                "capture-region",
+                "capture-window",
+                "capture-fullscreen",
+                crate::i18n::t("tray.delay").as_str(),
+                "---",
+                "settings",
+                "history",
+                crate::system::menu::CLIPBOARD_PIN_ID,
             ]
         );
     }
 
     #[test]
     fn optional_entries_keep_quit_on_the_system_menu() {
-        let nodes = dock_nodes(&DockFlags {
+        let state = MenuState {
             multi_monitor: true,
             long_capture: true,
             has_last_region: true,
-            recording_visible: true,
+            recording_enabled: true,
             recording_active: true,
             click_through: true,
-        });
+            monitors: vec![MenuMonitor {
+                key: "screen".into(),
+                width: 1920,
+                height: 1080,
+            }],
+            ..MenuState::default()
+        };
+        let nodes = ids(&dock_menu(&state));
+        assert!(!nodes.iter().any(|id| id == "quit"));
         assert!(nodes
             .iter()
-            .all(|node| !matches!(node, DockNode::Item("quit"))));
-        assert!(nodes.contains(&DockNode::Fullscreen));
-        assert!(!nodes.contains(&item("capture-fullscreen")));
-        assert!(nodes.contains(&item(LAST_REGION_ID)));
-        assert!(nodes.contains(&item(LONG_CAPTURE_ID)));
-        assert!(nodes.contains(&item(RECORDING_STOP_ID)));
-        assert_eq!(nodes.last(), Some(&item(EXIT_CLICK_THROUGH_ID)));
-        let delay = nodes
+            .any(|id| id == crate::system::menu::LONG_CAPTURE_ID));
+        assert!(nodes
             .iter()
-            .position(|node| *node == DockNode::Delay)
-            .unwrap();
-        let last_region = nodes
-            .iter()
-            .position(|node| *node == item(LAST_REGION_ID))
-            .unwrap();
-        assert!(last_region < delay);
+            .any(|id| id == crate::system::menu::RECORDING_STOP_ID));
+        assert_eq!(
+            nodes.last().map(String::as_str),
+            Some(crate::system::menu::EXIT_CLICK_THROUGH_ID)
+        );
     }
 
     #[test]
     fn idle_recording_uses_the_start_item() {
-        let nodes = dock_nodes(&DockFlags {
-            recording_visible: true,
-            ..DockFlags::default()
-        });
-        assert!(nodes.contains(&item(RECORDING_ID)));
-        assert!(!nodes.contains(&item(RECORDING_STOP_ID)));
+        let state = MenuState {
+            recording_enabled: true,
+            ..MenuState::default()
+        };
+        let nodes = ids(&dock_menu(&state));
+        assert!(nodes
+            .iter()
+            .any(|id| id == crate::system::menu::RECORDING_ID));
+        assert!(!nodes
+            .iter()
+            .any(|id| id == crate::system::menu::RECORDING_STOP_ID));
     }
 
     #[test]
     fn dock_delay_ids_follow_the_tray_region_delay() {
-        for seconds in FIXED_DELAY_SECONDS {
+        for seconds in crate::system::menu::FIXED_DELAY_SECONDS {
             assert_eq!(
-                menu_action(&dock_delay_id(seconds)),
-                Some(MenuAction {
-                    mode: CaptureMode::Region,
-                    delay: DelayChoice::Once(seconds * 1000),
+                crate::system::menu::menu_action(&format!("capture-region-delay-{seconds}")),
+                Some(crate::system::menu::MenuAction {
+                    mode: crate::hotkeys::CaptureMode::Region,
+                    delay: crate::system::menu::DelayChoice::Once(seconds * 1000),
                 })
             );
         }

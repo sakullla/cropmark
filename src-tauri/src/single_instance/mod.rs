@@ -60,6 +60,15 @@ impl SecondLaunch {
 /// 实现需自行切回主线程后再操作窗口。
 pub type LaunchHandler = Arc<dyn Fn(SecondLaunch) + Send + Sync + 'static>;
 
+/// 把第二实例转发统一映射为“打开设置”。legacy 与 native 只替换
+/// `open_settings` 的线程派发实现，转发语义/退出行为保持一致。
+pub fn settings_handler<F>(open_settings: F) -> LaunchHandler
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    Arc::new(move |_launch| open_settings())
+}
+
 /// 单实例判定结果。
 pub enum Acquire {
     /// 本进程是首实例;守卫必须存活到进程退出。
@@ -125,5 +134,25 @@ mod tests {
         let launch = SecondLaunch::from_bytes(br#"{"args":["a"]}"#).expect("args only");
         assert_eq!(launch.args, vec!["a"]);
         assert_eq!(launch.cwd, None);
+    }
+
+    #[test]
+    fn settings_handler_forwards_every_second_launch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let counter = opens.clone();
+        let handler = settings_handler(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        handler(SecondLaunch {
+            args: vec!["--second".into()],
+            cwd: None,
+        });
+        handler(SecondLaunch {
+            args: Vec::new(),
+            cwd: Some("/tmp".into()),
+        });
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
     }
 }

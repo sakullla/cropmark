@@ -44,7 +44,12 @@ serde_json = "1"
 # R3:WebP 有损导出(image-webp 编码器仅支持无损,质量档位不可观察文件大小变化)。
 webp = { version = "0.3.1", default-features = false }
 tauri = { version = "2.12.4", features = ["tray-icon", "image-png", "image-ico", "macos-private-api"] }
-tauri-plugin-global-shortcut = "2.4.1"
+# R6/ADR-5:托盘、菜单与全局热键改用独立 crate，不依赖 Tauri 运行时。
+# 两者都已由 tauri 锁定在同一版本；直接依赖让 native 壳不经过 tauri 也能使用。
+tray-icon = { version = "0.25.1", default-features = false, features = ["libappindicator"] }
+global-hotkey = "0.8.0"
+# R6:打开 URL/目录（取代 tauri-plugin-opener）；只调用系统默认程序。
+open = "5.4"
 # paddle-ocr-rs 默认会打开 ort/copy-dylibs。ort-sys 2.0.0-rc.10 把
 # OUT_DIR 向上数 3 级当成 target/<profile>；Cargo 1.100 在中间多了
 # <package>/<hash>，Windows 上会把 DirectML.dll 拷进不存在的
@@ -54,8 +59,6 @@ ort = { version = "=2.0.0-rc.10", default-features = false, features = ["ndarray
 ndarray = "0.16"
 # R16:结构化日志、有界轮转，以及从设置/帮助打开日志目录。
 log = "0.4"
-tauri-plugin-log = "2.10.1"
-tauri-plugin-opener = "2.7.2"
 # 确认后的验签安装走 tauri.conf.json 里已有的公钥和端点,不另设签名密码。
 # 用 native-tls,避免再引入 rustls/ring;zip 用于 macOS 与 AppImage 归档。
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "zip", "system-proxy"] }

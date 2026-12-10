@@ -17,9 +17,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Window, WindowId, WindowLevel};
 
 use crate::events::AppEvent;
+use crate::hotkeys::{self, HotkeyTarget};
 use crate::i18n;
+use crate::system::menu::{self, MenuCommand, MenuMonitor, MenuState};
+use crate::tray;
 
-use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand};
+use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand, UiDispatcher};
 use super::manager::{CloseAction, OpenAction, WindowManager};
 use super::settings::SettingsCommand;
 use super::theme::{Theme, ThemeMode};
@@ -110,6 +113,9 @@ impl From<winit::error::EventLoopError> for NativeError {
 /// 原生入口：加载设置、安装 AppCtx/UiHost 并运行主线程事件循环。
 pub fn run(options: NativeOptions) -> Result<(), NativeError> {
     let paths = crate::paths::AppPaths::platform();
+    // settings-guide 发现：native 入口必须自己安装日志/崩溃记录，不能只依赖
+    // legacy Tauri setup。日志目录与 legacy 相同，升级后能继续找到旧记录。
+    crate::logging::install_native(&paths.log_dir);
     let stored = crate::settings::load_from_path(&paths.settings_file()).sanitized();
     crate::i18n::set_language(crate::i18n::resolve_setting(&stored.language));
 
@@ -118,7 +124,28 @@ pub fn run(options: NativeOptions) -> Result<(), NativeError> {
     let proxy = event_loop.create_proxy();
     let dispatcher = Arc::new(MainThreadDispatch::new(proxy.clone()));
     let context = crate::context::install(paths, stored.clone());
-    let _ = crate::context::set_ui(Box::new(NativeUi::new(dispatcher)));
+    let _ = crate::context::set_ui(Box::new(NativeUi::new(dispatcher.clone())));
+
+    // 托盘/Dock 动作统一回到主线程；菜单事件来源不同，命令模型相同。
+    let menu_proxy = proxy.clone();
+    menu::install_handler(Arc::new(move |command| {
+        let _ = menu_proxy.send_event(NativeEvent::Menu(command));
+    }));
+
+    // R1:单实例闸门先于任何窗口/热键创建。已有实例时转发后直接退出。
+    let launch_dispatch = dispatcher.clone();
+    let handler = crate::single_instance::settings_handler(move || {
+        let _ = launch_dispatch.dispatch(UiCommand::Open(WindowKey::Settings));
+    });
+    let _primary =
+        match crate::single_instance::acquire(crate::single_instance::INSTANCE_ID, handler) {
+            Ok(crate::single_instance::Acquire::Primary(primary)) => Some(primary),
+            Ok(crate::single_instance::Acquire::Forwarded) => return Ok(()),
+            Err(error) => {
+                log::warn!("single instance unavailable: {error}");
+                None
+            }
+        };
 
     // 后台事件总线 → winit 用户事件。线程在事件循环退出后因发送失败自然结束。
     let events = context.events.subscribe();
@@ -139,6 +166,8 @@ pub fn run(options: NativeOptions) -> Result<(), NativeError> {
 
     let mut application = NativeApp::new(proxy, stored, options);
     event_loop.run_app(&mut application)?;
+    // 守卫在这里才析构：进程存活期间始终持有单实例锁。
+    let _ = _primary;
     Ok(())
 }
 
@@ -156,6 +185,9 @@ struct NativeApp {
     system_dark: bool,
     options: NativeOptions,
     resumed: bool,
+    tray: Option<tray::NativeTray>,
+    next_monitor_check: Instant,
+    monitor_signature: String,
 }
 
 impl NativeApp {
@@ -188,6 +220,107 @@ impl NativeApp {
             system_dark: false,
             options,
             resumed: false,
+            tray: None,
+            next_monitor_check: Instant::now(),
+            monitor_signature: String::new(),
+        }
+    }
+
+    /// 当前 native 菜单状态：设置快照 + winit 显示器 + 运行时标志。
+    fn menu_state(&mut self, event_loop: &ActiveEventLoop) -> MenuState {
+        let previous = menu::state();
+        let mut state = MenuState::from_settings(&self.settings);
+        state.monitors = event_loop
+            .available_monitors()
+            .map(|monitor| {
+                let position = monitor.position();
+                let size = monitor.size();
+                let name = monitor.name().unwrap_or_else(|| "display".to_string());
+                MenuMonitor {
+                    key: format!(
+                        "{}|{}|{}|{}|{}",
+                        name, position.x, position.y, size.width, size.height
+                    ),
+                    width: size.width,
+                    height: size.height,
+                }
+            })
+            .collect();
+        // 录屏/贴图穿透/更新状态在对应任务接入前保持最近一次记录。
+        state.recording_active = previous.recording_active;
+        state.click_through = previous.click_through;
+        state.known_update = previous.known_update;
+        menu::set_state(state.clone());
+        state
+    }
+
+    fn install_tray(&mut self, event_loop: &ActiveEventLoop) {
+        let state = self.menu_state(event_loop);
+        self.monitor_signature = monitor_signature(&state);
+        match tray::install_native_guarded(&state) {
+            Ok(tray) => {
+                log::info!("native tray installed");
+                self.tray = Some(tray);
+            }
+            Err(error) => {
+                log::warn!("native tray unavailable: {error}");
+            }
+        }
+    }
+
+    /// 设置变化后只更新模型（显示器沿用上次结果），避免每次保存都查询显示器。
+    fn refresh_tray_from_settings(&mut self) {
+        let previous = menu::state();
+        let mut state = MenuState::from_settings(&self.settings);
+        state.monitors = previous.monitors;
+        state.recording_active = previous.recording_active;
+        state.click_through = previous.click_through;
+        state.known_update = previous.known_update;
+        menu::set_state(state.clone());
+        if let Some(tray) = self.tray.as_ref() {
+            if let Err(error) = tray.refresh(&state) {
+                log::warn!("native tray refresh failed: {error}");
+            }
+        }
+    }
+
+    fn apply_hotkeys(&mut self) {
+        let proxy = self.proxy.clone();
+        let dispatcher: Arc<dyn Fn(HotkeyTarget) + Send + Sync> = Arc::new(move |target| {
+            let command = match target {
+                HotkeyTarget::Capture(mode) => MenuCommand::Capture {
+                    mode,
+                    delay: crate::system::menu::DelayChoice::Configured,
+                },
+                HotkeyTarget::ClipboardPin => MenuCommand::ClipboardPin,
+            };
+            let _ = proxy.send_event(NativeEvent::Menu(command));
+        });
+        let errors = hotkeys::apply_with(&self.settings.hotkeys, dispatcher);
+        log::info!("native hotkeys applied failed={}", errors.failed_count());
+    }
+
+    fn product_ui_visible(&self) -> bool {
+        [
+            WindowKey::Settings,
+            WindowKey::History,
+            WindowKey::Preview,
+            WindowKey::Guide,
+            WindowKey::CaptureError,
+        ]
+        .into_iter()
+        .any(|key| {
+            self.renderers
+                .get(&key)
+                .is_some_and(|renderer| renderer.window().is_visible().unwrap_or(false))
+        })
+    }
+
+    fn sync_activation_policy(&self) {
+        if self.product_ui_visible() {
+            crate::front::native_promote();
+        } else if !crate::capture::native_overlay::shell_is_active() {
+            crate::front::native_demote();
         }
     }
 
@@ -283,6 +416,7 @@ impl NativeApp {
             window.focus_window();
         }
         window.request_redraw();
+        self.sync_activation_policy();
         log::info!("native window created: {}", key.label());
         Ok(())
     }
@@ -314,6 +448,7 @@ impl NativeApp {
                     renderer.window().set_visible(false);
                 }
                 self.manager.hidden(key);
+                self.sync_activation_policy();
                 log::info!("native window hidden: {}", key.label());
             }
             CloseAction::Destroy(_) => {
@@ -325,6 +460,7 @@ impl NativeApp {
                     self.finish_onboarding();
                 }
                 self.manager.closed(key);
+                self.sync_activation_policy();
                 log::info!("native window closed: {}", key.label());
                 if self.options.exit_when_empty && self.renderers.is_empty() {
                     event_loop.exit();
@@ -457,6 +593,7 @@ impl NativeApp {
     fn apply_settings(&mut self, next: crate::settings::StoredSettings, persist: bool) {
         let next = next.sanitized();
         let language_changed = next.language != self.settings.language;
+        let hotkeys_changed = next.hotkeys != self.settings.hotkeys;
         self.settings = next;
 
         if let Some(context) = crate::context::get() {
@@ -499,6 +636,10 @@ impl NativeApp {
             self.update_window_titles();
         }
         self.apply_theme_all();
+        if hotkeys_changed {
+            self.apply_hotkeys();
+        }
+        self.refresh_tray_from_settings();
     }
 
     fn update_window_titles(&self) {
@@ -533,6 +674,58 @@ impl NativeApp {
     fn request_all_redraw(&self) {
         for renderer in self.renderers.values() {
             renderer.window().request_redraw();
+        }
+    }
+
+    fn foremost_product_window(&self) -> Option<WindowKey> {
+        [
+            WindowKey::Preview,
+            WindowKey::Settings,
+            WindowKey::History,
+            WindowKey::Guide,
+            WindowKey::CaptureError,
+        ]
+        .into_iter()
+        .find(|key| {
+            self.renderers
+                .get(key)
+                .is_some_and(|renderer| renderer.window().is_visible().unwrap_or(false))
+        })
+    }
+
+    fn handle_menu_command(&mut self, event_loop: &ActiveEventLoop, command: MenuCommand) {
+        log::debug!("native menu command: {command:?}");
+        match command {
+            MenuCommand::OpenSettings => {
+                let _ = self.open_window(event_loop, WindowKey::Settings);
+            }
+            MenuCommand::OpenHistory => {
+                let _ = self.open_window(event_loop, WindowKey::History);
+            }
+            MenuCommand::Reopen => {
+                if crate::capture::native_overlay::shell_is_active() {
+                    return;
+                }
+                if let Some(key) = self.foremost_product_window() {
+                    self.reveal_window(event_loop, key);
+                } else {
+                    let _ = self.open_window(event_loop, WindowKey::Settings);
+                }
+            }
+            MenuCommand::Quit => event_loop.exit(),
+            MenuCommand::Capture { .. } | MenuCommand::LastRegion => {
+                // 抓取会话在 capture-host 任务接入；先保证事件不会丢失。
+                if let Some(context) = crate::context::get() {
+                    context.events.emit(AppEvent::CaptureRequested);
+                }
+            }
+            MenuCommand::Fullscreen(_)
+            | MenuCommand::RecordingStart
+            | MenuCommand::RecordingStop
+            | MenuCommand::ClipboardPin
+            | MenuCommand::CheckUpdates
+            | MenuCommand::DownloadUpdate
+            | MenuCommand::ExitClickThrough => {}
         }
     }
 
@@ -648,6 +841,17 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             return;
         }
         self.resumed = true;
+        #[cfg(target_os = "macos")]
+        crate::dock::install_native();
+        self.install_tray(event_loop);
+        self.apply_hotkeys();
+        crate::front::native_demote();
+        if self.tray.is_none() && !self.options.initial_windows.is_empty() {
+            // 无托盘时保留设置内的退出入口，与 legacy 降级行为一致。
+            if let Err(error) = self.open_window(event_loop, WindowKey::Settings) {
+                log::warn!("open settings after tray failure failed: {error}");
+            }
+        }
         if self.options.initial_windows.is_empty() {
             log::info!("native shell started without windows; waiting for UI events");
             return;
@@ -721,6 +925,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                     self.finish_onboarding();
                 }
                 self.manager.closed(key);
+                self.sync_activation_policy();
                 if self.options.exit_when_empty && self.renderers.is_empty() {
                     event_loop.exit();
                 }
@@ -732,6 +937,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: NativeEvent) {
         match event {
             NativeEvent::Command(command) => self.handle_command(event_loop, command),
+            NativeEvent::Menu(command) => self.handle_menu_command(event_loop, command),
             NativeEvent::AccessKit(event) => {
                 let Some(key) = self.window_keys.get(&event.window_id).copied() else {
                     return;
@@ -755,6 +961,21 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         // 事件循环醒来时的兜底：宿主也可能通过 `run_on_ui` 以外的路径投递。
         self.pump_feedback_requests(event_loop);
         let now = Instant::now();
+        if now >= self.next_monitor_check {
+            self.next_monitor_check = now + Duration::from_secs(2);
+            if self.settings.capture.multi_monitor {
+                let state = self.menu_state(event_loop);
+                let next = monitor_signature(&state);
+                if next != self.monitor_signature {
+                    self.monitor_signature = next;
+                    if let Some(tray) = self.tray.as_ref() {
+                        if let Err(error) = tray.refresh(&state) {
+                            log::warn!("native tray monitor refresh failed: {error}");
+                        }
+                    }
+                }
+            }
+        }
         let mut due = Vec::new();
         self.repaint_deadlines.retain(|key, deadline| {
             if *deadline <= now {
@@ -769,7 +990,24 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 renderer.window().request_redraw();
             }
         }
-        let next = self.repaint_deadlines.values().min().copied();
+        let next = self
+            .repaint_deadlines
+            .values()
+            .min()
+            .copied()
+            .map(|deadline| {
+                if self.settings.capture.multi_monitor {
+                    deadline.min(self.next_monitor_check)
+                } else {
+                    deadline
+                }
+            })
+            .or_else(|| {
+                self.settings
+                    .capture
+                    .multi_monitor
+                    .then_some(self.next_monitor_check)
+            });
         event_loop.set_control_flow(match next {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
             None => ControlFlow::Wait,
@@ -777,6 +1015,8 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        hotkeys::unregister_active();
+        self.tray = None;
         for key in self.manager.close_all() {
             log::info!("native window released at exit: {}", key.label());
         }
@@ -1099,6 +1339,15 @@ fn place_bottom_right(window: &Window) {
 }
 
 /// 右下角锚点（逻辑坐标）。负坐标显示器同样适用，窗口不会被推到工作区外。
+fn monitor_signature(state: &MenuState) -> String {
+    state
+        .monitors
+        .iter()
+        .map(|monitor| monitor.key.as_str())
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 pub fn bottom_right_origin(
     monitor_position: (f64, f64),
     monitor_size: (f64, f64),

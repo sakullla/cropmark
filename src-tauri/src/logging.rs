@@ -1,11 +1,16 @@
 //! 结构化日志与崩溃记录（R16）。
 //!
-//! 运行日志交给 `tauri-plugin-log`：调试构建同时写标准输出，级别为 Debug，
-//! 发布构建只写文件且级别为 Info。文件在平台日志目录，超过 [`MAX_LOG_BYTES`]
-//! 后轮转并只保留上一份归档。目录不可写时不挂文件目标，启动与采集继续。
+//! 不再依赖 `tauri-plugin-log`：自定义 [`log::Log`] 目标写平台日志目录，
+//! 调试构建同时写标准输出，级别为 Debug；发布构建只写文件且级别为 Info。
+//! 文件超过 [`MAX_LOG_BYTES`] 后轮转为 `<name>.1`，只保留上一份归档。
+//! 目录不可写时不挂文件目标，启动与采集继续。
 //!
 //! 崩溃记录不走日志门面（panic 时门面锁可能已被占用），同步追加
 //! `<log_dir>/crash.log`，超限则截断后再写。内容只有时间、级别、位置和消息。
+//!
+//! legacy Tauri 壳在 setup 调 [`install`]；`cropmark-native` 在
+//! [`crate::ui::runtime::run`] 启动时调 [`install_native`]。两者都会安装
+//! panic hook 并复用同一轮转/崩溃格式。
 
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -14,15 +19,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Manager};
-use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
-use tauri_plugin_opener::OpenerExt;
 
 const APP_IDENTIFIER: &str = "app.cropmark.desktop";
-const LOG_FILE_STEM: &str = "cropmark";
 const LOG_FILE_NAME: &str = "cropmark.log";
 const CRASH_FILE_NAME: &str = "crash.log";
 
-/// 运行日志单文件上限。`KeepSome(1)` 另留一份归档，总量约两倍。
+/// 运行日志单文件上限。轮转后只保留一份归档，总量约两倍。
 const MAX_LOG_BYTES: u64 = 1_048_576;
 /// 崩溃记录上限。超限时丢掉旧内容，只保留还能写下的最新一条。
 const MAX_CRASH_BYTES: u64 = 256 * 1024;
@@ -30,35 +32,63 @@ const MAX_PANIC_MESSAGE: usize = 512;
 
 static CRASH_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static LOGGER_INSTALLED: AtomicBool = AtomicBool::new(false);
+static LOG_FILE_ON: AtomicBool = AtomicBool::new(false);
 
 /// 进程入口尽早装上 panic hook，并尽量绑到与 Tauri 相同的日志目录。
 pub fn prepare() {
     if let Some(dir) = probed_log_dir() {
-        if fs::create_dir_all(&dir).is_ok() && dir_is_writable(&dir) {
+        if ensure_writable_dir(&dir) {
             set_crash_dir(Some(dir));
         }
     }
     install_panic_hook();
 }
 
-/// 在 Tauri setup 里挂上文件日志。失败只丢失日志，不让启动失败。
+/// legacy Tauri setup：按 `app_log_dir` 挂文件日志。
 pub fn install(app: &AppHandle) {
-    let writable = match app.path().app_log_dir() {
-        Ok(dir) if fs::create_dir_all(&dir).is_ok() && dir_is_writable(&dir) => {
-            set_crash_dir(Some(dir));
-            true
+    let dir = app.path().app_log_dir().ok();
+    let file = match dir.as_deref() {
+        Some(dir) if ensure_writable_dir(dir) => {
+            set_crash_dir(Some(dir.to_path_buf()));
+            Some(dir.to_path_buf())
         }
-        Ok(_) => {
+        Some(_) => {
             // 平台目录已知但不可写：不要再往探测路径写，避免和界面显示的位置不一致。
             set_crash_dir(None);
-            false
+            None
         }
-        Err(_) => false,
+        None => None,
     };
-    if !attach_logger(app, writable) && writable {
-        let _ = attach_logger(app, false);
-    }
-    log::info!("logger file={}", if writable { "on" } else { "off" });
+    install_panic_hook();
+    install_logger(file);
+    log::info!(
+        "logger file={}",
+        if LOG_FILE_ON.load(Ordering::SeqCst) {
+            "on"
+        } else {
+            "off"
+        }
+    );
+}
+
+/// native 宿主：在任何窗口/热键初始化前安装日志与 panic hook。
+///
+/// 返回是否成功挂上文件目标；目录不可写时仍安装 stdout（调试构建）日志，
+/// 不阻断启动。
+pub fn install_native(log_dir: &Path) -> bool {
+    let file = if ensure_writable_dir(log_dir) {
+        set_crash_dir(Some(log_dir.to_path_buf()));
+        Some(log_dir.to_path_buf())
+    } else {
+        set_crash_dir(None);
+        None
+    };
+    install_panic_hook();
+    install_logger(file.clone());
+    let on = file.is_some();
+    log::info!("logger file={}", if on { "on" } else { "off" });
+    on
 }
 
 #[tauri::command]
@@ -75,10 +105,8 @@ pub fn open_log_directory(app: AppHandle) -> Result<(), String> {
         .path()
         .app_log_dir()
         .map_err(|_| "unavailable".to_string())?;
-    let _ = fs::create_dir_all(&dir);
-    app.opener()
-        .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|_| "unavailable".to_string())
+    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    crate::system::opener::open_path(&dir)
 }
 
 /// 调试构建里手动触发一次未捕获 panic，用来核对崩溃记录。发布构建不包含该命令。
@@ -88,29 +116,134 @@ pub fn debug_trigger_panic() {
     panic!("cropmark debug panic probe");
 }
 
-fn attach_logger(app: &AppHandle, file: bool) -> bool {
-    let level = if cfg!(debug_assertions) {
+struct FileLogger {
+    sink: Mutex<Option<LogSink>>,
+    stdout: bool,
+}
+
+impl log::Log for FileLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= max_level()
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let line = format!(
+            "{} [{}] {}: {}\n",
+            local_timestamp(),
+            record.level(),
+            record.target(),
+            record.args()
+        );
+        if self.stdout {
+            eprint!("{line}");
+        }
+        let sink = self
+            .sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sink) = sink.as_ref() {
+            if let Err(error) = sink.write_line(&line) {
+                // 日志失败不能递归写日志；丢弃即可。
+                let _ = error;
+            }
+        }
+    }
+
+    fn flush(&self) {
+        if let Some(sink) = self
+            .sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            let _ = sink.flush();
+        }
+    }
+}
+
+fn max_level() -> log::LevelFilter {
+    if cfg!(debug_assertions) {
         log::LevelFilter::Debug
     } else {
         log::LevelFilter::Info
+    }
+}
+
+fn install_logger(dir: Option<PathBuf>) -> bool {
+    if LOGGER_INSTALLED.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    let sink = dir.map(|dir| LogSink::new(dir.join(LOG_FILE_NAME), MAX_LOG_BYTES));
+    LOG_FILE_ON.store(sink.is_some(), Ordering::SeqCst);
+    let logger = FileLogger {
+        sink: Mutex::new(sink),
+        stdout: cfg!(debug_assertions),
     };
-    let mut builder = tauri_plugin_log::Builder::new()
-        .clear_targets()
-        .level(level)
-        .max_file_size(u128::from(MAX_LOG_BYTES))
-        .rotation_strategy(RotationStrategy::KeepSome(1))
-        .timezone_strategy(TimezoneStrategy::UseLocal);
-    if cfg!(debug_assertions) {
-        builder = builder.target(Target::new(TargetKind::Stdout));
-    }
-    if file {
-        builder = builder.target(Target::new(TargetKind::LogDir {
-            file_name: Some(LOG_FILE_STEM.to_string()),
-        }));
-    }
-    match builder.split(app) {
-        Ok((_, max_level, logger)) => tauri_plugin_log::attach_logger(max_level, logger).is_ok(),
+    match log::set_boxed_logger(Box::new(logger)) {
+        Ok(()) => {
+            log::set_max_level(max_level());
+            true
+        }
         Err(_) => false,
+    }
+}
+
+/// 有界日志文件。每次写入前检查大小，超过上限时把当前文件改名为 `.1`。
+struct LogSink {
+    path: PathBuf,
+    max_bytes: u64,
+}
+
+impl LogSink {
+    fn new(path: PathBuf, max_bytes: u64) -> Self {
+        Self { path, max_bytes }
+    }
+
+    fn write_line(&self, line: &str) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let len = fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+        if len > 0 && len.saturating_add(line.len() as u64) > self.max_bytes {
+            self.rotate()?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        file.write_all(line.as_bytes())?;
+        file.flush()
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        let file = OpenOptions::new().read(true).write(true).open(&self.path);
+        match file {
+            Ok(mut file) => file.flush(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn rotate(&self) -> std::io::Result<()> {
+        let Some(file_name) = self.path.file_name() else {
+            return Ok(());
+        };
+        let backup = self
+            .path
+            .with_file_name(format!("{}.1", file_name.to_string_lossy()));
+        match fs::remove_file(&backup) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match fs::rename(&self.path, &backup) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -211,6 +344,10 @@ fn bounded_line(record: &str, max_bytes: u64) -> String {
     }
     text.push('\n');
     text
+}
+
+fn ensure_writable_dir(dir: &Path) -> bool {
+    fs::create_dir_all(dir).is_ok() && dir_is_writable(dir)
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
@@ -368,5 +505,26 @@ mod tests {
         assert!(!message.contains('\r'));
         assert!(message.starts_with("alphabeta"));
         assert!(message.len() <= MAX_PANIC_MESSAGE);
+    }
+
+    #[test]
+    fn log_sink_rotates_and_keeps_one_archive() {
+        let dir = temp_case("rotate");
+        let sink = LogSink::new(dir.join(LOG_FILE_NAME), 30);
+        sink.write_line("first record\n").unwrap();
+        sink.write_line("second record\n").unwrap();
+        sink.write_line("third record\n").unwrap();
+        let current = fs::read_to_string(dir.join(LOG_FILE_NAME)).unwrap();
+        assert!(current.contains("third record"));
+        assert!(!current.contains("first record"));
+        let archive = fs::read_to_string(dir.join(format!("{LOG_FILE_NAME}.1"))).unwrap();
+        assert!(archive.contains("second record"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_sink_uses_the_documented_file_name() {
+        assert_eq!(LOG_FILE_NAME, "cropmark.log");
+        assert_eq!(CRASH_FILE_NAME, "crash.log");
     }
 }

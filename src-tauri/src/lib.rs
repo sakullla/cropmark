@@ -23,6 +23,7 @@ mod qr;
 pub mod record;
 mod settings;
 mod single_instance;
+mod system;
 mod tray;
 // R2:原生普通窗口体系。legacy Tauri 壳不经过 winit 实现,但共享窗口键与
 // UiHost/UiDispatcher 契约;cropmark-native 二进制从这里启动。
@@ -298,10 +299,9 @@ pub fn run() {
     };
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_opener::init())
+        // 更新器仍由 updater 任务替换；其余插件已由 system-integration 换成
+        // tray-icon/global-hotkey、自定义日志与 system::opener。
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_log::Builder::new().skip_logger().build())
         .setup(move |app| {
             logging::install(app.handle());
             let _ = settings_slot.set(app.handle().clone());

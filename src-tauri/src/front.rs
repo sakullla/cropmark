@@ -33,6 +33,45 @@ pub fn reveal(app: &AppHandle, window: &WebviewWindow) {
     order_front(window);
 }
 
+/// native 壳显示产品窗口时把进程提升为 Regular 并激活，避免窗口留在其它
+/// 前台应用后面；非 macOS 为空实现。
+pub fn native_promote() {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            log::warn!("native activation promote skipped kind=thread");
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+            log::warn!("native activation promote failed");
+        }
+        app.activate();
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+}
+
+/// native 壳没有产品窗口且没有选区壳时退回托盘常驻（Accessory）。
+pub fn native_demote() {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
+            log::warn!("native activation demote failed");
+        }
+    }
+}
+
 /// 没有设置/历史/预览/错误/引导窗、也没有原生选区壳时,退回 Accessory。
 pub fn demote_if_idle(app: &AppHandle) {
     #[cfg(target_os = "macos")]
