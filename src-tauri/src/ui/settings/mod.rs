@@ -171,6 +171,8 @@ struct UpdateState {
     checking: bool,
     slot: Arc<Mutex<Option<Result<crate::updates::UpdateStatus, String>>>>,
     result: Option<Result<crate::updates::UpdateStatus, String>>,
+    /// 当前结果是否来自进程级已知更新（而不是本窗口手动检查）。
+    seeded: bool,
 }
 
 impl Default for UpdateState {
@@ -179,6 +181,7 @@ impl Default for UpdateState {
             checking: false,
             slot: Arc::new(Mutex::new(None)),
             result: None,
+            seeded: false,
         }
     }
 }
@@ -263,6 +266,36 @@ impl SettingsView {
         self.error = Some(message.into());
         self.saved_until = None;
         self.dirty = true;
+    }
+
+    /// 把进程级已知更新（启动静默检查或托盘检查）反填为「下载并安装」入口。
+    /// 与 legacy 壳打开设置时读取 `known_available_update` 等价；手动检查结果
+    /// 优先，只有已清除种子时才会清空界面。返回是否改变了显示状态。
+    pub fn seed_known_update(&mut self, known: Option<(String, String)>) -> bool {
+        match known {
+            Some((version, url)) if !self.update.checking => {
+                let next = crate::updates::UpdateStatus::Available {
+                    current: crate::updates::current_version().to_string(),
+                    latest: version,
+                    url,
+                };
+                let changed =
+                    !matches!(&self.update.result, Some(Ok(existing)) if *existing == next);
+                self.update.result = Some(Ok(next));
+                self.update.seeded = true;
+                if changed {
+                    self.dirty = true;
+                }
+                changed
+            }
+            None if self.update.seeded => {
+                self.update.result = None;
+                self.update.seeded = false;
+                self.dirty = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn set_autostart(&mut self, state: AutostartState) {
@@ -351,6 +384,7 @@ impl SettingsView {
             Some(result) => {
                 self.update.result = Some(result);
                 self.update.checking = false;
+                self.update.seeded = false;
                 self.dirty = true;
             }
             None => ui.ctx().request_repaint_after(UPDATE_POLL),

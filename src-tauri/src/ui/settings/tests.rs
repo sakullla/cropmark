@@ -394,3 +394,24 @@ fn tray_unavailable_is_visible_in_settings_with_the_exit_path() {
         .query_by_label(&i18n::t("settings.about.quit_button"))
         .is_some());
 }
+
+#[test]
+fn known_update_seeds_the_about_install_entry() {
+    let mut view = SettingsView::new(StoredSettings::default(), autostart());
+    let url = "https://github.com/sakullla/cropmark/releases/tag/v9.9.9".to_string();
+    assert!(view.seed_known_update(Some(("9.9.9".into(), url.clone()))));
+    match view.update.result.as_ref().unwrap() {
+        Ok(crate::updates::UpdateStatus::Available {
+            latest, url: page, ..
+        }) => {
+            assert_eq!(latest, "9.9.9");
+            assert_eq!(page, &url);
+        }
+        other => panic!("expected a seeded available update, got {other:?}"),
+    }
+    // 同版本重复灌入不改界面。
+    assert!(!view.seed_known_update(Some(("9.9.9".into(), url))));
+    // 检查结果显示已是最新后，已知更新被清除，安装入口随之消失。
+    view.seed_known_update(None);
+    assert!(view.update.result.is_none());
+}

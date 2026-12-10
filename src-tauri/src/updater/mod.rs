@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -22,7 +22,7 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 mod install;
 
-pub use install::{install_package, DownloadedPackage};
+pub use install::{install_package, relaunch_marker_path, DownloadedPackage};
 
 /// 现有发布工作流生成的更新清单地址；与 `tauri.conf.json` 中的端点一致。
 pub const MANIFEST_URL: &str =
@@ -37,9 +37,23 @@ pub const DOWNLOAD_URL_PREFIX: &str = "https://github.com/sakullla/cropmark/rele
 pub const PUBLIC_KEY_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdBMjcyN0I1MkVFODE0QTIKUldTaUZPZ3V0U2NuZW5iWTAwK2xkYUkrNmd2SUE5TTlqSnlpSTZWcWVwRGtWUDZ2M3kzbnlNVTUK";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// 安装包下载单独配置超时：`latest.json` 的 10 秒端到端预算只适合几十 KB 的
+/// 清单，50MB 量级的安装包不能复用（正常带宽下也会超时）。
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 512MB 上限的响应体预算；50MB 包在 300KB/s 的慢链路也只需约 3 分钟。
+const DOWNLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MANIFEST_LIMIT_BYTES: u64 = 512 * 1024;
 /// 更新包上限。安装包远小于此值；异常超大响应在中途失败，避免写满磁盘。
 const PACKAGE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+/// 下载临时目录前缀（与 [`tempfile::Builder::prefix`] 一致）；启动清理由此前缀识别。
+pub(crate) const DOWNLOAD_DIR_PREFIX: &str = "cropmark-update-";
+/// 启动清理只删除明显超过安装时间的残留，避免误删正在进行的更新。
+const STALE_DOWNLOAD_AGE: Duration = Duration::from_secs(6 * 60 * 60);
+/// Windows 安装器需要在应用退出后继续读取安装包；成功启动新版本时的确认
+/// 文件，下次启动按记录删除对应临时目录（比按时间等待更快回收）。
+const CLEANUP_MARKER_FILE: &str = "update-cleanup-pending";
 
 /// `latest.json` 平台条目。签名是 minisign `.sig` 文件的完整文本。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -191,16 +205,49 @@ pub fn current_install_form() -> InstallForm {
     )
 }
 
+/// macOS 进程架构：清单 key 必须与运行中的二进制一致，Intel Mac 不能优先
+/// 拿到 aarch64 的 `.app`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // 单平台构建只构造一个变体；测试覆盖其余排序。
+pub(crate) enum MacArch {
+    Aarch64,
+    X86_64,
+    Other,
+}
+
+pub(crate) fn current_mac_arch() -> MacArch {
+    #[cfg(target_arch = "aarch64")]
+    {
+        MacArch::Aarch64
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        MacArch::X86_64
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        MacArch::Other
+    }
+}
+
 /// 当前安装形态可用的清单 key，按优先级从具体到通用。
-fn platform_keys(form: InstallForm) -> &'static [&'static str] {
+fn platform_keys(form: InstallForm, arch: MacArch) -> &'static [&'static str] {
     match form {
         InstallForm::WindowsNsis => &["windows-x86_64-nsis", "windows-x86_64"],
-        InstallForm::MacOsApp => &[
-            "darwin-aarch64-app",
-            "darwin-aarch64",
-            "darwin-x86_64-app",
-            "darwin-x86_64",
-        ],
+        InstallForm::MacOsApp => match arch {
+            MacArch::X86_64 => &[
+                "darwin-x86_64-app",
+                "darwin-x86_64",
+                "darwin-aarch64-app",
+                "darwin-aarch64",
+            ],
+            MacArch::Aarch64 | MacArch::Other => &[
+                "darwin-aarch64-app",
+                "darwin-aarch64",
+                "darwin-x86_64-app",
+                "darwin-x86_64",
+            ],
+        },
         InstallForm::LinuxAppImage => &["linux-x86_64-appimage", "linux-x86_64"],
         InstallForm::Unrecognized => &[],
     }
@@ -224,7 +271,15 @@ pub fn platform_entry(
     form: InstallForm,
     manifest: &Manifest,
 ) -> Result<Option<PlatformEntry>, String> {
-    let keys = platform_keys(form);
+    platform_entry_for_arch(form, manifest, current_mac_arch())
+}
+
+fn platform_entry_for_arch(
+    form: InstallForm,
+    manifest: &Manifest,
+    arch: MacArch,
+) -> Result<Option<PlatformEntry>, String> {
+    let keys = platform_keys(form, arch);
     if keys.is_empty() {
         return Ok(None);
     }
@@ -238,7 +293,10 @@ pub fn platform_entry(
         "update manifest has no package for {}",
         match form {
             InstallForm::WindowsNsis => "windows-x86_64",
-            InstallForm::MacOsApp => "darwin-aarch64",
+            InstallForm::MacOsApp => match arch {
+                MacArch::X86_64 => "darwin-x86_64",
+                _ => "darwin-aarch64",
+            },
             InstallForm::LinuxAppImage => "linux-x86_64",
             InstallForm::Unrecognized => "unsupported",
         }
@@ -277,20 +335,185 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
 
 /// ureq 的 TLS provider 默认是 Rustls，与启用的 cargo feature 无关，未选用时
 /// 首个 https 请求会直接 panic，必须显式选 NativeTls；根证书走系统信任库。
-fn http_agent() -> ureq::Agent {
-    let tls = TlsConfig::builder()
+fn tls_config() -> TlsConfig {
+    TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
         .root_certs(RootCerts::PlatformVerifier)
-        .build();
+        .build()
+}
+
+/// 清单请求：小响应，10 秒端到端预算足够，也避免启动检查长时间挂起。
+fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(REQUEST_TIMEOUT))
-        .tls_config(tls)
+        .tls_config(tls_config())
+        .build()
+        .new_agent()
+}
+
+/// 安装包下载：连接/响应头短超时，响应体与整体预算按安装包大小放宽。
+/// 不复用 [`http_agent`] 的 10 秒全局超时。
+fn download_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(DOWNLOAD_CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(DOWNLOAD_RESPONSE_TIMEOUT))
+        .timeout_recv_body(Some(DOWNLOAD_BODY_TIMEOUT))
+        .timeout_global(Some(DOWNLOAD_TOTAL_TIMEOUT))
+        .tls_config(tls_config())
         .build()
         .new_agent()
 }
 
 fn user_agent() -> String {
     format!("Cropmark/{}", current_version())
+}
+
+/// 下载临时目录里用的文件名：保留发布资产的 URL 后缀。
+///
+/// Windows 的 `CreateProcess` 对无扩展名的可执行文件会自行追加 `.exe`，
+/// 把 NSIS 安装包写成 `package` 会让安装器启动失败；因此至少保留 `.exe`。
+/// URL 末段只接受安全字符，异常/无扩展名时按平台回退。
+pub(crate) fn package_file_name(url: &str, host: HostOs) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    if let Some(name) = without_query.rsplit('/').next() {
+        let name = name.trim();
+        if is_safe_package_name(name) {
+            return name.to_string();
+        }
+    }
+    fallback_package_name(host).to_string()
+}
+
+fn is_safe_package_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || name == "." || name == ".." {
+        return false;
+    }
+    let mut chars = name.chars();
+    let has_extension = name
+        .rsplit_once('.')
+        .is_some_and(|(stem, extension)| !stem.is_empty() && !extension.is_empty());
+    has_extension
+        && chars.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | '+')
+        })
+}
+
+fn fallback_package_name(host: HostOs) -> &'static str {
+    match host {
+        HostOs::Windows => "cropmark-update.exe",
+        HostOs::MacOs => "cropmark-update.app.tar.gz",
+        HostOs::Linux => "cropmark-update.AppImage",
+        HostOs::Other => "cropmark-update.bin",
+    }
+}
+
+/// 下载目标路径：临时目录 + 保留后缀的文件名。
+fn download_path(temp_root: &Path, url: &str, host: HostOs) -> PathBuf {
+    temp_root.join(package_file_name(url, host))
+}
+
+/// 启动时清理异常退出遗留的更新下载目录（Windows 安装器需要文件在进程退出后
+/// 继续存在）。先删除上次更新明确留下的目录，再按时间清理崩溃残留。
+pub fn sweep_stale_downloads() {
+    let temp = std::env::temp_dir();
+    let mut removed = sweep_pending_removals_in(&cleanup_marker_path(), &temp);
+    removed += sweep_stale_downloads_in(&temp, STALE_DOWNLOAD_AGE, SystemTime::now());
+    if removed > 0 {
+        log::info!("removed {removed} stale update download(s)");
+    }
+}
+
+fn cleanup_marker_path() -> PathBuf {
+    crate::paths::AppPaths::platform()
+        .data_dir
+        .join(CLEANUP_MARKER_FILE)
+}
+
+/// 记录下载临时目录，供下次启动删除。仅用于 Windows 安装器：启动后写入，
+/// 安装器读取完毕、新版本启动时清理。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn remember_download_dir(dir: &Path) {
+    let marker = cleanup_marker_path();
+    if let Some(parent) = marker.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            log::warn!("create update cleanup marker dir failed: {error}");
+            return;
+        }
+    }
+    let line = format!("{}\n", dir.display());
+    if let Err(error) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&marker)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()))
+    {
+        log::warn!("record update cleanup marker failed: {error}");
+    }
+}
+
+/// 删除确认文件里记录、且仍位于系统临时目录下带下载前缀的目录。
+fn sweep_pending_removals_in(marker: &Path, allowed_root: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(marker) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let path = Path::new(line);
+        let allowed = path.parent() == Some(allowed_root)
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(DOWNLOAD_DIR_PREFIX));
+        if !allowed {
+            continue;
+        }
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        if result.is_ok() {
+            removed += 1;
+        }
+    }
+    let _ = std::fs::remove_file(marker);
+    removed
+}
+
+fn sweep_stale_downloads_in(root: &Path, max_age: Duration, now: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(DOWNLOAD_DIR_PREFIX)
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let age = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .unwrap_or_default();
+        if age < max_age {
+            continue;
+        }
+        let result = if metadata.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if result.is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// 查询并解析 `latest.json`。清单读取上限 512KB，避免异常响应耗尽内存。
@@ -321,7 +544,15 @@ pub fn minisign_public_key() -> Result<minisign_verify::PublicKey, String> {
 
 /// 验签一个已下载文件。优先流式验证（预哈希签名），旧格式回退到整文件读取。
 pub fn verify_file(path: &Path, signature: &str) -> Result<(), String> {
-    let key = minisign_public_key()?;
+    verify_file_with_key(path, signature, &minisign_public_key()?)
+}
+
+/// 用给定公钥验签磁盘文件；测试与旧格式回退共用。
+pub fn verify_file_with_key(
+    path: &Path,
+    signature: &str,
+    key: &minisign_verify::PublicKey,
+) -> Result<(), String> {
     let signature = minisign_verify::Signature::decode(signature)
         .map_err(|error| format!("update signature: {error}"))?;
     let mut file = File::open(path).map_err(|error| format!("open downloaded update: {error}"))?;
@@ -344,7 +575,7 @@ pub fn verify_file(path: &Path, signature: &str) -> Result<(), String> {
         Err(minisign_verify::Error::UnsupportedLegacyMode) => {
             let bytes =
                 std::fs::read(path).map_err(|error| format!("read downloaded update: {error}"))?;
-            verify_bytes(&key, &bytes, &signature)
+            verify_bytes(key, &bytes, &signature)
         }
         Err(error) => Err(format!("update signature: {error}")),
     }
@@ -366,12 +597,12 @@ pub fn verify_bytes(
 pub fn download_and_verify(entry: &PlatformEntry) -> Result<DownloadedPackage, String> {
     validate_platform_entry(entry)?;
     let temp = tempfile::Builder::new()
-        .prefix("cropmark-update-")
+        .prefix(DOWNLOAD_DIR_PREFIX)
         .tempdir()
         .map_err(|error| format!("create update temp dir: {error}"))?;
-    let path = temp.path().join("package");
+    let path = download_path(temp.path(), &entry.url, current_host_os());
     let mut file = File::create(&path).map_err(|error| format!("create update file: {error}"))?;
-    let mut response = http_agent()
+    let mut response = download_agent()
         .get(&entry.url)
         .header("User-Agent", &user_agent())
         .call()
@@ -700,5 +931,200 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
             .call();
         server.join().unwrap();
         assert!(result.is_err());
+    }
+
+    /// 回归：安装包下载不能复用清单的 10 秒端到端超时。
+    #[test]
+    fn download_agent_uses_size_appropriate_timeouts() {
+        let manifest = http_agent().config().timeouts();
+        assert_eq!(manifest.global, Some(REQUEST_TIMEOUT));
+        assert_eq!(manifest.recv_body, None);
+
+        let download = download_agent().config().timeouts();
+        assert_eq!(download.connect, Some(DOWNLOAD_CONNECT_TIMEOUT));
+        assert_eq!(download.recv_response, Some(DOWNLOAD_RESPONSE_TIMEOUT));
+        assert_eq!(download.recv_body, Some(DOWNLOAD_BODY_TIMEOUT));
+        assert_eq!(download.global, Some(DOWNLOAD_TOTAL_TIMEOUT));
+        // 50MB 的包在 10 秒内需要 5MB/s；下载预算必须远大于清单预算。
+        assert!(DOWNLOAD_BODY_TIMEOUT >= Duration::from_secs(5 * 60));
+        assert!(DOWNLOAD_TOTAL_TIMEOUT > DOWNLOAD_BODY_TIMEOUT);
+        assert!(DOWNLOAD_TOTAL_TIMEOUT > REQUEST_TIMEOUT * 60);
+        assert!(DOWNLOAD_CONNECT_TIMEOUT <= Duration::from_secs(30));
+    }
+
+    /// 回归：Windows NSIS 安装包不能落成无扩展名的 `package`。
+    #[test]
+    fn downloaded_package_keeps_the_release_url_suffix() {
+        assert_eq!(
+            package_file_name(WINDOWS_URL, HostOs::Windows),
+            "Cropmark_9.9.9_x64-setup.exe"
+        );
+        assert_eq!(
+            package_file_name(LINUX_URL, HostOs::Linux),
+            "Cropmark_9.9.9_amd64.AppImage"
+        );
+        assert_eq!(
+            package_file_name(MAC_URL, HostOs::MacOs),
+            "Cropmark_9.9.9_aarch64.app.tar.gz"
+        );
+        // 查询串/片段不影响文件名。
+        assert_eq!(
+            package_file_name(&format!("{WINDOWS_URL}?download=1"), HostOs::Windows),
+            "Cropmark_9.9.9_x64-setup.exe"
+        );
+        // 无扩展名、路径穿越或非法字符回退到带后缀的平台默认名。
+        for url in [
+            "https://github.com/sakullla/cropmark/releases/download/v9.9.9/",
+            "https://github.com/sakullla/cropmark/releases/download/v9.9.9/%2e%2e",
+            "https://github.com/sakullla/cropmark/releases/download/v9.9.9/a%20b.exe",
+            "https://github.com/sakullla/cropmark/releases/download/v9.9.9/package",
+        ] {
+            assert_eq!(
+                package_file_name(url, HostOs::Windows),
+                "cropmark-update.exe"
+            );
+        }
+        assert_eq!(
+            package_file_name("https://example.com/package", HostOs::Linux),
+            "cropmark-update.AppImage"
+        );
+        assert_eq!(
+            package_file_name("https://example.com/package", HostOs::MacOs),
+            "cropmark-update.app.tar.gz"
+        );
+    }
+
+    /// 下载目录与文件名组合后必须仍带 `.exe`（Windows 安装器启动依赖）。
+    #[test]
+    fn windows_download_path_has_an_executable_extension() {
+        let root = Path::new("/tmp/cropmark-update-test");
+        let path = download_path(root, WINDOWS_URL, HostOs::Windows);
+        assert_eq!(path.parent(), Some(root));
+        assert_eq!(
+            path.extension().and_then(OsStr::to_str),
+            Some("exe"),
+            "{}",
+            path.display()
+        );
+        assert_ne!(path.file_name().and_then(OsStr::to_str), Some("package"));
+    }
+
+    /// Intel Mac 不能优先选择清单里的 aarch64 条目。
+    #[test]
+    fn macos_package_selection_follows_the_process_architecture() {
+        let mut parsed = manifest("0.3.49");
+        let x86_url = "https://github.com/sakullla/cropmark/releases/download/v9.9.9/Cropmark_9.9.9_x64.app.tar.gz";
+        parsed.platforms.insert(
+            "darwin-x86_64-app".into(),
+            PlatformEntry {
+                signature: "sig-mac-x64".into(),
+                url: x86_url.into(),
+            },
+        );
+        parsed.platforms.insert(
+            "darwin-x86_64".into(),
+            PlatformEntry {
+                signature: "sig-mac-x64".into(),
+                url: x86_url.into(),
+            },
+        );
+        let arm = platform_entry_for_arch(InstallForm::MacOsApp, &parsed, MacArch::Aarch64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(arm.url, MAC_URL);
+        let intel = platform_entry_for_arch(InstallForm::MacOsApp, &parsed, MacArch::X86_64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(intel.url, x86_url);
+        // 只有 aarch64 条目时 Intel 仍可回退，避免旧清单直接不可用。
+        parsed.platforms.remove("darwin-x86_64-app");
+        parsed.platforms.remove("darwin-x86_64");
+        let fallback = platform_entry_for_arch(InstallForm::MacOsApp, &parsed, MacArch::X86_64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.url, MAC_URL);
+    }
+
+    /// 启动清理只删除带下载前缀且超过阈值的残留。
+    #[test]
+    fn stale_download_cleanup_removes_only_old_update_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join(format!("{DOWNLOAD_DIR_PREFIX}old"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("package.exe"), b"old").unwrap();
+        let current = root.path().join(format!("{DOWNLOAD_DIR_PREFIX}current"));
+        std::fs::create_dir_all(&current).unwrap();
+        let unrelated = root.path().join("cropmark-other");
+        std::fs::create_dir_all(&unrelated).unwrap();
+
+        let now = SystemTime::now();
+        assert_eq!(
+            sweep_stale_downloads_in(root.path(), Duration::from_secs(3600), now),
+            0
+        );
+        assert!(old.exists());
+        assert_eq!(
+            sweep_stale_downloads_in(root.path(), Duration::ZERO, now),
+            2
+        );
+        assert!(!old.exists());
+        assert!(!current.exists());
+        assert!(unrelated.exists());
+    }
+
+    /// Windows 安装器留下的临时目录由确认文件在下次启动删除；不删除记录之外
+    /// 的路径，也不接受临时目录之外的路径。
+    #[test]
+    fn pending_download_cleanup_follows_the_recorded_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let pending = root.path().join(format!("{DOWNLOAD_DIR_PREFIX}pending"));
+        std::fs::create_dir_all(&pending).unwrap();
+        let keep = root.path().join("keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let foreign = outside.path().join(format!("{DOWNLOAD_DIR_PREFIX}foreign"));
+        std::fs::create_dir_all(&foreign).unwrap();
+        let marker = root.path().join("update-cleanup-pending");
+        std::fs::write(
+            &marker,
+            format!(
+                "{}\n{}\n{}\n",
+                pending.display(),
+                keep.display(),
+                foreign.display()
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(sweep_pending_removals_in(&marker, root.path()), 1);
+        assert!(!pending.exists());
+        assert!(keep.exists());
+        assert!(
+            foreign.exists(),
+            "path outside the temp root is not removed"
+        );
+        assert!(!marker.exists());
+        assert_eq!(sweep_pending_removals_in(&marker, root.path()), 0);
+    }
+
+    /// 本地文件验签：正确签名通过，篡改字节拒绝（不依赖网络）。
+    #[test]
+    fn downloaded_file_signature_is_verified_from_disk() {
+        let key = minisign_verify::PublicKey::from_base64(
+            "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+        )
+        .unwrap();
+        let signature = "untrusted comment: signature from minisign secret key
+RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=
+trusted comment: timestamp:1555779966\tfile:test
+QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Cropmark.pkg");
+        std::fs::write(&file, b"test").unwrap();
+        verify_file_with_key(&file, signature, &key).expect("fixture signature verifies");
+        std::fs::write(&file, b"tampered").unwrap();
+        let error = verify_file_with_key(&file, signature, &key)
+            .expect_err("tampered download is rejected");
+        assert!(error.contains("verification failed"), "{error}");
     }
 }

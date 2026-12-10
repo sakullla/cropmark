@@ -361,6 +361,10 @@ pub fn run() {
             history::sweep_on_startup(app.handle());
             // R3:回收上次运行遗留的录制临时文件(保留窗口内的不动)。
             record::sweep_stale_temp_files_on_startup();
+            // R15:清理上次 Windows 更新留给 NSIS 的临时目录与异常退出残留。
+            updater::sweep_stale_downloads();
+            // R15:上次更新助手替换安装后未能重新启动时提示一次。
+            updates::notify_pending_relaunch_failure(app.handle());
             // 检查更新:后台线程延迟数秒后静默比对 GitHub 最新发布,
             // 失败只记日志;发现新版本时托盘出现下载入口。
             updates::spawn_startup_check(app.handle().clone());

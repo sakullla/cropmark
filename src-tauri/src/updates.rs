@@ -77,6 +77,66 @@ pub fn current_install_form() -> InstallForm {
     updater::current_install_form()
 }
 
+/// 确认与安装之间重新拉取清单并复核版本。legacy 与 native 共用，避免确认的
+/// 版本与实际安装的包不一致。`Ok(None)` 表示版本已变化或不再提供。
+pub(crate) fn offer_for_expected_version(
+    expected: &str,
+    form: InstallForm,
+) -> Result<Option<updater::UpdateOffer>, String> {
+    let manifest = updater::fetch_manifest()?;
+    offer_from_manifest(&manifest, expected, form)
+}
+
+fn offer_from_manifest(
+    manifest: &updater::Manifest,
+    expected: &str,
+    form: InstallForm,
+) -> Result<Option<updater::UpdateOffer>, String> {
+    let current = semver::Version::parse(current_version()).expect("app version is semver");
+    match updater::evaluate_manifest(manifest, &current, form)? {
+        Some(offer) if offer.version == expected => Ok(Some(offer)),
+        _ => Ok(None),
+    }
+}
+
+/// 上次更新助手替换安装后未能重新启动：读取并清除标记，返回是否发生过。
+pub fn take_relaunch_failure() -> bool {
+    let marker = updater::relaunch_marker_path();
+    match std::fs::remove_file(&marker) {
+        Ok(()) => {
+            log::warn!("previous update installed but could not relaunch");
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            log::warn!("clear update relaunch marker failed: {error}");
+            false
+        }
+    }
+}
+
+/// 重新启动失败的可读提示；macOS 附上隐私与安全允许打开的指引。
+pub fn relaunch_failure_message() -> String {
+    let base = i18n::t("updates.relaunch_failed");
+    if cfg!(target_os = "macos") {
+        format!("{base} {}", i18n::t("updates.macos_allow_open"))
+    } else {
+        base
+    }
+}
+
+/// legacy 壳启动时提示上一次更新助手未能重新启动。
+pub fn notify_pending_relaunch_failure(app: &AppHandle) {
+    if !take_relaunch_failure() {
+        return;
+    }
+    let text = relaunch_failure_message();
+    let app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        dialog(&text, rfd::MessageLevel::Warning, rfd::MessageButtons::Ok);
+    });
+}
+
 pub fn known_update(_app: &AppHandle) -> Option<KnownUpdate> {
     known_update_snapshot()
 }
@@ -247,8 +307,9 @@ fn run_update_action(app: AppHandle) {
         }
         Some(ConfirmedUpdateAction::Install) => {
             let task = app.clone();
+            let expected = known.version.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let notice = install_signed_update(&task).err();
+                let notice = install_signed_update(&task, &expected).err();
                 let text = notice.as_ref().map(install_notice_text);
                 let level = notice.as_ref().map(install_notice_level);
                 let posted = task.clone().run_on_main_thread(move || {
@@ -313,14 +374,12 @@ pub fn native_update_blockers() -> UpdateBlockers {
     }
 }
 
-fn install_signed_update(app: &AppHandle) -> Result<(), InstallNotice> {
+fn install_signed_update(app: &AppHandle, expected_version: &str) -> Result<(), InstallNotice> {
     if updater::update_install_blocked(current_update_blockers(app)) {
         return Err(InstallNotice::Busy);
     }
-    let manifest = updater::fetch_manifest().map_err(InstallNotice::Failed)?;
-    let current = semver::Version::parse(current_version()).expect("app version is semver");
     let form = current_install_form();
-    let offer = updater::evaluate_manifest(&manifest, &current, form)
+    let offer = offer_for_expected_version(expected_version, form)
         .map_err(InstallNotice::Failed)?
         .ok_or(InstallNotice::Unavailable)?;
     let entry = offer.package.ok_or(InstallNotice::Unavailable)?;
@@ -507,5 +566,46 @@ mod tests {
         ] {
             assert!(updater::update_install_blocked(blockers));
         }
+    }
+
+    /// 确认后安装前重新拉清单：版本不一致时不再安装，而不是装错版本。
+    #[test]
+    fn install_rechecks_the_announced_version_against_the_manifest() {
+        let manifest = updater::parse_manifest(
+            r#"{"version":"99.0.0","platforms":{"windows-x86_64-nsis":{"signature":"sig","url":"https://github.com/sakullla/cropmark/releases/download/v99.0.0/a.exe"}}}"#,
+        )
+        .unwrap();
+        let matched = offer_from_manifest(&manifest, "99.0.0", InstallForm::WindowsNsis)
+            .unwrap()
+            .expect("matching version is installable");
+        assert_eq!(matched.version, "99.0.0");
+        assert!(matched.package.is_some());
+        assert!(
+            offer_from_manifest(&manifest, "99.0.1", InstallForm::WindowsNsis)
+                .unwrap()
+                .is_none(),
+            "changed manifest must not install a different version"
+        );
+        // 不支持安装的形态保留发布页 offer（package 为空），由确认流程打开发布页。
+        let page_only = offer_from_manifest(&manifest, "99.0.0", InstallForm::Unrecognized)
+            .unwrap()
+            .expect("offer is still returned");
+        assert!(page_only.package.is_none());
+    }
+
+    /// `updates.relaunch_failed` / `updates.macos_allow_open` 必须有真实文案，
+    /// 助手重新启动失败时用它们提示，而不是把键名显示给用户。
+    #[test]
+    fn relaunch_failure_messages_are_localized() {
+        for lang in [i18n::Language::ZhCn, i18n::Language::En] {
+            for key in ["updates.relaunch_failed", "updates.macos_allow_open"] {
+                let text = i18n::tr(lang, key);
+                assert_ne!(text, key, "{key} missing in {lang:?}");
+                assert!(!text.trim().is_empty(), "{key} is blank in {lang:?}");
+            }
+        }
+        let message = relaunch_failure_message();
+        assert!(!message.trim().is_empty());
+        assert!(!message.contains("updates.relaunch_failed"), "{message}");
     }
 }
