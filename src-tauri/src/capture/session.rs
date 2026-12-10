@@ -1387,7 +1387,6 @@ fn native_region_mode(app: &CaptureHost) -> NativeWorkspaceMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PortalCapturePlan {
     InteractiveRegion,
-    Fullscreen(FullscreenTarget),
     Unsupported(&'static str),
 }
 
@@ -1402,9 +1401,30 @@ fn plan_portal_region(mode: Option<CaptureMode>) -> PortalCapturePlan {
     }
 }
 
+/// portal 全屏的目标落法。Pointer 在 Wayland/portal 下没有可信来源：平台
+/// 探测不到指针屏，而 `monitors[0]` 只是枚举顺序（多屏下默认全屏热键会抓错
+/// 屏并显示成功），因此必须报可读错误，不得回退到第一块屏。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn plan_portal_fullscreen(target: FullscreenTarget) -> PortalCapturePlan {
-    PortalCapturePlan::Fullscreen(target)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PortalFullscreenGrab {
+    PointerUnavailable,
+    Monitor(String),
+    All,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn plan_portal_fullscreen_grab(target: FullscreenTarget) -> PortalFullscreenGrab {
+    match target {
+        FullscreenTarget::Pointer => PortalFullscreenGrab::PointerUnavailable,
+        FullscreenTarget::Monitor(key) => PortalFullscreenGrab::Monitor(key),
+        FullscreenTarget::All => PortalFullscreenGrab::All,
+    }
+}
+
+/// Pointer 在 portal 会话不可用的可读错误（与平台 `pointer_monitor` 同键）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn portal_pointer_unavailable() -> CaptureError {
+    CaptureError::unavailable("error.linux.wayland_pointer")
 }
 
 /// Linux 区域路径按会话类型分派:判定复用 `platform::linux_capture_backend`
@@ -1423,34 +1443,37 @@ async fn capture_region(app: &CaptureHost, generation: u64) -> Result<(), Captur
                     capture_portal_region(app, generation).await
                 }
                 PortalCapturePlan::Unsupported(key) => Err(CaptureError::unavailable(key)),
-                PortalCapturePlan::Fullscreen(_) => {
-                    // 全屏由 capture_fullscreen 自行分派,不经过本函数。
-                    Err(CaptureError::unavailable(
-                        "error.capture.platform_no_interface",
-                    ))
-                }
             }
         }
     }
 }
 
-/// portal 抓取结果同样更新「上次区域」:区域交互使用门户返回的帧矩形,
-/// 全屏使用抓取到的显示器/虚拟画布几何,与原生壳确认路径保持一致。
-#[cfg(target_os = "linux")]
-fn remember_portal_region(monitor: &MonitorGeom) {
-    let region = crate::settings::LastRegion {
-        x: monitor.physical_x,
-        y: monitor.physical_y,
-        width: monitor.physical_width,
-        height: monitor.physical_height,
-    };
-    if let Some(region) = region.sanitized() {
-        host::remember_last_region(region);
-    }
+/// portal 区域/全屏抓取结束后可写入的「上次区域」。
+///
+/// 门户响应既没有桌面原点，也没有显示器身份：交互区选的帧坐标从 (0,0) 起，
+/// 全屏帧也不保证是哪个屏。任何由 portal 帧伪造的几何都会让下次「上次区域」
+/// 裁到错误位置（例如多屏下静默裁左上角），这与原生壳只记录用户确认区域
+/// （全屏不记录）的行为也不一致。因此 portal 路径统一不写 last_region；
+/// 两条 portal 抓取路径都必须经本函数决定，不得直接调用
+/// `host::remember_last_region`。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortalCaptureKind {
+    InteractiveRegion,
+    Fullscreen,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn portal_last_region(
+    _kind: PortalCaptureKind,
+    _monitor: &MonitorGeom,
+) -> Option<crate::settings::LastRegion> {
+    None
 }
 
 /// GNOME 等无 layer-shell 的 Wayland 会话:portal 交互截图拿到帧后直接进入
-/// Cropmark 预览,不再打开 WebView 覆盖层。交互结果同时按区域记录上次区域。
+/// Cropmark 预览,不再打开 WebView 覆盖层。门户不提供桌面原点,结果不写
+/// 「上次区域」(见 `portal_last_region`)。
 #[cfg(target_os = "linux")]
 async fn capture_portal_region(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
     let handle = app.clone();
@@ -1466,7 +1489,9 @@ async fn capture_portal_region(app: &CaptureHost, generation: u64) -> Result<(),
                 current.monitor = Some(monitor.clone());
             }
         });
-        remember_portal_region(&monitor);
+        if let Some(region) = portal_last_region(PortalCaptureKind::InteractiveRegion, &monitor) {
+            host::remember_last_region(region);
+        }
         open_workspace_preview(&handle, frame, Vec::new(), Some(generation))
     })
     .await
@@ -1474,8 +1499,9 @@ async fn capture_portal_region(app: &CaptureHost, generation: u64) -> Result<(),
     Ok(())
 }
 
-/// portal 全屏使用非交互抓取:指针屏/指定屏裁切或整桌面拼接后直接进入预览,
-/// 保留 Pointer/Monitor/All 目标,不再要求用户重新交互选区。
+/// portal 全屏使用非交互抓取:指定屏裁切或整桌面拼接后直接进入预览,保留
+/// Monitor/All 目标。Pointer 没有可信的指针屏来源,返回可读错误而不是抓
+/// `monitors[0]`(见 `plan_portal_fullscreen_grab`),也不写「上次区域」。
 #[cfg(target_os = "linux")]
 async fn capture_portal_fullscreen(
     app: &CaptureHost,
@@ -1484,24 +1510,17 @@ async fn capture_portal_fullscreen(
 ) -> Result<(), CaptureError> {
     let handle = app.clone();
     host::spawn_blocking(move || {
-        let (frame, monitor) = match plan_portal_fullscreen(target) {
-            PortalCapturePlan::Fullscreen(FullscreenTarget::Pointer) => {
-                grab_pointer_screen(&handle)?
-            }
-            PortalCapturePlan::Fullscreen(FullscreenTarget::Monitor(key)) => {
-                capture_keyed_monitor(&handle, &key)?
-            }
-            PortalCapturePlan::Fullscreen(FullscreenTarget::All) => capture_all_monitors(&handle)?,
-            PortalCapturePlan::InteractiveRegion | PortalCapturePlan::Unsupported(_) => {
-                return Err(CaptureError::unavailable(
-                    "error.capture.platform_no_interface",
-                ));
-            }
+        let (frame, monitor) = match plan_portal_fullscreen_grab(target) {
+            PortalFullscreenGrab::PointerUnavailable => return Err(portal_pointer_unavailable()),
+            PortalFullscreenGrab::Monitor(key) => capture_keyed_monitor(&handle, &key)?,
+            PortalFullscreenGrab::All => capture_all_monitors(&handle)?,
         };
         if !session_matches_generation(&handle, generation) {
             return Ok(());
         }
-        remember_portal_region(&monitor);
+        if let Some(region) = portal_last_region(PortalCaptureKind::Fullscreen, &monitor) {
+            host::remember_last_region(region);
+        }
         deliver_fixed_frame(&handle, frame, Vec::new(), Some(monitor), Some(generation))
     })
     .await
@@ -3825,17 +3844,55 @@ mod tests {
     }
 
     #[test]
-    fn portal_fullscreen_keeps_pointer_monitor_and_all_targets() {
-        // 全屏目标不得被交互选区替换：三档都进入非交互 portal 抓取。
-        for target in [
-            FullscreenTarget::Pointer,
-            FullscreenTarget::Monitor("a|0|0|1|1".into()),
-            FullscreenTarget::All,
+    fn portal_fullscreen_keeps_monitor_and_all_targets() {
+        // 指定屏/整桌面仍走非交互 portal 抓取，不被交互选区替换。
+        assert_eq!(
+            plan_portal_fullscreen_grab(FullscreenTarget::Monitor("a|0|0|1|1".into())),
+            PortalFullscreenGrab::Monitor("a|0|0|1|1".into())
+        );
+        assert_eq!(
+            plan_portal_fullscreen_grab(FullscreenTarget::All),
+            PortalFullscreenGrab::All
+        );
+    }
+
+    #[test]
+    fn portal_fullscreen_pointer_errors_instead_of_using_first_monitor() {
+        // Wayland/portal 无法探测指针屏：Pointer 不得用 monitors[0] 冒充，
+        // 否则多屏 GNOME 的默认全屏热键会抓错屏并显示成功。
+        assert_eq!(
+            plan_portal_fullscreen_grab(FullscreenTarget::Pointer),
+            PortalFullscreenGrab::PointerUnavailable
+        );
+        let error = portal_pointer_unavailable();
+        assert_eq!(error.kind, CaptureErrorKind::Unavailable);
+        let text = error.user_message();
+        assert!(!text.trim().is_empty());
+        assert_ne!(text, "error.linux.wayland_pointer");
+        assert!(
+            text.to_ascii_lowercase().contains("wayland"),
+            "pointer error must name the Wayland limitation: {text}"
+        );
+    }
+
+    #[test]
+    fn portal_region_and_fullscreen_never_write_last_region() {
+        // 门户帧没有桌面原点/显示器身份：交互区选从 (0,0) 起，全屏帧也不
+        // 代表指针屏。两条路径都不得用伪造几何覆盖已有「上次区域」。
+        let monitors = [
+            MonitorGeom::from_physical("portal", 0, 0, 1920, 1080, 1.0),
+            MonitorGeom::from_physical("portal-right", 1920, 0, 1280, 1024, 1.0),
+        ];
+        for kind in [
+            PortalCaptureKind::InteractiveRegion,
+            PortalCaptureKind::Fullscreen,
         ] {
-            assert_eq!(
-                plan_portal_fullscreen(target.clone()),
-                PortalCapturePlan::Fullscreen(target)
-            );
+            for monitor in &monitors {
+                assert!(
+                    portal_last_region(kind, monitor).is_none(),
+                    "{kind:?} must not fabricate a last region from portal geometry"
+                );
+            }
         }
     }
 

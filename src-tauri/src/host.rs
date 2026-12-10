@@ -355,6 +355,10 @@ pub fn pointer_monitor() -> Option<MonitorGeom> {
     if let Some(app) = legacy_app() {
         return legacy_pointer_monitor(app);
     }
+    // 平台探测失败时退回枚举到的显示器：旧壳与 layer-shell 选区入口只有
+    // 这份几何。Wayland/portal 的全屏 Pointer 刻意不经过本函数
+    // (`capture_portal_fullscreen` 直接报 error.linux.wayland_pointer)，
+    // 避免多屏下用 monitors[0] 冒充指针屏、抓错屏还显示成功。
     let geoms = monitors();
     crate::capture::platform::pointer_monitor()
         .ok()
