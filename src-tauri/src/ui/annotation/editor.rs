@@ -196,6 +196,8 @@ pub struct AnnotationEditor {
     selected: Option<usize>,
     next_number: u32,
     frame: (f64, f64),
+    /// 冻帧的 DPI 缩放：贴纸/文字基准尺寸按 `max(scale, 长边/1920)` 放大。
+    frame_scale: f64,
     dirty: bool,
 }
 
@@ -233,12 +235,22 @@ impl AnnotationEditor {
             selected: None,
             next_number: registry::MIN_NUMBER_START,
             frame: (1.0, 1.0),
+            frame_scale: 1.0,
             dirty: true,
         }
     }
 
     pub fn set_frame_size(&mut self, width: u32, height: u32) {
         self.frame = (f64::from(width.max(1)), f64::from(height.max(1)));
+    }
+
+    /// 设置冻帧 DPI 缩放；非法值按 1.0 处理（与旧前端 `devicePixelRatio` 回退一致）。
+    pub fn set_frame_scale(&mut self, scale: f64) {
+        self.frame_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
     }
 
     pub fn frame_size(&self) -> (f64, f64) {
@@ -560,10 +572,11 @@ impl AnnotationEditor {
         )
     }
 
-    /// 贴纸放置尺寸：逻辑档位按冻帧长边放大（与 TS `sizeBase` 同规则）。
+    /// 贴纸放置尺寸：逻辑档位按冻帧 DPI 缩放与长边放大（与 TS `sizeBase` 同规则：
+    /// `max(scale, 长边/1920)`）。
     fn sticker_placement_size(&self) -> f64 {
         let longest = self.frame.0.max(self.frame.1);
-        let factor = (longest / 1920.0).max(1.0);
+        let factor = self.frame_scale.max(longest / 1920.0);
         (self.sticker_size * factor).max(24.0)
     }
 
@@ -1642,6 +1655,38 @@ mod tests {
                 assert!((*height - 64.0).abs() < f64::EPSILON);
                 assert!((*x - 68.0).abs() < f64::EPSILON);
                 assert!((*y - 28.0).abs() < f64::EPSILON);
+            }
+            other => panic!("expected sticker, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sticker_placement_size_uses_frame_scale_and_longest_edge() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Sticker);
+        editor.sticker_size = 64.0;
+
+        // DPI 缩放大过长边比例时按 DPI 放大。
+        editor.set_frame_scale(2.0);
+        editor.pointer_down(200.0, 150.0);
+        match &editor.ops[0] {
+            Annotation::Sticker { width, height, .. } => {
+                assert!((*width - 128.0).abs() < f64::EPSILON);
+                assert!((*height - 128.0).abs() < f64::EPSILON);
+            }
+            other => panic!("expected sticker, got {other:?}"),
+        }
+
+        // 4K 冻帧在 1x DPI 下按 long/1920 放大。
+        let mut large = AnnotationEditor::default();
+        large.set_frame_size(3840, 2160);
+        large.set_frame_scale(1.0);
+        large.select_tool(ToolId::Sticker);
+        large.sticker_size = 64.0;
+        large.pointer_down(1920.0, 1080.0);
+        match &large.ops[0] {
+            Annotation::Sticker { width, .. } => {
+                assert!((*width - 128.0).abs() < f64::EPSILON);
             }
             other => panic!("expected sticker, got {other:?}"),
         }

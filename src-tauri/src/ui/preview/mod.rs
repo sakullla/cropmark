@@ -335,8 +335,9 @@ impl PreviewView {
         } = input;
         self.loaded_generation = generation;
         self.size = (frame.width, frame.height);
-        self.pending_frame = Some(frame);
         self.editor.set_frame_size(self.size.0, self.size.1);
+        self.editor.set_frame_scale(frame.scale);
+        self.pending_frame = Some(frame);
         self.editor.set_annotations(annotations);
         self.writeback = writeback;
         self.mode = mode;
@@ -373,6 +374,7 @@ impl PreviewView {
         if self.size != (frame.width, frame.height) {
             self.editor.set_frame_size(frame.width, frame.height);
         }
+        self.editor.set_frame_scale(frame.scale);
         self.size = (frame.width, frame.height);
         self.pending_frame = Some(frame);
         self.dirty = true;
@@ -867,10 +869,7 @@ fn keyboard(
         && !view.busy
         && (root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete))
             || root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Backspace)));
-    if delete_pressed {
-        if !view.editor.delete_selected() && view.editor.delete_last() {
-            view.dirty = true;
-        }
+    if delete_pressed && view.editor.delete_selected() {
         view.dirty = true;
     }
     if typing || view.busy {
@@ -1137,9 +1136,14 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
     ui.separator();
     let ocr_enabled = view.tools.ocr;
     let qr_enabled = view.tools.qr;
+    // 识别进行中不允许再次进入 Running：运行时守卫会丢弃重复任务，面板会
+    // 永远停在识别中。
     if ocr_enabled
         && ui
-            .add(egui::Button::new(i18n::t("preview.action.ocr")).selected(view.ocr.open))
+            .add_enabled(
+                !view.busy,
+                egui::Button::new(i18n::t("preview.action.ocr")).selected(view.ocr.open),
+            )
             .on_hover_text(i18n::t("preview.action.ocr_title"))
             .clicked()
     {
@@ -1154,7 +1158,10 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
     }
     if qr_enabled
         && ui
-            .add(egui::Button::new(i18n::t("preview.action.qr")).selected(view.qr.open))
+            .add_enabled(
+                !view.busy,
+                egui::Button::new(i18n::t("preview.action.qr")).selected(view.qr.open),
+            )
             .on_hover_text(i18n::t("preview.action.qr_title"))
             .clicked()
     {
@@ -1214,13 +1221,19 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
     {
         commands.push(PreviewCommand::RotateRight);
     }
-    if ui.button(i18n::t("preview.tool.undo")).clicked() {
+    if ui
+        .add_enabled(!view.busy, egui::Button::new(i18n::t("preview.tool.undo")))
+        .clicked()
+    {
         if !view.editor.undo() && view.transform_can_undo {
             commands.push(PreviewCommand::UndoTransform);
         }
         view.dirty = true;
     }
-    if ui.button(i18n::t("preview.tool.redo")).clicked() {
+    if ui
+        .add_enabled(!view.busy, egui::Button::new(i18n::t("preview.tool.redo")))
+        .clicked()
+    {
         if !view.editor.redo() && view.transform_can_redo {
             commands.push(PreviewCommand::RedoTransform);
         }
@@ -1230,7 +1243,11 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
 
 fn context_bar(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand>) {
     ui.horizontal_wrapped(|ui| {
-        if style_panel_ui(ui, &mut view.editor) {
+        // 变换/识别进行中不接受样式或标注历史编辑，避免中途状态被结果覆盖。
+        let style_changed = ui
+            .add_enabled_ui(!view.busy, |ui| style_panel_ui(ui, &mut view.editor))
+            .inner;
+        if style_changed {
             view.style_touched = true;
             view.dirty = true;
         }
@@ -1274,19 +1291,29 @@ fn context_bar(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCo
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let delete_enabled = !view.busy && view.editor.selected_index().is_some();
             if ui
-                .button(i18n::t("preview.tool.delete"))
+                .add_enabled(
+                    delete_enabled,
+                    egui::Button::new(i18n::t("preview.tool.delete")),
+                )
                 .on_hover_text(i18n::t("preview.tool.delete_title"))
                 .clicked()
+                && view.editor.delete_selected()
             {
-                view.editor.delete_last();
                 view.dirty = true;
             }
-            if ui.button(i18n::t("preview.tool.redo")).clicked() {
+            if ui
+                .add_enabled(!view.busy, egui::Button::new(i18n::t("preview.tool.redo")))
+                .clicked()
+            {
                 view.editor.redo();
                 view.dirty = true;
             }
-            if ui.button(i18n::t("preview.tool.undo")).clicked() {
+            if ui
+                .add_enabled(!view.busy, egui::Button::new(i18n::t("preview.tool.undo")))
+                .clicked()
+            {
                 view.editor.undo();
                 view.dirty = true;
             }

@@ -2,7 +2,7 @@
 //! 变换重映射。
 
 use egui::{Modifiers, Vec2};
-use egui_kittest::{kittest::Queryable, Harness};
+use egui_kittest::{kittest::NodeT, kittest::Queryable, Harness};
 
 use super::*;
 use crate::annotate::{Annotation, FrameTransform};
@@ -355,6 +355,147 @@ fn ocr_retry_does_not_preset_busy_and_failure_clears_it() {
         failed.ocr.state,
         crate::ui::ocr::OcrState::Failed(_)
     ));
+}
+
+#[test]
+fn delete_button_requires_selection_and_removes_the_selected_annotation() {
+    let view = view_with(vec![
+        rect(5.0, 5.0, 40.0, 30.0),
+        rect(60.0, 5.0, 40.0, 30.0),
+    ]);
+    let mut harness = harness(view);
+    harness.run();
+
+    // 没有选中时删除按钮禁用：不应退回删除最后一个图元。
+    let delete_label = i18n::t("preview.tool.delete");
+    let delete = harness.get_by_label(&delete_label);
+    assert!(delete.accesskit_node().is_disabled());
+    delete.click();
+    harness.run();
+    assert_eq!(harness.state().0.editor.len(), 2);
+
+    // 选中第一个后删除只移除它，保留末尾图元。
+    assert!(harness.state_mut().0.editor.select_at(10.0, 10.0));
+    harness.run();
+    harness.get_by_label(&delete_label).click();
+    harness.run();
+    let annotations = harness.state().0.editor.annotations();
+    assert_eq!(annotations.len(), 1);
+    match &annotations[0] {
+        Annotation::Rect { x, .. } => assert!((*x - 60.0).abs() < f64::EPSILON),
+        other => panic!("expected remaining rect, got {other:?}"),
+    }
+    assert!(harness.state().0.editor.selected_index().is_none());
+}
+
+#[test]
+fn keyboard_delete_does_not_fall_back_to_deleting_the_last_annotation() {
+    let view = view_with(vec![
+        rect(5.0, 5.0, 40.0, 30.0),
+        rect(60.0, 5.0, 40.0, 30.0),
+    ]);
+    let mut harness = harness(view);
+    harness.run();
+
+    harness.key_press(egui::Key::Delete);
+    harness.run();
+    assert_eq!(
+        harness.state().0.editor.len(),
+        2,
+        "未选中时 Delete 不得删除最后一个图元"
+    );
+
+    assert!(harness.state_mut().0.editor.select_at(10.0, 10.0));
+    harness.run();
+    harness.key_press(egui::Key::Delete);
+    harness.run();
+    let annotations = harness.state().0.editor.annotations();
+    assert_eq!(annotations.len(), 1);
+    match &annotations[0] {
+        Annotation::Rect { x, .. } => assert!((*x - 60.0).abs() < f64::EPSILON),
+        other => panic!("expected remaining rect, got {other:?}"),
+    }
+}
+
+#[test]
+fn busy_disables_context_bar_edits_and_rail_recognition() {
+    let mut settings = StoredSettings::default();
+    settings.region_tools.qr = true;
+    let mut view = PreviewView::with_frame(
+        &settings,
+        frame(200, 120),
+        vec![rect(5.0, 5.0, 40.0, 30.0), rect(60.0, 5.0, 40.0, 30.0)],
+    );
+    assert!(view.editor.select_at(10.0, 10.0));
+    view.set_busy(true);
+    let mut harness = harness(view);
+    harness.run_steps(2);
+
+    for key in [
+        "preview.tool.delete",
+        "preview.tool.undo",
+        "preview.tool.redo",
+    ] {
+        let label = i18n::t(key);
+        let nodes: Vec<_> = harness.get_all_by_label(&label).collect();
+        assert!(!nodes.is_empty(), "{key} 应存在");
+        assert!(
+            nodes.iter().all(|node| node.accesskit_node().is_disabled()),
+            "{key} 在 busy 期间应全部禁用"
+        );
+    }
+    let color = crate::ui::annotation::registry::STYLE_COLORS[1];
+    let color_label = format!("{} {color}", i18n::t("preview.style.color"));
+    assert!(harness
+        .get_by_label(&color_label)
+        .accesskit_node()
+        .is_disabled());
+
+    harness
+        .get_by_label(&i18n::t("preview.tool.delete"))
+        .click();
+    harness.get_by_label(&i18n::t("preview.action.ocr")).click();
+    harness.get_by_label(&i18n::t("preview.action.qr")).click();
+    harness.get_by_label(&color_label).click();
+    harness.run_steps(2);
+
+    let state = harness.state();
+    assert_eq!(state.0.editor.len(), 2, "busy 时删除不应生效");
+    assert_eq!(
+        state.0.editor.style.color,
+        crate::annotate::DEFAULT_COLOR,
+        "busy 时样式不应被改写"
+    );
+    assert!(
+        !matches!(state.0.ocr.state, crate::ui::ocr::OcrState::Running),
+        "busy 时点击 OCR 不得进入识别中"
+    );
+    assert!(
+        !matches!(state.0.qr.state, crate::ui::qr::QrState::Running),
+        "busy 时点击二维码不得进入识别中"
+    );
+    assert!(!commands(&harness).contains(&PreviewCommand::RecognizeOcr));
+    assert!(!commands(&harness).contains(&PreviewCommand::RecognizeQr));
+}
+
+#[test]
+fn load_propagates_frame_scale_to_sticker_placement() {
+    let mut settings = StoredSettings::default();
+    settings.region_tools.sticker = true;
+    let mut scaled = frame(200, 120);
+    scaled.scale = 2.0;
+    let mut view = PreviewView::with_frame(&settings, scaled, Vec::new());
+    view.editor.select_tool(ToolId::Sticker);
+    view.editor.pointer_down(100.0, 60.0);
+    let annotations = view.editor.annotations();
+    match &annotations[0] {
+        Annotation::Sticker { width, height, .. } => {
+            // 默认 96 档位 × max(2.0, 200/1920) = 192。
+            assert!((*width - 192.0).abs() < f64::EPSILON);
+            assert!((*height - 192.0).abs() < f64::EPSILON);
+        }
+        other => panic!("expected sticker, got {other:?}"),
+    }
 }
 
 #[test]
