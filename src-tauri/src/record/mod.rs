@@ -86,6 +86,150 @@ impl RecordRegion {
     }
 }
 
+/// 原生录屏 HUD 的几何规划。
+///
+/// 旧 Tauri 壳把边框/控制条放进独立窗口并能尝试内容保护，因此捕获矩形可以
+/// 等于确认矩形。native 的边框窗本身就是确认矩形、边框与标注工具条都画在
+/// 矩形内侧，没有 `set_content_protected` 对应能力；这里按实际 chrome 布局
+/// 把捕获矩形向内收，保证边框、工具条、提示与控制条都在捕获矩形之外。
+pub mod native_chrome {
+    use super::RecordRegion;
+    use crate::capture::geometry::MonitorGeom;
+    use crate::record::hud::ScreenRect;
+
+    /// 边框厚度（逻辑像素），与 `ui::record::border::BORDER_THICKNESS` 对齐。
+    pub const BORDER_LOGICAL: f64 = 4.0;
+    /// 标注工具行高度（逻辑像素），与 `BorderView` 的 top band 对齐。
+    pub const TOOLBAR_HEIGHT_LOGICAL: f64 = 34.0;
+    /// 工具行上下的空隙（逻辑像素）。
+    pub const TOOLBAR_GAP_LOGICAL: f64 = 4.0;
+    /// 底部操作提示占用的高度（逻辑像素）。
+    pub const HINT_HEIGHT_LOGICAL: f64 = 28.0;
+    /// 控制条宽高与边距（逻辑像素），与 `ui::record` 的控制窗一致。
+    pub const CONTROL_WIDTH_LOGICAL: f64 = 420.0;
+    pub const CONTROL_HEIGHT_LOGICAL: f64 = 96.0;
+    /// 放置控制条时为展开态预留的高度；录制中展开也不进入捕获矩形。
+    pub const CONTROL_PLACEMENT_HEIGHT_LOGICAL: f64 = 248.0;
+    pub const CONTROL_MARGIN_LOGICAL: f64 = 8.0;
+
+    /// 显示器物理像素坐标下的原生 chrome 布局。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NativeChromePlan {
+        /// 用户确认/看到的矩形（边框与标注坐标系）。
+        pub display: RecordRegion,
+        /// worker 实际裁剪的矩形：所有原生 chrome 都在它之外。
+        pub capture: RecordRegion,
+        /// 控制条屏幕矩形（含显示器原点）。
+        pub control: ScreenRect,
+    }
+
+    fn px(logical: f64, scale: f64) -> i32 {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        ((logical * scale).round() as i32).max(1)
+    }
+
+    fn even(value: i32) -> i32 {
+        value & !1
+    }
+
+    /// 规划 native 录制的显示/捕获矩形与控制条位置。
+    ///
+    /// 捕获矩形固定从确认矩形向内让出四边边框、顶部标注工具行和底部提示；
+    /// 控制条优先放在显示器上区域外，放不下时占用区域底部并由捕获矩形让出
+    /// 对应高度。因此输出画面不会包含任何原生 chrome。宽高统一收成偶数，
+    /// 使 MP4 与 GIF/WebP 的捕获矩形完全一致。
+    pub fn plan(display: RecordRegion, monitor: &MonitorGeom) -> Option<NativeChromePlan> {
+        let mon_w = i32::try_from(monitor.physical_width).ok()?;
+        let mon_h = i32::try_from(monitor.physical_height).ok()?;
+        if mon_w <= 0 || mon_h <= 0 {
+            return None;
+        }
+        let x = i32::try_from(display.x).ok()?;
+        let y = i32::try_from(display.y).ok()?;
+        let w = i32::try_from(display.width).ok()?;
+        let h = i32::try_from(display.height).ok()?;
+        if x < 0
+            || y < 0
+            || w <= 0
+            || h <= 0
+            || x.saturating_add(w) > mon_w
+            || y.saturating_add(h) > mon_h
+        {
+            return None;
+        }
+        let scale = monitor.scale;
+        let border = px(BORDER_LOGICAL, scale);
+        let top_band = px(BORDER_LOGICAL, scale)
+            + px(TOOLBAR_GAP_LOGICAL, scale)
+            + px(TOOLBAR_HEIGHT_LOGICAL, scale);
+        let hint_band = px(BORDER_LOGICAL, scale) + px(HINT_HEIGHT_LOGICAL, scale);
+        let control_w = px(CONTROL_WIDTH_LOGICAL, scale).min(mon_w);
+        let control_h = px(CONTROL_HEIGHT_LOGICAL, scale).min(mon_h);
+        let placement_h = px(CONTROL_PLACEMENT_HEIGHT_LOGICAL, scale);
+        let margin = px(CONTROL_MARGIN_LOGICAL, scale);
+
+        let below_space = mon_h - (y + h);
+        let above_space = y;
+        // 优先把控制条放到区域外；预留展开高度，展开后也不会压到捕获矩形。
+        // 上下都放不下时占用区域底部，并从捕获矩形让出整条控制带。
+        let (control_y, control_inside) = if below_space >= placement_h + margin {
+            (y + h + margin, false)
+        } else if above_space >= placement_h + margin {
+            (y - control_h - margin, false)
+        } else if h > control_h + margin {
+            (y + h - control_h, true)
+        } else {
+            return None;
+        };
+        // 控制条在区域内侧时必须从捕获矩形让出整条控制带。
+        let bottom_band = if control_inside {
+            hint_band.max(control_h + margin)
+        } else {
+            hint_band
+        };
+        let left = border.min(w / 2);
+        let right = border.min(w / 2);
+        let top = top_band.min(h / 2);
+        let bottom = bottom_band.min(h / 2);
+        let capture_w = even(w - left - right);
+        let capture_h = even(h - top - bottom);
+        if capture_w < 2 || capture_h < 2 {
+            return None;
+        }
+        let capture = RecordRegion::new(
+            u32::try_from(x + left).ok()?,
+            u32::try_from(y + top).ok()?,
+            u32::try_from(capture_w).ok()?,
+            u32::try_from(capture_h).ok()?,
+        );
+        let control_x = (x + (w - control_w) / 2).clamp(0, (mon_w - control_w).max(0));
+        let control_y = control_y.clamp(0, (mon_h - control_h).max(0));
+        let control = ScreenRect {
+            x: monitor.physical_x.saturating_add(control_x),
+            y: monitor.physical_y.saturating_add(control_y),
+            width: control_w,
+            height: control_h,
+        };
+        Some(NativeChromePlan {
+            display,
+            capture,
+            control,
+        })
+    }
+
+    /// 标注坐标从确认矩形平移到捕获矩形需要的原点差。
+    pub fn annotation_inset(plan: &NativeChromePlan) -> (i32, i32) {
+        (
+            plan.capture.x as i32 - plan.display.x as i32,
+            plan.capture.y as i32 - plan.display.y as i32,
+        )
+    }
+}
+
 /// 录制配置。`quality` 复用现有导出质量档位的编码值(1–100)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordConfig {
@@ -456,6 +600,14 @@ impl Shared {
     }
 }
 
+/// chrome 让位方式:旧 Tauri 壳有内容保护/独立边框窗，native 的 chrome
+/// 画在确认矩形内侧，必须使用 [`native_chrome::plan`] 把捕获矩形内收。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChromeMode {
+    Legacy,
+    Native,
+}
+
 /// 录制会话:后台线程按固定帧率抓帧编码,主线程可查询状态、暂停/继续/停止。
 pub struct RecordingSession {
     shared: Arc<Shared>,
@@ -480,7 +632,7 @@ impl RecordingSession {
         config: RecordConfig,
         source: impl FrameSource + 'static,
     ) -> Result<Self, RecordError> {
-        Self::spawn(region, config, source, false)
+        Self::spawn(region, config, source, false, ChromeMode::Legacy)
     }
 
     /// 就绪态启动:worker 已创建但挂起在 wake Condvar,不产帧、不计时;
@@ -491,7 +643,17 @@ impl RecordingSession {
         config: RecordConfig,
         source: impl FrameSource + 'static,
     ) -> Result<Self, RecordError> {
-        Self::spawn(region, config, source, true)
+        Self::spawn(region, config, source, true, ChromeMode::Legacy)
+    }
+
+    /// native 就绪启动：捕获矩形按 native chrome 布局向内让出边框、工具行
+    /// 与提示，确保录屏控制条/边框不会进入成片。
+    pub fn start_ready_native(
+        region: RecordRegion,
+        config: RecordConfig,
+        source: impl FrameSource + 'static,
+    ) -> Result<Self, RecordError> {
+        Self::spawn(region, config, source, true, ChromeMode::Native)
     }
 
     fn spawn(
@@ -499,17 +661,24 @@ impl RecordingSession {
         config: RecordConfig,
         source: impl FrameSource + 'static,
         ready: bool,
+        chrome: ChromeMode,
     ) -> Result<Self, RecordError> {
         let config = config.sanitized();
         let confirmed = region;
         let monitor = source.monitor_geometry();
         let (region, annotation_inset) = match monitor.as_ref() {
-            Some(monitor) => {
-                let spec = hud::chrome_spec_for(monitor, config.format);
-                let plan = hud::plan_recording_chrome(confirmed, monitor, spec)
-                    .ok_or(RecordError::Region)?;
-                (plan.capture, hud::annotation_inset(confirmed, plan.capture))
-            }
+            Some(monitor) => match chrome {
+                ChromeMode::Legacy => {
+                    let spec = hud::chrome_spec_for(monitor, config.format);
+                    let plan = hud::plan_recording_chrome(confirmed, monitor, spec)
+                        .ok_or(RecordError::Region)?;
+                    (plan.capture, hud::annotation_inset(confirmed, plan.capture))
+                }
+                ChromeMode::Native => {
+                    let plan = native_chrome::plan(confirmed, monitor).ok_or(RecordError::Region)?;
+                    (plan.capture, native_chrome::annotation_inset(&plan))
+                }
+            },
             None => (confirmed, (0, 0)),
         };
         let region = region.for_format(config.format)?;
@@ -1733,6 +1902,121 @@ mod tests {
         assert!(path.exists());
         drop(session);
         assert!(!path.exists(), "drop must delete the abandoned temp file");
+    }
+
+    fn native_monitor(width: u32, height: u32) -> MonitorGeom {
+        MonitorGeom::from_physical("native", 0, 0, width, height, 1.0)
+    }
+
+    fn intersects(a: crate::record::hud::ScreenRect, b: crate::record::hud::ScreenRect) -> bool {
+        a.x < b.x + b.width
+            && a.x + a.width > b.x
+            && a.y < b.y + b.height
+            && a.y + a.height > b.y
+    }
+
+    #[test]
+    fn native_capture_excludes_all_chrome_when_control_is_outside() {
+        let monitor = native_monitor(1920, 1080);
+        let display = RecordRegion::new(80, 60, 900, 640);
+        let plan = native_chrome::plan(display, &monitor).expect("plan");
+        assert_eq!(plan.capture.x, 84, "left border must stay outside");
+        assert_eq!(plan.capture.y, 102, "toolbar band must stay outside");
+        assert_eq!(plan.capture.width % 2, 0);
+        assert_eq!(plan.capture.height % 2, 0);
+        assert!(plan.capture.y > display.y);
+        assert!(plan.capture.x + plan.capture.width < display.x + display.width);
+        assert!(plan.capture.y + plan.capture.height < display.y + display.height);
+        let capture = crate::record::hud::ScreenRect {
+            x: plan.capture.x as i32,
+            y: plan.capture.y as i32,
+            width: plan.capture.width as i32,
+            height: plan.capture.height as i32,
+        };
+        assert!(!intersects(capture, plan.control), "control entered capture");
+        assert!(
+            plan.control.y >= plan.capture.y as i32 + plan.capture.height as i32,
+            "control should sit below the yielded capture"
+        );
+    }
+
+    #[test]
+    fn native_capture_yields_control_band_when_region_fills_the_monitor() {
+        let monitor = native_monitor(800, 600);
+        let display = RecordRegion::new(0, 0, 800, 600);
+        let plan = native_chrome::plan(display, &monitor).expect("plan");
+        assert!(plan.capture.height < display.height);
+        let capture = crate::record::hud::ScreenRect {
+            x: plan.capture.x as i32,
+            y: plan.capture.y as i32,
+            width: plan.capture.width as i32,
+            height: plan.capture.height as i32,
+        };
+        assert!(!intersects(capture, plan.control), "control entered capture");
+        assert!(
+            plan.capture.y as i32 + plan.capture.height as i32 <= plan.control.y,
+            "capture must end above the in-region control band"
+        );
+    }
+
+    #[test]
+    fn native_plan_rejects_regions_without_room_for_chrome() {
+        let monitor = native_monitor(40, 40);
+        assert!(native_chrome::plan(RecordRegion::new(0, 0, 40, 40), &monitor).is_none());
+    }
+
+    #[test]
+    fn native_session_uses_the_same_plan_and_annotation_inset() {
+        let monitor = native_monitor(240, 240);
+        let display = RecordRegion::new(0, 0, 240, 240);
+        let plan = native_chrome::plan(display, &monitor).expect("plan");
+        let source = MonitoredSource {
+            inner: SyntheticSource::new(240, 240),
+            monitor,
+        };
+        let session = RecordingSession::start_ready_native(
+            display,
+            test_config(RecordFormat::Gif, 60_000),
+            source,
+        )
+        .expect("start");
+        assert_eq!(session.capture_region(), plan.capture);
+        assert_eq!(session.annotation_inset(), native_chrome::annotation_inset(&plan));
+        session.cancel();
+        drop(session);
+    }
+
+    #[test]
+    fn native_auto_stop_returns_output_that_discard_removes() {
+        let monitor = native_monitor(240, 240);
+        let display = RecordRegion::new(0, 0, 240, 240);
+        let source = MonitoredSource {
+            inner: SyntheticSource::new(240, 240),
+            monitor,
+        };
+        let session = RecordingSession::start_ready_native(
+            display,
+            test_config(RecordFormat::Gif, 120),
+            source,
+        )
+        .expect("start");
+        session.begin().expect("begin");
+        assert!(
+            wait_until(Duration::from_secs(5), || session
+                .status()
+                .phase
+                == RecordingPhase::Finished),
+            "worker should auto-stop at the duration cap"
+        );
+        let output = session.stop().expect("finished output");
+        assert!(output.auto_stopped);
+        assert!(output.interrupted.is_none());
+        assert!(output.temp_path.exists());
+        discard_recording(&output);
+        assert!(
+            !output.temp_path.exists(),
+            "discard must delete the auto-stopped temp file"
+        );
     }
 
     #[test]

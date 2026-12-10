@@ -24,6 +24,7 @@ use crate::record::hud::{
     capabilities_for, current_platform, pending_info, HudCapabilities, HudRegion,
     PendingRecordingInfo, RecordingPreviewInfo,
 };
+use crate::record::native_chrome;
 use crate::record::{
     resolve_recording_fps, RecordFormat, RecordingOutput, RecordingPhase, RecordingStatus,
     MAX_RECORDING_MS,
@@ -41,6 +42,10 @@ static HUD_CONTEXT: Mutex<Option<HudContext>> = Mutex::new(None);
 struct HudContext {
     region: crate::record::RecordRegion,
     monitor: crate::capture::geometry::MonitorGeom,
+    /// native chrome 规划后的捕获矩形：边框、工具行、提示与控制条都在它之外。
+    capture: crate::record::RecordRegion,
+    /// 控制条逻辑屏幕矩形 `(x, y, width, height)`。
+    control: (f64, f64, f64, f64),
 }
 
 fn parked_lock() -> MutexGuard<'static, Option<RecordingOutput>> {
@@ -68,8 +73,12 @@ pub fn take_parked_preview() -> Option<RecordingOutput> {
     parked_lock().take()
 }
 
+/// 收起暂存预览并删除临时文件；避免“清空引用但留下临时成片”。
 pub fn clear_parked_preview() {
-    *parked_lock() = None;
+    let output = parked_lock().take();
+    if let Some(output) = output {
+        crate::record::discard_recording(&output);
+    }
 }
 
 /// 记录录制区域；`clear_hud_context` 在会话结束时收起边框。
@@ -77,11 +86,29 @@ pub fn set_hud_context(
     region: crate::record::RecordRegion,
     monitor: crate::capture::geometry::MonitorGeom,
 ) {
-    *context_lock() = Some(HudContext { region, monitor });
+    let (capture, control) = match native_chrome::plan(region, &monitor) {
+        Some(plan) => (plan.capture, screen_to_logical(plan.control, &monitor)),
+        None => (region, fallback_control_bounds(region, &monitor)),
+    };
+    *context_lock() = Some(HudContext {
+        region,
+        monitor,
+        capture,
+        control,
+    });
 }
 
 pub fn clear_hud_context() {
     *context_lock() = None;
+}
+
+/// native 宿主能力：winit 没有 `set_content_protected` 对应能力，窗口本身
+/// 不能从录制画面里排除；录制引擎改用向内收的捕获矩形。能力标志必须与
+/// 实际布局一致，否则 chrome 规划会误以为边框可以压在捕获帧边缘。
+pub fn native_capabilities() -> HudCapabilities {
+    let mut capabilities = capabilities_for(current_platform());
+    capabilities.capture_protection = false;
+    capabilities
 }
 
 pub fn hud_region() -> Option<HudRegion> {
@@ -117,19 +144,69 @@ fn context_monitor_scale(context: &HudContext) -> f64 {
     }
 }
 
-/// 控制条的逻辑位置与尺寸：优先放在区域下方，其次上方，并钳在显示器内。
+/// 捕获矩形（物理像素，相对显示器）。测试与几何核对使用。
+pub fn hud_capture_region() -> Option<crate::record::RecordRegion> {
+    context_lock().as_ref().map(|context| context.capture)
+}
+
+/// 控制条的逻辑位置与尺寸：与 native chrome 规划一致，永远不进入捕获矩形。
 pub fn control_bounds() -> Option<(f64, f64, f64, f64)> {
+    context_lock().as_ref().map(|context| context.control)
+}
+
+/// 按实际内容高度放置控制条。控制条位于录制区域上方时向上展开，避免
+/// 展开后的窗口压进捕获矩形；其余情况保持规划位置向下展开。
+pub fn control_bounds_for_height(height: f32) -> Option<(f64, f64, f64, f64)> {
     let context = context_lock();
     let context = context.as_ref()?;
+    let (x, y, width, planned_height) = context.control;
     let scale = context_monitor_scale(context);
-    let monitor_width = f64::from(context.monitor.physical_width) / scale;
-    let monitor_height = f64::from(context.monitor.physical_height) / scale;
-    let monitor_x = f64::from(context.monitor.physical_x) / scale;
-    let monitor_y = f64::from(context.monitor.physical_y) / scale;
-    let region_x = f64::from(context.region.x) / scale;
-    let region_y = f64::from(context.region.y) / scale;
-    let region_width = f64::from(context.region.width) / scale;
-    let region_height = f64::from(context.region.height) / scale;
+    let display_top = (f64::from(context.monitor.physical_y) + f64::from(context.region.y)) / scale;
+    let height = f64::from(height.max(1.0));
+    let grow_up = y + planned_height <= display_top + 0.5;
+    let y = if grow_up {
+        (y + planned_height - height).max(f64::from(context.monitor.physical_y) / scale)
+    } else {
+        y
+    };
+    Some((x, y, width, height))
+}
+
+fn screen_to_logical(
+    rect: crate::record::hud::ScreenRect,
+    monitor: &crate::capture::geometry::MonitorGeom,
+) -> (f64, f64, f64, f64) {
+    let scale = if monitor.scale.is_finite() && monitor.scale > 0.0 {
+        monitor.scale
+    } else {
+        1.0
+    };
+    (
+        f64::from(rect.x) / scale,
+        f64::from(rect.y) / scale,
+        f64::from(rect.width) / scale,
+        f64::from(rect.height) / scale,
+    )
+}
+
+/// 规划失败时的兜底：沿用旧的控制条放置规则。正常流程不会走到这里。
+fn fallback_control_bounds(
+    region: crate::record::RecordRegion,
+    monitor: &crate::capture::geometry::MonitorGeom,
+) -> (f64, f64, f64, f64) {
+    let scale = if monitor.scale.is_finite() && monitor.scale > 0.0 {
+        monitor.scale
+    } else {
+        1.0
+    };
+    let monitor_width = f64::from(monitor.physical_width) / scale;
+    let monitor_height = f64::from(monitor.physical_height) / scale;
+    let monitor_x = f64::from(monitor.physical_x) / scale;
+    let monitor_y = f64::from(monitor.physical_y) / scale;
+    let region_x = f64::from(region.x) / scale;
+    let region_y = f64::from(region.y) / scale;
+    let region_width = f64::from(region.width) / scale;
+    let region_height = f64::from(region.height) / scale;
     const MARGIN: f64 = 12.0;
     let width = CONTROL_WIDTH as f64;
     let height = CONTROL_PLACEMENT_HEIGHT;
@@ -142,7 +219,7 @@ pub fn control_bounds() -> Option<(f64, f64, f64, f64)> {
         } else {
             (region_y - height - MARGIN).max(0.0)
         };
-    Some((x, y, width, COMPACT_HEIGHT as f64))
+    (x, y, width, COMPACT_HEIGHT as f64)
 }
 
 pub const COMPACT_HEIGHT: f32 = 96.0;
@@ -218,7 +295,7 @@ impl RecordView {
         Self {
             status: None,
             pending: Vec::new(),
-            capabilities: capabilities_for(current_platform()),
+            capabilities: native_capabilities(),
             interactive: false,
             expanded: false,
             notice: None,
@@ -363,11 +440,28 @@ impl RecordView {
         self.preview.is_some() || self.phase() == Some(RecordingPhase::Finished)
     }
 
+    /// 会话已收尾、没有预览/待保存项，只剩错误提示：仍允许关闭控制条。
+    fn idle_error(&self) -> bool {
+        self.status.is_none()
+            && self.preview.is_none()
+            && self.pending.is_empty()
+            && self.notice.as_ref().is_some_and(|notice| notice.is_error)
+    }
+
     fn phase_label(&self) -> Option<String> {
         let phase = self.phase()?;
+        if phase == RecordingPhase::Countdown {
+            let label = i18n::t("record.status.countdown");
+            return Some(
+                match self.status.as_ref().and_then(|status| status.countdown_ms) {
+                    Some(ms) => format!("{label} {}", countdown_seconds(ms)),
+                    None => label,
+                },
+            );
+        }
         let key = match phase {
             RecordingPhase::Ready => "record.status.ready",
-            RecordingPhase::Countdown => "record.status.countdown",
+            RecordingPhase::Countdown => unreachable!(),
             RecordingPhase::Recording => "record.status.recording",
             RecordingPhase::Paused => "record.status.paused",
             RecordingPhase::Finished => "record.status.finished",
@@ -448,6 +542,11 @@ impl RecordView {
     }
 }
 
+/// 倒计时剩余毫秒按秒向上取整：3-2-1 期间至少显示 1，避免闪出 0。
+pub fn countdown_seconds(milliseconds: u64) -> u64 {
+    milliseconds.div_ceil(1000).max(1)
+}
+
 /// 展开/收起按钮文案。字形只用当前字体已有的汉字或拉丁字母，避免缺字形。
 pub fn expand_label(expanded: bool) -> String {
     let zh = matches!(crate::i18n::current(), crate::i18n::Language::ZhCn);
@@ -512,6 +611,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
             let paused = phase == Some(RecordingPhase::Paused);
             let recording = phase == Some(RecordingPhase::Recording);
             let failed = phase == Some(RecordingPhase::Failed);
+            let idle_error = view.idle_error();
 
             ui.horizontal(|ui| {
                 if recording && ui.button(i18n::t("record.bar.pause")).clicked() {
@@ -525,7 +625,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                 {
                     commands.push(RecordCommand::Start);
                 }
-                if !reviewing && !failed {
+                if !reviewing && !failed && !idle_error {
                     let label = if cancelling {
                         i18n::t("record.bar.cancel")
                     } else {
@@ -552,7 +652,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                         view.dirty = true;
                     }
                 }
-                if failed && ui.button(i18n::t("record.bar.close")).clicked() {
+                if (failed || idle_error) && ui.button(i18n::t("record.bar.close")).clicked() {
                     close = true;
                 }
                 if matches!(
@@ -719,6 +819,23 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
 /// 把待处理录制转成视图展示信息。
 pub fn pending_views(outputs: &[RecordingOutput]) -> Vec<PendingRecordingInfo> {
     outputs.iter().map(pending_info).collect()
+}
+
+/// worker 自己收尾（自动停止或连续抓帧失败）时控制条应显示的说明。
+///
+/// 正常停止由用户触发，不额外提示；自动停止与中断必须有可读原因，否则
+/// 预览出现时用户不知道录制为什么结束。
+pub fn stop_notice(output: &RecordingOutput) -> Option<(String, bool)> {
+    if let Some(detail) = output.interrupted.as_ref() {
+        return Some((
+            format!("{} {detail}", i18n::t("record.status.failed")),
+            true,
+        ));
+    }
+    if output.auto_stopped {
+        return Some((i18n::t("toast.recording_auto_stopped"), false));
+    }
+    None
 }
 
 /// 停止结果对应的预览信息。

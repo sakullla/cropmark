@@ -76,9 +76,22 @@ impl BorderView {
             self.interactive = interactive;
             self.draft = None;
             self.dirty = true;
-            if !interactive {
-                self.annotations.clear();
-            }
+            // 退出标注模式不再清空：这些标注同时属于录制结果，清空后再回传
+            // 会覆盖掉选区阶段已有的标注。会话结束时由 `set_context(None)`
+            // 统一复位。
+        }
+    }
+
+    /// 从录制会话同步当前标注（含选区壳带来的标注）。
+    ///
+    /// 只在非标注模式同步，避免用户正在绘制时被后台状态覆盖。
+    pub fn seed_annotations(&mut self, annotations: Vec<Annotation>) {
+        if self.interactive {
+            return;
+        }
+        if self.annotations != annotations {
+            self.annotations = annotations;
+            self.dirty = true;
         }
     }
 
@@ -101,7 +114,7 @@ impl BorderView {
     /// 顶部工具行高度，让标注内容避让；非标注模式为 0。
     fn toolbar_height(&self) -> f32 {
         if self.interactive {
-            34.0
+            crate::record::native_chrome::TOOLBAR_HEIGHT_LOGICAL as f32
         } else {
             0.0
         }
@@ -160,15 +173,24 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
                     ui.horizontal(|ui| {
                         let rect_selected = view.tool == BorderTool::Rect;
                         let arrow_selected = view.tool == BorderTool::Arrow;
-                        if ui.selectable_label(rect_selected, "Rect").clicked() {
+                        if ui
+                            .selectable_label(rect_selected, crate::i18n::t("selection.tool.rect"))
+                            .clicked()
+                        {
                             view.tool = BorderTool::Rect;
                             view.dirty = true;
                         }
-                        if ui.selectable_label(arrow_selected, "Arrow").clicked() {
+                        if ui
+                            .selectable_label(
+                                arrow_selected,
+                                crate::i18n::t("selection.tool.arrow"),
+                            )
+                            .clicked()
+                        {
                             view.tool = BorderTool::Arrow;
                             view.dirty = true;
                         }
-                        if ui.button("Undo").clicked() {
+                        if ui.button(crate::i18n::t("selection.tool.undo")).clicked() {
                             view.annotations.pop();
                             view.dirty = true;
                             annotations_changed = true;
@@ -185,9 +207,18 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
         );
     }
 
+    // 绘制区与 native 捕获矩形对齐：顶部避开工具行，底部避开提示带，
+    // 用户在这里画的标注一定会进入成片。
     let annotation_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x, rect.min.y + view.toolbar_height()),
-        rect.max,
+        Pos2::new(
+            rect.min.x + BORDER_THICKNESS,
+            rect.min.y + view.toolbar_height() + BORDER_THICKNESS + 4.0,
+        ),
+        Pos2::new(
+            rect.max.x - BORDER_THICKNESS,
+            rect.max.y
+                - (crate::record::native_chrome::HINT_HEIGHT_LOGICAL as f32 + BORDER_THICKNESS),
+        ),
     );
     let response = ui.allocate_rect(annotation_rect, Sense::drag());
     if view.interactive {

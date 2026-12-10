@@ -1182,23 +1182,27 @@ fn start_recording_from_selection(
         return cancel_recording_entry(app, expected);
     };
     let config = crate::record::RecordConfig::from_settings(app, recording_settings.format);
+    let display = crate::record::RecordRegion::new(
+        selection.x,
+        selection.y,
+        selection.width,
+        selection.height,
+    );
     // 壳关闭前(Web 覆盖层则是收起前)按格式校验。放不下就说明原因并留在选区,
-    // 不走取消把壳关掉。
-    let region = match prepare_recording_region(&selection, config.format, &monitor) {
-        Ok(region) => region,
-        Err(message) => {
-            ui::show_toast(app, &message);
-            return Err(CaptureError::api("error.record.region"));
-        }
-    };
+    // 不走取消把壳关掉。返回的捕获矩形只用于校验；native 会话会按同一套
+    // native chrome 布局重新规划，HUD 仍按用户确认矩形摆放。
+    if let Err(message) = prepare_recording_region(&selection, config.format, &monitor) {
+        ui::show_toast(app, &message);
+        return Err(CaptureError::api("error.record.region"));
+    }
     // 壳上已确认的标注跟着选区平移到录制区域坐标系,开始后首次抓帧即合并进画面;
     // 录制中的实时标注由 HUD 经 `with_recording` 同步。
     let translated =
         crate::annotate::translated_all(&annotations, -(selection.x as f64), -(selection.y as f64));
     // ADR-4 就绪态:确认后不直接开录,session 就绪启动(worker 挂起不产帧),
     // HUD 按确认矩形展示格式/fps/开始/取消;开始或空格才进倒计时。
-    let recording = match crate::record::RecordingSession::start_ready(
-        region,
+    let recording = match crate::record::RecordingSession::start_ready_native(
+        display,
         config,
         crate::record::MonitorSource::new(monitor.clone()),
     ) {

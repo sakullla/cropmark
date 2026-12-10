@@ -1176,6 +1176,9 @@ impl NativeApp {
     }
 
     fn sync_record_view(&mut self, key: WindowKey) {
+        // 自动停止/抓帧持续失败由 worker 自己收尾；控制条轮询到这里时把
+        // 已完成产物转成预览并提示，失败则取出会话显示错误，避免窗口悬挂。
+        self.collect_finished_recording();
         let status = crate::capture::session::with_recording(
             &crate::capture::CaptureHost,
             |recording| recording.status(),
@@ -1189,7 +1192,7 @@ impl NativeApp {
         let settings = self.settings.recording;
         let interactive = self.record_interactive;
         let parked = crate::ui::record::parked_preview();
-        let capabilities = crate::record::hud::capabilities_for(crate::record::hud::current_platform());
+        let capabilities = crate::ui::record::native_capabilities();
         let Some(view) = self.views.get_mut(&key).and_then(WindowView::record) else {
             return;
         };
@@ -1200,11 +1203,63 @@ impl NativeApp {
         }
     }
 
-    fn sync_record_border(&mut self, key: WindowKey) {        let region = crate::ui::record::hud_region();
+    /// worker 到达 Finished/Failed 时没有任何回调；控制条轮询负责收尾。
+    /// Finished 带产物 → 暂存为预览、提示自动停止或中断；Failed → 取出
+    /// 会话、显示错误并允许关闭。临时文件由预览丢弃/保存链路处理。
+    fn collect_finished_recording(&mut self) {
+        use crate::record::RecordingPhase;
         let phase = crate::capture::session::with_recording(
             &crate::capture::CaptureHost,
             |recording| recording.status().phase,
         );
+        let Some(phase) = phase else {
+            return;
+        };
+        if !matches!(phase, RecordingPhase::Finished | RecordingPhase::Failed) {
+            return;
+        }
+        let Some(recording) =
+            crate::capture::session::take_recording_session(&crate::capture::CaptureHost)
+        else {
+            return;
+        };
+        self.record_interactive = false;
+        self.record_paused_for_draw = false;
+        match phase {
+            RecordingPhase::Finished => match recording.stop() {
+                Ok(output) => {
+                    if let Some((message, is_error)) = crate::ui::record::stop_notice(&output) {
+                        self.record_note(message.clone(), is_error);
+                        crate::capture::ui::show_toast(&crate::capture::CaptureHost, &message);
+                    }
+                    crate::ui::record::park_preview(output);
+                }
+                Err(error) => self.record_note(error.user_message(), true),
+            },
+            RecordingPhase::Failed => {
+                let message = recording
+                    .status()
+                    .error
+                    .unwrap_or_else(|| i18n::t("record.status.failed"));
+                // 失败没有可取产物：丢弃会话让 worker/Drop 清理临时文件。
+                recording.cancel();
+                drop(recording);
+                self.record_note(message, true);
+            }
+            _ => {}
+        }
+        self.record_active = false;
+        self.refresh_tray_recording(false);
+        self.request_redraw(WindowKey::RecordControl);
+    }
+
+    fn sync_record_border(&mut self, key: WindowKey) {
+        let region = crate::ui::record::hud_region();
+        let (phase, annotations) = crate::capture::session::with_recording(
+            &crate::capture::CaptureHost,
+            |recording| (Some(recording.status().phase), recording.annotations()),
+        )
+        .unwrap_or((None, Vec::new()));
         let interactive = self.record_interactive;
         let Some(view) = self.views.get_mut(&key).and_then(WindowView::record_border) else {
             return;
@@ -1212,6 +1267,9 @@ impl NativeApp {
         view.set_context(region);
         view.set_phase(phase);
         view.set_interactive(interactive);
+        // 选区阶段带入的标注是本次录制的初始状态；标注模式中不同步，避免
+        // 覆盖用户正在画的内容。退出标注模式后运行时已回写，也不会丢。
+        view.seed_annotations(annotations);
     }
 
     fn record_note(&mut self, text: impl Into<String>, is_error: bool) {
@@ -1318,7 +1376,15 @@ impl NativeApp {
                     }
                 }
                 RecordCommand::DiscardPreview => {
-                    if let Some(output) = crate::ui::record::take_parked_preview() {
+                    let parked = crate::ui::record::take_parked_preview().or_else(|| {
+                        // 自动停止刚完成、控制条还没轮询到预览时，丢弃也要能
+                        // 取到会话里的产物并删除临时文件。
+                        crate::capture::session::take_recording_session(
+                            &crate::capture::CaptureHost,
+                        )
+                        .and_then(|recording| recording.stop().ok())
+                    });
+                    if let Some(output) = parked {
                         crate::record::discard_recording(&output);
                     }
                     if let Some(view) = self
@@ -1327,6 +1393,7 @@ impl NativeApp {
                         .and_then(WindowView::record)
                     {
                         view.clear_preview();
+                        view.clear_notice();
                     }
                     self.close_record_if_idle(event_loop);
                 }
@@ -1429,7 +1496,9 @@ impl NativeApp {
                 recording.cancel();
             }
             crate::ui::record::clear_hud_context();
-            crate::ui::record::clear_parked_preview();
+            if let Some(output) = crate::ui::record::take_parked_preview() {
+                crate::record::discard_recording(&output);
+            }
             if let Some(view) = self
                 .views
                 .get_mut(&WindowKey::RecordControl)
@@ -1457,7 +1526,7 @@ impl NativeApp {
             &crate::capture::CaptureHost,
             |recording| recording.status().phase,
         );
-        let capabilities = crate::record::hud::capabilities_for(crate::record::hud::current_platform());
+        let capabilities = crate::ui::record::native_capabilities();
         self.record_interactive = interactive;
         if interactive && !capabilities.live_overlay && phase == Some(crate::record::RecordingPhase::Recording)
         {
@@ -1672,6 +1741,18 @@ impl NativeApp {
             }
         }
         if let Some(size) = record_size {
+            if key == WindowKey::RecordControl {
+                // 控制条在录制区域上方时改为向上展开，展开高度不进入捕获矩形。
+                if let Some((x, y, _, _)) =
+                    crate::ui::record::control_bounds_for_height(size.y)
+                {
+                    if let Some(renderer) = self.renderers.get(&key) {
+                        renderer
+                            .window()
+                            .set_outer_position(LogicalPosition::new(x, y));
+                    }
+                }
+            }
             if let Some(renderer) = self.renderers.get(&key) {
                 let _ = renderer
                     .window()

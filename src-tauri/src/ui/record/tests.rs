@@ -1,9 +1,18 @@
 use egui_kittest::{kittest::Queryable, Harness};
 
-use super::border::{border_color, border_rects, BorderView};
+use super::border::{border_color, border_rects, border_ui, BorderView};
 use super::*;
 
 type TestState = (RecordView, Vec<RecordCommand>);
+
+/// 录制区域上下文是进程级静态；涉及它的测试串行执行，避免并行污染。
+static HUD_CONTEXT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_hud_context() -> std::sync::MutexGuard<'static, ()> {
+    HUD_CONTEXT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn fonts() -> egui::FontDefinitions {
     static FONTS: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
@@ -20,6 +29,21 @@ fn make_harness(view: RecordView) -> Harness<'static, TestState> {
                 RecordOutcome::Commands(commands) => state.1.extend(commands),
                 RecordOutcome::Close => state.1.push(RecordCommand::Close),
                 RecordOutcome::None => {}
+            },
+            (view, Vec::new()),
+        )
+}
+
+type BorderState = (BorderView, Vec<RecordCommand>);
+
+fn make_border_harness(view: BorderView) -> Harness<'static, BorderState> {
+    Harness::builder()
+        .with_context_setup(|context| context.set_fonts(fonts()))
+        .build_ui_state(
+            |ui, state: &mut BorderState| {
+                if let Some(commands) = border_ui(ui, &mut state.0) {
+                    state.1.extend(commands);
+                }
             },
             (view, Vec::new()),
         )
@@ -259,10 +283,18 @@ fn annotate_toggle_is_available_while_recording() {
 
 #[test]
 fn control_and_overlay_bounds_follow_monitor_origin() {
+    let _guard = lock_hud_context();
     let monitor =
         crate::capture::geometry::MonitorGeom::from_physical("m", 1000, 0, 1920, 1080, 2.0);
     let region = crate::record::RecordRegion::new(100, 100, 400, 300);
-    set_hud_context(region, monitor);
+    set_hud_context(region, monitor.clone());
+    let expected =
+        crate::record::native_chrome::plan(region, &monitor).expect("native chrome plan");
+    assert_eq!(
+        hud_capture_region().expect("capture"),
+        expected.capture,
+        "HUD capture geometry must match the session planner"
+    );
     let (x, y, width, height) = overlay_bounds().expect("overlay bounds");
     assert_eq!((x, y, width, height), (550.0, 50.0, 200.0, 150.0));
     let (x, y, width, height) = control_bounds().expect("control bounds");
@@ -272,6 +304,25 @@ fn control_and_overlay_bounds_follow_monitor_origin() {
     clear_hud_context();
     assert!(overlay_bounds().is_none());
     assert!(control_bounds().is_none());
+}
+
+#[test]
+fn expanded_control_grows_upward_when_placed_above_the_region() {
+    let _guard = lock_hud_context();
+    let monitor = crate::capture::geometry::MonitorGeom::from_physical("m", 0, 0, 1920, 600, 1.0);
+    // 区域下方不够放控制条，上方足够；控制条应向上展开。
+    let region = crate::record::RecordRegion::new(200, 320, 600, 260);
+    set_hud_context(region, monitor);
+    let (x, y, width, height) = control_bounds().expect("control bounds");
+    assert_eq!(height, COMPACT_HEIGHT as f64);
+    assert!(y + height <= 320.0, "control must stay above the region");
+    let (grow_x, grow_y, grow_width, grow_height) =
+        control_bounds_for_height(132.0).expect("expanded bounds");
+    assert_eq!((grow_x, grow_width), (x, width));
+    assert_eq!(grow_height, 132.0);
+    assert_eq!(grow_y, y + height - 132.0);
+    assert!(grow_y + grow_height <= 320.0);
+    clear_hud_context();
 }
 
 #[test]
@@ -305,8 +356,18 @@ fn border_color_marks_phase_and_annotation_mode() {
     );
 }
 
-#[test]
-fn border_view_drops_annotations_when_leaving_annotation_mode() {
+fn seeded_annotation() -> crate::annotate::Annotation {
+    crate::annotate::Annotation::Rect {
+        x: 12.0,
+        y: 16.0,
+        width: 40.0,
+        height: 24.0,
+        color: "#e5484d".into(),
+        stroke_width: None,
+    }
+}
+
+fn border_view() -> BorderView {
     let mut view = BorderView::new();
     view.set_context(Some(crate::record::hud::HudRegion {
         x: 0,
@@ -315,8 +376,165 @@ fn border_view_drops_annotations_when_leaving_annotation_mode() {
         height: 480,
         scale: 2.0,
     }));
+    view
+}
+
+#[test]
+fn border_view_keeps_selection_annotations_when_leaving_annotation_mode() {
+    let mut view = border_view();
+    view.seed_annotations(vec![seeded_annotation()]);
     view.set_interactive(true);
     assert!(view.interactive());
+    assert_eq!(view.annotations().len(), 1);
     view.set_interactive(false);
-    assert!(view.annotations().is_empty());
+    assert_eq!(
+        view.annotations().len(),
+        1,
+        "leaving annotation mode must not erase selection annotations"
+    );
+}
+
+#[test]
+fn border_view_only_seeds_annotations_outside_annotation_mode() {
+    let mut view = border_view();
+    view.set_interactive(true);
+    view.seed_annotations(vec![seeded_annotation()]);
+    assert!(
+        view.annotations().is_empty(),
+        "background sync must not overwrite in-progress edits"
+    );
+    view.set_interactive(false);
+    view.seed_annotations(vec![seeded_annotation()]);
+    assert_eq!(view.annotations().len(), 1);
+}
+
+#[test]
+fn finish_annotating_emits_the_seeded_annotations() {
+    let mut view = border_view();
+    view.set_phase(Some(RecordingPhase::Recording));
+    view.seed_annotations(vec![seeded_annotation()]);
+    view.set_interactive(true);
+    let mut harness = make_border_harness(view);
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("record.bar.draw_done"))
+        .click();
+    harness.run();
+    assert!(harness.state().1.contains(&RecordCommand::Annotate(false)));
+    let annotations = harness
+        .state()
+        .1
+        .iter()
+        .find_map(|command| match command {
+            RecordCommand::SetAnnotations(annotations) => Some(annotations.clone()),
+            _ => None,
+        })
+        .expect("finish must send annotations");
+    assert_eq!(annotations.len(), 1);
+}
+
+#[test]
+fn border_toolbar_uses_localized_labels() {
+    let mut view = border_view();
+    view.set_phase(Some(RecordingPhase::Recording));
+    view.set_interactive(true);
+    let mut harness = make_border_harness(view);
+    harness.run();
+    assert!(harness
+        .query_by_label(&i18n::t("selection.tool.rect"))
+        .is_some());
+    assert!(harness
+        .query_by_label(&i18n::t("selection.tool.arrow"))
+        .is_some());
+    assert!(harness
+        .query_by_label(&i18n::t("selection.tool.undo"))
+        .is_some());
+}
+
+#[test]
+fn native_capabilities_do_not_claim_capture_protection() {
+    let capabilities = native_capabilities();
+    assert!(
+        !capabilities.capture_protection,
+        "winit windows cannot be excluded from capture; geometry must yield instead"
+    );
+}
+
+#[test]
+fn countdown_label_shows_remaining_seconds() {
+    assert_eq!(countdown_seconds(3000), 3);
+    assert_eq!(countdown_seconds(2999), 3);
+    assert_eq!(countdown_seconds(1), 1);
+    assert_eq!(countdown_seconds(0), 1);
+    let mut status = status(RecordingPhase::Countdown);
+    status.countdown_ms = Some(2400);
+    let settings = RecordingSettings::default();
+    let mut view = RecordView::new(settings);
+    view.sync(Some(status), Vec::new(), false, settings);
+    let label = view.phase_label().expect("countdown label");
+    assert!(label.contains('3'), "countdown label was {label}");
+}
+
+fn finished_output(auto_stopped: bool, interrupted: Option<&str>) -> RecordingOutput {
+    RecordingOutput {
+        format: RecordFormat::Gif,
+        temp_path: std::path::PathBuf::new(),
+        width: 320,
+        height: 240,
+        frame_count: 10,
+        duration_ms: 1500,
+        fps: 15,
+        auto_stopped,
+        interrupted: interrupted.map(str::to_owned),
+    }
+}
+
+#[test]
+fn stop_notice_explains_auto_stop_and_interruption() {
+    assert!(stop_notice(&finished_output(false, None)).is_none());
+    let (auto, is_error) = stop_notice(&finished_output(true, None)).expect("auto stop");
+    assert!(!is_error);
+    assert_eq!(auto, i18n::t("toast.recording_auto_stopped"));
+    let (interrupted, is_error) =
+        stop_notice(&finished_output(false, Some("capture failed"))).expect("interrupted");
+    assert!(is_error);
+    assert!(interrupted.contains("capture failed"));
+    assert!(interrupted.contains(&i18n::t("record.status.failed")));
+}
+
+#[test]
+fn auto_stopped_preview_offers_discard_and_reports_reason() {
+    let settings = RecordingSettings::default();
+    let path = std::env::temp_dir().join(format!(
+        "cropmark-record-autostop-missing-{}.gif",
+        std::process::id()
+    ));
+    let mut info = preview(path.to_string_lossy().as_ref());
+    info.auto_stopped = true;
+    let mut view = RecordView::new(settings);
+    view.set_preview(info);
+    // 这里只验证“自动停止”提示与丢弃入口；缺失临时文件的解码错误优先于
+    // 自动停止说明（真实停止时文件存在且可解码）。
+    view.preview.as_mut().expect("preview").error = None;
+    view.sync(None, Vec::new(), false, settings);
+    let (notice, is_error) = view.notice_line().expect("auto-stop notice");
+    assert!(!is_error);
+    assert_eq!(notice, i18n::t("toast.recording_auto_stopped"));
+    let mut harness = make_harness(view);
+    harness.run();
+    assert!(harness
+        .query_by_label(&i18n::t("record.bar.save"))
+        .is_some());
+    harness
+        .get_by_label(&i18n::t("record.pending.discard"))
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("record.pending.discard_confirm"))
+        .click();
+    harness.run();
+    assert_eq!(
+        harness.state().1.last(),
+        Some(&RecordCommand::DiscardPreview)
+    );
 }
