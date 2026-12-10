@@ -70,6 +70,10 @@ AppImage 与 DEB 在 `ci.yml` 的 Linux packaging 任务里解包后执行
 
 AppImage 只打包二进制、模型与桌面集成文件，不内置系统库（与旧配置
 `bundleMediaFramework: false` 一致）；目标系统需具备 libssl3、X11/XCB 等运行库。
+CI 的 Linux Rust/打包任务不再安装 WebKitGTK/GTK/AppIndicator 开发包，并额外断言
+依赖图中没有 `tauri`/`wry`/`webkit2gtk`，且 DEB/AppImage 内的二进制经 `ldd`
+不链接 `libwebkit*`/`libgtk*`/`libappindicator*`；安装包解包后仍执行 `--help`
+作为启动冒烟。
 
 ## 发布流程
 

@@ -179,7 +179,7 @@ Maintainer: Cropmark
 Section: graphics
 Priority: optional
 Installed-Size: {installed_size_kib}
-Depends: libc6, libssl3, libx11-6, libxcb1, libxcb-randr0, libxdo3
+Depends: libc6, libssl3, libx11-6, libxcb1, libxcb-randr0
 Recommends: xdg-desktop-portal
 Homepage: https://github.com/sakullla/cropmark
 Description: Cropmark screenshot tool

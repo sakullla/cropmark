@@ -52,10 +52,9 @@ APT_OPTS=(
   -o Dpkg::Use-Pty=0
 )
 
-# libwebkit2gtk/libgtk/libayatana-appindicator 只服务迁移期仍随仓库编译的
-# legacy Tauri 壳；独立 xtask package 与原生二进制/打包都不需要 WebKitGTK，
-# release-metadata 与 sign 任务因此不再调用本脚本。cutover 删除旧壳后这些
-# 开发包会一并移除。
+# 原生构建只安装 egui/wgpu/winit、X11/Wayland、OpenSSL 与打包工具所需
+# 的开发包。WebKitGTK/GTK/AppIndicator 是已删除的 Tauri/WebView 壳遗留，
+# 不再安装；Linux CI 还用依赖图断言确认构建不需要 tauri/wry/webkit2gtk。
 PACKAGES=(
   build-essential
   curl
@@ -63,14 +62,9 @@ PACKAGES=(
   file
   pkg-config
   libssl-dev
-  libxdo-dev
   libx11-dev
   libxcb1-dev
   libxcb-randr0-dev
-  libwebkit2gtk-4.1-dev
-  libgtk-3-dev
-  libayatana-appindicator3-dev
-  librsvg2-dev
   patchelf
   xdg-utils
 )

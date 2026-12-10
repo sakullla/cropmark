@@ -93,7 +93,7 @@ pub fn emit_capture_event(name: &str, payload: serde_json::Value) {
     match name {
         "capture-cancelled" => notify_capture_cancelled(),
         // capture-delay/capture-error 有专用入口；这里保留事件语义，
-        // 供尚未迁移的调用方在不重建窗口的情况下使用。
+        // 供调用方在不重建窗口的情况下使用。
         "capture-delay" => {
             if let Some(delay_ms) = payload.get("delayMs").and_then(|value| value.as_u64()) {
                 let mode = payload
@@ -366,12 +366,92 @@ pub async fn run_quiet_action(action: crate::capture::session::QuietAction) {
             crate::capture::ui::show_toast_key(&crate::capture::CaptureHost, "toast.copied");
         }
         crate::capture::session::QuietAction::Pin => pin_retained(),
-        crate::capture::session::QuietAction::Save => {
-            // 静默保存需要用户选择路径；native 的选区壳未提供该入口，
-            // 保持 no-op 而不是在主线程弹同步对话框。
-            log::warn!("quiet save skipped kind=native");
-        }
+        crate::capture::session::QuietAction::Save => save_quiet_frame().await,
     }
+}
+
+/// 静默「保存」：使用抓取保留帧打开原生保存对话框，按扩展名写 PNG/JPEG/WebP。
+/// 取消保留 TTL 帧；成功写入导出目录/格式记忆并 toast 文件名。
+async fn save_quiet_frame() {
+    let app = &crate::capture::CaptureHost;
+    let frame = match crate::capture::session::current_preview_frame(app) {
+        Ok(frame) => frame,
+        Err(_) => {
+            crate::capture::ui::show_toast_key(app, "toast.capture_expired");
+            return;
+        }
+    };
+    let export = crate::context::get()
+        .map(|context| context.settings().export)
+        .unwrap_or_default();
+    let fallback = export.last_format;
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .add_filter(
+            crate::i18n::t("dialog.images_filter"),
+            &["png", "jpg", "jpeg", "webp"],
+        )
+        .set_file_name(crate::export::suggested_file_name(
+            &export,
+            crate::capture::session::current_capture_mode(app),
+            crate::export::FileNaming::Quiet,
+            fallback.extension(),
+        ))
+        .set_title(crate::i18n::t("dialog.save_capture_title"));
+    if let Some(directory) = export.existing_directory() {
+        dialog = dialog.set_directory(directory);
+    }
+    let Some(file) = dialog.save_file().await else {
+        return;
+    };
+    let target = file.path().to_path_buf();
+    let quality = export.quality;
+    let result = spawn_blocking(move || save_quiet_frame_to_path(frame, &export, target)).await;
+    match result {
+        Ok(Ok((path, format))) => {
+            crate::capture::session::mark_preview_file_written(app);
+            remember_quiet_export(format, quality, path.parent());
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| crate::export::default_capture_file_name(format.extension()));
+            crate::capture::ui::show_toast_key_params(app, "toast.saved", &[("name", &name)]);
+        }
+        Ok(Err(message)) => crate::capture::ui::show_toast(app, &message),
+        Err(()) => crate::capture::ui::show_toast_key(app, "error.capture.export"),
+    }
+}
+
+/// 保存动作的可测试核心：美化/编码/解析格式/唯一化路径/原子写盘。
+pub(crate) fn save_quiet_frame_to_path(
+    frame: crate::capture::buffer::Frame,
+    export: &crate::settings::ExportSettings,
+    target: std::path::PathBuf,
+) -> Result<(std::path::PathBuf, crate::settings::ExportFormat), String> {
+    let output = crate::export::compose_output(frame, export)?;
+    let (path, format) = crate::export::resolve_target(target, export.last_format);
+    let path = crate::filename_template::unique_path(&path);
+    crate::export::write_export(&path, &output, format, export.quality.value())?;
+    Ok((path, format))
+}
+
+/// 静默保存成功后与预览保存一致地记住格式/目录，让下一次对话框从同一位置打开。
+fn remember_quiet_export(
+    format: crate::settings::ExportFormat,
+    quality: crate::settings::ExportQuality,
+    directory: Option<&std::path::Path>,
+) {
+    let Some(context) = crate::context::get() else {
+        return;
+    };
+    let mut settings = context.settings();
+    settings.export.last_format = format;
+    settings.export.quality = quality;
+    settings.export.last_dir = directory.map(|dir| dir.to_string_lossy().into_owned());
+    context.replace_settings(settings.clone());
+    let _ = crate::settings::save_to_path(&context.paths.settings_file(), &settings);
+    context
+        .events
+        .emit(crate::events::AppEvent::SettingsChanged);
 }
 
 // ---------------------------------------------------------------------------
@@ -458,5 +538,66 @@ mod tests {
             Some("Close(CaptureError)".to_string())
         );
         assert!(capture_window_command(CaptureWindowOp::Hide, "unknown").is_none());
+    }
+
+    fn solid_frame(width: u32, height: u32) -> crate::capture::buffer::Frame {
+        use crate::capture::buffer::{accept_buffer, RawBuffer};
+        let bytes = [11u8, 92, 173, 255]
+            .iter()
+            .copied()
+            .cycle()
+            .take((width * height * 4) as usize)
+            .collect();
+        accept_buffer(RawBuffer::ready(width, height, bytes)).unwrap()
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("cropmark-quiet-save-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn quiet_save_writes_the_chosen_path_and_derives_format_from_extension() {
+        use crate::capture::buffer::decode_png;
+        use crate::settings::{ExportFormat, ExportSettings};
+
+        let dir = temp_dir("path");
+        let export = ExportSettings::default();
+        let (png, png_format) =
+            save_quiet_frame_to_path(solid_frame(12, 8), &export, dir.join("chosen.png")).unwrap();
+        assert_eq!(png, dir.join("chosen.png"));
+        assert_eq!(png_format, ExportFormat::Png);
+        let bytes = std::fs::read(&png).unwrap();
+        assert!(bytes.starts_with(&[137, 80, 78, 71]));
+        assert_eq!(decode_png(&bytes).unwrap().rgba.len(), 12 * 8 * 4);
+
+        // 保存动作沿用预览保存的扩展名契约：jpg 即 JPEG，未知/缺失回退上次格式。
+        let (jpg, jpg_format) =
+            save_quiet_frame_to_path(solid_frame(4, 4), &export, dir.join("chosen.jpg")).unwrap();
+        assert_eq!(jpg_format, ExportFormat::Jpeg);
+        assert!(std::fs::read(&jpg).unwrap().starts_with(&[0xFF, 0xD8]));
+
+        let (no_ext, no_ext_format) =
+            save_quiet_frame_to_path(solid_frame(4, 4), &export, dir.join("chosen")).unwrap();
+        assert_eq!(no_ext_format, ExportFormat::Png);
+        assert_eq!(no_ext.extension().and_then(|ext| ext.to_str()), Some("png"));
+        assert!(no_ext.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_save_reports_write_failure_without_leaving_a_file() {
+        use crate::settings::ExportSettings;
+
+        let dir = temp_dir("failure");
+        let target = dir.join("missing-subdir").join("shot.png");
+        let error = save_quiet_frame_to_path(solid_frame(4, 4), &ExportSettings::default(), target)
+            .unwrap_err();
+        assert!(error.contains("无法保存到"), "got {error}");
+        assert!(!dir.join("missing-subdir").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

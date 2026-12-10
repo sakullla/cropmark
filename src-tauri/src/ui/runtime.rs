@@ -208,9 +208,11 @@ impl From<winit::error::EventLoopError> for NativeError {
 
 /// 原生入口：加载设置、安装 AppCtx/UiHost 并运行主线程事件循环。
 pub fn run(options: NativeOptions) -> Result<(), NativeError> {
+    // R15/R18:从进程入口附近开始计时，就绪日志用同一 Instant 计量。
+    let startup_started = Instant::now();
     let paths = crate::paths::AppPaths::platform();
-    // settings-guide 发现：native 入口必须自己安装日志/崩溃记录，不能只依赖
-    // legacy Tauri setup。日志目录与 legacy 相同，升级后能继续找到旧记录。
+    // settings-guide 发现：native 入口必须自己安装日志/崩溃记录，不能依赖
+    // 已删除的旧壳。日志目录与 0.3.48 相同，升级后能继续找到旧记录。
     crate::logging::install_native(&paths.log_dir);
     let stored = crate::settings::load_from_path(&paths.settings_file()).sanitized();
     crate::i18n::set_language(crate::i18n::resolve_setting(&stored.language));
@@ -260,7 +262,7 @@ pub fn run(options: NativeOptions) -> Result<(), NativeError> {
         })
         .map_err(|error| NativeError(format!("启动 UI 事件转发线程失败: {error}")))?;
 
-    let mut application = NativeApp::new(proxy, stored, options);
+    let mut application = NativeApp::new(proxy, stored, options, startup_started);
     event_loop.run_app(&mut application)?;
     // 守卫在这里才析构：进程存活期间始终持有单实例锁。
     let _ = _primary;
@@ -299,6 +301,8 @@ struct NativeApp {
     record_paused_for_draw: bool,
     /// 托盘菜单的录屏状态镜像：会话开始/结束时即时刷新。
     record_active: bool,
+    /// 进程入口计时点：启动就绪日志（CROPMARK_STARTUP_TIMING）只读时钟。
+    startup_started: Instant,
 }
 
 impl NativeApp {
@@ -306,6 +310,7 @@ impl NativeApp {
         proxy: EventLoopProxy<NativeEvent>,
         settings: crate::settings::StoredSettings,
         options: NativeOptions,
+        startup_started: Instant,
     ) -> Self {
         let (fonts, report) = super::fonts::font_definitions();
         for warning in report.warnings {
@@ -341,6 +346,7 @@ impl NativeApp {
             record_interactive: false,
             record_paused_for_draw: false,
             record_active: false,
+            startup_started,
         }
     }
 
@@ -2002,7 +2008,7 @@ impl NativeApp {
         let snapshot: PreviewSnapshot = match session::preview_snapshot(&host) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                // 已有画面时保留（例如抓取开始隐藏了预览又取消）：旧 WebView
+                // 已有画面时保留（例如抓取开始隐藏了预览又取消）：预览窗口
                 // 也保留最后一次内容；只在从未载入过时显示载入失败。
                 if let Some(view) = self.preview_view() {
                     if view.is_loaded() {
@@ -3356,6 +3362,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         self.restore_pins(event_loop);
         if plan.windows.is_empty() {
             log::info!("native shell started without windows; waiting for UI events");
+            crate::logging::startup_ready(self.startup_started, self.tray.is_some());
             return;
         }
         let mut failures = 0;
@@ -3377,6 +3384,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         if failures > 0 && self.renderers.is_empty() {
             event_loop.exit();
         }
+        crate::logging::startup_ready(self.startup_started, self.tray.is_some());
     }
 
     fn window_event(
@@ -3934,7 +3942,7 @@ fn center_on_current_monitor(window: &Window) {
 /// Toast 固定在工作区右下角，使用与旧实现相同的 32px 留白。
 ///
 /// 工作区按光标所在显示器查询：macOS Dock、Windows 任务栏、X11 面板
-/// 不会盖住提示；多显示器下跟随光标，与 legacy `monitor.work_area()` 一致。
+/// 不会盖住提示；多显示器下跟随光标，与旧版 `monitor.work_area()` 留白一致。
 fn place_toast_bottom_right(window: &Window, event_loop: &ActiveEventLoop) {
     let Some(area) = work_area::cursor_work_area(window, event_loop) else {
         return;
@@ -3959,7 +3967,7 @@ fn place_record_overlay(window: &Window) {
     let _ = window.request_inner_size(LogicalSize::new(width.max(1.0), height.max(1.0)));
 }
 
-/// 长截图控制窗按旧壳给出的放置参数落在选区旁。
+/// 长截图控制窗按选区给出的放置参数落在选区旁。
 fn place_scroll_control(window: &Window) {
     let Some(placement) = crate::ui::scroll::placement() else {
         return;

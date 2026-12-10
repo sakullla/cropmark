@@ -64,7 +64,7 @@ fn encode_for_export(frame: &Frame, format: ExportFormat, quality: u8) -> Result
 
 /// 编码并按目标路径写盘:先完整编码,再写入同目录临时文件并改名。
 /// 编码失败不会创建目标文件;改名失败会删掉临时文件,不留半成品。
-fn write_export(
+pub(crate) fn write_export(
     path: &Path,
     frame: &Frame,
     format: ExportFormat,

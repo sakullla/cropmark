@@ -159,6 +159,8 @@ bash scripts/package-linux.sh
 
 AppImage 需要 `appimagetool`,可参考 `.github/scripts/install-appimagetool.sh`。日常开发用 `cargo run --manifest-path src-tauri/Cargo.toml` 启动原生应用（托盘常驻，可用 `--help` 查看调试窗口参数）。发布校验与打包使用独立的 `xtask` package:`cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check`。三平台配置与打包细节见 [`packaging/README.md`](packaging/README.md)。
 
+启动计时沿用环境变量门控:`CROPMARK_STARTUP_TIMING=1 cargo run --manifest-path src-tauri/Cargo.toml` 在托盘/热键/窗口就绪后向 stderr 输出 `startup ready tray=<ready|unavailable> elapsed_ms=<n> epoch_ms=<unix-ms>`，用于同机比较迁移前后冷启动。
+
 ## 质量与发布
 
 [CI 工作流](.github/workflows/ci.yml) 在 PR 和 `main` 推送时校验版本一致性、离线模型与打包资产,在 Windows / macOS / Linux 三平台运行 Rust 测试与 Clippy,并构建安装包(Windows 静默安装检查 `DirectML.dll` 与启动,Linux 解包执行 DEB/AppImage)。CI 不再运行前端构建、Node 发布脚本测试或 `npm ci`。

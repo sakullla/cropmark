@@ -54,8 +54,8 @@ pub struct CaptureRuntime {
 
 static CAPTURE_RUNTIME: OnceLock<CaptureRuntime> = OnceLock::new();
 
-/// 进程级抓取运行时。旧 `app.manage(CaptureRuntime)` 迁移到这里，native 与
-/// legacy 共用同一份槽位。
+/// 进程级抓取运行时。原 `app.manage(CaptureRuntime)` 的状态迁到进程级槽位，
+/// 抓取、预览与录制共用同一份。
 pub(crate) fn capture_runtime() -> &'static CaptureRuntime {
     CAPTURE_RUNTIME.get_or_init(CaptureRuntime::default)
 }
@@ -544,7 +544,7 @@ fn begin_capture(
     let overlay_alive = overlay_still_open(app);
     let step = with_session_mut(app, |slot| match begin_decision(slot.as_ref(), now) {
         BeginDecision::IgnoreBusy | BeginDecision::WaitForCancelClearance if !overlay_alive => {
-            // 实测:Esc 后原生壳窗口已销毁,但取消清理若卡在 Tauri 窗口 API,
+            // 实测:Esc 后原生壳窗口已销毁,但取消清理若卡在窗口隐藏/派发,
             // 会话仍 busy/cancelling,下一次热键被丢掉。壳已不在就强制开新截取。
             stale = slot.take();
             place_session(slot, mode, delay_ms, now, target.clone());
@@ -928,7 +928,7 @@ async fn capture_region_native(
                 crate::record::RecordConfig::from_settings(&handle, recording_format).fps;
         }
         // 区域选区:Unavailable 仍在壳前走自由框选提示。WindowOnly 只记下,
-        // 等壳关掉再提示——原生壳盖住 Tauri toast,提前显示会自隐并吃掉名额。
+        // 等壳关掉再提示——原生壳盖住原生 toast,提前显示会自隐并吃掉名额。
         // 确认进全屏工作区时不在壳后弹 toast:覆盖层 load 后的 setFocus 会把
         // 同级置顶 toast 盖住,那一次改画在工作区表面上。
         // LongCapture/Recording 复用本壳但不需要该说明。
@@ -2099,7 +2099,7 @@ fn require_capture_ready(app: &CaptureHost) -> Result<(), CaptureError> {
 }
 
 /// 当前所有显示器(物理几何与缩放),供指针命中、"上次区域"钳制与长截图
-/// 控制窗放置共用。旧壳与 native 都经宿主适配器枚举。
+/// 控制窗放置共用。原生宿主经显示器接口枚举。
 pub(crate) fn host_monitors(host: &impl HostArg) -> Vec<MonitorGeom> {
     let _ = host.capture_host();
     host::monitors()
@@ -2752,11 +2752,19 @@ pub async fn finish_region_with(
     expected: Option<u64>,
 ) -> Result<(), CaptureError> {
     let handle = app.clone();
+    let auto_copy = quiet_action_copies_clipboard(action);
     let finish = host::spawn_blocking(move || {
         if !quiet_finish_allowed(&handle) {
             return Err(CaptureError::api("error.capture.region_missing"));
         }
-        finish_region_quiet(&handle, selection, annotations, DEFAULT_FRAME_TTL, expected)
+        finish_region_quiet(
+            &handle,
+            selection,
+            annotations,
+            DEFAULT_FRAME_TTL,
+            auto_copy,
+            expected,
+        )
     })
     .await
     .map_err(|_| CaptureError::api("error.capture.thread_failed"))??;
@@ -2768,20 +2776,49 @@ pub async fn finish_region_with(
                 ui::show_toast_key(app, "toast.copy_failed");
             }
         }
-        // 保存/取字/贴图沿用命令层的统一动作分发(保存对话框、离线 OCR、toast)。
-        other => host::run_quiet_action(other).await,
+        // 保存/贴图沿用命令层的统一动作分发(保存对话框、贴图、toast)。
+        // 显式保存没有打开预览，对话框关闭后把抓取前隐藏的产品窗恢复回来。
+        other => {
+            host::run_quiet_action(other).await;
+            if other == QuietAction::Save {
+                restore_product_surfaces(app);
+            }
+        }
     }
     Ok(())
 }
 
-/// Quiet completion of an explicit region: the cropped frame still reaches the
-/// clipboard, no preview opens, and the session goes idle-with-frame for the
-/// configured TTL so save/ocr/copy/pin can reuse the retained frame.
+/// 显式「保存」只写用户选择的文件，不再把截图偷偷写入剪贴板；复制/贴图
+/// 仍沿用静默完成即复制的既有语义。
+fn quiet_action_copies_clipboard(action: QuietAction) -> bool {
+    !matches!(action, QuietAction::Save)
+}
+
+/// 恢复抓取前隐藏、抓取后没有预览接替的产品窗（设置/历史/帮助/托盘弹窗）。
+/// 保留静默会话与 TTL 帧：调用方仍可在 TTL 内使用保存/贴图。
+pub fn restore_product_surfaces(app: &CaptureHost) {
+    let restore = with_session(app, |session| {
+        session
+            .as_ref()
+            .map(|current| current.hide.restore_on_cancel())
+            .unwrap_or_default()
+    });
+    for surface in restore {
+        ui::show_window(app, &surface.label);
+    }
+    host::restore_pins();
+}
+
+/// Quiet completion of an explicit region: no preview opens, and the session
+/// goes idle-with-frame for the configured TTL so save/copy/pin can reuse the
+/// retained frame. `auto_copy` keeps explicit Save out of the clipboard while
+/// copy/pin keep the historical quiet-copy behavior.
 pub fn finish_region_quiet(
     app: &CaptureHost,
     selection: RegionSelection,
     annotations: Vec<Annotation>,
     ttl: Duration,
+    auto_copy: bool,
     expected: Option<u64>,
 ) -> Result<FinishSummary, CaptureError> {
     let (frame, annotations) = with_session(app, |session| {
@@ -2796,7 +2833,8 @@ pub fn finish_region_quiet(
         crop_selection_with_annotations(freeze, &selection, &annotations)
     })?;
     ui::hide_window(app, ui::OVERLAY);
-    // 显式动作(操作条/菜单复制等)不受 autoCopy 开关影响,始终写剪贴板;
+    // 复制/贴图属于显式动作，不受 autoCopy 设置影响；显式「保存」由
+    // `quiet_action_copies_clipboard` 传 false，只写用户选择的文件。
     // 即时标注在 `finish_with_ttl` 内先合并进像素再执行动作。
     let summary = finish_with_ttl(
         app,
@@ -2804,7 +2842,7 @@ pub fn finish_region_quiet(
         annotations,
         FinishDisposition::Quiet,
         ttl,
-        true,
+        auto_copy,
         expected,
     )?;
     // R6:静默完成同属成功完成的区域截图,同样刷新"上次区域"。
@@ -4184,6 +4222,15 @@ mod tests {
             QuietAction::Pin
         );
         assert!(serde_json::from_str::<QuietAction>("\"ocr\"").is_err());
+    }
+
+    #[test]
+    fn explicit_save_does_not_write_the_quiet_frame_to_the_clipboard() {
+        // 回归：操作条「保存」曾经先强制复制再尝试保存，原生壳没有保存入口时
+        // 用户只看到剪贴板被改写。只有复制/贴图保留静默复制。
+        assert!(quiet_action_copies_clipboard(QuietAction::Copy));
+        assert!(quiet_action_copies_clipboard(QuietAction::Pin));
+        assert!(!quiet_action_copies_clipboard(QuietAction::Save));
     }
 
     #[test]

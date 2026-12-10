@@ -56,6 +56,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Assert no WebView toolchain in the Linux dependency graph
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for crate in tauri tauri-runtime-wry wry webkit2gtk; do
+            if cargo tree --locked --manifest-path src-tauri/Cargo.toml -i "$crate" >/dev/null 2>&1; then
+              echo "::error::Linux build still depends on $crate; the native app must not require WebKitGTK"
+              exit 1
+            fi
+          done
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
@@ -156,6 +166,13 @@ jobs:
           mkdir -p "$work/deb"
           dpkg-deb -x "$deb" "$work/deb"
           "$work/deb/usr/lib/cropmark/cropmark" --help
+          # 原生二进制不得链接 WebKitGTK/GTK/AppIndicator：这是 R2/R16 的
+          # "无 WebView 运行库" 安装证据，而不仅是编译期声明。
+          if ldd "$work/deb/usr/lib/cropmark/cropmark" | grep -Eiq 'libwebkit|libgtk|libappindicator'; then
+            echo "::error::packaged binary still links a WebView/GTK runtime"
+            ldd "$work/deb/usr/lib/cropmark/cropmark"
+            exit 1
+          fi
           (cd "$work" && "$appimage" --appimage-extract >/dev/null && \
             ./squashfs-root/AppRun --help && \
             test -d ./squashfs-root/usr/lib/cropmark/models)

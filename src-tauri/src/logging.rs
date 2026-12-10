@@ -31,6 +31,25 @@ static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static LOGGER_INSTALLED: AtomicBool = AtomicBool::new(false);
 static LOG_FILE_ON: AtomicBool = AtomicBool::new(false);
 
+/// 启动就绪时间点记录。托盘/热键/窗口初始化结束后调用一次。
+///
+/// 与 0.3.48 的 `CROPMARK_STARTUP_TIMING` 门控日志保持同一行格式：
+/// `elapsed_ms` 从 [`crate::ui::runtime::run`] 入口起算，`epoch_ms` 为就绪时刻
+/// 的 Unix 毫秒，便于同一台机器上对比迁移前后冷启动。未设置环境变量时只写
+/// 常驻文件日志，不额外输出 stderr。
+pub fn startup_ready(started: std::time::Instant, tray_ready: bool) {
+    let elapsed_ms = started.elapsed().as_millis();
+    let tray = if tray_ready { "ready" } else { "unavailable" };
+    log::info!("startup ready tray={tray} elapsed_ms={elapsed_ms}");
+    if std::env::var_os("CROPMARK_STARTUP_TIMING").is_none() {
+        return;
+    }
+    let epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    eprintln!("Cropmark: startup ready tray={tray} elapsed_ms={elapsed_ms} epoch_ms={epoch_ms}");
+}
+
 /// native 宿主：在任何窗口/热键初始化前安装日志与 panic hook。
 ///
 /// 返回是否成功挂上文件目标；目录不可写时仍安装 stdout（调试构建）日志，
