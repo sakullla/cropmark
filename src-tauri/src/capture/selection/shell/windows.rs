@@ -49,10 +49,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETCURSOR, WM_SETFOCUS, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+#[cfg(test)]
 use crate::annotate::Annotation;
 use crate::capture::buffer::Frame;
 use crate::capture::error::CaptureError;
-use crate::capture::geometry::{MonitorGeom, PhysicalRect};
+use crate::capture::geometry::MonitorGeom;
+#[cfg(test)]
+use crate::capture::geometry::PhysicalRect;
 use crate::capture::scroll::CaptureAxis;
 use crate::capture::selection::composer::{self, Composer};
 use crate::capture::selection::{
@@ -60,6 +63,7 @@ use crate::capture::selection::{
     LogicalKey, Scene, SelectionAction, SelectionEngine, SnapWorker, ToolMode,
 };
 use crate::capture::session::QuietAction;
+use super::{RegionOutcome, ShellHooks, WorkspaceOutcome, WorkspaceRequest};
 use crate::capture::snap;
 
 const CLASS: &str = "CropmarkRegionOverlay";
@@ -101,31 +105,6 @@ const VK_S: u32 = 0x53;
 const VK_T: u32 = 0x54;
 const VK_X: u32 = 0x58;
 
-/// 壳的最终结果:会话层据此选择完成路径。R21 起携带即时标注图元
-/// (坐标相对冻结帧物理像素,由会话层平移到裁剪坐标系)。
-#[derive(Debug, Clone, PartialEq)]
-pub enum RegionOutcome {
-    /// Enter 确认:rect 交给网页浮层,壳本身不结束截图也不打开预览。
-    Preview(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的「标注」动作:rect 强制走预览编辑器,不受静默完成配置影响。
-    Annotate(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的「取字」动作:rect 提交工作区覆盖层并在打开后自动进入
-    /// 取字(R2);不在壳上写剪贴板。
-    Ocr(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的「识别二维码」动作(R4):rect 提交工作区覆盖层并在打开
-    /// 后自动开始本地识别;不自动复制、不打开链接。
-    Qr(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的 copy/save/pin 动作:rect 走 Quiet 完成路径并执行动作。
-    Quiet(PhysicalRect, QuietAction, Vec<Annotation>),
-    /// R1/R5 操作条/菜单的长截图动作:rect 交给会话层开始滚动会话;轴为
-    /// 初始方向(默认纵向,控制窗在首个内容变化前可切换)。
-    LongCapture(PhysicalRect, Vec<Annotation>, CaptureAxis),
-    /// R3 操作条/菜单的录屏动作:rect 交给会话层开始录制会话(设置开关门控)。
-    Recording(PhysicalRect, Vec<Annotation>),
-    /// Esc 或菜单「取消」:整个会话取消。
-    Cancelled,
-}
-
 /// 引擎 + 合成/呈现缓冲。独立成结构使呈现路径可脱离 AppHandle 测量。
 struct Canvas {
     engine: SelectionEngine,
@@ -141,18 +120,6 @@ struct Canvas {
     last_scene: Option<Scene>,
 }
 
-/// 壳侧回调:色值复制等副作用由会话层注入,壳不直接触碰 tauri 运行时
-/// (在壳内实例化 AppHandle 方法会把 tauri-runtime-wry 的 dialog 模块链入
-/// 测试二进制;其静态引用的 comctl32!TaskDialogIndirect 是 v6-only 导出,
-/// 无激活上下文的测试 exe 以 STATUS_ENTRYPOINT_NOT_FOUND 崩溃)。
-#[derive(Debug, Clone, Copy)]
-pub struct ShellHooks {
-    /// 复制色值文本并给出反馈;参数为完整文本与 HEX 简写。
-    pub copy_color: fn(text: &str, hex: &str),
-    /// 录屏区域放不进格式时的说明。壳保持打开,由会话层提示。
-    pub notify: fn(message: &str),
-}
-
 struct ShellState {
     hooks: ShellHooks,
     canvas: Canvas,
@@ -160,6 +127,8 @@ struct ShellState {
     /// Ctrl 按下状态:即时标注的撤销/重做快捷键(Ctrl+Z / Ctrl+Y)判定。
     ctrl_down: bool,
     outcome: Option<RegionOutcome>,
+    /// Window 工作区确认的窗口 id;与 `outcome` 互斥。
+    window_outcome: Option<String>,
     timing: bool,
     /// 冻结帧 DPI 缩放(frame.scale):十字光标按它 keyed 重建。
     scale: f64,
@@ -224,15 +193,17 @@ thread_local! {
     static STATE: RefCell<Option<ShellState>> = const { RefCell::new(None) };
 }
 
-/// 驱动一次区域选区:创建全屏置顶窗并泵消息直到引擎给出终态。
-pub fn pick_region(
+/// 驱动一次原生覆盖层会话(区域/窗口/整帧工作区):创建全屏置顶窗并泵
+/// 消息直到引擎给出终态。
+pub fn pick_workspace(
     frame: &Frame,
     monitor: &MonitorGeom,
+    request: WorkspaceRequest,
     flags: FeatureFlags,
     annotation_options: AnnotationOptions,
     hooks: ShellHooks,
-) -> Result<RegionOutcome, CaptureError> {
-    run_shell(frame, monitor, flags, annotation_options, hooks)
+) -> Result<WorkspaceOutcome, CaptureError> {
+    run_shell(frame, monitor, request, flags, annotation_options, hooks)
 }
 
 /// 请求关闭当前选区壳(线程安全,可从任意线程调用):wm_close 走默认窗口
@@ -319,11 +290,12 @@ pub fn show_scroll_control_unfocused(hwnd: HWND) {
 fn run_shell(
     frame: &Frame,
     monitor: &MonitorGeom,
+    request: WorkspaceRequest,
     flags: FeatureFlags,
     annotation_options: AnnotationOptions,
     hooks: ShellHooks,
-) -> Result<RegionOutcome, CaptureError> {
-    let composer = Composer::new(frame)?;
+) -> Result<WorkspaceOutcome, CaptureError> {
+    let composer = Composer::new(frame)?.with_workspace_fixed(request.mode.is_fixed());
     let (frame_w, frame_h) = composer.size();
     let width = frame_w.min(monitor.physical_width).max(1) as i32;
     let height = frame_h.min(monitor.physical_height).max(1) as i32;
@@ -346,6 +318,7 @@ fn run_shell(
                 // 注入冻结帧 DPI 缩放:chrome(放大镜面板)光标命中需要。
                 engine: SelectionEngine::new(width as u32, height as u32, flags)
                     .with_scale(frame.scale)
+                    .with_workspace(request)
                     .with_annotation_options(annotation_options)
                     // R7:元素级吸附(窗口/控件命中栈);平台检测不可用时
                     // provider 返回空栈,仅自由框选。
@@ -360,6 +333,7 @@ fn run_shell(
             shift_down: false,
             ctrl_down: false,
             outcome: None,
+            window_outcome: None,
             timing: std::env::var_os("CROPMARK_CAPTURE_TIMING").is_some(),
             scale: frame.scale,
             had_focus: false,
@@ -427,9 +401,15 @@ fn run_shell(
         let _ = DestroyWindow(hwnd);
         drain_thread_quit();
     }
-    Ok(state
-        .and_then(|state| state.outcome)
-        .unwrap_or(RegionOutcome::Cancelled))
+    Ok(match state {
+        Some(mut state) => match state.window_outcome.take() {
+            Some(window) => WorkspaceOutcome::Window(window),
+            None => WorkspaceOutcome::Region(
+                state.outcome.take().unwrap_or(RegionOutcome::Cancelled),
+            ),
+        },
+        None => WorkspaceOutcome::Region(RegionOutcome::Cancelled),
+    })
 }
 
 /// 录屏延时大于 0 时,确认后先保持选区矩形并重绘,再结束壳。Esc 放弃这次确认。
@@ -525,6 +505,13 @@ fn feed_event(state: &mut ShellState, event: InputEvent, hwnd: HWND) -> bool {
     match outcome {
         EngineOutcome::Redraw => {
             present(state.timing, hwnd, &mut state.canvas);
+            false
+        }
+        EngineOutcome::WindowSelected(index) => {
+            if let Some(window) = state.canvas.engine.workspace_windows().get(index) {
+                state.window_outcome = Some(window.id.clone());
+                return true;
+            }
             false
         }
         EngineOutcome::Confirmed(rect) => {
@@ -1029,12 +1016,24 @@ fn compose_canvas(canvas: &mut Canvas) -> Option<(Duration, composer::IntRect)> 
     if canvas.scratch.len() == expected && canvas.present_buf.len() == expected {
         let scene = canvas.engine.scene();
         let overlay = canvas.engine.annotation_overlay();
-        let dirty = canvas.composer.compose_into_dirty(
-            &scene,
-            &overlay,
-            &mut canvas.scratch,
-            canvas.last_scene.as_ref(),
-        );
+        let dirty = if canvas.engine.workspace_mode().is_window() {
+            let windows = canvas.engine.workspace_windows();
+            let hovered = canvas.engine.workspace_hovered();
+            canvas.composer.compose_into_dirty_workspace(
+                &scene,
+                &overlay,
+                windows,
+                hovered,
+                &mut canvas.scratch,
+            )
+        } else {
+            canvas.composer.compose_into_dirty(
+                &scene,
+                &overlay,
+                &mut canvas.scratch,
+                canvas.last_scene.as_ref(),
+            )
+        };
         swizzle_rect(
             &canvas.scratch,
             &mut canvas.present_buf,
@@ -1918,6 +1917,7 @@ mod tests {
             shift_down: false,
             ctrl_down: false,
             outcome: None,
+            window_outcome: None,
             timing: false,
             scale: frame.scale,
             had_focus: true,

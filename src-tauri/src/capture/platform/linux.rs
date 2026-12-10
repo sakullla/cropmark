@@ -133,7 +133,16 @@ fn uses_portal() -> bool {
 }
 
 fn portal_fullscreen() -> Result<Frame, CaptureError> {
-    pollster::block_on(portal_fullscreen_async())
+    pollster::block_on(portal_screenshot_async(false))
+}
+
+/// GNOME 等不支持 layer-shell 的 Wayland 会话:用 portal 交互截图替代原生
+/// 覆盖层。返回已解码帧,由会话层进入 Cropmark 预览;不打开 WebView。
+pub fn portal_interactive_screenshot() -> Result<Frame, CaptureError> {
+    if !uses_portal() {
+        return Err(CaptureError::unavailable(PORTAL_UNAVAILABLE_KEY));
+    }
+    pollster::block_on(portal_screenshot_async(true))
 }
 
 fn portal_cursor(frame: Frame, mode: CursorMode) -> (Frame, CursorOutcome) {
@@ -145,10 +154,10 @@ fn portal_cursor(frame: Frame, mode: CursorMode) -> (Frame, CursorOutcome) {
     (frame, outcome)
 }
 
-async fn portal_fullscreen_async() -> Result<Frame, CaptureError> {
+async fn portal_screenshot_async(interactive: bool) -> Result<Frame, CaptureError> {
     let request = ashpd::desktop::screenshot::Screenshot::request()
-        .interactive(false)
-        .modal(false);
+        .interactive(interactive)
+        .modal(interactive);
     let response = request
         .send()
         .await

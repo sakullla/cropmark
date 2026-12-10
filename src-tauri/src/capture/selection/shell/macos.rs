@@ -70,10 +70,11 @@ use objc2_foundation::{
     NSString,
 };
 
-use crate::annotate::Annotation;
 use crate::capture::buffer::Frame;
 use crate::capture::error::CaptureError;
-use crate::capture::geometry::{self, MonitorGeom, PhysicalRect};
+use crate::capture::geometry::{self, MonitorGeom};
+#[cfg(test)]
+use crate::capture::geometry::PhysicalRect;
 use crate::capture::scroll::CaptureAxis;
 use crate::capture::selection::composer::{self, Composer};
 use crate::capture::selection::{
@@ -81,6 +82,7 @@ use crate::capture::selection::{
     InputEvent, LogicalKey, SelectionAction, SelectionEngine, SnapWorker, ToolMode,
 };
 use crate::capture::session::QuietAction;
+use super::{RegionOutcome, ShellHooks, WorkspaceOutcome, WorkspaceRequest};
 use crate::capture::snap::{FrameSnap, SnapContext};
 
 // macOS Carbon 键码(HIToolbox/Events.h,kVK_*;与键盘布局无关的物理键位)。
@@ -111,32 +113,6 @@ const KC_ANSI_S: u16 = 0x01;
 const KC_ANSI_T: u16 = 0x11;
 const KC_ANSI_X: u16 = 0x07;
 
-/// 壳的最终结果:会话层据此选择完成路径(与 Windows 壳同构)。
-/// R21 起携带即时标注图元;文本输入经 `NSTextInputClient` 接入,
-/// `AnnotationOptions::text_input` 为真,工具条含文字工具。
-#[derive(Debug, Clone, PartialEq)]
-pub enum RegionOutcome {
-    /// Enter 确认:rect 交给网页浮层,壳本身不结束截图也不打开预览。
-    Preview(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的「标注」动作:rect 强制走预览编辑器,不受静默完成配置影响。
-    Annotate(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的「取字」动作:rect 提交工作区覆盖层并在打开后自动进入
-    /// 取字(R2);不在壳上写剪贴板。
-    Ocr(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的「识别二维码」动作(R4):rect 提交工作区覆盖层并在打开
-    /// 后自动开始本地识别;不自动复制、不打开链接。
-    Qr(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的 copy/save/pin 动作:rect 走 Quiet 完成路径并执行动作。
-    Quiet(PhysicalRect, QuietAction, Vec<Annotation>),
-    /// R1/R5 操作条/菜单的长截图动作:rect 交给会话层开始滚动会话;轴为
-    /// 初始方向(默认纵向,控制窗在首个内容变化前可切换)。
-    LongCapture(PhysicalRect, Vec<Annotation>, CaptureAxis),
-    /// R3 操作条/菜单的录屏动作:rect 交给会话层开始录制会话(设置开关门控)。
-    Recording(PhysicalRect, Vec<Annotation>),
-    /// Esc 或菜单「取消」:整个会话取消。
-    Cancelled,
-}
-
 /// 引擎 + 合成/呈现缓冲。独立成结构使呈现路径可脱离 AppHandle 测量。
 struct Canvas {
     engine: SelectionEngine,
@@ -148,16 +124,6 @@ struct Canvas {
     present_buf: Vec<u8>,
     width: i32,
     height: i32,
-}
-
-/// 壳侧回调:色值复制等副作用由会话层注入,壳不直接触碰 tauri 运行时
-/// (与 Windows 壳同因:避免把 dialog 模块链入测试二进制)。
-#[derive(Debug, Clone, Copy)]
-pub struct ShellHooks {
-    /// 复制色值文本并给出反馈;参数为完整文本与 HEX 简写。
-    pub copy_color: fn(text: &str, hex: &str),
-    /// 录屏区域放不进格式时的说明。壳保持打开,由会话层提示。
-    pub notify: fn(message: &str),
 }
 
 struct ShellState {
@@ -177,6 +143,8 @@ struct ShellState {
     /// 有待 AppKit 合批刷新的合成帧;只 setNeedsDisplay,不强制 display。
     dirty: bool,
     outcome: Option<RegionOutcome>,
+    /// Window 工作区确认的窗口 id;与 `outcome` 互斥,二者先到者结束会话。
+    window_outcome: Option<String>,
     timing: bool,
     /// 选区层 present 日志节流,避免每次鼠标移动刷 stderr。
     last_present_log: Option<Instant>,
@@ -193,7 +161,7 @@ struct ShellState {
     window: Option<Retained<KeyWindow>>,
     view: Option<Retained<SelectionView>>,
     monitor: Option<Retained<AnyObject>>,
-    done: Option<Sender<Result<RegionOutcome, CaptureError>>>,
+    done: Option<Sender<Result<WorkspaceOutcome, CaptureError>>>,
     /// 会话吸附线程。平台 hit 卡住时 Drop 只分离,不在主线程 join。
     snap: Option<SnapWorker>,
     /// 主 run loop 上的结果轮询定时器;壳结束时 invalidate。
@@ -917,16 +885,18 @@ struct ShellGeometry {
     physical_y: i32,
 }
 
-/// 驱动一次区域选区:在指针所在屏创建无边框置顶窗并泵事件直到终态。
-/// 可在任意线程调用;非主线程时整体派发到主线程执行,进入主线程有界超时。
-pub fn pick_region(
+/// 驱动一次原生覆盖层会话(区域/窗口/整帧工作区):在指针所在屏创建
+/// 无边框置顶窗并泵事件直到终态。可在任意线程调用;非主线程时整体派发到
+/// 主线程执行,进入主线程有界超时。
+pub fn pick_workspace(
     frame: &Frame,
     monitor: &MonitorGeom,
+    request: WorkspaceRequest,
     flags: FeatureFlags,
     annotation_options: AnnotationOptions,
     hooks: ShellHooks,
-) -> Result<RegionOutcome, CaptureError> {
-    let composer = Composer::new(frame)?;
+) -> Result<WorkspaceOutcome, CaptureError> {
+    let composer = Composer::new(frame)?.with_workspace_fixed(request.mode.is_fixed());
     let (frame_w, frame_h) = composer.size();
     let width = frame_w.min(monitor.physical_width).max(1) as i32;
     let height = frame_h.min(monitor.physical_height).max(1) as i32;
@@ -934,6 +904,7 @@ pub fn pick_region(
     let canvas = Canvas {
         engine: SelectionEngine::new(width as u32, height as u32, flags)
             .with_scale(frame.scale)
+            .with_workspace(request)
             .with_annotation_options(annotation_options)
             // R7:元素级吸附(窗口/控件命中栈);平台检测不可用时 provider
             // 返回空栈,仅自由框选。
@@ -985,7 +956,7 @@ struct MainThreadJob {
     hooks: ShellHooks,
     abandoned: Arc<AtomicBool>,
     started: Sender<()>,
-    done: Sender<Result<RegionOutcome, CaptureError>>,
+    done: Sender<Result<WorkspaceOutcome, CaptureError>>,
 }
 
 /// 经主 run loop 异步派发并有界等待"已进入主线程"(ADR-17);壳的真正执行时间由
@@ -995,10 +966,10 @@ fn run_on_main_thread(
     canvas: Canvas,
     geometry: ShellGeometry,
     hooks: ShellHooks,
-) -> Result<RegionOutcome, CaptureError> {
+) -> Result<WorkspaceOutcome, CaptureError> {
     let abandoned = Arc::new(AtomicBool::new(false));
     let (started_tx, started_rx) = mpsc::channel::<()>();
-    let (done_tx, done_rx) = mpsc::channel::<Result<RegionOutcome, CaptureError>>();
+    let (done_tx, done_rx) = mpsc::channel::<Result<WorkspaceOutcome, CaptureError>>();
     let job = Box::new(MainThreadJob {
         canvas: Some(canvas),
         geometry,
@@ -1080,7 +1051,7 @@ fn start_shell(
     geometry: ShellGeometry,
     hooks: ShellHooks,
     abandoned: Arc<AtomicBool>,
-    done: Sender<Result<RegionOutcome, CaptureError>>,
+    done: Sender<Result<WorkspaceOutcome, CaptureError>>,
 ) -> Result<(), CaptureError> {
     let close_baseline = SHELL_CLOSE_EPOCH.load(Ordering::SeqCst);
     let timing = timing_enabled();
@@ -1094,7 +1065,7 @@ fn start_shell(
         if timing {
             eprintln!("Cropmark macos shell: abandoned before window creation");
         }
-        let _ = done.send(Ok(RegionOutcome::Cancelled));
+        let _ = done.send(Ok(WorkspaceOutcome::Region(RegionOutcome::Cancelled)));
         return Ok(());
     }
     let frame = screen_frame_for(mtm, &geometry);
@@ -1138,6 +1109,7 @@ fn start_shell(
             image: None,
             dirty: false,
             outcome: None,
+            window_outcome: None,
             timing,
             last_present_log: None,
             applied_cursor: Some(CursorKind::Crosshair),
@@ -1236,7 +1208,7 @@ fn finish_shell_if_needed() {
             return false;
         };
         if should_cancel(
-            state.outcome.is_some(),
+            state.outcome.is_some() || state.window_outcome.is_some(),
             state.abandoned.load(Ordering::SeqCst),
             state.close_baseline,
             SHELL_CLOSE_EPOCH.load(Ordering::SeqCst),
@@ -1246,7 +1218,7 @@ fn finish_shell_if_needed() {
             }
             state.outcome = Some(RegionOutcome::Cancelled);
         }
-        state.outcome.is_some()
+        state.outcome.is_some() || state.window_outcome.is_some()
     });
     if ready {
         // 不能在 NSEvent 监听/视图回调里同步 removeMonitor,否则 AppKit 会拆掉
@@ -1277,7 +1249,12 @@ fn finish_shell() {
         window.orderOut(None);
     }
     NSCursor::arrowCursor().set();
-    let outcome = state.outcome.unwrap_or(RegionOutcome::Cancelled);
+    let outcome = match state.window_outcome.take() {
+        Some(window) => WorkspaceOutcome::Window(window),
+        None => WorkspaceOutcome::Region(
+            state.outcome.take().unwrap_or(RegionOutcome::Cancelled),
+        ),
+    };
     if state.timing {
         eprintln!("Cropmark macos shell: outcome={outcome:?}");
     }
@@ -1761,6 +1738,11 @@ fn feed_event(state: &mut ShellState, event: InputEvent, view: &SelectionView) {
         EngineOutcome::Redraw => {
             present(state, view);
         }
+        EngineOutcome::WindowSelected(index) => {
+            if let Some(window) = state.canvas.engine.workspace_windows().get(index) {
+                state.window_outcome = Some(window.id.clone());
+            }
+        }
         EngineOutcome::Confirmed(rect) => {
             if hold_recording_rect(state, view) {
                 state.outcome = Some(RegionOutcome::Preview(
@@ -2088,9 +2070,21 @@ fn compose_canvas(canvas: &mut Canvas) -> Option<Duration> {
     if canvas.scratch.len() == expected {
         let scene = canvas.engine.scene();
         let overlay = canvas.engine.annotation_overlay();
-        canvas
-            .composer
-            .compose_into_with_overlay(&scene, &overlay, &mut canvas.scratch);
+        if canvas.engine.workspace_mode().is_window() {
+            let windows = canvas.engine.workspace_windows();
+            let hovered = canvas.engine.workspace_hovered();
+            canvas.composer.compose_into_workspace(
+                &scene,
+                &overlay,
+                windows,
+                hovered,
+                &mut canvas.scratch,
+            );
+        } else {
+            canvas
+                .composer
+                .compose_into_with_overlay(&scene, &overlay, &mut canvas.scratch);
+        }
         return Some(started.elapsed());
     }
     None

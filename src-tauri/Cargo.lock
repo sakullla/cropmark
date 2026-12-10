@@ -1197,6 +1197,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smappservice-rs",
+ "smithay-client-toolkit 0.20.0",
  "tauri",
  "tauri-build",
  "tauri-plugin-global-shortcut",

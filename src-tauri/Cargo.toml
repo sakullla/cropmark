@@ -150,6 +150,9 @@ objc2-foundation = { version = "0.3.2", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
 url = "2"
+# ADR-6:Wayland layer-shell 覆盖层(compositor/shm/layer-shell + calloop 事件源)。
+# xkbcommon 关闭:键盘用原始 evdev 键码映射,不新增 pkg-config 依赖。
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
 # 区域选区壳(selection/shell/linux.rs):X11 override-redirect 窗 +
 # MIT-SHM/XPutImage 呈现;libc 用于共享内存段(shmget/shmat)。
 x11rb = { version = "0.13", features = ["randr", "shm"] }

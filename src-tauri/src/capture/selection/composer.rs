@@ -13,7 +13,7 @@ use super::icons;
 use super::text;
 use super::{
     AnnotationOverlay, AnnotationTool, EdgeKind, FeatureFlags, HandleKind, Scene, SelectionAction,
-    ToolMode,
+    ToolMode, WorkspaceWindow,
 };
 use crate::annotate::raster;
 use crate::capture::buffer::{validate_frame, Frame};
@@ -407,6 +407,16 @@ pub fn toolbar_buttons(flags: FeatureFlags, text_input: bool) -> Vec<SelectionAc
     if flags.toolbar_copy {
         buttons.push(SelectionAction::Copy);
     }
+    // 整帧工作区直接暴露取字/二维码入口(Web 工作区动作条同构);普通区域
+    // 仍只放在右键/「更多」菜单里,避免选区横条变宽。
+    if flags.workspace_bar {
+        if flags.ocr_entry {
+            buttons.push(SelectionAction::Ocr);
+        }
+        if flags.qr_entry {
+            buttons.push(SelectionAction::Qr);
+        }
+    }
     buttons.push(SelectionAction::Cancel);
     buttons
 }
@@ -420,10 +430,12 @@ fn pinned_menu_actions(flags: FeatureFlags) -> Vec<SelectionAction> {
     if flags.recording {
         actions.push(SelectionAction::Recording);
     }
-    if flags.ocr_entry {
+    // 整帧工作区里取字/二维码已经在主行,不再重复塞进菜单;溢出时由
+    // `fit_toolbar_row` 照常把它们挪进菜单。
+    if flags.ocr_entry && !flags.workspace_bar {
         actions.push(SelectionAction::Ocr);
     }
-    if flags.qr_entry {
+    if flags.qr_entry && !flags.workspace_bar {
         actions.push(SelectionAction::Qr);
     }
     if flags.inline_annotation {
@@ -1181,6 +1193,9 @@ pub struct Composer {
     annotation_cache: RefCell<Option<AnnotationCache>>,
     /// 样式条位于主行外侧,工具切换/关闭时必须同时擦除上一帧的位置。
     previous_style_bounds: RefCell<Option<IntRect>>,
+    /// 整帧工作区(Fullscreen):不铺暗幕、不挖洞、不画裁剪手柄/徽标,只在
+    /// 原图上叠加即时标注与动作条(ADR-2 / Web 工作区 `fixed` 同构)。
+    workspace_fixed: bool,
 }
 
 /// 跟当前工具走的样式控件。没选中工具时不出现。
@@ -1423,7 +1438,26 @@ impl Composer {
             dimmed,
             annotation_cache: RefCell::new(None),
             previous_style_bounds: RefCell::new(None),
+            workspace_fixed: false,
         })
+    }
+
+    /// 整帧工作区合成器:原图直出 + 选区 chrome 裁剪(见 `workspace_fixed`)。
+    pub fn with_workspace_fixed(mut self, fixed: bool) -> Self {
+        self.workspace_fixed = fixed;
+        self
+    }
+
+    pub fn workspace_fixed(&self) -> bool {
+        self.workspace_fixed
+    }
+
+    fn background(&self) -> &[u8] {
+        if self.workspace_fixed {
+            &self.original
+        } else {
+            &self.dimmed
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -1444,7 +1478,7 @@ impl Composer {
 
     /// 合成完整一帧(长度等于冻结帧的 RGBA 缓冲)。
     pub fn compose(&self, scene: &Scene) -> Vec<u8> {
-        let mut out = self.dimmed.clone();
+        let mut out = self.background().to_vec();
         self.compose_into(scene, &mut out);
         out
     }
@@ -1453,7 +1487,7 @@ impl Composer {
     /// 标注工具条。渲染复用 `annotate::raster` 的图元绘制,与最终
     /// `rasterize` 同几何/颜色,保证所见即所得。
     pub fn compose_with_overlay(&self, scene: &Scene, overlay: &AnnotationOverlay) -> Vec<u8> {
-        let mut out = self.dimmed.clone();
+        let mut out = self.background().to_vec();
         self.compose_into_with_overlay(scene, overlay, &mut out);
         out
     }
@@ -1473,6 +1507,85 @@ impl Composer {
         out: &mut [u8],
     ) {
         self.compose_into_inner(scene, Some(overlay), out, None);
+    }
+
+    /// 工作区窗口选择合成:先按普通场景合成(悬停窗口由 `snap_highlight`
+    /// 画强调描边),再为其余候选窗口补细描边。整帧重绘,不做脏矩形。
+    pub fn compose_into_workspace(
+        &self,
+        scene: &Scene,
+        overlay: &AnnotationOverlay,
+        windows: &[WorkspaceWindow],
+        hovered: Option<usize>,
+        out: &mut [u8],
+    ) {
+        self.compose_into_inner(scene, Some(overlay), out, None);
+        self.draw_workspace_windows(out, windows, hovered);
+    }
+
+    /// 工作区窗口选择脏矩形入口:窗口候选轮廓与悬停变化没有稳定的脏区
+    /// 来源,直接整帧重绘并返回全屏矩形;调用频率与普通鼠标移动一致。
+    pub fn compose_into_dirty_workspace(
+        &self,
+        scene: &Scene,
+        overlay: &AnnotationOverlay,
+        windows: &[WorkspaceWindow],
+        hovered: Option<usize>,
+        out: &mut [u8],
+    ) -> IntRect {
+        self.compose_into_workspace(scene, overlay, windows, hovered, out);
+        IntRect {
+            x: 0,
+            y: 0,
+            width: self.width as i32,
+            height: self.height as i32,
+        }
+    }
+
+    fn draw_workspace_windows(
+        &self,
+        out: &mut [u8],
+        windows: &[WorkspaceWindow],
+        hovered: Option<usize>,
+    ) {
+        let scheme = system_prefers_dark();
+        let halo = halo_for_scheme(scheme);
+        let ink = if scheme == Some(true) {
+            [235, 238, 245, 150]
+        } else {
+            [28, 32, 42, 150]
+        };
+        for (index, window) in windows.iter().enumerate() {
+            if Some(index) == hovered {
+                continue;
+            }
+            let rect = IntRect::from(window.rect);
+            if rect.is_empty() {
+                continue;
+            }
+            paint_outline_band(
+                out,
+                self.width,
+                self.height,
+                rect.x - 1,
+                rect.y - 1,
+                rect.right(),
+                rect.bottom(),
+                1,
+                halo,
+            );
+            paint_outline_band(
+                out,
+                self.width,
+                self.height,
+                rect.x,
+                rect.y,
+                rect.right() - 1,
+                rect.bottom() - 1,
+                1,
+                ink,
+            );
+        }
     }
 
     /// 脏矩形合成:只从暗幕恢复 `prev` 与当前场景的视觉差集,再重绘 chrome。
@@ -1499,6 +1612,7 @@ impl Composer {
             dirty = dirty.union(bounds.inflate(2)).clamp_to(screen);
         }
         let cursor_follow = !annotating
+            && !self.workspace_fixed
             && prev.is_some_and(|prev| {
                 prev.selection == scene.selection
                     && prev.snap_highlight == scene.snap_highlight
@@ -1514,7 +1628,7 @@ impl Composer {
             if !chrome.intersect(dirty).is_empty() {
                 dirty = dirty.union(chrome).inflate(2).clamp_to(screen);
             }
-            restore_rect(out, &self.dimmed, self.width as usize, dirty);
+            restore_rect(out, self.background(), self.width as usize, dirty);
             if let Some(selection) = scene.selection {
                 punch_hole(
                     out,
@@ -1588,32 +1702,44 @@ impl Composer {
         dirty: Option<IntRect>,
     ) {
         let (w, h) = (self.width, self.height);
+        let background = self.background();
         if let Some(dirty) = dirty {
-            restore_rect(out, &self.dimmed, w as usize, dirty);
+            restore_rect(out, background, w as usize, dirty);
         } else {
-            out.copy_from_slice(&self.dimmed);
+            out.copy_from_slice(background);
         }
         if let Some(selection) = scene.selection {
-            punch_hole(out, &self.original, w as usize, selection, dirty);
-            if let Some(overlay) = overlay {
-                self.draw_annotations(out, selection, overlay);
-            }
-            outline_selection(out, w, h, selection);
-            self.draw_handles(out, w, h, selection);
-            let text_input = overlay.map(|overlay| overlay.text_input).unwrap_or(false);
-            if scene.cursor_valid {
-                self.draw_size_badge(
-                    out,
-                    w,
-                    h,
-                    selection,
-                    scene.cursor,
-                    self.size_badge_obstacle(scene, selection, text_input),
-                    scene.flags.record_fps,
-                );
-            }
-            if scene.toolbar_visible {
-                self.draw_unified_toolbar(out, w, h, selection, scene, overlay);
+            if self.workspace_fixed {
+                // 整帧工作区:帧已定,不再开洞/描边/手柄/尺寸徽标;标注直接
+                // 画在原图上,动作条照常悬浮。
+                if let Some(overlay) = overlay {
+                    self.draw_annotations(out, selection, overlay);
+                }
+                if scene.toolbar_visible {
+                    self.draw_unified_toolbar(out, w, h, selection, scene, overlay);
+                }
+            } else {
+                punch_hole(out, &self.original, w as usize, selection, dirty);
+                if let Some(overlay) = overlay {
+                    self.draw_annotations(out, selection, overlay);
+                }
+                outline_selection(out, w, h, selection);
+                self.draw_handles(out, w, h, selection);
+                let text_input = overlay.map(|overlay| overlay.text_input).unwrap_or(false);
+                if scene.cursor_valid {
+                    self.draw_size_badge(
+                        out,
+                        w,
+                        h,
+                        selection,
+                        scene.cursor,
+                        self.size_badge_obstacle(scene, selection, text_input),
+                        scene.flags.record_fps,
+                    );
+                }
+                if scene.toolbar_visible {
+                    self.draw_unified_toolbar(out, w, h, selection, scene, overlay);
+                }
             }
         } else if let Some(rect) = scene.snap_highlight {
             // R7:尚无选区时的悬停吸附高亮(窗口/控件边界 + 尺寸徽标)。
@@ -1626,7 +1752,7 @@ impl Composer {
             let text_input = overlay.map(|overlay| overlay.text_input).unwrap_or(false);
             self.draw_menu(out, w, h, scene, text_input);
         }
-        if magnifier_visible(scene) {
+        if magnifier_visible(scene) && !self.workspace_fixed {
             self.draw_magnifier(out, w, h, scene.cursor);
         }
         if !scene.more_open {
@@ -5812,4 +5938,114 @@ mod tests {
             "toolbar corner should have smooth anti-aliased transition pixels, got {intermediate}"
         );
     }
+    fn composite_pixel(out: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * width + x) * 4) as usize;
+        out[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn workspace_fixed_keeps_source_pixels_and_skips_crop_chrome() {
+        let source = [20, 40, 60, 255];
+        let frame = solid_frame(400, 300, source);
+        let composer = Composer::new(&frame).unwrap().with_workspace_fixed(true);
+        let scene = Scene {
+            selection: Some(PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 300,
+            }),
+            cursor: (20, 20),
+            cursor_valid: true,
+            flags: FeatureFlags {
+                workspace_bar: true,
+                ..FeatureFlags::default()
+            },
+            toolbar_visible: true,
+            menu_open: false,
+            menu_anchor: (0, 0),
+            more_open: false,
+            snap_highlight: None,
+            menu_scroll: 0,
+        };
+        let annotations = [];
+        let overlay = annotation_overlay(&annotations, None, None, 0);
+        let out = composer.compose_with_overlay(&scene, &overlay);
+        // 整帧工作区不再压暗:远离 chrome 的像素保持冻结帧原色。
+        assert_eq!(composite_pixel(&out, 400, 5, 5), source);
+        // 动作条仍绘制(存在非原色像素),但不画裁剪手柄/描边。
+        let changed = out
+            .chunks_exact(4)
+            .zip(frame.rgba.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 200, "workspace toolbar should be drawn");
+
+        let normal = Composer::new(&frame).unwrap();
+        let region_scene = Scene {
+            selection: Some(PhysicalRect {
+                x: 20,
+                y: 20,
+                width: 100,
+                height: 60,
+            }),
+            ..scene
+        };
+        let dimmed = normal.compose_with_overlay(&region_scene, &overlay);
+        assert_ne!(
+            composite_pixel(&dimmed, 400, 5, 5),
+            source,
+            "region composer still shades outside the selection"
+        );
+        assert_eq!(
+            composite_pixel(&dimmed, 400, 60, 50),
+            source,
+            "region composer exposes the selected hole"
+        );
+    }
+
+    #[test]
+    fn workspace_window_candidates_draw_outlines_for_unhovered_windows() {
+        let source = [90, 110, 130, 255];
+        let frame = solid_frame(400, 300, source);
+        let composer = Composer::new(&frame).unwrap();
+        let scene = Scene {
+            selection: None,
+            cursor: (20, 20),
+            cursor_valid: true,
+            flags: FeatureFlags::default(),
+            toolbar_visible: false,
+            menu_open: false,
+            menu_anchor: (0, 0),
+            more_open: false,
+            snap_highlight: None,
+            menu_scroll: 0,
+        };
+        let annotations = [];
+        let overlay = annotation_overlay(&annotations, None, None, 0);
+        let windows = [WorkspaceWindow {
+            id: "w".into(),
+            title: "Window".into(),
+            rect: PhysicalRect {
+                x: 40,
+                y: 30,
+                width: 120,
+                height: 80,
+            },
+        }];
+        let base = composer.compose(&scene);
+        let mut out = vec![0; frame.rgba.len()];
+        composer.compose_into_workspace(&scene, &overlay, &windows, None, &mut out);
+        assert_ne!(
+            composite_pixel(&out, 400, 40, 70),
+            composite_pixel(&base, 400, 40, 70),
+            "window outline must be visible"
+        );
+        // 窗口内部不加填充也不挖洞:与仅压暗的基础合成一致。
+        assert_eq!(
+            composite_pixel(&out, 400, 100, 70),
+            composite_pixel(&base, 400, 100, 70)
+        );
+    }
+
 }

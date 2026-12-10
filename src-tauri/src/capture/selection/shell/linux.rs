@@ -32,7 +32,7 @@
 //!
 //! 接线说明:经 `capture/native_overlay.rs` 的 `#[path]` 分发挂入编译
 //! (ADR-008);session.rs 的 Linux `capture_region` 按会话类型分派——
-//! 非 Wayland 且 `$DISPLAY` 可用(含 XWayland)时调 `pick_region`,
+//! 非 Wayland 且 `$DISPLAY` 可用(含 XWayland)时调 `pick_workspace`,
 //! Wayland 维持 Web 覆盖层路径(portal 抓屏不变)。
 //!
 //! Wayland 处置:纯 Rust 无工具链建原生窗成本高,按 ADR-008 的执行期
@@ -61,10 +61,9 @@ use x11rb::protocol::Event as XEvent;
 use x11rb::rust_connection::RustConnection;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE, NO_SYMBOL};
 
-use crate::annotate::Annotation;
 use crate::capture::buffer::Frame;
 use crate::capture::error::CaptureError;
-use crate::capture::geometry::{MonitorGeom, PhysicalRect};
+use crate::capture::geometry::MonitorGeom;
 use crate::capture::scroll::CaptureAxis;
 use crate::capture::selection::composer::{self, Composer};
 use crate::capture::selection::{
@@ -72,6 +71,7 @@ use crate::capture::selection::{
     LogicalKey, SelectionAction, SelectionEngine, SnapWorker, ToolMode,
 };
 use crate::capture::session::QuietAction;
+use super::{RegionOutcome, ShellHooks, WorkspaceOutcome, WorkspaceRequest};
 use crate::capture::snap::{FrameSnap, SnapContext};
 
 // keysym 常量(X11/keysymdef.h;与键盘布局无关)。
@@ -440,42 +440,6 @@ fn apply_ready_snap(state: &mut ShellState, surface: &Surface<'_>) {
     }
 }
 
-/// 壳的最终结果:会话层据此选择完成路径(与 Windows 壳同构)。
-/// R21 起携带即时标注图元;X11 文本输入经 XIM(不可用时 Xlib 直输回退)
-/// 接入,`pick_region` 强制 `AnnotationOptions::text_input`,工具条含文字工具。
-#[derive(Debug, Clone, PartialEq)]
-pub enum RegionOutcome {
-    /// Enter 确认:rect 交给网页浮层,壳本身不结束截图也不打开预览。
-    Preview(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的「标注」动作:rect 强制走预览编辑器,不受静默完成配置影响。
-    Annotate(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的「取字」动作:rect 提交工作区覆盖层并在打开后自动进入
-    /// 取字(R2);不在壳上写剪贴板。
-    Ocr(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的「识别二维码」动作(R4):rect 提交工作区覆盖层并在打开
-    /// 后自动开始本地识别;不自动复制、不打开链接。
-    Qr(PhysicalRect, Vec<Annotation>),
-    /// 操作条/菜单的 copy/save/pin 动作:rect 走 Quiet 完成路径并执行动作。
-    Quiet(PhysicalRect, QuietAction, Vec<Annotation>),
-    /// R1/R5 操作条/菜单的长截图动作:rect 交给会话层开始滚动会话;轴为
-    /// 初始方向(默认纵向,控制窗在首个内容变化前可切换)。
-    LongCapture(PhysicalRect, Vec<Annotation>, CaptureAxis),
-    /// R3 操作条/菜单的录屏动作:rect 交给会话层开始录制会话(设置开关门控)。
-    Recording(PhysicalRect, Vec<Annotation>),
-    /// Esc 或菜单「取消」:整个会话取消。
-    Cancelled,
-}
-
-/// 壳侧回调:色值复制等副作用由会话层注入,壳不直接触碰 tauri 运行时
-/// (与 Windows 壳同因:避免把 dialog 模块链入测试二进制)。
-#[derive(Debug, Clone, Copy)]
-pub struct ShellHooks {
-    /// 复制色值文本并给出反馈;参数为完整文本与 HEX 简写。
-    pub copy_color: fn(text: &str, hex: &str),
-    /// 录屏区域放不进格式时的说明。壳保持打开,由会话层提示。
-    pub notify: fn(message: &str),
-}
-
 /// 单个颜色通道的掩码打包参数(shift + 有效位数)。
 #[derive(Debug, Clone, Copy)]
 struct ChannelPack {
@@ -591,6 +555,8 @@ struct ShellState {
     /// 最近一次应用的引擎提示;未变化时不重复切换请求。
     cursor_hint: Option<CursorHint>,
     outcome: Option<RegionOutcome>,
+    /// Window 工作区确认的窗口 id;与 `outcome` 互斥。
+    window_outcome: Option<String>,
     timing: bool,
     /// R21 文本输入通道(XIM);None = Xlib 不可用,直输走核心键盘映射。
     xim: Option<XimSession>,
@@ -1354,15 +1320,17 @@ fn direct_text_from_map(keyboard: &KeyboardMap, key: &XKeyEvent) -> Option<Strin
         .map(|ch| ch.to_string())
 }
 
-/// 驱动一次区域选区:创建 override-redirect 全屏窗并泵事件直到引擎终态。
-pub fn pick_region(
+/// 驱动一次原生覆盖层会话(区域/窗口/整帧工作区):创建 override-redirect
+/// 全屏窗并泵事件直到引擎终态。
+pub fn pick_workspace(
     frame: &Frame,
     monitor: &MonitorGeom,
+    request: WorkspaceRequest,
     flags: FeatureFlags,
     annotation_options: AnnotationOptions,
     hooks: ShellHooks,
-) -> Result<RegionOutcome, CaptureError> {
-    let composer = Composer::new(frame)?;
+) -> Result<WorkspaceOutcome, CaptureError> {
+    let composer = Composer::new(frame)?.with_workspace_fixed(request.mode.is_fixed());
     let (frame_w, frame_h) = composer.size();
     let width = frame_w.min(monitor.physical_width).max(1) as i32;
     let height = frame_h.min(monitor.physical_height).max(1) as i32;
@@ -1457,6 +1425,7 @@ pub fn pick_region(
             // 注入冻结帧 DPI 缩放:chrome(放大镜面板)光标命中需要。
             engine: SelectionEngine::new(width as u32, height as u32, flags)
                 .with_scale(frame.scale)
+                .with_workspace(request)
                 .with_annotation_options(annotation_options)
                 // R7:只记录能力。命中在 worker 上执行;不可用时请求得到空栈,
                 // Wayland 不进本壳,仍由会话层自由框选。
@@ -1471,6 +1440,7 @@ pub fn pick_region(
         cursors,
         cursor_hint: Some(CursorHint::Crosshair),
         outcome: None,
+        window_outcome: None,
         timing: std::env::var_os("CROPMARK_CAPTURE_TIMING").is_some(),
         xim,
         snap: Some(worker),
@@ -1540,7 +1510,13 @@ pub fn pick_region(
         let _ = conn.shm_detach(segment.seg);
     }
     let _ = conn.flush();
-    Ok(state.outcome.take().unwrap_or(RegionOutcome::Cancelled))
+    Ok(match state.outcome.take() {
+        Some(outcome) => WorkspaceOutcome::Region(outcome),
+        None => match state.window_outcome.take() {
+            Some(window) => WorkspaceOutcome::Window(window),
+            None => WorkspaceOutcome::Region(RegionOutcome::Cancelled),
+        },
+    })
 }
 
 /// X11 `QueryPointer` 根坐标是 i16。负的副屏原点必须符号扩展。
@@ -2131,6 +2107,13 @@ fn feed_event(state: &mut ShellState, surface: &Surface<'_>, event: InputEvent) 
             present(state, surface);
             false
         }
+        EngineOutcome::WindowSelected(index) => {
+            if let Some(window) = state.canvas.engine.workspace_windows().get(index) {
+                state.window_outcome = Some(window.id.clone());
+                return true;
+            }
+            false
+        }
         EngineOutcome::Confirmed(rect) => {
             if !hold_recording_rect(state, surface) {
                 return false;
@@ -2299,9 +2282,21 @@ fn compose_canvas(canvas: &mut Canvas) -> Option<Duration> {
     if canvas.scratch.len() == expected && canvas.present.len() == expected {
         let scene = canvas.engine.scene();
         let overlay = canvas.engine.annotation_overlay();
-        canvas
-            .composer
-            .compose_into_with_overlay(&scene, &overlay, &mut canvas.scratch);
+        if canvas.engine.workspace_mode().is_window() {
+            let windows = canvas.engine.workspace_windows();
+            let hovered = canvas.engine.workspace_hovered();
+            canvas.composer.compose_into_workspace(
+                &scene,
+                &overlay,
+                windows,
+                hovered,
+                &mut canvas.scratch,
+            );
+        } else {
+            canvas
+                .composer
+                .compose_into_with_overlay(&scene, &overlay, &mut canvas.scratch);
+        }
         let layout = canvas.layout;
         let present = canvas.present.as_mut_slice();
         pack_rgba_to_x(&canvas.scratch, present, &layout);
@@ -3281,7 +3276,7 @@ mod tests {
     #[test]
     fn cursor_is_seeded_before_present_and_map() {
         let src = include_str!("linux.rs");
-        let start = src.find("pub fn pick_region(").expect("pick_region");
+        let start = src.find("pub fn pick_workspace(").expect("pick_workspace");
         let body = &src[start..];
         let seed = body
             .find("seed_pointer_before_present(")

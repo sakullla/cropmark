@@ -21,6 +21,7 @@ use crate::capture::geometry::PhysicalRect;
 use crate::capture::snap::{
     SnapCapability, SnapContext, SnapRequest, SnapResult, SnapStack, SnapStep,
 };
+use crate::capture::windows_list::ListedWindow;
 use composer::{ChromeMetrics, IntRect};
 
 /// 选区最小可截尺寸(物理像素),对齐现 Windows 原生路径的 ≥2px。
@@ -106,6 +107,95 @@ impl ToolMode {
             Self::Blur => "selection.tool.blur",
         }
     }
+}
+
+/// Linux evdev 键码 → 引擎逻辑键(Wayland 壳使用;Wayland `wl_keyboard.key`
+/// 即 evdev keycode)。与 Windows VK / macOS keycode 映射保持同一工具集合。
+pub fn logical_key_from_evdev(code: u32) -> Option<LogicalKey> {
+    match code {
+        1 => Some(LogicalKey::Escape),
+        28 => Some(LogicalKey::Enter),
+        103 => Some(LogicalKey::ArrowUp),
+        105 => Some(LogicalKey::ArrowLeft),
+        106 => Some(LogicalKey::ArrowRight),
+        108 => Some(LogicalKey::ArrowDown),
+        14 | 111 => Some(LogicalKey::Delete),
+        30 => Some(LogicalKey::Tool(AnnotationTool::Arrow)),
+        19 => Some(LogicalKey::Tool(AnnotationTool::Rect)),
+        18 => Some(LogicalKey::Tool(AnnotationTool::Ellipse)),
+        35 => Some(LogicalKey::Tool(AnnotationTool::Highlighter)),
+        50 => Some(LogicalKey::Tool(AnnotationTool::Mosaic)),
+        20 => Some(LogicalKey::Tool(AnnotationTool::Text)),
+        49 => Some(LogicalKey::Tool(AnnotationTool::Number)),
+        31 => Some(LogicalKey::Tool(AnnotationTool::Spotlight)),
+        34 => Some(LogicalKey::Tool(AnnotationTool::Magnifier)),
+        46 => Some(LogicalKey::CopyColor),
+        37 => Some(LogicalKey::Tool(AnnotationTool::Sticker)),
+        45 => Some(LogicalKey::Tool(AnnotationTool::Erase)),
+        38 => Some(LogicalKey::Mode(ToolMode::Line)),
+        25 => Some(LogicalKey::Mode(ToolMode::Pen)),
+        48 => Some(LogicalKey::Mode(ToolMode::Blur)),
+        _ => None,
+    }
+}
+
+
+/// Linux evdev 键码 → 可打印字符(US 布局回退)。Wayland 壳没有 xkbcommon
+/// 依赖时用它支持选区文本框的基础 ASCII 输入;非 US 布局/IME 组合需后续
+/// 接入输入法协议(记录为已知限制)。
+pub fn evdev_text(code: u32, shift: bool) -> Option<char> {
+    let (plain, shifted) = match code {
+        2 => ('1', '!'),
+        3 => ('2', '@'),
+        4 => ('3', '#'),
+        5 => ('4', '$'),
+        6 => ('5', '%'),
+        7 => ('6', '^'),
+        8 => ('7', '&'),
+        9 => ('8', '*'),
+        10 => ('9', '('),
+        11 => ('0', ')'),
+        12 => ('-', '_'),
+        13 => ('=', '+'),
+        16 => ('q', 'Q'),
+        17 => ('w', 'W'),
+        18 => ('e', 'E'),
+        19 => ('r', 'R'),
+        20 => ('t', 'T'),
+        21 => ('y', 'Y'),
+        22 => ('u', 'U'),
+        23 => ('i', 'I'),
+        24 => ('o', 'O'),
+        25 => ('p', 'P'),
+        26 => ('[', '{'),
+        27 => (']', '}'),
+        30 => ('a', 'A'),
+        31 => ('s', 'S'),
+        32 => ('d', 'D'),
+        33 => ('f', 'F'),
+        34 => ('g', 'G'),
+        35 => ('h', 'H'),
+        36 => ('j', 'J'),
+        37 => ('k', 'K'),
+        38 => ('l', 'L'),
+        39 => (';', ':'),
+        40 => ('\'', '"'),
+        41 => ('`', '~'),
+        43 => ('\\', '|'),
+        44 => ('z', 'Z'),
+        45 => ('x', 'X'),
+        46 => ('c', 'C'),
+        47 => ('v', 'V'),
+        48 => ('b', 'B'),
+        49 => ('n', 'N'),
+        50 => ('m', 'M'),
+        51 => (',', '<'),
+        52 => ('.', '>'),
+        53 => ('/', '?'),
+        57 => (' ', ' '),
+        _ => return None,
+    };
+    Some(if shift { shifted } else { plain })
 }
 
 impl AnnotationTool {
@@ -379,6 +469,9 @@ pub struct FeatureFlags {
     /// 整个壳是录屏入口:Enter 与「标注」也按录制区域校验。
     /// 普通区域里只是多一个录屏按钮时为 false。
     pub recording_entry: bool,
+    /// 整帧工作区(Fullscreen):动作条直接列出取字/二维码,而不是只放
+    /// 右键/「更多」菜单;由引擎在 `with_workspace` 中置位。
+    pub workspace_bar: bool,
 }
 
 impl Default for FeatureFlags {
@@ -405,6 +498,7 @@ impl Default for FeatureFlags {
             confirm_delay_ms: 0,
             record_format: None,
             recording_entry: false,
+            workspace_bar: false,
         }
     }
 }
@@ -527,6 +621,10 @@ pub enum EngineOutcome {
     Cancelled,
     /// 操作条/右键菜单/取色快捷键动作,由平台壳执行并结束或反馈。
     Action(SelectionAction),
+    /// Window 工作区:点击/回车确认窗口候选索引;壳按
+    /// `workspace_windows()[index]` 取 id 转成 `WorkspaceOutcome::Window`,
+    /// 会话层沿用既有 `confirm_window` 契约重新抓取该窗口。
+    WindowSelected(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -612,6 +710,115 @@ pub struct Scene {
     pub menu_scroll: i32,
 }
 
+/// 覆盖层会话的工作区形态(ADR-2)。
+///
+/// - `Region`:既有区域框选,确认后进入工作区预览/动作;
+/// - `Window`:冻结帧上悬停/点击/回车选择一个已列出的窗口,返回窗口 id,
+///   会话层按原 `confirm_window` 契约重新抓取该窗口;
+/// - `Fullscreen`:冻结帧即已定画面,整帧作为选区并直接显示动作条与即时
+///   标注,不再提供裁剪/移动手柄(与 Web 工作区 `fixed` 语义一致)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    #[default]
+    Region,
+    Window,
+    Fullscreen,
+    /// 录屏入口:仍按区域框选,但壳按 `FeatureFlags::recording_entry` 验证
+    /// 录制格式并在确认后交回录制会话。与区域模式共用同一引擎状态机。
+    Recording,
+}
+
+impl WorkspaceMode {
+    pub fn is_region(self) -> bool {
+        matches!(self, Self::Region | Self::Recording)
+    }
+
+    pub fn is_window(self) -> bool {
+        self == Self::Window
+    }
+
+    /// 整帧已定、选区不可再调整的工作区(fullscreen)。
+    pub fn is_fixed(self) -> bool {
+        self == Self::Fullscreen
+    }
+}
+
+/// 工作区窗口候选:已换算到冻结帧物理像素坐标,保留窗口 id 供会话层
+/// 重新抓取,`title` 供壳显示(可选)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceWindow {
+    pub id: String,
+    pub title: String,
+    /// 帧坐标(非负,已裁进冻结帧)。
+    pub rect: PhysicalRect,
+}
+
+/// 一次覆盖层会话的输入:工作区形态 + 窗口候选。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceRequest {
+    pub mode: WorkspaceMode,
+    pub windows: Vec<WorkspaceWindow>,
+}
+
+impl WorkspaceRequest {
+    pub fn region() -> Self {
+        Self::default()
+    }
+
+    pub fn fullscreen() -> Self {
+        Self {
+            mode: WorkspaceMode::Fullscreen,
+            windows: Vec::new(),
+        }
+    }
+
+    pub fn recording() -> Self {
+        Self {
+            mode: WorkspaceMode::Recording,
+            windows: Vec::new(),
+        }
+    }
+
+    /// 把平台窗口列表(屏幕物理像素,z 序自顶向下)换算成帧坐标候选。
+    /// 调用方应先经 `windows_list::selectable_windows` 过滤本进程/隐藏窗口。
+    /// 完全在帧外的窗口丢弃;跨越帧边界的窗口按帧裁剪;顺序不变,首个命中
+    /// 即最上层窗口。
+    pub fn from_listed(
+        mode: WorkspaceMode,
+        listed: &[ListedWindow],
+        origin: (i32, i32),
+        frame: (u32, u32),
+    ) -> Self {
+        let frame_w = i64::from(frame.0);
+        let frame_h = i64::from(frame.1);
+        let mut windows = Vec::with_capacity(listed.len());
+        for window in listed {
+            let left = i64::from(window.x) - i64::from(origin.0);
+            let top = i64::from(window.y) - i64::from(origin.1);
+            let right = left + i64::from(window.width);
+            let bottom = top + i64::from(window.height);
+            let left = left.max(0);
+            let top = top.max(0);
+            let right = right.min(frame_w);
+            let bottom = bottom.min(frame_h);
+            if right - left < 1 || bottom - top < 1 {
+                continue;
+            }
+            windows.push(WorkspaceWindow {
+                id: window.id.clone(),
+                title: window.title.clone(),
+                rect: PhysicalRect {
+                    x: left as u32,
+                    y: top as u32,
+                    width: (right - left) as u32,
+                    height: (bottom - top) as u32,
+                },
+            });
+        }
+        Self { mode, windows }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SelectionEngine {
     width: u32,
@@ -674,6 +881,16 @@ pub struct SelectionEngine {
     spotlight_dim: f64,
     sticker_id: String,
     erase_color: Option<String>,
+    /// 工作区形态(ADR-2);默认 Region,保持既有区域选择行为。
+    workspace_mode: WorkspaceMode,
+    /// 工作区窗口候选(仅 Window 模式非空;帧坐标,z 序自顶向下)。
+    workspace_windows: Vec<WorkspaceWindow>,
+    /// 当前悬停/键盘选中的窗口索引(Window 模式)。
+    workspace_hovered: Option<usize>,
+    /// 按下时命中的窗口索引;松开仍在同一窗口才确认(Window 模式)。
+    workspace_press: Option<usize>,
+    /// Fullscreen 工作区:整帧选区不可移动/缩放,也不绘制裁剪 chrome。
+    workspace_fixed: bool,
 }
 
 /// 合并工具的当前模式;无模式工具的 `mode_for` 返回 None。
@@ -758,7 +975,49 @@ impl SelectionEngine {
                 .map(|(id, _)| (*id).to_string())
                 .unwrap_or_default(),
             erase_color: None,
+            workspace_mode: WorkspaceMode::Region,
+            workspace_windows: Vec::new(),
+            workspace_hovered: None,
+            workspace_press: None,
+            workspace_fixed: false,
         }
+    }
+
+    /// 配置工作区形态(ADR-2):Window 悬停/点击窗口,Fullscreen 整帧已定。
+    /// Region 保持既有行为;Shell 在构造后立即调用。
+    pub fn with_workspace(mut self, request: WorkspaceRequest) -> Self {
+        self.workspace_mode = request.mode;
+        self.workspace_windows = request.windows;
+        self.workspace_hovered = None;
+        self.workspace_press = None;
+        self.workspace_fixed = request.mode.is_fixed();
+        if self.workspace_fixed {
+            self.flags.workspace_bar = true;
+            self.selection = Some(PhysicalRect {
+                x: 0,
+                y: 0,
+                width: self.width,
+                height: self.height,
+            });
+            self.state = EngineState::Selected;
+        }
+        self
+    }
+
+    pub fn workspace_mode(&self) -> WorkspaceMode {
+        self.workspace_mode
+    }
+
+    pub fn workspace_windows(&self) -> &[WorkspaceWindow] {
+        &self.workspace_windows
+    }
+
+    pub fn workspace_hovered(&self) -> Option<usize> {
+        self.workspace_hovered
+    }
+
+    pub fn workspace_fixed(&self) -> bool {
+        self.workspace_fixed
     }
 
     /// 注入冻结帧 DPI 缩放:全部 chrome 的尺寸与命中(菜单/操作条/徽标/手柄)
@@ -835,6 +1094,12 @@ impl SelectionEngine {
 
     /// R7:当前高亮区域(帧坐标);无高亮时为 None。
     pub fn snap_highlight(&self) -> Option<PhysicalRect> {
+        if self.workspace_mode == WorkspaceMode::Window {
+            return self
+                .workspace_hovered
+                .and_then(|index| self.workspace_windows.get(index))
+                .map(|window| window.rect);
+        }
         if self.state != EngineState::Idle || !self.snap_enabled {
             return None;
         }
@@ -860,6 +1125,11 @@ impl SelectionEngine {
     /// 初次拖出/手柄调整/整体移动期间隐藏(Snipaste/macOS 通行做法),
     /// 松开后按可用空间重新选边出现,避免拖动时横条跳动占位。
     fn toolbar_visible(&self) -> bool {
+        if self.workspace_mode == WorkspaceMode::Window {
+            // 窗口选择阶段只在冻结帧上高亮候选,不出现动作条;选中窗口后由
+            // 会话层按既有 `confirm_window` 契约抓取并进入工作区。
+            return false;
+        }
         matches!(
             self.state,
             EngineState::Selected | EngineState::PressingChrome { .. }
@@ -952,6 +1222,14 @@ impl SelectionEngine {
     /// 优先;其后才是手柄/边→resize 箭头、选区内部→move、其他→crosshair。
     /// 拖动手柄/边/移动期间保持对应提示。光标尚未有效时固定十字。
     pub fn cursor_for(&self, x: i32, y: i32) -> CursorHint {
+        if self.workspace_mode == WorkspaceMode::Window {
+            // 窗口候选可点击;空白处保持十字以便自由移动。
+            return if self.workspace_window_at(x, y).is_some() {
+                CursorHint::Pointer
+            } else {
+                CursorHint::Crosshair
+            };
+        }
         // R24:关闭光标提示后所有位置(手柄/边/内部/chrome/空白)固定十字,
         // 三种壳(Windows/macOS/X11)都从本函数取提示,无需各自分支。
         // 未知光标同样回退十字:此时没有放大镜可悬停,也不能把 (0,0) 当热点。
@@ -1070,8 +1348,58 @@ impl SelectionEngine {
     /// 不调用 provider。拖动/选区中不发请求,避免过时结果盖住新手势。
     fn note_hover_cursor(&mut self, x: i32, y: i32) {
         self.adopt_cursor(x, y);
+        self.refresh_workspace_hover();
         self.drop_highlight_if_cursor_left();
         self.queue_snap_request();
+    }
+
+    /// Window 工作区:悬停到窗口时更新候选索引(顺序即 z 序,首个命中为
+    /// 最上层);空白处清空。Fullscreen/Region 不改变命中栈。
+    fn refresh_workspace_hover(&mut self) {
+        if self.workspace_mode != WorkspaceMode::Window {
+            return;
+        }
+        self.workspace_hovered = self.workspace_window_at(self.cursor.0, self.cursor.1);
+    }
+
+    fn workspace_window_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.workspace_windows
+            .iter()
+            .position(|window| IntRect::from(window.rect).contains(x, y))
+    }
+
+    /// 光标处重叠窗口(自顶向下)的层级切换;返回是否变化。
+    fn cycle_workspace_hover(&mut self, delta: i32) -> bool {
+        if self.workspace_mode != WorkspaceMode::Window || delta == 0 {
+            return false;
+        }
+        let under: Vec<usize> = self
+            .workspace_windows
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| IntRect::from(window.rect).contains(self.cursor.0, self.cursor.1))
+            .map(|(index, _)| index)
+            .collect();
+        if under.len() <= 1 {
+            return false;
+        }
+        let current = self
+            .workspace_hovered
+            .and_then(|hovered| under.iter().position(|index| *index == hovered))
+            .unwrap_or(0);
+        // 向上滚(delta > 0)= 父级/更上层窗口(索引变小);向下滚 = 更深。
+        let step = if delta > 0 { -1 } else { 1 };
+        let next = (current as i32 + step).clamp(0, under.len() as i32 - 1) as usize;
+        self.workspace_hovered = Some(under[next]);
+        true
+    }
+
+    /// 当前窗口候选的确认结果;无悬停窗口时为 None。
+    fn workspace_window_outcome(&self) -> Option<EngineOutcome> {
+        let index = self
+            .workspace_hovered
+            .filter(|index| self.workspace_windows.get(*index).is_some())?;
+        Some(EngineOutcome::WindowSelected(index))
     }
 
     fn drop_highlight_if_cursor_left(&mut self) {
@@ -1088,7 +1416,11 @@ impl SelectionEngine {
     }
 
     fn queue_snap_request(&mut self) {
-        if !self.snap_enabled || self.state != EngineState::Idle {
+        // 工作区模式下的窗口候选由壳直接下发,不再向平台吸附 provider 查询。
+        if !self.snap_enabled
+            || self.state != EngineState::Idle
+            || !self.workspace_mode.is_region()
+        {
             return;
         }
         if self.snap_cursor == Some(self.cursor) {
@@ -1109,6 +1441,10 @@ impl SelectionEngine {
             let step = self.metrics().menu_item_h;
             let next = self.menu_scroll - delta.signum() * step;
             self.menu_scroll = next.max(0);
+            return EngineOutcome::Redraw;
+        }
+        if self.workspace_mode == WorkspaceMode::Window {
+            self.cycle_workspace_hover(delta);
             return EngineOutcome::Redraw;
         }
         if delta == 0 || self.state != EngineState::Idle || self.snap_stack.is_empty() {
@@ -1242,8 +1578,17 @@ impl SelectionEngine {
         if self.text_edit.is_some() {
             self.commit_text_edit();
         }
+        if self.workspace_mode == WorkspaceMode::Window {
+            // 窗口选择:按下记录窗口,松开仍在同一窗口才确认(拖动离开不误选)。
+            self.refresh_workspace_hover();
+            self.workspace_press = self.workspace_hovered;
+            return EngineOutcome::Redraw;
+        }
         match self.state {
             EngineState::Idle => {
+                if self.workspace_fixed {
+                    return EngineOutcome::Redraw;
+                }
                 // R7:点击确认当前高亮区域——按下时记住高亮,松开前未拖动则
                 // 采纳为选区;发生拖动则走自由框选。
                 self.snap_click = self.highlighted_snap();
@@ -1269,6 +1614,14 @@ impl SelectionEngine {
                 }
                 if let Some(action) = self.hit_toolbar(x, y) {
                     self.state = EngineState::PressingChrome { action };
+                    return EngineOutcome::Redraw;
+                }
+                if self.workspace_fixed {
+                    // 整帧工作区:选区不可移动/缩放,也不重开拖选;仅即时标注
+                    // 工具可在帧内落笔(与 Web 工作区行为一致)。
+                    if self.tool.is_some() && self.selection.is_some() {
+                        self.begin_annotation_draw();
+                    }
                     return EngineOutcome::Redraw;
                 }
                 if let Some(selection) = self.selection {
@@ -1327,6 +1680,16 @@ impl SelectionEngine {
     }
 
     fn on_left_up(&mut self) -> EngineOutcome {
+        if self.workspace_mode == WorkspaceMode::Window {
+            self.refresh_workspace_hover();
+            let pressed = self.workspace_press.take();
+            if pressed.is_some() && pressed == self.workspace_hovered {
+                return self
+                    .workspace_window_outcome()
+                    .unwrap_or(EngineOutcome::Redraw);
+            }
+            return EngineOutcome::Redraw;
+        }
         match self.state {
             EngineState::Dragging { anchor_x, anchor_y } => {
                 // R7:未拖动的点击采纳悬停高亮区域(点击确认);高亮太小时按
@@ -1458,6 +1821,23 @@ impl SelectionEngine {
                 _ => return EngineOutcome::Redraw,
             }
         }
+        if self.workspace_mode == WorkspaceMode::Window {
+            return match key {
+                LogicalKey::Escape => EngineOutcome::Cancelled,
+                LogicalKey::Enter => self
+                    .workspace_window_outcome()
+                    .unwrap_or(EngineOutcome::Redraw),
+                LogicalKey::ArrowUp => {
+                    self.cycle_workspace_hover(1);
+                    EngineOutcome::Redraw
+                }
+                LogicalKey::ArrowDown => {
+                    self.cycle_workspace_hover(-1);
+                    EngineOutcome::Redraw
+                }
+                _ => EngineOutcome::Redraw,
+            };
+        }
         match key {
             // Esc 分层(各层均保留选区与标注):文字编辑 → 「更多」面板 →
             // 工具选中 → 取消截图;菜单打开时 Esc 仍直接取消整个会话。
@@ -1531,7 +1911,10 @@ impl SelectionEngine {
             | LogicalKey::ArrowRight
             | LogicalKey::ArrowUp
             | LogicalKey::ArrowDown) => {
-                if self.state != EngineState::Selected || self.selection.is_none() {
+                if self.workspace_fixed
+                    || self.state != EngineState::Selected
+                    || self.selection.is_none()
+                {
                     return EngineOutcome::Redraw;
                 }
                 let step = if shift { KEY_STEP_LARGE } else { KEY_STEP };
@@ -5610,4 +5993,195 @@ mod tests {
             EngineOutcome::Action(SelectionAction::Pin)
         );
     }
+    fn listed_window(
+        id: &str,
+        title: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> ListedWindow {
+        ListedWindow {
+            id: id.into(),
+            title: title.into(),
+            pid: 10,
+            x,
+            y,
+            width,
+            height,
+            visible: true,
+            owner_is_self: false,
+        }
+    }
+
+    #[test]
+    fn workspace_request_maps_and_clips_listed_windows_to_frame() {
+        let listed = vec![
+            listed_window("front", "Front", -100, -50, 200, 100),
+            listed_window("off-screen", "Off", -500, -500, 10, 10),
+            listed_window("right", "Right", 150, 100, 200, 100),
+        ];
+        let request = WorkspaceRequest::from_listed(
+            WorkspaceMode::Window,
+            &listed,
+            (-100, -50),
+            (300, 200),
+        );
+        assert_eq!(request.mode, WorkspaceMode::Window);
+        assert_eq!(request.windows.len(), 2);
+        assert_eq!(request.windows[0].id, "front");
+        assert_eq!(
+            request.windows[0].rect,
+            PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 100
+            }
+        );
+        // 越界窗口按帧右/下边界裁剪,不产生负坐标。
+        assert_eq!(request.windows[1].id, "right");
+        assert_eq!(
+            request.windows[1].rect,
+            PhysicalRect {
+                x: 250,
+                y: 150,
+                width: 50,
+                height: 50
+            }
+        );
+    }
+
+    #[test]
+    fn window_workspace_selects_topmost_and_cycles_overlaps() {
+        let listed = vec![
+            listed_window("top", "Top", 20, 20, 120, 80),
+            listed_window("under", "Under", 0, 0, 300, 200),
+        ];
+        let request =
+            WorkspaceRequest::from_listed(WorkspaceMode::Window, &listed, (0, 0), (320, 200));
+        let mut engine =
+            SelectionEngine::new(320, 200, FeatureFlags::default()).with_workspace(request);
+        engine.handle_event(InputEvent::PointerMove { x: 50, y: 40 });
+        assert_eq!(engine.workspace_hovered(), Some(0));
+        assert_eq!(
+            engine.snap_highlight(),
+            Some(PhysicalRect {
+                x: 20,
+                y: 20,
+                width: 120,
+                height: 80
+            })
+        );
+        // 滚轮向下进入更深的重叠窗口,向上回到最上层。
+        engine.handle_event(InputEvent::Wheel { delta: -1 });
+        assert_eq!(engine.workspace_hovered(), Some(1));
+        engine.handle_event(InputEvent::Wheel { delta: 1 });
+        assert_eq!(engine.workspace_hovered(), Some(0));
+        // 点击确认最上层窗口。
+        engine.handle_event(InputEvent::LeftDown { x: 50, y: 40 });
+        assert_eq!(
+            engine.handle_event(InputEvent::LeftUp { x: 50, y: 40 }),
+            EngineOutcome::WindowSelected(0)
+        );
+        // 回车同样确认当前悬停窗口。
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Enter,
+                shift: false
+            }),
+            EngineOutcome::WindowSelected(0)
+        );
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Escape,
+                shift: false
+            }),
+            EngineOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn window_workspace_does_not_select_after_dragging_off_window() {
+        let listed = vec![listed_window("top", "Top", 20, 20, 120, 80)];
+        let request =
+            WorkspaceRequest::from_listed(WorkspaceMode::Window, &listed, (0, 0), (320, 200));
+        let mut engine =
+            SelectionEngine::new(320, 200, FeatureFlags::default()).with_workspace(request);
+        engine.handle_event(InputEvent::LeftDown { x: 50, y: 40 });
+        engine.handle_event(InputEvent::PointerMove { x: 250, y: 160 });
+        assert_eq!(
+            engine.handle_event(InputEvent::LeftUp { x: 250, y: 160 }),
+            EngineOutcome::Redraw
+        );
+        assert!(engine.selection().is_none());
+    }
+
+    #[test]
+    fn fullscreen_workspace_is_fixed_and_shows_workspace_action_bar() {
+        let mut engine = SelectionEngine::new(320, 200, FeatureFlags::default())
+            .with_workspace(WorkspaceRequest::fullscreen());
+        let full = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 200,
+        };
+        assert_eq!(engine.workspace_mode(), WorkspaceMode::Fullscreen);
+        assert!(WorkspaceMode::Recording.is_region());
+        assert!(!WorkspaceMode::Recording.is_fixed());
+        assert!(engine.workspace_fixed());
+        assert_eq!(engine.selection(), Some(full));
+        assert_eq!(*engine.state(), EngineState::Selected);
+        assert!(engine.scene().toolbar_visible);
+        let buttons = composer::toolbar_buttons(engine.flags(), false);
+        assert!(buttons.contains(&SelectionAction::Ocr));
+        assert!(buttons.contains(&SelectionAction::Qr));
+        // 整帧选区不可拖移/缩放:选区外按下也不会重开拖选。
+        engine.handle_event(InputEvent::LeftDown { x: 160, y: 100 });
+        engine.handle_event(InputEvent::PointerMove { x: 300, y: 180 });
+        assert_eq!(
+            engine.handle_event(InputEvent::LeftUp { x: 300, y: 180 }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(engine.selection(), Some(full));
+        // 方向键微调同样不移动整帧。
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::ArrowRight,
+            shift: false,
+        });
+        assert_eq!(engine.selection(), Some(full));
+        // Esc 仍是取消。
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Escape,
+                shift: false
+            }),
+            EngineOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn linux_evdev_keys_map_to_shared_logical_keys() {
+        assert_eq!(
+            logical_key_from_evdev(1),
+            Some(LogicalKey::Escape)
+        );
+        assert_eq!(logical_key_from_evdev(28), Some(LogicalKey::Enter));
+        assert_eq!(
+            logical_key_from_evdev(35),
+            Some(LogicalKey::Tool(AnnotationTool::Highlighter))
+        );
+        assert_eq!(
+            logical_key_from_evdev(48),
+            Some(LogicalKey::Mode(ToolMode::Blur))
+        );
+        assert_eq!(logical_key_from_evdev(999), None);
+        assert_eq!(evdev_text(30, false), Some('a'));
+        assert_eq!(evdev_text(30, true), Some('A'));
+        assert_eq!(evdev_text(2, true), Some('!'));
+        assert_eq!(evdev_text(57, false), Some(' '));
+        assert_eq!(evdev_text(1, false), None);
+    }
+
 }
