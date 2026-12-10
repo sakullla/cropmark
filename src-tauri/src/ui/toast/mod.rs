@@ -1,19 +1,24 @@
 //! 原生结果提示（Toast）。
 //!
-//! 复刻 0.3.48 `src/toast/index.ts` 的语义：右下角无边框置顶窗、不可交互、
-//! 三行截断并在系统提示里给出全文、`role=status`/polite 读屏语义、约 1.8s
+//! 复刻 0.3.48 `src/toast/index.ts` 的语义：工作区右下角无边框置顶窗、不可
+//! 交互、三行截断、完整文本可见、`role=status`/polite 读屏语义、约 1.8s
 //! 自动隐藏。连续提示按现有行为替换文案；相同文案再次到达时只延长时间，
 //! 不重置入场状态。
 //!
+//! 工作区由 [`work_area`] 按平台查询（macOS `visibleFrame`、Windows
+//! `MonitorInfo`、X11 `_NET_WORKAREA`），宿主在每次显示时重新定位。
+//!
 //! 视图不持有计时线程：自动隐藏由 `hide_at` 与 egui 的
 //! `request_repaint_after` 驱动，事件循环在 deadline 到点后重绘并关闭窗口。
+
+pub(crate) mod work_area;
 
 use std::time::{Duration, Instant};
 
 use egui::accesskit::{Live, Role};
 use egui::{
-    Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Margin, Sense, Stroke, Ui, Vec2,
-    WidgetInfo,
+    Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Margin, Rect, Sense, Stroke, Ui,
+    Vec2, WidgetInfo,
 };
 
 /// 与旧 Rust 侧一致的结果提示停留时长。
@@ -29,6 +34,8 @@ pub const TOAST_MAX_LINES: usize = 3;
 const TOAST_BG: Color32 = Color32::from_rgb(0x14, 0x17, 0x20);
 const TOAST_INK: Color32 = Color32::from_rgb(0xee, 0xf1, 0xf7);
 const TOAST_LINE: Color32 = Color32::from_rgb(0x32, 0x38, 0x46);
+/// `Frame::inner_margin(Margin::symmetric(12, 4))` 的上下留白。
+const TOAST_FRAME_V_MARGIN: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastOutcome {
@@ -38,13 +45,38 @@ pub enum ToastOutcome {
 }
 
 /// 提示窗的进程内状态。窗口被销毁后视图随之丢弃，不跨提示保留。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ToastView {
     message: String,
     shown_at: Option<Instant>,
     hide_at: Option<Instant>,
     truncated: bool,
+    /// 鼠标停在截断提示上时为 true：窗口向上展开到全文高度。
+    expanded: bool,
+    /// 当前文案完整排版后的高度（逻辑像素）。
+    full_height: f32,
+    /// 已经向宿主申请/假定的窗口内尺寸。
+    size: Vec2,
+    /// 需要宿主调整窗口大小的待处理请求。
+    pending_size: Option<Vec2>,
     dirty: bool,
+}
+
+impl Default for ToastView {
+    fn default() -> Self {
+        let size = Vec2::new(TOAST_WIDTH, TOAST_HEIGHT);
+        Self {
+            message: String::new(),
+            shown_at: None,
+            hide_at: None,
+            truncated: false,
+            expanded: false,
+            full_height: TOAST_HEIGHT,
+            size,
+            pending_size: None,
+            dirty: false,
+        }
+    }
 }
 
 impl ToastView {
@@ -64,9 +96,29 @@ impl ToastView {
         self.hide_at
     }
 
-    /// 三行仍放不下时为 true；UI 据此挂完整文本提示。
+    /// 三行仍放不下时为 true；UI 据此保留截断省略号并允许展开全文。
     pub fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// 正在展开显示全文。
+    pub fn expanded(&self) -> bool {
+        self.expanded
+    }
+
+    /// 完整排版后文本需要的高度；宿主可据此验证窗口足够高。
+    pub fn full_text_height(&self) -> f32 {
+        self.full_height
+    }
+
+    /// 当前请求的窗口内尺寸（逻辑像素）。
+    pub fn size(&self) -> Vec2 {
+        self.size
+    }
+
+    /// 取走一次窗口尺寸调整请求（展开/收起全文）。
+    pub fn take_size_request(&mut self) -> Option<Vec2> {
+        self.pending_size.take()
     }
 
     pub fn take_dirty(&mut self) -> bool {
@@ -86,7 +138,10 @@ impl ToastView {
         if changed {
             self.message = message.to_owned();
             self.truncated = false;
+            self.expanded = false;
+            self.full_height = TOAST_HEIGHT;
             self.shown_at = Some(now);
+            self.request_size(Vec2::new(TOAST_WIDTH, TOAST_HEIGHT));
         } else if self.shown_at.is_none() {
             self.shown_at = Some(now);
         }
@@ -114,7 +169,9 @@ impl ToastView {
         if self.message.is_empty() || !self.is_visible() {
             return ToastOutcome::None;
         }
-        if self.expired(now) {
+        // 展开全文时可能在截止帧仍被鼠标按住；留给 `message_ui` 先判断
+        // 指针是否还在提示上，只有收起后才真正隐藏。
+        if self.expired(now) && !self.expanded {
             return ToastOutcome::Hide;
         }
 
@@ -135,9 +192,13 @@ impl ToastView {
                         ui.visuals().selection.bg_fill,
                     );
                     ui.add_space(8.0);
-                    self.message_ui(ui);
+                    self.message_ui(ui, now);
                 });
             });
+
+        if self.expired(now) && !self.expanded {
+            return ToastOutcome::Hide;
+        }
 
         // 自动隐藏与 tooltip 延迟都依赖 delayed repaint；运行时会把这些
         // deadline 转成 winit 的 WaitUntil，不能只依赖下一次输入。
@@ -148,7 +209,7 @@ impl ToastView {
         ToastOutcome::None
     }
 
-    fn message_ui(&mut self, ui: &mut Ui) {
+    fn message_ui(&mut self, ui: &mut Ui, now: Instant) {
         let width = ui.available_width().max(1.0);
         let font = FontId::proportional(12.5);
         let galley = ui
@@ -162,12 +223,35 @@ impl ToastView {
         let max_height = row_height * TOAST_MAX_LINES as f32;
         let truncated = galley.rows.len() > TOAST_MAX_LINES;
         self.truncated = truncated;
+        self.full_height = galley.size().y.max(row_height);
 
-        let size = Vec2::new(
-            width.min(galley.size().x.max(1.0)),
-            galley.size().y.min(max_height).max(row_height),
-        );
-        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+        let clamped_height = galley.size().y.min(max_height).max(row_height);
+        let label_width = width.min(galley.size().x.max(1.0));
+        // 用「当前已展开的高度」探测指针，避免窗口扩展后指针落在下半部分
+        // 被误判为离开而反复收缩。未展开时只探测三行可视区。
+        let probe_height = if self.expanded {
+            self.full_height
+        } else {
+            clamped_height
+        };
+        let probe = Rect::from_min_size(ui.cursor().min, Vec2::new(label_width, probe_height));
+        let expanded = truncated && ui.rect_contains_pointer(probe);
+        if expanded != self.expanded {
+            self.expanded = expanded;
+            self.dirty = true;
+        }
+        if expanded {
+            // 正在查看全文时不自动消失；移开后重新按 1.8s 计时。
+            self.hide_at = Some(now + TOAST_DURATION);
+        }
+
+        let height = if expanded {
+            self.full_height
+        } else {
+            clamped_height
+        };
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::new(label_width, height), Sense::hover());
         response.widget_info(|| WidgetInfo::labeled(Role::Label, true, self.message.clone()));
         ui.ctx().accesskit_node_builder(response.id, |node| {
             node.set_role(Role::Status);
@@ -176,8 +260,8 @@ impl ToastView {
         });
         let painter = ui.painter().with_clip_rect(rect);
         painter.galley(rect.min, galley, TOAST_INK);
-        if truncated {
-            // CSS 用省略号明示截断；全文挂在 hover tooltip 上。
+        if truncated && !expanded {
+            // CSS 用省略号明示截断；鼠标停留时窗口向上展开显示全文。
             painter.text(
                 rect.right_bottom(),
                 Align2::RIGHT_BOTTOM,
@@ -185,7 +269,21 @@ impl ToastView {
                 font,
                 TOAST_INK,
             );
-            let _ = response.on_hover_text(self.message.clone());
+        }
+
+        let desired = Vec2::new(
+            TOAST_WIDTH,
+            (height + TOAST_FRAME_V_MARGIN * 2.0).max(TOAST_HEIGHT),
+        );
+        self.request_size(desired);
+    }
+
+    fn request_size(&mut self, size: Vec2) {
+        // 向上取整，避免亚像素行高把最后一行裁掉。
+        let size = Vec2::new(size.x.round(), size.y.ceil());
+        if self.size != size {
+            self.size = size;
+            self.pending_size = Some(size);
         }
     }
 }
@@ -275,18 +373,82 @@ mod tests {
     }
 
     #[test]
-    fn long_message_is_clamped_to_three_lines_and_exposes_full_text() {
+    fn long_message_is_clamped_to_three_lines_until_hovered() {
         let start = Instant::now();
         let long = "very_long_file_name_segment_for_the_toast_clamp_test ".repeat(6);
         let mut harness = harness(start);
         harness.state_mut().view.show(&long, start);
         harness.run();
         assert!(harness.state().view.truncated());
+        assert!(!harness.state().view.expanded());
         assert_eq!(harness.state().view.message(), long.trim());
-        // 提示窗不可交互：没有按钮（旧 toast 只有标记与文本）。
-        assert!(harness
-            .query_by_label(&crate::i18n::t("settings.close"))
-            .is_none());
+        // 初始窗口保持旧的三行高度，不因长文案自己变大。
+        assert_eq!(
+            harness.state().view.size(),
+            Vec2::new(TOAST_WIDTH, TOAST_HEIGHT)
+        );
+        assert!(harness.state().view.full_text_height() > TOAST_HEIGHT);
+    }
+
+    #[test]
+    fn hovering_long_message_expands_surface_to_full_text() {
+        let start = Instant::now();
+        let long = "very_long_file_name_segment_for_the_toast_clamp_test ".repeat(6);
+        let mut harness = harness(start);
+        harness.state_mut().view.show(&long, start);
+        harness.run();
+
+        // 指针落在三行提示上：请求一个能容纳全文的更高窗口。
+        harness.hover_at(egui::pos2(160.0, 31.0));
+        harness.run();
+        assert!(harness.state().view.expanded());
+        let requested = harness
+            .state_mut()
+            .view
+            .take_size_request()
+            .expect("hovering truncated toast must request a larger surface");
+        assert_eq!(requested.x, TOAST_WIDTH);
+        assert!(requested.y > TOAST_HEIGHT);
+        assert!(
+            requested.y >= harness.state().view.full_text_height() + TOAST_FRAME_V_MARGIN * 2.0,
+            "requested height {} must fit full text height {} plus frame margins",
+            requested.y,
+            harness.state().view.full_text_height()
+        );
+
+        // 宿主按请求扩展窗口后，全文仍在同一 surface 内可读。
+        harness.set_size(requested);
+        harness.state_mut().now = start + TOAST_DURATION / 2;
+        harness.run();
+        assert!(harness.state().view.expanded());
+        assert!(harness.query_by_label(long.trim()).is_some());
+        assert_eq!(harness.state().view.size(), requested);
+
+        // 指针离开后收起回三行高度，且重新开始自动隐藏计时。
+        harness.remove_cursor();
+        harness.run();
+        assert!(!harness.state().view.expanded());
+        assert_eq!(
+            harness.state_mut().view.take_size_request(),
+            Some(Vec2::new(TOAST_WIDTH, TOAST_HEIGHT))
+        );
+    }
+
+    #[test]
+    fn hovering_keeps_long_message_from_auto_hiding() {
+        let start = Instant::now();
+        let long = "very_long_file_name_segment_for_the_toast_clamp_test ".repeat(6);
+        let mut harness = harness(start);
+        harness.state_mut().view.show(&long, start);
+        harness.run();
+        harness.hover_at(egui::pos2(160.0, 31.0));
+        harness.run();
+
+        // 原截止时间已过，但指针仍在提示上，应继续显示。
+        harness.state_mut().now = start + TOAST_DURATION + Duration::from_millis(1);
+        harness.run();
+        assert!(harness.state().view.is_visible());
+        assert_eq!(harness.state().outcomes.last(), None);
     }
 
     #[test]

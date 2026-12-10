@@ -26,7 +26,7 @@ use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand, UiDi
 use super::manager::{CloseAction, OpenAction, WindowManager};
 use super::settings::SettingsCommand;
 use super::theme::{Theme, ThemeMode};
-use super::toast::TOAST_MARGIN;
+use super::toast::{work_area, TOAST_MARGIN};
 use super::views::{self, ViewRequest, WindowView};
 use super::window::WindowKey;
 
@@ -407,7 +407,7 @@ impl NativeApp {
             .or_insert_with(|| WindowView::new(key, &self.settings, self.theme));
         self.manager.created(key);
         if key == WindowKey::Toast {
-            place_bottom_right(&window);
+            place_toast_bottom_right(&window, event_loop);
         } else {
             center_on_current_monitor(&window);
         }
@@ -486,6 +486,7 @@ impl NativeApp {
         let mut outcome = renderer.render(gpu, theme, system_dark, |root| {
             views::window_ui(root, key, view)
         });
+        let toast_size = view.toast().and_then(|toast| toast.take_size_request());
         let dirty = view.take_dirty();
         let repaint_delay = outcome.repaint_delay.take();
         let repaint = dirty || outcome.repaint;
@@ -512,6 +513,16 @@ impl NativeApp {
                         self.handle_settings_command(event_loop, command);
                     }
                 }
+            }
+        }
+
+        // Toast 的三行截断到期后需要展开全文：视图给出目标内尺寸，宿主改变
+        // 窗口大小；Resized 到达时再按新的窗口高度重新锚定右下角。
+        if let Some(size) = toast_size {
+            if let Some(renderer) = self.renderers.get(&key) {
+                let _ = renderer
+                    .window()
+                    .request_inner_size(LogicalSize::new(f64::from(size.x), f64::from(size.y)));
             }
         }
 
@@ -786,6 +797,13 @@ impl NativeApp {
         }
     }
 
+    /// 每次显示提示都按光标当前所在显示器重新锚定工作区右下角。
+    fn place_toast(&self, event_loop: &ActiveEventLoop) {
+        if let Some(renderer) = self.renderers.get(&WindowKey::Toast) {
+            place_toast_bottom_right(renderer.window(), event_loop);
+        }
+    }
+
     fn handle_app_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::OpenSettings => {
@@ -813,6 +831,7 @@ impl NativeApp {
                 {
                     view.show(message, Instant::now());
                 }
+                self.place_toast(event_loop);
                 self.request_redraw(WindowKey::Toast);
             }
             AppEvent::ThemeChanged | AppEvent::SettingsChanged | AppEvent::LanguageChanged => {
@@ -904,10 +923,17 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                         renderer.window().request_redraw();
                     }
                 }
+                // 展开全文会改变窗口高度；保持底边不动重新贴回工作区右下。
+                if key == WindowKey::Toast {
+                    self.place_toast(event_loop);
+                }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(renderer) = self.renderers.get(&key) {
                     renderer.window().request_redraw();
+                }
+                if key == WindowKey::Toast {
+                    self.place_toast(event_loop);
                 }
             }
             WindowEvent::ThemeChanged(theme) => {
@@ -1321,17 +1347,18 @@ fn center_on_current_monitor(window: &Window) {
 }
 
 /// Toast 固定在工作区右下角，使用与旧实现相同的 32px 留白。
-fn place_bottom_right(window: &Window) {
-    let Some(monitor) = window.current_monitor() else {
+///
+/// 工作区按光标所在显示器查询：macOS Dock、Windows 任务栏、X11 面板
+/// 不会盖住提示；多显示器下跟随光标，与 legacy `monitor.work_area()` 一致。
+fn place_toast_bottom_right(window: &Window, event_loop: &ActiveEventLoop) {
+    let Some(area) = work_area::cursor_work_area(window, event_loop) else {
         return;
     };
-    let scale = monitor.scale_factor();
-    let monitor_position = monitor.position().to_logical::<f64>(scale);
-    let monitor_size = monitor.size().to_logical::<f64>(scale);
+    let scale = window.scale_factor();
     let window_size = window.outer_size().to_logical::<f64>(scale);
     let (x, y) = bottom_right_origin(
-        (monitor_position.x, monitor_position.y),
-        (monitor_size.width, monitor_size.height),
+        area.position,
+        area.size,
         (window_size.width, window_size.height),
         TOAST_MARGIN as f64,
     );
@@ -1441,6 +1468,25 @@ mod tests {
         assert_eq!(
             bottom_right_origin((0.0, 0.0), (200.0, 50.0), (320.0, 62.0), 32.0),
             (32.0, 32.0)
+        );
+    }
+
+    #[test]
+    fn toast_anchor_uses_work_area_not_full_monitor() {
+        // macOS 底部 Dock：工作区高 1008，提示底边应停在 1008 - 62 - 32。
+        assert_eq!(
+            bottom_right_origin((0.0, 0.0), (1920.0, 1008.0), (320.0, 62.0), 32.0),
+            (1568.0, 914.0)
+        );
+        // 副屏顶部菜单栏：工作区从 y=25 开始，不是从 0 开始。
+        assert_eq!(
+            bottom_right_origin((-1920.0, 25.0), (1920.0, 1055.0), (320.0, 62.0), 32.0),
+            (-352.0, 986.0)
+        );
+        // 展开全文后的高窗口仍保持底边贴住工作区。
+        assert_eq!(
+            bottom_right_origin((0.0, 0.0), (1920.0, 1008.0), (320.0, 180.0), 32.0),
+            (1568.0, 796.0)
         );
     }
 }
