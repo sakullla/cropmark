@@ -122,6 +122,36 @@ fn disposal_finishes_onboarding(disposal: WindowDisposal, key: WindowKey) -> boo
     disposal == WindowDisposal::Destroy && key == WindowKey::Guide
 }
 
+/// 启动阶段要打开的窗口与托盘降级反馈。
+///
+/// 托盘不可用（典型为 Linux 没有 StatusNotifierWatcher）时即使传了
+/// `--no-windows` 也不能静默常驻：进程既没有托盘也没有窗口，用户既看不到
+/// 状态也没有退出入口。此时必须像 legacy setup 一样打开设置（无托盘提示
+/// 与退出入口）并显示一次 toast。`--no-windows` 只在托盘可用时压掉窗口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StartupPlan {
+    /// 依次打开/唤出的窗口；托盘不可用时设置排在最前。
+    windows: Vec<WindowKey>,
+    /// 是否显示托盘不可用的可见通知（不只是一条日志）。
+    tray_feedback: bool,
+}
+
+fn startup_plan(tray_available: bool, initial_windows: &[WindowKey]) -> StartupPlan {
+    let mut windows = Vec::new();
+    if !tray_available {
+        windows.push(WindowKey::Settings);
+    }
+    for key in initial_windows {
+        if !windows.contains(key) {
+            windows.push(*key);
+        }
+    }
+    StartupPlan {
+        windows,
+        tray_feedback: !tray_available,
+    }
+}
+
 impl From<winit::error::EventLoopError> for NativeError {
     fn from(error: winit::error::EventLoopError) -> Self {
         Self(format!("winit event loop: {error}"))
@@ -981,20 +1011,19 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         self.install_tray(event_loop);
         self.apply_hotkeys();
         crate::front::native_demote();
-        if self.tray.is_none() && !self.options.initial_windows.is_empty() {
-            // 无托盘时保留设置内的退出入口，与 legacy 降级行为一致。
-            if let Err(error) = self.open_window(event_loop, WindowKey::Settings) {
-                log::warn!("open settings after tray failure failed: {error}");
-            }
+        // 托盘不可用的反馈先于空窗口早退：无托盘时必须留下设置入口与可见
+        // 通知，`--no-windows` 不能把这些一并压掉。
+        let plan = startup_plan(self.tray.is_some(), &self.options.initial_windows);
+        if plan.tray_feedback {
             // 设置页常驻提示之外，再显示一次可见通知（不是只有日志）。
             self.handle_app_event(event_loop, AppEvent::Toast(tray::unavailable_message()));
         }
-        if self.options.initial_windows.is_empty() {
+        if plan.windows.is_empty() {
             log::info!("native shell started without windows; waiting for UI events");
             return;
         }
         let mut failures = 0;
-        for key in self.options.initial_windows.clone() {
+        for key in plan.windows {
             if let Err(error) = self.open_window(event_loop, key) {
                 failures += 1;
                 eprintln!("Cropmark: 无法打开窗口 {}: {error}", key.label());
@@ -1554,6 +1583,38 @@ mod tests {
         let options =
             NativeOptions::from_args(["--demo".to_string(), "--no-windows".to_string()]).unwrap();
         assert!(options.initial_windows.is_empty());
+    }
+
+    #[test]
+    fn tray_unavailable_opens_feedback_even_with_no_windows() {
+        let options = NativeOptions::from_args(["--no-windows".to_string()]).unwrap();
+        assert!(options.initial_windows.is_empty());
+
+        // 无托盘 + --no-windows：必须打开设置（退出入口）并显示可见通知，
+        // 不能没有任何窗口/反馈就常驻。
+        let unavailable = startup_plan(false, &options.initial_windows);
+        assert!(unavailable.tray_feedback);
+        assert_eq!(unavailable.windows, vec![WindowKey::Settings]);
+
+        // 托盘正常时 --no-windows 仍然完全不建窗口。
+        let idle = startup_plan(true, &options.initial_windows);
+        assert!(!idle.tray_feedback);
+        assert!(idle.windows.is_empty());
+    }
+
+    #[test]
+    fn tray_unavailable_keeps_requested_windows_without_duplicates() {
+        let options = NativeOptions::from_args([
+            "--window".to_string(),
+            "settings".to_string(),
+            "--window".to_string(),
+            "history".to_string(),
+        ])
+        .unwrap();
+        let plan = startup_plan(false, &options.initial_windows);
+        assert!(plan.tray_feedback);
+        // 设置已由降级路径排在最前，随后才是指定窗口，且不重复。
+        assert_eq!(plan.windows, vec![WindowKey::Settings, WindowKey::History]);
     }
 
     #[test]
