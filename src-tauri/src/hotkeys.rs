@@ -498,6 +498,15 @@ pub fn apply_to_app(app: &tauri::AppHandle, hotkeys: &Hotkeys) -> HotkeyErrors {
     errors
 }
 
+/// native 壳：注册结果写入进程上下文，原生设置窗口据此显示可见失败项。
+/// 没有 `SessionState`（纯 winit 宿主），legacy 路径保持不变。
+pub fn apply_to_native(hotkeys: &Hotkeys, dispatcher: Dispatcher) -> HotkeyErrors {
+    let errors = apply_with(hotkeys, dispatcher);
+    crate::context::set_hotkey_registration(hotkeys.clone(), errors.clone());
+    log::info!("native hotkeys applied failed={}", errors.failed_count());
+    errors
+}
+
 fn lock_settings<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()

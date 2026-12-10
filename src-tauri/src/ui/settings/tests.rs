@@ -308,3 +308,89 @@ fn tab_order_reaches_search_before_navigation() {
         "search field should be reachable from the start"
     );
 }
+
+#[test]
+fn registration_errors_from_the_os_reach_the_shortcuts_section() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::Shortcuts;
+    let applied = harness.state().view.settings.hotkeys.clone();
+    let errors = crate::hotkeys::HotkeyErrors {
+        window: Some("error.hotkey.register".into()),
+        ..crate::hotkeys::HotkeyErrors::default()
+    };
+    harness.state_mut().view.set_hotkey_errors(applied, errors);
+    harness.run();
+
+    let detail = i18n::t("error.hotkey.register");
+    assert_eq!(
+        harness.state().view.hotkey_errors.window.as_deref(),
+        Some(detail.as_str())
+    );
+    assert!(harness
+        .query_by_label_contains(&i18n::tp(
+            "settings.hotkey.error_prefix",
+            &[("detail", &detail)]
+        ))
+        .is_some());
+}
+
+#[test]
+fn registration_errors_do_not_stick_after_editing_the_shortcut() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::Shortcuts;
+    let applied = harness.state().view.settings.hotkeys.clone();
+    let errors = crate::hotkeys::HotkeyErrors {
+        region: Some("error.hotkey.register".into()),
+        ..crate::hotkeys::HotkeyErrors::default()
+    };
+    harness.state_mut().view.set_hotkey_errors(applied, errors);
+    harness.run();
+    assert!(harness.state().view.hotkey_errors.region.is_some());
+
+    // 草稿换成还没注册过的组合：只按计划校验，旧注册错误不再显示。
+    harness.state_mut().view.settings.hotkeys.region = "Ctrl+Alt+Q".into();
+    harness.run();
+    assert!(harness.state().view.hotkey_errors.region.is_none());
+    assert!(harness
+        .query_by_label_contains(&i18n::t("error.hotkey.register"))
+        .is_none());
+}
+
+#[test]
+fn plan_errors_take_precedence_over_registration_errors() {
+    let mut view = SettingsView::new(StoredSettings::default(), autostart());
+    view.settings.hotkeys.window = "Alt+Shift+A".into();
+    let applied = view.settings.hotkeys.clone();
+    let errors = crate::hotkeys::HotkeyErrors {
+        window: Some("error.hotkey.register".into()),
+        ..crate::hotkeys::HotkeyErrors::default()
+    };
+    view.set_hotkey_errors(applied, errors);
+
+    assert!(view
+        .hotkey_errors
+        .window
+        .as_deref()
+        .is_some_and(|detail| detail.contains("冲突")));
+    assert_eq!(
+        view.registration.as_ref().unwrap().errors.window.as_deref(),
+        Some("error.hotkey.register")
+    );
+}
+
+#[test]
+fn tray_unavailable_is_visible_in_settings_with_the_exit_path() {
+    let mut harness = harness();
+    harness.state_mut().view.set_tray_available(false);
+    harness.run();
+    assert!(!harness.state().view.tray_available());
+    assert!(harness
+        .query_by_label_contains(&i18n::t("tray.unavailable"))
+        .is_some());
+
+    harness.state_mut().view.section = Section::About;
+    harness.run();
+    assert!(harness
+        .query_by_label(&i18n::t("settings.about.quit_button"))
+        .is_some());
+}

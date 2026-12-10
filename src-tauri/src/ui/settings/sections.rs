@@ -14,8 +14,8 @@ use crate::ui::theme::{Accent, ThemeMode};
 use crate::ui::window::WindowKey;
 
 use super::{
-    compute_hotkey_errors, display_accelerator, error_label, Filter, HotkeySlot, Section,
-    SettingsCommand, SettingsView, TEMPLATE_MAX,
+    display_accelerator, error_label, Filter, HotkeySlot, Section, SettingsCommand, SettingsView,
+    TEMPLATE_MAX,
 };
 
 const TEMPLATE_TOKENS: [&str; 5] = ["{date}", "{time}", "{datetime}", "{mode}", "{seq}"];
@@ -540,7 +540,7 @@ impl SettingsView {
             if clear {
                 slot.set(&mut self.settings.hotkeys, String::new());
                 self.recording = None;
-                self.hotkey_errors = compute_hotkey_errors(&self.settings.hotkeys);
+                self.refresh_hotkey_errors();
                 self.mark_dirty();
             }
             if let Some(error) = error {

@@ -188,6 +188,11 @@ pub struct SettingsView {
     pub autostart: AutostartState,
     autostart_rejection: Option<crate::autostart::AutostartRejection>,
     pub hotkey_errors: HotkeyErrors,
+    /// 最近一次 OS 注册使用的热键与失败项。只在与当前草稿一致时展示，
+    /// 用户改键后不会再看到旧组合的注册错误。
+    registration: Option<AppliedHotkeys>,
+    /// 托盘是否可用；不可用时页首常驻提示（legacy 的 `TrayState.available`）。
+    tray_available: bool,
     pub dirty: bool,
     save_needed: bool,
     recording: Option<HotkeySlot>,
@@ -206,6 +211,12 @@ pub struct SettingsView {
     focus_search: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedHotkeys {
+    hotkeys: Hotkeys,
+    errors: HotkeyErrors,
+}
+
 impl SettingsView {
     pub fn new(settings: StoredSettings, autostart: AutostartState) -> Self {
         let hotkey_errors = compute_hotkey_errors(&settings.hotkeys);
@@ -219,6 +230,8 @@ impl SettingsView {
             autostart_rejection: autostart.rejection.clone(),
             autostart,
             hotkey_errors,
+            registration: None,
+            tray_available: true,
             dirty: false,
             save_needed: false,
             recording: None,
@@ -254,6 +267,44 @@ impl SettingsView {
         self.dirty = true;
     }
 
+    /// 运行时把 [`crate::hotkeys::apply_with`] 的注册结果推进视图。
+    /// `hotkeys` 是本次注册读取的快照：草稿未修改时显示 OS 注册失败，
+    /// 修改后先按草稿的计划错误展示，保存并重新注册后再更新。
+    pub fn set_hotkey_errors(&mut self, hotkeys: Hotkeys, errors: HotkeyErrors) {
+        self.registration = Some(AppliedHotkeys { hotkeys, errors });
+        self.refresh_hotkey_errors();
+        self.dirty = true;
+    }
+
+    /// 托盘是否可用。不可用采用 legacy 同一份提示文案，页首常驻展示，
+    /// 「关于」里的两步退出入口保持可用。
+    pub fn set_tray_available(&mut self, available: bool) {
+        if self.tray_available != available {
+            self.tray_available = available;
+            self.dirty = true;
+        }
+    }
+
+    pub fn tray_available(&self) -> bool {
+        self.tray_available
+    }
+
+    fn refresh_hotkey_errors(&mut self) {
+        let merged = self.merged_hotkey_errors();
+        self.hotkey_errors = merged;
+    }
+
+    fn merged_hotkey_errors(&self) -> HotkeyErrors {
+        let plan = compute_hotkey_errors(&self.settings.hotkeys);
+        let Some(applied) = self.registration.as_ref() else {
+            return plan;
+        };
+        if applied.hotkeys != self.settings.hotkeys {
+            return plan;
+        }
+        merge_hotkey_errors(plan, &applied.errors)
+    }
+
     /// 外部设置变更（语言、主题、其它窗口/托盘）同步到视图。
     pub fn sync(&mut self, settings: &StoredSettings) {
         if self.settings == *settings {
@@ -273,7 +324,7 @@ impl SettingsView {
                 self.history_error = Some(i18n::t("settings.history.limit_error"));
             }
         }
-        self.hotkey_errors = compute_hotkey_errors(&self.settings.hotkeys);
+        self.refresh_hotkey_errors();
         self.dirty = true;
     }
 
@@ -397,7 +448,7 @@ impl SettingsView {
                 slot.set(&mut self.settings.hotkeys, accelerator);
                 self.recording = None;
                 self.held.clear();
-                self.hotkey_errors = compute_hotkey_errors(&self.settings.hotkeys);
+                self.refresh_hotkey_errors();
                 self.mark_dirty();
             }
             return;
@@ -443,8 +494,8 @@ pub fn settings_ui(ui: &mut Ui, view: &mut SettingsView) -> SettingsOutcome {
     view.poll_update(ui);
     view.handle_keys(ui);
 
-    // 热键错误按当前语言重新解析，语言切换后不会残留旧文案。
-    view.hotkey_errors = compute_hotkey_errors(&view.settings.hotkeys);
+    // 热键错误按当前语言重新解析（计划错误 + 最近一次 OS 注册失败）。
+    view.refresh_hotkey_errors();
 
     egui::Panel::left("cropmark-settings-nav")
         .exact_size(238.0)
@@ -549,6 +600,11 @@ fn content(ui: &mut Ui, view: &mut SettingsView) {
     if let Some(error) = view.error.clone() {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
+    if !view.tray_available {
+        // R6/R16:托盘不可用时应用继续运行，页首常驻提示；退出入口在「关于」。
+        ui.colored_label(ui.visuals().warn_fg_color, i18n::t("tray.unavailable"));
+        ui.add_space(4.0);
+    }
     if let Some(until) = view.saved_until {
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -636,6 +692,18 @@ pub fn compute_hotkey_errors(hotkeys: &Hotkeys) -> HotkeyErrors {
         }
     }
     errors
+}
+
+/// 合并计划错误与 OS 注册错误：语法/冲突/系统占用优先，注册失败只补空槽位。
+/// 注册错误按当前语言解析，语言切换后不会残留旧文案。
+fn merge_hotkey_errors(plan: HotkeyErrors, registration: &HotkeyErrors) -> HotkeyErrors {
+    let registration = registration.localized();
+    HotkeyErrors {
+        region: plan.region.or(registration.region),
+        window: plan.window.or(registration.window),
+        fullscreen: plan.fullscreen.or(registration.fullscreen),
+        pin_clipboard: plan.pin_clipboard.or(registration.pin_clipboard),
+    }
 }
 
 /// 热键展示。窗口内统一使用可读的 `Ctrl+Alt+Shift+Super` 顺序，

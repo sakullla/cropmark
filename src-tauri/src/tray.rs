@@ -4,11 +4,14 @@
 //! - legacy 在 `install_guarded` 里用 Tauri 菜单类型渲染模型，行为与 0.3.48
 //!   一致；构建失败（Err 或构建期 panic）统一降级，由调用方继续注册热键并
 //!   打开设置。
-//! - native 在 `ui::runtime` 主线程用 `tray-icon` + muda 渲染同一模型，菜单
-//!   事件经 [`crate::system::menu::dispatch_id`] 回到宿主。
+//! - native 在 Windows/macOS 用 `tray-icon` + muda 渲染同一模型，菜单事件经
+//!   [`crate::system::menu::dispatch_id`] 回到宿主。
+//! - native 在 Linux 用 `crate::system::tray_linux` 的 StatusNotifierItem
+//!   服务；winit 事件循环没有 GTK 主循环，libappindicator 后端不可用，D-Bus
+//!   托盘也不需要它。菜单结构与动作仍来自同一模型。
 //!
-//! 不支持的平台能力（例如 Linux 缺少 AppIndicator）由调用方静默降级，
-//! 不影响采集入口。
+//! 不支持的平台能力（例如 Linux 桌面没有 StatusNotifierWatcher）由调用方
+//! 记为托盘不可用并继续运行，不影响采集入口。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -300,11 +303,19 @@ fn tray_icon_image() -> Result<Image<'static>, Box<dyn std::error::Error>> {
     Ok(Image::from_bytes(bytes)?)
 }
 
-/// native 托盘。TrayIcon 是主线程对象，必须由事件循环所在的线程持有。
+/// native 托盘。Windows/macOS 的 TrayIcon 是主线程对象，必须由事件循环
+/// 所在的线程持有；Linux 的 StatusNotifierItem 服务自带 D-Bus 线程。
+#[cfg(not(target_os = "linux"))]
 pub struct NativeTray {
     tray: tray_icon::TrayIcon,
 }
 
+#[cfg(target_os = "linux")]
+pub struct NativeTray {
+    tray: crate::system::tray_linux::LinuxTrayHandle,
+}
+
+#[cfg(not(target_os = "linux"))]
 impl NativeTray {
     /// 用同一份菜单模型重建内容；Linux AppIndicator 菜单不可替换时
     /// tray-icon 会更新底层内容。
@@ -315,8 +326,16 @@ impl NativeTray {
     }
 }
 
-/// 构建 native 托盘；Linux 缺少 AppIndicator 时可能在构建期 panic，
-/// 与 legacy 一样归一为 `Err` 交给调用方降级。
+#[cfg(target_os = "linux")]
+impl NativeTray {
+    /// 把新状态交给 StatusNotifierItem 服务线程；服务已停止时返回错误。
+    pub fn refresh(&self, state: &MenuState) -> Result<(), String> {
+        self.tray.refresh(state)
+    }
+}
+
+/// 构建 native 托盘；Linux 缺少 StatusNotifierWatcher、Windows/macOS 构建期
+/// panic 都统一归一为 `Err` 交给调用方降级。
 pub fn install_native_guarded(state: &MenuState) -> Result<NativeTray, String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install_native(state))) {
         Ok(Ok(tray)) => Ok(tray),
@@ -325,6 +344,13 @@ pub fn install_native_guarded(state: &MenuState) -> Result<NativeTray, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn install_native(state: &MenuState) -> Result<NativeTray, String> {
+    let tray = crate::system::tray_linux::install(state)?;
+    Ok(NativeTray { tray })
+}
+
+#[cfg(not(target_os = "linux"))]
 fn install_native(state: &MenuState) -> Result<NativeTray, String> {
     ensure_menu_event_bridge();
     let menu = native_menu(&menu::tray_menu(state))?;
@@ -341,6 +367,7 @@ fn install_native(state: &MenuState) -> Result<NativeTray, String> {
     Ok(NativeTray { tray })
 }
 
+#[cfg(not(target_os = "linux"))]
 fn ensure_menu_event_bridge() {
     static BRIDGE: AtomicBool = AtomicBool::new(false);
     if BRIDGE.swap(true, Ordering::SeqCst) {
@@ -351,6 +378,7 @@ fn ensure_menu_event_bridge() {
     }));
 }
 
+#[cfg(not(target_os = "linux"))]
 fn native_menu(nodes: &[MenuNode]) -> Result<tray_icon::menu::Menu, String> {
     let items = native_items(nodes)?;
     let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
@@ -358,6 +386,7 @@ fn native_menu(nodes: &[MenuNode]) -> Result<tray_icon::menu::Menu, String> {
     tray_icon::menu::Menu::with_items(&refs).map_err(|error| error.to_string())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn native_items(nodes: &[MenuNode]) -> Result<Vec<Box<dyn tray_icon::menu::IsMenuItem>>, String> {
     let mut items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
     for node in nodes {
@@ -388,6 +417,7 @@ fn native_items(nodes: &[MenuNode]) -> Result<Vec<Box<dyn tray_icon::menu::IsMen
     Ok(items)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn native_icon() -> Result<tray_icon::Icon, String> {
     #[cfg(target_os = "macos")]
     let bytes = include_bytes!("../icons/v2/tray-template.png").as_slice();

@@ -270,11 +270,40 @@ impl NativeApp {
         match tray::install_native_guarded(&state) {
             Ok(tray) => {
                 log::info!("native tray installed");
+                crate::context::mark_tray_available();
                 self.tray = Some(tray);
             }
-            Err(error) => {
-                log::warn!("native tray unavailable: {error}");
-            }
+            Err(error) => self.report_tray_unavailable(error),
+        }
+    }
+
+    /// 托盘安装或重建失败：进程上下文与设置窗口同步为无托盘状态，
+    /// 不再只写日志。应用继续运行，热键与设置内的退出入口保持可用。
+    fn report_tray_unavailable(&mut self, error: String) {
+        log::warn!("native tray unavailable: {error}");
+        crate::context::mark_tray_unavailable();
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::Settings)
+            .and_then(WindowView::settings)
+        {
+            view.set_tray_available(false);
+        }
+        self.request_redraw(WindowKey::Settings);
+    }
+
+    /// 设置窗口初次创建/重新创建时灌入运行时反馈（热键注册失败、无托盘）。
+    /// 这些状态来自 [`crate::context`]，窗口晚于注册创建时也不会丢。
+    fn seed_settings_feedback(&mut self) {
+        let registration = crate::context::hotkey_registration();
+        let tray_available = crate::context::tray_available();
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::Settings)
+            .and_then(WindowView::settings)
+        {
+            view.set_hotkey_errors(registration.hotkeys, registration.errors);
+            view.set_tray_available(tray_available);
         }
     }
 
@@ -287,10 +316,9 @@ impl NativeApp {
         state.click_through = previous.click_through;
         state.known_update = previous.known_update;
         menu::set_state(state.clone());
-        if let Some(tray) = self.tray.as_ref() {
-            if let Err(error) = tray.refresh(&state) {
-                log::warn!("native tray refresh failed: {error}");
-            }
+        let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
+        if let Some(Err(error)) = outcome {
+            self.report_tray_unavailable(error);
         }
     }
 
@@ -306,8 +334,16 @@ impl NativeApp {
             };
             let _ = proxy.send_event(NativeEvent::Menu(command));
         });
-        let errors = hotkeys::apply_with(&self.settings.hotkeys, dispatcher);
-        log::info!("native hotkeys applied failed={}", errors.failed_count());
+        let errors = hotkeys::apply_to_native(&self.settings.hotkeys, dispatcher);
+        // 注册失败进入设置窗口（OS 占用/权限），不再只写日志。
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::Settings)
+            .and_then(WindowView::settings)
+        {
+            view.set_hotkey_errors(self.settings.hotkeys.clone(), errors.clone());
+        }
+        self.request_redraw(WindowKey::Settings);
     }
 
     fn product_ui_visible(&self) -> bool {
@@ -415,6 +451,9 @@ impl NativeApp {
         self.views
             .entry(key)
             .or_insert_with(|| WindowView::new(key, &self.settings, self.theme));
+        if key == WindowKey::Settings {
+            self.seed_settings_feedback();
+        }
         self.manager.created(key);
         if key == WindowKey::Toast {
             place_toast_bottom_right(&window, event_loop);
@@ -918,6 +957,8 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             if let Err(error) = self.open_window(event_loop, WindowKey::Settings) {
                 log::warn!("open settings after tray failure failed: {error}");
             }
+            // 设置页常驻提示之外，再显示一次可见通知（不是只有日志）。
+            self.handle_app_event(event_loop, AppEvent::Toast(tray::unavailable_message()));
         }
         if self.options.initial_windows.is_empty() {
             log::info!("native shell started without windows; waiting for UI events");
@@ -1043,10 +1084,9 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 let next = monitor_signature(&state);
                 if next != self.monitor_signature {
                     self.monitor_signature = next;
-                    if let Some(tray) = self.tray.as_ref() {
-                        if let Err(error) = tray.refresh(&state) {
-                            log::warn!("native tray monitor refresh failed: {error}");
-                        }
+                    let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
+                    if let Some(Err(error)) = outcome {
+                        self.report_tray_unavailable(error);
                     }
                 }
             }
