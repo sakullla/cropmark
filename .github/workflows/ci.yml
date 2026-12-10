@@ -28,7 +28,7 @@ jobs:
           cache-workspace-crates: true
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' }}
-      # xtask 是独立 package，不依赖 legacy tauri/wry，因此这里不安装
+      # xtask 是独立 package，不依赖桌面 UI 栈，因此这里不安装
       # WebKitGTK/GTK 开发包（R16“不得要求 WebKitGTK 开发包”）。
       - name: Check versions, models and packaging assets
         run: cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check

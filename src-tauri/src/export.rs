@@ -214,17 +214,6 @@ pub fn resolve_target(path: PathBuf, fallback: ExportFormat) -> (PathBuf, Export
     (adjusted, fallback)
 }
 
-mod legacy;
-
-pub use legacy::{copy_preview_png, save_frame_with_dialog, save_preview_png};
-// `tauri::generate_handler!` 在 `export::` 路径下查找命令宏;命令定义移到
-// legacy 子模块后,把宏再导出到本模块,保持 lib.rs 的调用路径不变。
-#[allow(unused_imports)]
-pub(crate) use legacy::{
-    __cmd__copy_preview_png, __cmd__save_preview_png, __tauri_command_name_copy_preview_png,
-    __tauri_command_name_save_preview_png,
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;

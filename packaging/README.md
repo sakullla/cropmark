@@ -1,6 +1,6 @@
 # Cropmark 打包与发布
 
-构建与发布链不再依赖 Node/npm、Vite 或 Tauri CLI（R16 / ADR-10）。版本以
+构建与发布链完全由 Rust 完成，不依赖 Node/npm、Vite 或 WebView 工具链（R16 / ADR-10）。版本以
 `src-tauri/Cargo.toml` 为唯一来源，全部打包动作由 Rust 的 `xtask` 完成：
 
 ```bash
@@ -9,17 +9,14 @@ cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- bundle --for
 cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- sign --artifacts <dir> --tag v0.3.48
 ```
 
-迁移期仍保留旧 Tauri 壳：`scripts/build-macos.sh`、`scripts/build-linux.sh`、
-`scripts/build-windows.ps1` 继续可用，用于和原生窗口手工对照。`xtask bundle`
-未给 `--binary` 时按源码自动选择入口：`src/bin/cropmark-native.rs` 存在时打包
-`cropmark-native`；cutover 删除该入口后自动改为 `cropmark`，打包命令不需要再变。
-`--binary` 仍可显式覆盖。
+`xtask bundle` 默认编译唯一入口 `cropmark`（`src-tauri/src/main.rs`）；
+`--binary` 仍可显式覆盖，供特殊调试使用。
 
 ## 子命令
 
 | 命令 | 作用 |
 | --- | --- |
-| `xtask check [--tag vX.Y.Z]` | 版本一致性（Cargo.toml → Cargo.lock → 旧 Tauri/Node 元数据）、发布标签、OCR 模型（非 LFS 指针）、图标/字体/i18n/贴纸与打包模板 |
+| `xtask check [--tag vX.Y.Z]` | 版本一致性（Cargo.toml → Cargo.lock）、发布标签、OCR 模型（非 LFS 指针）、图标/字体/i18n/贴纸与打包模板 |
 | `xtask notes <tag> [--output <file>]` | 从 git 提交生成发布说明（新特性/修复/其他） |
 | `xtask verify <release.json> <tag>` | 草稿发布必须含唯一且非空的 NSIS/DMG/DEB/AppImage、updater 资产与 `latest.json` |
 | `xtask sign --artifacts <dir> --tag <tag>` | 用 minisign 生成 `.sig`，写 `latest.json`；签名后立即用生产公钥自检 |
@@ -43,7 +40,7 @@ cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- sign --artif
 | Linux | `Cropmark_<version>_amd64.deb`、`.AppImage` | `dpkg-deb`、`appimagetool` |
 | 签名 | `.sig`、`latest.json` | `minisign`（Linux 发布任务安装） |
 
-输出仍放在 `target/<triple?>/<profile>/bundle/` 下，与旧 Tauri bundle 布局和资产
+输出仍放在 `target/<triple?>/<profile>/bundle/` 下，与既有发布 bundle 布局和资产
 命名一致，`latest.json` 的 URL 不需要改动。OCR 模型都放在可执行文件的相邻目录，
 供 `ocr::resolve_model_dir` 的兜底查找使用：`.app/Contents/Resources/models`
 （另有 `Contents/MacOS/models` 相对链接）、DEB/AppImage 的
@@ -62,9 +59,9 @@ OCR 需要 Windows 桌面会话，作为 Windows CI/验收前置条件记录）�
 
 ```powershell
 # 1. 依赖检查：输出必须包含 DirectML.dll
-dumpbin /dependents "$env:LOCALAPPDATA\Cropmark\cropmark-native.exe"
+dumpbin /dependents "$env:LOCALAPPDATA\Cropmark\cropmark.exe"
 # 2. 启动冒烟：静默安装后 exe 能启动（证明 DirectML.dll 可解析）
-Start-Process "$env:LOCALAPPDATA\Cropmark\cropmark-native.exe" -ArgumentList '--help' -Wait
+Start-Process "$env:LOCALAPPDATA\Cropmark\cropmark.exe" -ArgumentList '--help' -Wait
 # 3. OCR 冒烟：在真实桌面会话截一张中英文文本图，确认离线识别成功
 ```
 

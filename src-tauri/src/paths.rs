@@ -1,7 +1,7 @@
 //! 应用数据目录。
 //!
-//! 迁移期必须与 Tauri 2 的 `app_config_dir` / `app_data_dir` / `app_log_dir`
-//! 保持一致，保证 0.3.48 的 `settings.json`、历史与贴图目录可直接复用。
+//! 必须与 0.3.48 的 `app_config_dir` / `app_data_dir` / `app_log_dir` 保持一致，
+//! 保证旧版 `settings.json`、历史与贴图目录可直接复用。
 //! 纯函数 [`AppPaths::from_roots`] 供测试注入；[`AppPaths::platform`] 读取
 //! 当前平台环境变量。
 

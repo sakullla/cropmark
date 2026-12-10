@@ -303,10 +303,6 @@ pub fn preview_payload(
     PreviewPayload { bytes }
 }
 
-pub fn precreate(_host: &impl super::HostArg) {
-    crate::host::precreate_capture_windows();
-}
-
 pub fn open_overlay(
     _host: &impl super::HostArg,
     monitor: &MonitorGeom,
@@ -385,45 +381,6 @@ pub(crate) fn toast_origin(
         ),
         None => (TOAST_MARGIN, TOAST_MARGIN),
     }
-}
-
-/// 浮层保存对话框的窗口安排。`save_preview_png` 把对话框挂在预览窗上;
-/// 全屏置顶浮层会把它压住,所以打开前必须让出浮层并让预览窗拿到焦点。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkspaceSaveDialogWindows {
-    pub overlay_always_on_top: bool,
-    pub overlay_visible: bool,
-    pub preview_visible: bool,
-    /// `preview`、`overlay`,或成功收尾时的 `none`。
-    pub focus: &'static str,
-}
-
-/// 打开保存对话框之前:摘掉浮层置顶并藏起它,显示对话框的父窗口(预览)并给焦点。
-pub fn workspace_save_dialog_yield() -> WorkspaceSaveDialogWindows {
-    WorkspaceSaveDialogWindows {
-        overlay_always_on_top: false,
-        overlay_visible: false,
-        preview_visible: true,
-        focus: "preview",
-    }
-}
-
-/// 取消或失败:藏起临时露出的预览窗,把浮层放回置顶并交还焦点。不改位置与大小。
-pub fn workspace_save_dialog_restore() -> WorkspaceSaveDialogWindows {
-    WorkspaceSaveDialogWindows {
-        overlay_always_on_top: true,
-        overlay_visible: true,
-        preview_visible: false,
-        focus: "overlay",
-    }
-}
-
-pub fn yield_overlay_for_save_dialog() {
-    crate::host::yield_overlay_for_save_dialog();
-}
-
-pub fn restore_overlay_after_save_dialog() {
-    crate::host::restore_overlay_after_save_dialog();
 }
 
 /// 隐藏失败时也不要盖住桌面:1×1 停在屏外。
@@ -644,21 +601,6 @@ mod tests {
         assert_eq!((x, y), (TOAST_MARGIN, TOAST_MARGIN));
         let (x, y) = toast_origin(None, TOAST_WIDTH, TOAST_HEIGHT);
         assert_eq!((x, y), (TOAST_MARGIN, TOAST_MARGIN));
-    }
-
-    #[test]
-    fn workspace_save_dialog_yields_preview_and_restores_overlay() {
-        let yield_plan = workspace_save_dialog_yield();
-        assert!(!yield_plan.overlay_always_on_top);
-        assert!(!yield_plan.overlay_visible);
-        assert!(yield_plan.preview_visible);
-        assert_eq!(yield_plan.focus, "preview");
-
-        let restore = workspace_save_dialog_restore();
-        assert!(restore.overlay_always_on_top);
-        assert!(restore.overlay_visible);
-        assert!(!restore.preview_visible);
-        assert_eq!(restore.focus, "overlay");
     }
 
     #[test]

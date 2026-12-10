@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-/// 应用标识:与 `tauri.conf.json` 的 identifier 一致。仅用于派生实例名,
-/// 不含版本号(实例判定不随版本变化);由单测与配置文件对账。
+/// 应用标识:与安装包/数据目录使用的 identifier 一致。仅用于派生实例名,
+/// 不含版本号(实例判定不随版本变化)。
 pub const INSTANCE_ID: &str = "app.cropmark.desktop";
 
 /// 第二实例转发给首实例的启动上下文。
@@ -99,10 +99,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn instance_id_matches_tauri_config_identifier() {
-        let config: serde_json::Value =
-            serde_json::from_str(include_str!("../../tauri.conf.json")).expect("tauri.conf.json");
-        assert_eq!(config["identifier"], INSTANCE_ID);
+    fn instance_id_matches_the_packaged_identifier() {
+        assert_eq!(INSTANCE_ID, crate::paths::APP_IDENTIFIER);
     }
 
     #[test]

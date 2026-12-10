@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_match_the_legacy_tauri_window_constants() {
+    fn labels_match_the_0438_window_constants() {
         assert_eq!(
             WindowKey::Settings.label().as_ref(),
             crate::capture::ui::SETTINGS

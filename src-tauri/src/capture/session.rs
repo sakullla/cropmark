@@ -431,7 +431,7 @@ async fn plan_last_region(app: &CaptureHost) -> Result<FixedRegionPlan, LastRegi
     let handle = app.clone();
     host::spawn_blocking(move || {
         let region = super::last_region().ok_or(LastRegionPlanError::Missing)?;
-        let monitors = tauri_monitors(&handle);
+        let monitors = host_monitors(&handle);
         let rects: Vec<crate::settings::LastRegion> = monitors
             .iter()
             .map(|monitor| crate::settings::LastRegion {
@@ -1846,7 +1846,7 @@ fn grab_pointer_screen(app: &CaptureHost) -> Result<(Frame, MonitorGeom), Captur
         eprintln!("Cropmark capture: grab start");
     }
     let started = Instant::now();
-    let monitor = match tauri_pointer_monitor(app) {
+    let monitor = match host_pointer_monitor(app) {
         Some(monitor) => monitor,
         None => platform::pointer_monitor()?,
     };
@@ -1907,7 +1907,7 @@ fn capture_keyed_monitor(
     app: &CaptureHost,
     key: &str,
 ) -> Result<(Frame, MonitorGeom), CaptureError> {
-    let monitors = tauri_monitors(app);
+    let monitors = host_monitors(app);
     let monitor = monitors
         .iter()
         .find(|monitor| monitor_key(monitor) == key)
@@ -1919,7 +1919,7 @@ fn capture_keyed_monitor(
 }
 
 fn capture_all_monitors(app: &CaptureHost) -> Result<(Frame, MonitorGeom), CaptureError> {
-    let monitors = tauri_monitors(app);
+    let monitors = host_monitors(app);
     if monitors.is_empty() {
         return Err(CaptureError::unavailable(
             "error.capture.monitor_unavailable",
@@ -2100,12 +2100,12 @@ fn require_capture_ready(app: &CaptureHost) -> Result<(), CaptureError> {
 
 /// 当前所有显示器(物理几何与缩放),供指针命中、"上次区域"钳制与长截图
 /// 控制窗放置共用。旧壳与 native 都经宿主适配器枚举。
-pub(crate) fn tauri_monitors(host: &impl HostArg) -> Vec<MonitorGeom> {
+pub(crate) fn host_monitors(host: &impl HostArg) -> Vec<MonitorGeom> {
     let _ = host.capture_host();
     host::monitors()
 }
 
-fn tauri_pointer_monitor(_app: &CaptureHost) -> Option<MonitorGeom> {
+fn host_pointer_monitor(_app: &CaptureHost) -> Option<MonitorGeom> {
     host::pointer_monitor()
 }
 
@@ -2624,7 +2624,7 @@ fn window_monitor(app: &CaptureHost, window_id: &str) -> Option<MonitorGeom> {
                 .cloned()
         })
     })?;
-    monitor_for_window(&listed, &tauri_monitors(app))
+    monitor_for_window(&listed, &host_monitors(app))
 }
 
 /// 窗口矩形中心命中的显示器;不在任何屏上时不猜。
@@ -2969,82 +2969,11 @@ fn deliver_fixed_frame(
     if recognition_surface(pending_ocr, pending_qr) == WorkspaceRoute::Preview {
         return open_workspace_preview(app, frame, annotations, expected);
     }
-    // native 宿主还没有 Web 覆盖层窗口:工作区动作直接进入原生预览。迁移期
-    // 旧 Tauri 壳仍保留冻结帧 Web 工作区。
-    if !host::is_legacy() {
-        return open_workspace_preview(app, frame, annotations, expected);
-    }
-    // R19:旧入口开关移除后工作区动作固定全开;分支保留给确实挂不上的宿主。
-    let capabilities = ui::OverlayCapabilities::hosted();
-    if workspace_route(capabilities.workspace_actions) == WorkspaceRoute::Preview {
-        ui::show_toast_key(app, "overlay.notice.workspace_unavailable");
-        return open_workspace_preview(app, frame, annotations, expected);
-    }
-    let Some(monitor) = monitor else {
-        ui::show_toast_key(app, "overlay.notice.workspace_unavailable");
-        return open_workspace_preview(app, frame, annotations, expected);
-    };
-    let mut overlay = ui::overlay_payload(
-        mode,
-        &frame,
-        &monitor,
-        Vec::new(),
-        overlay_reduced_capabilities(mode, region_native_shell()),
-        capabilities,
-    )?;
-    overlay.fixed = true;
-    overlay.annotations = annotations;
-    overlay.pending_ocr = pending_ocr;
-    overlay.pending_qr = pending_qr;
-    // 词条先放进载荷,覆盖层 load 才能画出来;名额要等窗口真正打开再占。
-    let snap_notice = window_only_workspace_notice(
-        mode,
-        region_native_shell(),
-        super::snap::platform_capability(),
-        &SNAP_WINDOW_ONLY_NOTICE_SHOWN,
-    );
-    if let Some(key) = snap_notice {
-        overlay.snap_notice_key = Some(key.to_string());
-    }
-    with_session_mut(app, |session| {
-        let current = session.as_mut().ok_or_else(CaptureError::cancelled)?;
-        if current.cancelled || generation_mismatch(current, expected) {
-            return Err(CaptureError::cancelled());
-        }
-        current.freeze = Some(frame.clone());
-        current.overlay = Some(overlay);
-        current.monitor = Some(monitor.clone());
-        current.windows.clear();
-        current.preview = None;
-        current.preview_opened = false;
-        Ok(())
-    })?;
-    if ui::open_overlay(app, &monitor).is_err() {
-        // 窗口没打开,工作区表面不会显示。清掉词条并不占名额,留给下一次。
-        if snap_notice.is_some() {
-            clear_workspace_snap_notice(app, expected);
-        }
-        ui::show_toast_key(app, "overlay.notice.workspace_unavailable");
-        return open_workspace_preview(app, frame, annotations_from_overlay(app), expected);
-    }
-    if snap_notice.is_some() {
-        let _ = claim_window_only_notice(&SNAP_WINDOW_ONLY_NOTICE_SHOWN);
-    }
-    Ok(())
+    // 纯 native 宿主没有 Web 覆盖层窗口：工作区动作直接进入原生预览。
+    let _ = (mode, monitor);
+    open_workspace_preview(app, frame, annotations, expected)
 }
 
-/// 工作区覆盖层已装载的标注;打开失败退回预览时不能丢掉已画内容。
-fn annotations_from_overlay(app: &CaptureHost) -> Vec<Annotation> {
-    with_session(app, |session| {
-        session
-            .as_ref()
-            .and_then(|current| current.overlay.as_ref())
-            .map(|overlay| overlay.annotations.clone())
-            .unwrap_or_default()
-    })
-}
-
-/// 进一步编辑,或已定画面进入编辑页:打开含当前标注的预览,不写剪贴板。
 fn open_workspace_preview(
     app: &CaptureHost,
     frame: Frame,
@@ -3688,7 +3617,6 @@ fn commit_preview_rebase(
     rebase: &PreviewRebase,
 ) -> Result<(), CaptureError> {
     let png = encode_png(&rebase.frame)?;
-    host::ocr_set_last_document(rebase.ocr.clone());
     with_session_mut(app, |session| {
         if let Some(current) = session.as_mut() {
             if current.generation == generation && !current.cancelled {
@@ -3713,7 +3641,7 @@ fn apply_preview_transform(
 ) -> Result<PreviewRebase, CaptureError> {
     // 取字结果与帧同源:先取最近一次识别(进行中的识别持锁完成后返回),
     // 变换后写回重映射结果,保证 copy_ocr_* 与图上高亮使用新帧坐标。
-    let ocr = host::ocr_last_document();
+    let ocr: Option<crate::ocr::OcrDocument> = None;
     let (rebase, generation) = with_session_mut(app, |session| {
         let current = session
             .as_mut()
@@ -3782,7 +3710,6 @@ async fn run_preview_history(
 }
 
 /// R6:预览左/右旋转 90°(作用于当前冻结帧与已放置标注)。
-#[tauri::command]
 pub async fn rotate_preview(
     direction: RotationDirection,
     annotations: Vec<Annotation>,
@@ -3795,7 +3722,6 @@ pub async fn rotate_preview(
 }
 
 /// R6:裁剪当前预览帧到拖选区域;小于最小边长或越界拒绝且无副作用。
-#[tauri::command]
 pub async fn crop_preview(
     x: u32,
     y: u32,
@@ -3817,20 +3743,17 @@ pub async fn crop_preview(
 }
 
 /// R6:撤销上一次预览旋转/裁剪(前端标注栈为空时由 Ctrl+Z 触发)。
-#[tauri::command]
 pub async fn undo_preview_transform() -> Result<PreviewTransformOutcome, CaptureError> {
     run_preview_history(CaptureHost, false).await
 }
 
 /// R6:重做上一次被撤销的预览旋转/裁剪。
-#[tauri::command]
 pub async fn redo_preview_transform() -> Result<PreviewTransformOutcome, CaptureError> {
     run_preview_history(CaptureHost, true).await
 }
 
 /// R7:预览页「再来一次」可见性依据:模式与长截图开关随帧同源,语言切换/
 /// 设置改动后重读不影响已打开帧的归属判断。
-#[tauri::command]
 pub fn get_preview_context() -> PreviewContext {
     preview_context(&CaptureHost)
 }
@@ -3838,7 +3761,6 @@ pub fn get_preview_context() -> PreviewContext {
 /// R7:预览页「再来一次」:不记忆选区,按当前配置重新进入长截图选区壳。
 /// 仅当当前预览属于长截图会话且功能仍开启时才受理,其余返回明确的
 /// 用户文案而不产生新会话(代际守卫沿用 `dispatch_capture` 既有链路)。
-#[tauri::command]
 pub fn capture_again_long() -> Result<(), String> {
     let context = preview_context(&CaptureHost);
     if context.mode != CaptureMode::LongCapture || !context.long_capture_enabled {
@@ -3856,7 +3778,6 @@ pub fn capture_again_long() -> Result<(), String> {
 /// `dispatch_capture(Recording)` 链路(隐藏前置 → 选区壳 → 确认),不记忆
 /// 上次的确认矩形。进行中的录制/新会话被会话代际守卫拒绝时回 `busy`
 /// 文案,不抢占;无 HUD 上下文也可直接受理(选区壳是完整入口)。
-#[tauri::command]
 pub fn record_again() -> Result<(), String> {
     if !super::recording_settings().enabled {
         return Err(crate::i18n::t("error.record.disabled"));

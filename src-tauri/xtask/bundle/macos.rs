@@ -133,7 +133,7 @@ fn sign(bundle: &Bundle, codesign: &Path, app: &Path) -> Result<(), String> {
         .clone()
         .or_else(|| std::env::var("APPLE_SIGNING_IDENTITY").ok())
         .filter(|value| !value.trim().is_empty())
-        // 本地/CI 未提供证书时使用 ad-hoc 签名，与 tauri.macos.conf.json 的 "-" 一致。
+        // 本地/CI 未提供证书时使用 ad-hoc 签名，默认使用 ad-hoc 签名。
         .unwrap_or_else(|| "-".to_string());
     let entitlements = bundle.src_tauri.join("entitlements.plist");
     let mut command = Command::new(codesign);

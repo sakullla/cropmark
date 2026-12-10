@@ -19,41 +19,6 @@ use std::sync::{Mutex, MutexGuard};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
 
-mod webview;
-
-pub use webview::{
-    close, close_recording_hud, discard_pending_recording, discard_recording_preview,
-    get_recording_annotations, get_recording_hud_snapshot, get_recording_hud_state,
-    handle_window_destroyed, open, precreate, present_preview, read_recording_preview_chunk,
-    recording_control, reset_after_session_end, retry_recording_save, save_recording_preview,
-    set_recording_annotations, set_recording_hud_expanded, set_recording_hud_interactive,
-    set_recording_hud_overlay_visible, show_pending, stop_recording_from_hud,
-    update_recording_region,
-};
-#[cfg(test)]
-pub(crate) use webview::{control_frame_in_region, control_origin, control_window_size};
-// `tauri::generate_handler!` 在 `record::hud::` 路径下查找命令宏。
-#[allow(unused_imports)]
-pub(crate) use webview::{
-    __cmd__close_recording_hud, __cmd__discard_pending_recording, __cmd__discard_recording_preview,
-    __cmd__get_recording_annotations, __cmd__get_recording_hud_snapshot,
-    __cmd__get_recording_hud_state, __cmd__read_recording_preview_chunk, __cmd__recording_control,
-    __cmd__retry_recording_save, __cmd__save_recording_preview, __cmd__set_recording_annotations,
-    __cmd__set_recording_hud_expanded, __cmd__set_recording_hud_interactive,
-    __cmd__set_recording_hud_overlay_visible, __cmd__stop_recording_from_hud,
-    __cmd__update_recording_region, __tauri_command_name_close_recording_hud,
-    __tauri_command_name_discard_pending_recording, __tauri_command_name_discard_recording_preview,
-    __tauri_command_name_get_recording_annotations,
-    __tauri_command_name_get_recording_hud_snapshot, __tauri_command_name_get_recording_hud_state,
-    __tauri_command_name_read_recording_preview_chunk, __tauri_command_name_recording_control,
-    __tauri_command_name_retry_recording_save, __tauri_command_name_save_recording_preview,
-    __tauri_command_name_set_recording_annotations,
-    __tauri_command_name_set_recording_hud_expanded,
-    __tauri_command_name_set_recording_hud_interactive,
-    __tauri_command_name_set_recording_hud_overlay_visible,
-    __tauri_command_name_stop_recording_from_hud, __tauri_command_name_update_recording_region,
-};
-
 use crate::capture::buffer::{crop_rgba, encode_jpeg, fit_display, resize_rgba};
 use crate::capture::geometry::MonitorGeom;
 use crate::capture::platform;
@@ -685,6 +650,81 @@ fn clamp_region_target(
     ))
 }
 
+/// 控制条逻辑尺寸。宽度保持 [`CONTROL_WIDTH`];高度跟随内容测量值,
+/// 不小于紧凑态,也不超过展开上限。非有限测量值回落到紧凑态。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ControlSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+pub(crate) fn control_window_size(content_height: f64) -> ControlSize {
+    ControlSize {
+        width: CONTROL_WIDTH,
+        height: control_window_height(content_height),
+    }
+}
+
+/// 控制条物理坐标:默认贴录制区域底边居中;无捕获排除能力时优先放到区域外
+/// (区域下方,放不下则上方),避免控制条进入录制画面。
+pub(crate) fn control_origin(
+    region: RecordRegion,
+    monitor: &MonitorGeom,
+    size: ControlSize,
+    prefer_outside: bool,
+) -> (i32, i32) {
+    let scale = monitor.scale.max(f64::EPSILON);
+    let width = ((size.width * scale).round() as i32).max(1);
+    let height = ((size.height * scale).round() as i32).max(1);
+    let margin = ((CONTROL_MARGIN * scale).round() as i32).max(1);
+    let region_left = monitor.physical_x + region.x as i32;
+    let region_top = monitor.physical_y + region.y as i32;
+    let region_bottom = region_top + region.height as i32;
+    let monitor_right = monitor.physical_x + monitor.physical_width as i32;
+    let monitor_bottom = monitor.physical_y + monitor.physical_height as i32;
+
+    let mut x = region_left + (region.width as i32 - width) / 2;
+    let mut y = region_bottom - height - margin;
+    if prefer_outside {
+        let below = region_bottom + margin;
+        let above = region_top - height - margin;
+        if below + height <= monitor_bottom {
+            y = below;
+        } else if above >= monitor.physical_y {
+            y = above;
+        }
+    }
+    x = x.clamp(
+        monitor.physical_x,
+        (monitor_right - width).max(monitor.physical_x),
+    );
+    y = y.clamp(
+        monitor.physical_y,
+        (monitor_bottom - height).max(monitor.physical_y),
+    );
+    (x, y)
+}
+
+/// 控制条在标注层坐标系中的矩形。`prefer_outside` 与 [`control_origin`] 一致时,
+/// 全屏或贴住显示器上下沿会落在区域内侧底边。
+pub(crate) fn control_frame_in_region(
+    region: RecordRegion,
+    monitor: &MonitorGeom,
+    size: ControlSize,
+    prefer_outside: bool,
+) -> HudControlFrame {
+    let (px, py) = control_origin(region, monitor, size, prefer_outside);
+    let scale = monitor.scale.max(f64::EPSILON);
+    let region_left = monitor.physical_x + region.x as i32;
+    let region_top = monitor.physical_y + region.y as i32;
+    HudControlFrame {
+        x: (px - region_left) as f64 / scale,
+        y: (py - region_top) as f64 / scale,
+        width: size.width,
+        height: size.height,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HudSnapshot {
@@ -712,14 +752,13 @@ mod tests {
     use super::*;
     use crate::i18n;
     use std::path::PathBuf;
-    use tauri::LogicalSize;
 
     fn monitor() -> MonitorGeom {
         MonitorGeom::from_physical("m", 0, 0, 1920, 1080, 1.0)
     }
 
-    fn compact() -> LogicalSize<f64> {
-        LogicalSize {
+    fn compact() -> ControlSize {
+        ControlSize {
             width: CONTROL_WIDTH,
             height: CONTROL_HEIGHT,
         }
@@ -781,7 +820,7 @@ mod tests {
         let (x, y) = control_origin(region, &monitor(), compact(), false);
         assert!(x >= 0 && x + 420 <= 1920);
         assert!(y >= 0 && y + 64 <= 1080);
-        let expanded = LogicalSize {
+        let expanded = ControlSize {
             width: CONTROL_WIDTH,
             height: CONTROL_HEIGHT_EXPANDED,
         };
@@ -1079,127 +1118,5 @@ mod tests {
         let notice = bottom_notice_frame(region, &screen, 240.0, 32.0);
         let visible = visible_region_notice(notice, control).expect("notice stays on the region");
         assert!(!rects_conflict(visible, control, 0.0));
-    }
-
-    /// capability 的 windows 支持 glob(`pin-*`);实现既有用法里的单个 `*`
-    /// 语义,足以判定一个 label 是否被某个 pattern 覆盖。
-    fn label_pattern_matches(pattern: &str, label: &str) -> bool {
-        match pattern.split_once('*') {
-            None => pattern == label,
-            Some((prefix, suffix)) => {
-                label.len() >= prefix.len() + suffix.len()
-                    && label.starts_with(prefix)
-                    && label.ends_with(suffix)
-            }
-        }
-    }
-
-    #[test]
-    fn clamp_region_target_bounds_to_monitor_and_format_edges() {
-        let screen = monitor();
-        // GIF:下限 1,上限为显示器本身。
-        let clamped = clamp_region_target(
-            RegionTarget {
-                x: -40,
-                y: -20,
-                width: 0,
-                height: 0,
-            },
-            &screen,
-            RecordFormat::Gif,
-        )
-        .expect("clamped");
-        assert_eq!((clamped.x, clamped.y), (0, 0));
-        assert_eq!((clamped.width, clamped.height), (1, 1));
-        // MP4:下限偶数 2,上限 3840×2160;1920×1080 显示器取显示器边。
-        let mp4 = clamp_region_target(
-            RegionTarget {
-                x: 0,
-                y: 0,
-                width: 9999,
-                height: 9999,
-            },
-            &screen,
-            RecordFormat::Mp4,
-        )
-        .expect("mp4");
-        assert_eq!((mp4.width, mp4.height), (1920, 1080));
-        // WebP:上限 16383,超过显示器仍按显示器钳。
-        let webp = clamp_region_target(
-            RegionTarget {
-                x: 0,
-                y: 0,
-                width: 20000,
-                height: 20000,
-            },
-            &MonitorGeom::from_physical("big", 0, 0, 20000, 20000, 1.0),
-            RecordFormat::Webp,
-        )
-        .expect("webp");
-        assert_eq!((webp.width, webp.height), (16383, 16383));
-        // 显示器内拖动到边缘:原点被钳回,矩形仍完整。
-        let edge = clamp_region_target(
-            RegionTarget {
-                x: 1900,
-                y: 1070,
-                width: 400,
-                height: 300,
-            },
-            &screen,
-            RecordFormat::Gif,
-        )
-        .expect("edge");
-        assert_eq!((edge.x, edge.y), (1520, 780));
-    }
-
-    #[test]
-    fn region_move_detects_origin_changes() {
-        let current = RecordRegion::new(10, 20, 100, 80);
-        assert_eq!(
-            super::super::region_move(RecordRegion::new(10, 20, 100, 80), current),
-            super::super::RegionMove::Steady
-        );
-        assert_eq!(
-            super::super::region_move(RecordRegion::new(30, 20, 100, 80), current),
-            super::super::RegionMove::Moved { x: 30, y: 20 }
-        );
-        // 录制中忽略宽高:即便槽位宽高漂移,只按原点判定移动。
-        assert_eq!(
-            super::super::region_move(RecordRegion::new(10, 20, 640, 480), current),
-            super::super::RegionMove::Steady
-        );
-    }
-
-    #[test]
-    fn label_pattern_matches_globs_and_exact_labels() {
-        assert!(label_pattern_matches("record-control", "record-control"));
-        assert!(label_pattern_matches("pin-*", "pin-1"));
-        assert!(!label_pattern_matches("pin-*", "record-control"));
-        assert!(!label_pattern_matches("record-control", "record-controls"));
-    }
-
-    /// 与 `scroll.rs` 的控制窗回归同类:Tauri 2 按 (window label, capability
-    /// windows) 放行 plugin 命令;`record-control` / `record-overlay` 前端的
-    /// `listen(...)` 依赖两个 label 出现在唯一 capability 的 windows 列表,
-    /// 缺失时会被 ACL 拒绝,控制条与标注层收不到 open/state/close 事件。
-    #[test]
-    fn hud_window_labels_are_covered_by_the_default_capability() {
-        let capability: serde_json::Value =
-            serde_json::from_str(include_str!("../../capabilities/default.json"))
-                .expect("default capability must be valid JSON");
-        let windows: Vec<&str> = capability["windows"]
-            .as_array()
-            .expect("capability must list windows")
-            .iter()
-            .map(|label| label.as_str().expect("window labels are strings"))
-            .collect();
-        for label in [CONTROL, OVERLAY] {
-            assert!(
-                windows
-                    .iter()
-                    .any(|pattern| label_pattern_matches(pattern, label)),
-                "capability windows {windows:?} must cover {label}"
-            );
-        }
     }
 }

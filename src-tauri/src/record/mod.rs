@@ -15,7 +15,6 @@
 pub(crate) mod encoder;
 pub mod hud;
 mod save;
-mod save_dialog;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,7 +38,6 @@ pub use save::{
     remove_pending_recording, resolve_recording_target, sweep_stale_temp_files_on_startup,
     take_pending_recordings, RecordSaveResult,
 };
-pub use save_dialog::save_recording_with_dialog;
 
 /// 默认目标帧率:固定帧率抓帧,与现有平台单帧抓取 API 的能力一致。
 pub const DEFAULT_FPS: u32 = 10;

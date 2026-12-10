@@ -1,11 +1,8 @@
 //! 进程级应用上下文。
 //!
-//! 核心模块通过这里访问路径、设置快照、事件总线与 UI 宿主，不再直接持有
-//! `tauri::AppHandle`。迁移期由 Tauri setup 安装一次；native 入口后续复用
-//! 同一结构。设置仍以 [`crate::settings::SessionState`] 为运行时权威，这里
-//! 的副本用于无 Tauri 依赖的读取与启动快照。native 壳没有 `SessionState`，
-//! 热键注册结果与托盘可用性放在 [`RuntimeFeedback`]，供设置窗口显示可见反馈
-//! （legacy 仍写 `SessionState`，两者互不影响）。
+//! 核心模块通过这里访问路径、设置快照、事件总线与 UI 宿主，不持有任何
+//! 窗口句柄。进程启动时由 native runtime 安装一次。热键注册结果与托盘可用性
+//! 放在 [`RuntimeFeedback`]，供设置窗口显示可见反馈。
 
 use std::sync::{Arc, OnceLock, RwLock};
 

@@ -17,16 +17,12 @@ unsound = "all"
 unmaintained = "all"
 yanked = "deny"
 ignore = [
-  # Unsound, not low severity, but not upgradeable inside this lockfile:
-  # gtk 0.18 (Tauri 2.11 Linux) requires glib 0.18, and the fix is glib >= 0.20.
-  { id = "RUSTSEC-2024-0429", reason = "glib 0.18.5 is pinned by Tauri 2.11 Linux gtk/webkit2gtk. UB is in VariantStrIter; Cropmark does not call it. glib >= 0.20 needs a gtk-rs bump Tauri has not shipped." },
   # Unmaintained, no patched release, no vulnerability. All transitive.
   { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 is an unmaintained proc-macro via image/rav1e/nalgebra. No patched release and no vulnerability." },
-  { id = "RUSTSEC-2024-0370", reason = "proc-macro-error 1.0.4 is an unmaintained build dep of Tauri's Linux gtk 0.18 macros. No patched release and no vulnerability." },
   { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.25.1 is unmaintained via ab_glyph (annotation text). No patched release and no vulnerability. skrifa would be a separate font-stack change." },
-  { id = "RUSTSEC-2026-0370", reason = "zvariant 5.15.0 is an unmaintained transitive of zbus 5 (ashpd/tauri-plugin-opener). Absorbed into zbus 6's wire module; no patched release and no vulnerability. Tauri plugins have not shipped zbus 6 (plugins-workspace#3716)." },
-  { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.3.4 is an unmaintained transitive of zbus 5 (ashpd/tauri-plugin-opener). Absorbed into zbus 6; no patched release and no vulnerability. Tauri plugins have not shipped zbus 6 (plugins-workspace#3716)." },
-  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.15.0 is an unmaintained transitive of zbus 5 (ashpd/tauri-plugin-opener). Absorbed into zbus 6; no patched release and no vulnerability. Tauri plugins have not shipped zbus 6 (plugins-workspace#3716)." },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant 5.15.0 is an unmaintained transitive of zbus 5 via accesskit/ashpd. Absorbed into zbus 6's wire module; no patched release and no vulnerability." },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.3.4 is an unmaintained transitive of zbus 5 via accesskit/ashpd. Absorbed into zbus 6; no patched release and no vulnerability." },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.15.0 is an unmaintained transitive of zbus 5 via accesskit/ashpd. Absorbed into zbus 6; no patched release and no vulnerability." },
 ]
 
 [licenses]
@@ -52,7 +48,7 @@ allow = [
 exceptions = []
 
 [bans]
-# Duplicate versions are transitive (tauri, ort, image) and cannot be
+# Duplicate versions are transitive (ort, image, winit stack) and cannot be
 # collapsed without unrelated upgrades. warn keeps the lint on and names
 # each crate; allow would silence it.
 multiple-versions = "warn"

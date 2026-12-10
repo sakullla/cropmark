@@ -44,8 +44,8 @@ xtask — Cropmark 构建与发布任务（无 Node/Tauri CLI）
   bundle --format <app|dmg|app-tar|nsis|deb|appimage>
        [--binary <name>] [--target <triple>] [--debug] [--no-build]
        [--sign-identity <identity>] [--output <path>]
-      编译并生成平台安装包；未给 --binary 时按源码选择原生入口（迁移期为
-      cropmark-native，cutover 后为 cropmark）。macOS 使用 hdiutil/codesign，
+      编译并生成平台安装包；未给 --binary 时使用唯一入口 cropmark。
+      macOS 使用 hdiutil/codesign，
       Windows 使用 makensis，Linux 使用 dpkg-deb/appimagetool。
 
 选项:

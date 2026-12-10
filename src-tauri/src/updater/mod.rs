@@ -24,7 +24,7 @@ mod install;
 
 pub use install::{install_package, relaunch_marker_path, DownloadedPackage};
 
-/// 现有发布工作流生成的更新清单地址；与 `tauri.conf.json` 中的端点一致。
+/// 现有发布工作流生成的更新清单地址；与 0.3.48 发布配置中的端点一致。
 pub const MANIFEST_URL: &str =
     "https://github.com/sakullla/cropmark/releases/latest/download/latest.json";
 /// 无法在应用内安装时打开的发布页。
@@ -33,7 +33,7 @@ pub const RELEASES_PAGE: &str = "https://github.com/sakullla/cropmark/releases/l
 pub const RELEASE_URL_PREFIX: &str = "https://github.com/sakullla/cropmark/";
 /// 更新包只从本仓库的 release 资产下载。
 pub const DOWNLOAD_URL_PREFIX: &str = "https://github.com/sakullla/cropmark/releases/download/";
-/// 现有 `tauri.conf.json` 里的 minisign 公钥（base64 编码的 minisign.pub）。
+/// 0.3.48 发布配置里的 minisign 公钥（base64 编码的 minisign.pub）。
 pub const PUBLIC_KEY_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdBMjcyN0I1MkVFODE0QTIKUldTaUZPZ3V0U2NuZW5iWTAwK2xkYUkrNmd2SUE5TTlqSnlpSTZWcWVwRGtWUDZ2M3kzbnlNVTUK";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -532,7 +532,7 @@ pub fn fetch_manifest() -> Result<Manifest, String> {
     parse_manifest(&text)
 }
 
-/// 生产公钥：`tauri.conf.json` 中的 base64 值解码成 minisign.pub 文本。
+/// 生产公钥：历史发布配置中的 base64 值解码成 minisign.pub 文本。
 pub fn minisign_public_key() -> Result<minisign_verify::PublicKey, String> {
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(PUBLIC_KEY_B64.trim())

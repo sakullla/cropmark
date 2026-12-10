@@ -963,7 +963,7 @@ pub(crate) fn start(
     };
     // 其他显示器用于控制窗兜底放置;枚举失败时退化为只考虑选区显示器,
     // 保证"放不下就明确失败"的不相交契约不变。
-    let monitors = match session::tauri_monitors(app) {
+    let monitors = match session::host_monitors(app) {
         monitors if monitors.is_empty() => vec![monitor.clone()],
         monitors => monitors,
     };
@@ -1310,7 +1310,6 @@ fn finish_session(
 
 /// 控制窗前端消息:显式开始。就绪态下置 started(方向随之锁定、拼接与
 /// 自动 nudge 开始生效);已开始后是幂等 no-op。
-#[tauri::command]
 pub fn start_scroll_capture() -> Result<(), CaptureError> {
     if SCROLL_STATE.load(Ordering::SeqCst) != STATE_RUNNING {
         return Err(CaptureError::api("error.capture.scroll_missing"));
@@ -1322,7 +1321,6 @@ pub fn start_scroll_capture() -> Result<(), CaptureError> {
 }
 
 /// 控制窗前端消息确认:请求完成(合成期间界面会显示进行中)。
-#[tauri::command]
 pub fn finish_scroll_capture() -> Result<(), CaptureError> {
     match SCROLL_STATE.compare_exchange(
         STATE_RUNNING,
@@ -1350,7 +1348,6 @@ pub fn finish_scroll_capture() -> Result<(), CaptureError> {
 
 /// 控制窗前端消息:回退最近一段拼接(仅运行中且未进入完成流程可调;
 /// 就绪态栈为空时为 no-op)。实际回退由会话线程在下一轮循环执行。
-#[tauri::command]
 pub fn undo_scroll_segment() -> Result<(), CaptureError> {
     if SCROLL_STATE.load(Ordering::SeqCst) != STATE_RUNNING {
         return Err(CaptureError::api("error.capture.scroll_missing"));
@@ -1361,7 +1358,6 @@ pub fn undo_scroll_segment() -> Result<(), CaptureError> {
 
 /// 控制窗前端消息:在显式开始前切换滚动方向;开始后(按钮/滚轮/内容
 /// 变化兜底任一触发)拒绝,控制窗同时按状态事件里的 `axis` 锁定选择。
-#[tauri::command]
 pub fn set_scroll_axis(axis: CaptureAxis) -> Result<(), CaptureError> {
     let running = SCROLL_STATE.load(Ordering::SeqCst) == STATE_RUNNING;
     let result = if !axis_switch_allowed(
@@ -1391,20 +1387,17 @@ fn axis_switch_allowed(state: u8, started: bool) -> bool {
 
 /// 控制窗前端消息:控制窗已挂载并渲染出可交互状态(方向按钮可用)。
 /// Windows 自动滚动在此之前不发送首个 nudge,保证用户能先选方向。
-#[tauri::command]
 pub fn scroll_control_ready() {
     SCROLL_CONTROL_READY.store(true, Ordering::SeqCst);
     hand_scroll_focus_back();
 }
 
 /// 控制窗前端消息:取消滚动会话,不写剪贴板、历史或磁盘。
-#[tauri::command]
 pub fn cancel_scroll_capture() {
     interrupt(&CaptureHost);
 }
 
 /// 控制窗晚于事件挂载时补拉当前状态。
-#[tauri::command]
 pub fn get_scroll_status() -> Option<ScrollStatus> {
     LAST_STATUS
         .lock()
@@ -2587,23 +2580,6 @@ mod tests {
             CaptureAxis::Horizontal
         );
         assert_eq!(CaptureAxis::default(), CaptureAxis::Vertical);
-    }
-
-    #[test]
-    fn control_window_label_is_covered_by_the_default_capability() {
-        // Tauri 2 按 (window label, capability windows) 放行 plugin 命令;
-        // 控制窗前端的 listen('scroll-status'/'scroll-reload') 依赖 "scroll"
-        // 出现在唯一 capability 的 windows 列表,缺失时会被 ACL 拒绝。
-        let capability: serde_json::Value =
-            serde_json::from_str(include_str!("../../capabilities/default.json"))
-                .expect("default capability must be valid JSON");
-        let windows = capability["windows"]
-            .as_array()
-            .expect("capability must list windows");
-        assert!(
-            windows.iter().any(|label| label == WINDOW),
-            "capability windows {windows:?} must cover {WINDOW}"
-        );
     }
 
     #[test]

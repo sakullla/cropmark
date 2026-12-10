@@ -30,28 +30,6 @@ use serde::{Deserialize, Serialize};
 use crate::capture::buffer::{decode_png, encode_png, fit_display, resize_rgba, Frame};
 use crate::i18n;
 
-mod webview;
-
-pub use webview::{
-    clear_history, copy_history_entry, delete_history_entry, get_history, get_history_thumbnail,
-    open_history, open_window, pin_history_entry, prune_async, record_capture,
-    reedit_history_entry, set_history_favorite, set_history_note, sweep_on_exit, sweep_on_startup,
-    undo_history_delete,
-};
-// `tauri::generate_handler!` 在 `history::` 路径下查找命令宏。
-#[allow(unused_imports)]
-pub(crate) use webview::{
-    __cmd__clear_history, __cmd__copy_history_entry, __cmd__delete_history_entry,
-    __cmd__get_history, __cmd__get_history_thumbnail, __cmd__open_history,
-    __cmd__pin_history_entry, __cmd__reedit_history_entry, __cmd__set_history_favorite,
-    __cmd__set_history_note, __cmd__undo_history_delete, __tauri_command_name_clear_history,
-    __tauri_command_name_copy_history_entry, __tauri_command_name_delete_history_entry,
-    __tauri_command_name_get_history, __tauri_command_name_get_history_thumbnail,
-    __tauri_command_name_open_history, __tauri_command_name_pin_history_entry,
-    __tauri_command_name_reedit_history_entry, __tauri_command_name_set_history_favorite,
-    __tauri_command_name_set_history_note, __tauri_command_name_undo_history_delete,
-};
-
 /// 历史窗口标签:与 capabilities 的 windows 清单和隐藏清单保持同源。
 pub const HISTORY_WINDOW: &str = crate::capture::ui::HISTORY;
 /// 索引 schema 版本。低于此版本可读并在下次写入时升级;高于此版本不支持。

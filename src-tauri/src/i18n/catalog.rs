@@ -1,4 +1,4 @@
-//! 词条目录(R12):与前端 `src/i18n/catalog.json` 共用同一份词条表。
+//! 词条目录(R12):唯一词条表 `src-tauri/i18n/catalog.json`。
 //!
 //! 目录以 `include_str!` 在编译期嵌入,运行期只解析一次;缺失词条回退到
 //! 另一种语言的完整文案,两边都缺时返回键名(目录完整性由测试保证,
@@ -102,14 +102,6 @@ mod tests {
     fn catalog_covers_every_supported_language() {
         assert!(key_count() > 0);
         assert_eq!(missing_translations(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn bundled_catalog_matches_frontend_catalog_during_migration() {
-        // 迁移期前端仍读取 src/i18n/catalog.json；cutover 删除前端后此断言随之移除。
-        let frontend = include_str!("../../../src/i18n/catalog.json");
-        let rust = include_str!("../../i18n/catalog.json");
-        assert_eq!(frontend, rust);
     }
 
     #[test]

@@ -5,37 +5,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-mod webview;
-
-pub use webview::{
-    begin_pin_edit, clamp_pin_label, close_all, close_all_pins, close_pin, copy_pin,
-    exit_pin_click_through, finish_pin_edit, flip_pin, get_pin_image, get_pin_options,
-    get_pin_state, get_pin_writeback, group_all_pins, handle_destroyed, lower_for_capture,
-    move_pin, open_pin_from_frame, pin_current, pin_from_clipboard, pin_retained, precreate,
-    reset_pin_zoom, restore_after_capture, restore_persisted, rotate_pin, save_pin,
-    set_pin_click_through, set_pin_opacity, ungroup_pin, update_pin_from_preview, zoom_pin,
-};
-// `tauri::generate_handler!` 在 `pin::` 路径下查找命令宏。
-#[allow(unused_imports)]
-pub(crate) use webview::{
-    __cmd__begin_pin_edit, __cmd__close_all_pins, __cmd__close_pin, __cmd__copy_pin,
-    __cmd__exit_pin_click_through, __cmd__flip_pin, __cmd__get_pin_image, __cmd__get_pin_options,
-    __cmd__get_pin_state, __cmd__get_pin_writeback, __cmd__group_all_pins, __cmd__move_pin,
-    __cmd__pin_current, __cmd__reset_pin_zoom, __cmd__rotate_pin, __cmd__save_pin,
-    __cmd__set_pin_click_through, __cmd__set_pin_opacity, __cmd__ungroup_pin,
-    __cmd__update_pin_from_preview, __cmd__zoom_pin, __tauri_command_name_begin_pin_edit,
-    __tauri_command_name_close_all_pins, __tauri_command_name_close_pin,
-    __tauri_command_name_copy_pin, __tauri_command_name_exit_pin_click_through,
-    __tauri_command_name_flip_pin, __tauri_command_name_get_pin_image,
-    __tauri_command_name_get_pin_options, __tauri_command_name_get_pin_state,
-    __tauri_command_name_get_pin_writeback, __tauri_command_name_group_all_pins,
-    __tauri_command_name_move_pin, __tauri_command_name_pin_current,
-    __tauri_command_name_reset_pin_zoom, __tauri_command_name_rotate_pin,
-    __tauri_command_name_save_pin, __tauri_command_name_set_pin_click_through,
-    __tauri_command_name_set_pin_opacity, __tauri_command_name_ungroup_pin,
-    __tauri_command_name_update_pin_from_preview, __tauri_command_name_zoom_pin,
-};
-
 use crate::capture::buffer::{rotate_frame_cw, Frame};
 use crate::capture::error::CaptureError;
 use crate::i18n;

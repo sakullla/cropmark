@@ -34,8 +34,8 @@ jobs:
           workspaces: src-tauri -> target
           cache-workspace-crates: true
           cache-bin: false
-      # 不再需要 setup-node/npm：版本、模型与资产校验全部由独立 xtask
-      # package 完成，也不安装 legacy tauri 需要的 WebKitGTK 开发包。
+      # 不需要 setup-node/npm：版本、模型与资产校验全部由独立 xtask
+      # package 完成，也不安装 WebKitGTK 开发包。
       - name: Validate tag and generate changelog
         env:
           RELEASE_TAG: ${{ github.ref_name }}

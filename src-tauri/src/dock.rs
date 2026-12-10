@@ -1,16 +1,11 @@
 //! macOS Dock 菜单与退出回调。
 //!
-//! 菜单结构来自 [`crate::system::menu::dock_menu`]，legacy 与 native 只在
-//! 数据源/动作分发上不同：
-//! - legacy 把方法补到 tao 注册的 `TaoAppDelegateParent`，动作走
-//!   `tray::handle_menu_id`；
-//! - native 把方法补到 winit 当前的 `NSApplication.delegate` 类，动作走
-//!   `system::menu::dispatch`。
+//! 菜单结构来自 [`crate::system::menu::dock_menu`]，方法补到 winit 当前的
+//! `NSApplication.delegate` 类，动作走 `system::menu::dispatch`。
 //!
 //! 系统仍会在菜单末尾加上「选项」和「退出」，所以这里不再放第二个退出项。
-//! Command-Q 与 Dock「退出」都进 `applicationShouldTerminate:`：legacy 调
-//! `app.exit(0)`，native 投递 `MenuCommand::Quit`，随后返回 cancel，让
-//! AppKit 不要自己去关窗口。
+//! Command-Q 与 Dock「退出」都进 `applicationShouldTerminate:`：投递
+//! `MenuCommand::Quit`，随后返回 cancel，让 AppKit 不要自己去关窗口。
 
 #[cfg(any(test, target_os = "macos"))]
 const TERMINATE_CANCEL: usize = 0;
@@ -30,10 +25,6 @@ fn dock_quit_reply(can_exit: bool) -> usize {
 
 #[cfg(target_os = "macos")]
 fn dispatch_dock_id(id: &str) {
-    if let Some(app) = native::legacy_app() {
-        crate::tray::handle_menu_id(app, id);
-        return;
-    }
     crate::system::menu::dispatch_id(id);
 }
 
@@ -41,22 +32,16 @@ fn dispatch_dock_id(id: &str) {
 mod native {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::OnceLock;
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObject, Sel};
     use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly, Message};
     use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation::NSString;
-    use tauri::AppHandle;
-
     use crate::system::menu::{self, MenuCommand, MenuEntry, MenuNode, MenuSubmenu};
-    use crate::tray;
 
     use super::{dispatch_dock_id, dock_quit_reply};
 
-    static APP: OnceLock<AppHandle> = OnceLock::new();
-    static METHODS_INSTALLED: AtomicBool = AtomicBool::new(false);
     static NATIVE_INSTALLED: AtomicBool = AtomicBool::new(false);
 
     thread_local! {
@@ -89,20 +74,6 @@ mod native {
         }
     );
 
-    /// legacy Tauri 壳：方法补到 tao 应用委托类。
-    pub(crate) fn install(app: &AppHandle) {
-        let _ = APP.set(app.clone());
-        if METHODS_INSTALLED.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let Some(class) = AnyClass::get(c"TaoAppDelegateParent") else {
-            log::warn!("dock menu failed kind=delegate");
-            return;
-        };
-        add_delegate_methods(class);
-        init_target();
-    }
-
     /// native 壳：方法补到当前 NSApplication 委托类。
     pub(crate) fn install_native() {
         if NATIVE_INSTALLED.swap(true, Ordering::SeqCst) {
@@ -120,10 +91,6 @@ mod native {
         let delegate: &AnyObject = delegate.as_ref();
         add_delegate_methods(delegate.class());
         init_target();
-    }
-
-    pub(crate) fn legacy_app() -> Option<&'static AppHandle> {
-        APP.get()
     }
 
     fn init_target() {
@@ -210,10 +177,7 @@ mod native {
         _cmd: Sel,
         _sender: &AnyObject,
     ) -> usize {
-        match legacy_app() {
-            Some(app) => app.exit(0),
-            None => menu::dispatch(MenuCommand::Quit),
-        }
+        menu::dispatch(MenuCommand::Quit);
         dock_quit_reply(true)
     }
 
@@ -223,11 +187,7 @@ mod native {
         _sender: &AnyObject,
         _has_visible_windows: Bool,
     ) -> Bool {
-        if let Some(app) = legacy_app() {
-            crate::front::handle_reopen(app);
-        } else {
-            menu::dispatch(MenuCommand::Reopen);
-        }
+        menu::dispatch(MenuCommand::Reopen);
         Bool::YES
     }
 
@@ -236,10 +196,7 @@ mod native {
             log::warn!("dock menu failed kind=thread");
             return std::ptr::null_mut();
         };
-        let state = match legacy_app() {
-            Some(app) => tray::menu_state_from_app(app),
-            None => menu::state(),
-        };
+        let state = menu::state();
         let target = menu_target(mtm);
         let root = new_menu(mtm, "Cropmark");
         for item in render_nodes(mtm, &target, &menu::dock_menu(&state)) {
@@ -356,7 +313,7 @@ mod native {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::{install, install_native};
+pub(crate) use native::install_native;
 
 #[cfg(test)]
 mod tests {

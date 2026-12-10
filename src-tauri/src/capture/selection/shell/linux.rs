@@ -4,7 +4,7 @@
 //! 鼠标(左/右/移动)与键盘(方向键/Shift/Enter/Esc/C)事件以物理像素坐标
 //! 喂给引擎,并把引擎的合成位图 present 到屏幕(ADR-001/006)。右键=菜单、
 //! Esc=取消;Enter 确认;操作条/菜单动作经 `RegionOutcome` 交回会话层分发,
-//! 与 `shell/windows.rs` 同构(ShellHooks 零 tauri 依赖模式)。
+//! 与 `shell/windows.rs` 同构(ShellHooks 零 WebView 依赖模式)。
 //!
 //! 呈现:优先 MIT-SHM 共享内存段(探测扩展 + `ShmAttach` 校验,失败静默
 //! 回退),否则按行分带的 XPutImage 经 socket 传输(每带 ≤1MiB,适配保守的

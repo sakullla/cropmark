@@ -1,8 +1,7 @@
 [package]
 name = "cropmark"
 version = "0.3.48"
-# 迁移期同时存在 legacy `cropmark` 与 `cropmark-native` 两个 bin；默认仍指向
-# 旧壳，避免 `cargo run`/Tauri CLI 因多 bin 无法选择而破坏现有开发流程。
+# 唯一二进制 `cropmark`：纯 Rust winit/egui/wgpu 应用，托盘常驻。
 default-run = "cropmark"
 description = "Cropmark screenshot tool"
 authors = ["Cropmark"]
@@ -12,7 +11,7 @@ edition = "2021"
 rust-version = "1.85"
 
 # R16:xtask 是独立成员，只依赖 serde/semver/minisign 等轻量 crate；这样
-# `cargo run -p xtask` 不会编译 legacy tauri/wry，也不需要 WebKitGTK 开发包。
+# `cargo run -p xtask` 不会编译主 crate 的桌面依赖，也不需要 WebKitGTK 开发包。
 # default-members 保留 `cargo test` 同时覆盖主 crate 与 xtask 测试。
 [workspace]
 members = [".", "xtask"]
@@ -21,12 +20,10 @@ resolver = "2"
 
 [lib]
 name = "cropmark_lib"
-# 纯桌面应用:bin 经 rlib 链接本库;staticlib/cdylib 仅供 Tauri 移动端
-# (iOS/Android)使用,本仓库不目标这些平台,不再产出约 500MB 静态库归档。
+# 纯桌面应用：bin 经 rlib 链接本库；不再产出移动端静态库归档。
 crate-type = ["rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.7.3", features = [] }
 cc = "1"
 
 [dependencies]
@@ -34,7 +31,7 @@ ab_glyph = "0.2.32"
 arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 base64 = "0.22"
 # R2/ADR-1:普通窗口的 winit 事件循环、egui 即时模式 UI 与 wgpu 渲染。
-# 只由 src/ui 与 cropmark-native 使用;旧 Tauri 壳不经过这些模块。
+# 只由 src/ui 与主二进制使用。
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
 egui-winit = { version = "0.38", features = ["accesskit"] }
 egui-wgpu = { version = "0.38", features = ["winit"] }
@@ -42,25 +39,26 @@ winit = { version = "0.30.13", features = ["rwh_06"] }
 wgpu = "30.0"
 # 建 surface/查询 adapter 需要把 wgpu 的 async API 阻塞到窗口初始化路径。
 pollster = "0.4"
+# 抓取完成/停止录屏等后台任务仍使用 async 接口；阻塞任务交给 tokio 线程池，
+# 主线程只处理 winit 事件。此运行时不再来自 WebView 宿主。
+tokio = { version = "1.54", features = ["rt-multi-thread"] }
 # R13:assets/icons/*.svg 在运行期栅格化并按强调色着色缓存。关闭默认的
 # 文本/系统字体/位图解码,只保留矢量渲染。
 resvg = { version = "0.51", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # R10/ADR-7:录制预览的纯 Rust WebP 解码(有损 VP8 + 无损 VP8L + 动画帧)。
-# 与 image/tauri 已锁定的 image-webp 同版本,不引入新的 C 依赖。
+# 与 image crate 已锁定的 image-webp 同版本,不引入新的 C 依赖。
 image-webp = "0.2.4"
 rfd = "0.17.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # R3:WebP 有损导出(image-webp 编码器仅支持无损,质量档位不可观察文件大小变化)。
 webp = { version = "0.3.1", default-features = false }
-tauri = { version = "2.12.4", features = ["tray-icon", "image-png", "image-ico", "macos-private-api"] }
-# R6/ADR-5:托盘、菜单与全局热键改用独立 crate，不依赖 Tauri 运行时。
-# 两者都已由 tauri 锁定在同一版本；直接依赖让 native 壳不经过 tauri 也能使用。
+# R6/ADR-5:托盘、菜单与全局热键使用独立 crate，不依赖 WebView 运行时。
 # tray-icon 只在 Windows/macOS 使用；Linux 原生托盘走 ksni（见下方 target 依赖），
 # winit 事件循环没有 GTK 主循环，libappindicator 后端不可用。
 global-hotkey = "0.8.0"
-# R6:打开 URL/目录（取代 tauri-plugin-opener）；只调用系统默认程序。
+# R6:打开 URL/目录；只调用系统默认程序。
 open = "5.4"
 # paddle-ocr-rs 默认会打开 ort/copy-dylibs。ort-sys 2.0.0-rc.10 把
 # OUT_DIR 向上数 3 级当成 target/<profile>；Cargo 1.100 在中间多了
@@ -71,7 +69,7 @@ ort = { version = "=2.0.0-rc.10", default-features = false, features = ["ndarray
 ndarray = "0.16"
 # R16:结构化日志、有界轮转，以及从设置/帮助打开日志目录。
 log = "0.4"
-# R15/ADR-8:自研更新器,不再依赖 tauri-plugin-updater。清单、下载与平台
+# R15/ADR-8:自研更新器。清单、下载与平台
 # 安装计划见 src/updater;验签沿用现有 minisign 公钥与 latest.json。
 minisign-verify = "0.3"
 # macOS .app 更新包为 .app.tar.gz;AppImage/NSIS 直接使用下载文件。
@@ -88,7 +86,7 @@ openh264 = "0.9.8"
 # 检查更新:复用 ort-sys 已锁定的 ureq 3 + native-tls(Windows SChannel、
 # macOS Security、Linux 系统 OpenSSL),不引入锁外 crate 与 rustls/ring。
 ureq = { version = "3.4", default-features = false, features = ["native-tls"] }
-# 最新发布 tag 与当前版本的语义化比对;已随 tauri 在锁文件内。
+# 最新发布 tag 与当前版本的语义化比对;已在锁文件内。
 semver = "1"
 
 [target.'cfg(windows)'.dependencies]
@@ -218,7 +216,7 @@ opt-level = 3
 [profile.dev.package.adler2]
 opt-level = 3
 
-# Tauri size guide: one codegen unit, fat LTO, strip symbols.
+# Release size: one codegen unit, fat LTO, strip symbols.
 # opt-level stays at the default 3 so image encode/decode does not slow down.
 # panic stays unwind: tray, OCR, and the macOS selection shell recover with
 # catch_unwind. abort would skip that recovery. The panic hook still writes

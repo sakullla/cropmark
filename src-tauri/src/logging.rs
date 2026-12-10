@@ -1,6 +1,6 @@
 //! 结构化日志与崩溃记录（R16）。
 //!
-//! 不再依赖 `tauri-plugin-log`：自定义 [`log::Log`] 目标写平台日志目录，
+//! 自定义 [`log::Log`] 目标写平台日志目录，
 //! 调试构建同时写标准输出，级别为 Debug；发布构建只写文件且级别为 Info。
 //! 文件超过 [`MAX_LOG_BYTES`] 后轮转为 `<name>.1`，只保留上一份归档。
 //! 目录不可写时不挂文件目标，启动与采集继续。
@@ -8,9 +8,8 @@
 //! 崩溃记录不走日志门面（panic 时门面锁可能已被占用），同步追加
 //! `<log_dir>/crash.log`，超限则截断后再写。内容只有时间、级别、位置和消息。
 //!
-//! legacy Tauri 壳在 setup 调 [`install`]；`cropmark-native` 在
-//! [`crate::ui::runtime::run`] 启动时调 [`install_native`]。两者都会安装
-//! panic hook 并复用同一轮转/崩溃格式。
+//! [`crate::ui::runtime::run`] 启动时调 [`install_native`]：安装 panic hook，
+//! 并复用同一轮转/崩溃格式。
 
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -18,9 +17,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use tauri::{AppHandle, Manager};
-
-const APP_IDENTIFIER: &str = "app.cropmark.desktop";
 const LOG_FILE_NAME: &str = "cropmark.log";
 const CRASH_FILE_NAME: &str = "crash.log";
 
@@ -34,43 +30,6 @@ static CRASH_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static LOGGER_INSTALLED: AtomicBool = AtomicBool::new(false);
 static LOG_FILE_ON: AtomicBool = AtomicBool::new(false);
-
-/// 进程入口尽早装上 panic hook，并尽量绑到与 Tauri 相同的日志目录。
-pub fn prepare() {
-    if let Some(dir) = probed_log_dir() {
-        if ensure_writable_dir(&dir) {
-            set_crash_dir(Some(dir));
-        }
-    }
-    install_panic_hook();
-}
-
-/// legacy Tauri setup：按 `app_log_dir` 挂文件日志。
-pub fn install(app: &AppHandle) {
-    let dir = app.path().app_log_dir().ok();
-    let file = match dir.as_deref() {
-        Some(dir) if ensure_writable_dir(dir) => {
-            set_crash_dir(Some(dir.to_path_buf()));
-            Some(dir.to_path_buf())
-        }
-        Some(_) => {
-            // 平台目录已知但不可写：不要再往探测路径写，避免和界面显示的位置不一致。
-            set_crash_dir(None);
-            None
-        }
-        None => None,
-    };
-    install_panic_hook();
-    install_logger(file);
-    log::info!(
-        "logger file={}",
-        if LOG_FILE_ON.load(Ordering::SeqCst) {
-            "on"
-        } else {
-            "off"
-        }
-    );
-}
 
 /// native 宿主：在任何窗口/热键初始化前安装日志与 panic hook。
 ///
@@ -89,31 +48,6 @@ pub fn install_native(log_dir: &Path) -> bool {
     let on = file.is_some();
     log::info!("logger file={}", if on { "on" } else { "off" });
     on
-}
-
-#[tauri::command]
-pub fn log_directory(app: AppHandle) -> String {
-    app.path()
-        .app_log_dir()
-        .map(|dir| dir.join(LOG_FILE_NAME).to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-#[tauri::command]
-pub fn open_log_directory(app: AppHandle) -> Result<(), String> {
-    let dir = app
-        .path()
-        .app_log_dir()
-        .map_err(|_| "unavailable".to_string())?;
-    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    crate::system::opener::open_path(&dir)
-}
-
-/// 调试构建里手动触发一次未捕获 panic，用来核对崩溃记录。发布构建不包含该命令。
-#[cfg(debug_assertions)]
-#[tauri::command]
-pub fn debug_trigger_panic() {
-    panic!("cropmark debug panic probe");
 }
 
 struct FileLogger {
@@ -359,42 +293,6 @@ fn dir_is_writable(dir: &Path) -> bool {
         }
         Err(_) => false,
     }
-}
-
-/// 与 `tauri::path::PathResolver::app_log_dir` 相同的目录，供 setup 之前的 panic 使用。
-fn probed_log_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library/Logs")
-                .join(APP_IDENTIFIER)
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        local_data_dir().map(|dir| dir.join(APP_IDENTIFIER).join("logs"))
-    }
-}
-
-#[cfg(windows)]
-fn local_data_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|profile| PathBuf::from(profile).join("AppData").join("Local"))
-        })
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn local_data_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg));
-        }
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
 }
 
 #[cfg(windows)]

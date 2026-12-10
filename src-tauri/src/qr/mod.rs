@@ -10,16 +10,6 @@ use crate::capture::buffer::Frame;
 use crate::clipboard;
 use crate::i18n;
 
-mod webview;
-
-pub use webview::{copy_qr_content, recognize_qr_preview};
-// `tauri::generate_handler!` 在 `qr::` 路径下查找命令宏。
-#[allow(unused_imports)]
-pub(crate) use webview::{
-    __cmd__copy_qr_content, __cmd__recognize_qr_preview, __tauri_command_name_copy_qr_content,
-    __tauri_command_name_recognize_qr_preview,
-};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QrError {
     /// 图里没有二维码,或二维码无法解码出内容。

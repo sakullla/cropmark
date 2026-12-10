@@ -11,25 +11,9 @@ use crate::clipboard;
 use crate::i18n;
 
 use engine::{Engine, OcrStage};
-
-mod webview;
-
-pub use webview::{
-    copy_ocr_all, copy_ocr_fragment, copy_ocr_point, copy_ocr_rect, last_document,
-    recognize_preview, search_ocr_panel, set_last_document,
-};
-// `tauri::generate_handler!` 在 `ocr::` 路径下查找命令宏。
 use hit::{
     all_indices, hit_point, hit_rect, join_spans, panel_matches, panel_text_for, PanelMatch, Rect,
     TextSpan,
-};
-#[allow(unused_imports)]
-pub(crate) use webview::{
-    __cmd__copy_ocr_all, __cmd__copy_ocr_fragment, __cmd__copy_ocr_point, __cmd__copy_ocr_rect,
-    __cmd__recognize_preview, __cmd__search_ocr_panel, __tauri_command_name_copy_ocr_all,
-    __tauri_command_name_copy_ocr_fragment, __tauri_command_name_copy_ocr_point,
-    __tauri_command_name_copy_ocr_rect, __tauri_command_name_recognize_preview,
-    __tauri_command_name_search_ocr_panel,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

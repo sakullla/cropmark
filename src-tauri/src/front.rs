@@ -9,30 +9,6 @@
 //! 图标会收到 `applicationShouldHandleReopen`,同样打开或前置窗口。登录项启动不弹窗。
 //! 右键菜单由 `dock` 模块提供。
 
-use tauri::{AppHandle, Manager, WebviewWindow};
-
-use crate::capture::ui::{ERROR, HISTORY, PREVIEW, SETTINGS};
-
-/// 首次引导 / 快捷键帮助。按需创建,关闭即销毁,不在启动路径预建。
-pub use crate::capture::ui::GUIDE;
-
-/// 显示并前置窗口。macOS 会先把进程从 Accessory 提升为 Regular。
-pub fn reveal(app: &AppHandle, window: &WebviewWindow) {
-    #[cfg(not(target_os = "macos"))]
-    let _ = app;
-    #[cfg(target_os = "macos")]
-    promote(app);
-    if window.show().is_err() {
-        log::warn!("window reveal failed label={} kind=show", window.label());
-    } else {
-        log::debug!("window reveal label={}", window.label());
-    }
-    let _ = window.unminimize();
-    let _ = window.set_focus();
-    #[cfg(target_os = "macos")]
-    order_front(window);
-}
-
 /// native 壳显示产品窗口时把进程提升为 Regular 并激活，避免窗口留在其它
 /// 前台应用后面；非 macOS 为空实现。
 pub fn native_promote() {
@@ -72,21 +48,6 @@ pub fn native_demote() {
     }
 }
 
-/// 没有设置/历史/预览/错误/引导窗、也没有原生选区壳时,退回 Accessory。
-pub fn demote_if_idle(app: &AppHandle) {
-    #[cfg(target_os = "macos")]
-    {
-        if !should_demote(product_ui_visible(app), shell_is_active()) {
-            return;
-        }
-        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = app;
-    }
-}
-
 /// 仅在既没有产品窗口、也没有选区壳时才应退回托盘常驻。
 /// Dock 重新打开也用同一条规则:空闲才打开设置,截图或已有窗口时不打断。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -115,110 +76,6 @@ pub fn launched_at_login() -> bool {
     {
         false
     }
-}
-
-/// 点 Dock 图标。已有设置/预览/历史/引导/错误窗时把它抬到前面;
-/// 正在截图时不打断;否则打开设置。
-#[cfg(target_os = "macos")]
-pub fn handle_reopen(app: &AppHandle) {
-    if shell_is_active() {
-        return;
-    }
-    if let Some(window) = foremost_product_window(app) {
-        reveal(app, &window);
-        return;
-    }
-    if let Err(error) = crate::settings::open_settings(app) {
-        log::warn!("dock reopen failed kind=settings");
-        eprintln!("Cropmark: 无法从 Dock 打开设置:{error}");
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn foremost_product_window(app: &AppHandle) -> Option<WebviewWindow> {
-    // 预览正在编辑时优先把它抬回来,其次才是设置。
-    for label in [PREVIEW, SETTINGS, HISTORY, GUIDE, ERROR] {
-        let Some(window) = app.get_webview_window(label) else {
-            continue;
-        };
-        if window.is_visible().unwrap_or(false) {
-            return Some(window);
-        }
-    }
-    None
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn product_ui_visible(app: &AppHandle) -> bool {
-    [SETTINGS, HISTORY, PREVIEW, ERROR, GUIDE]
-        .into_iter()
-        .any(|label| {
-            app.get_webview_window(label)
-                .and_then(|window| window.is_visible().ok())
-                .unwrap_or(false)
-        })
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-fn shell_is_active() -> bool {
-    crate::capture::native_overlay::shell_is_active()
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-fn shell_is_active() -> bool {
-    false
-}
-
-#[cfg(target_os = "macos")]
-fn promote(app: &AppHandle) {
-    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
-    activate_now();
-}
-
-#[cfg(target_os = "macos")]
-fn activate_now() {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::NSApplication;
-
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let app = NSApplication::sharedApplication(mtm);
-    app.activate();
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
-}
-
-#[cfg(target_os = "macos")]
-fn order_front(window: &WebviewWindow) {
-    use objc2::MainThreadMarker;
-
-    if MainThreadMarker::new().is_none() {
-        let window = window.clone();
-        let _ = window
-            .clone()
-            .run_on_main_thread(move || order_front_ns(&window));
-        return;
-    }
-    order_front_ns(window);
-}
-
-#[cfg(target_os = "macos")]
-fn order_front_ns(window: &WebviewWindow) {
-    use objc2_app_kit::NSWindow;
-
-    let Ok(ptr) = window.ns_window() else {
-        return;
-    };
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: Tauri 的 ns_window 是该 Webview 当前的 NSWindow*。
-    let ns_window = unsafe { &*ptr.cast::<NSWindow>() };
-    ns_window.makeKeyAndOrderFront(None);
-    ns_window.orderFrontRegardless();
 }
 
 /// 登录项标志。常量来自 `AERegistry.h`:`kAEOpenApplication` = 'oapp',

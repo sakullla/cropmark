@@ -66,16 +66,6 @@ pub fn catalog() -> Vec<StickerInfo> {
         .collect()
 }
 
-mod webview;
-
-pub use webview::{get_sticker_catalog, get_sticker_image};
-// `tauri::generate_handler!` 在 `annotate::stickers::` 路径下查找命令宏。
-#[allow(unused_imports)]
-pub(crate) use webview::{
-    __cmd__get_sticker_catalog, __cmd__get_sticker_image, __tauri_command_name_get_sticker_catalog,
-    __tauri_command_name_get_sticker_image,
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;

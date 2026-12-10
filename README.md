@@ -157,13 +157,13 @@ bash scripts/package-linux.sh
 # AppImage 与 .deb -> src-tauri/target/release/bundle/{appimage,deb}/
 ```
 
-AppImage 需要 `appimagetool`,可参考 `.github/scripts/install-appimagetool.sh`。日常开发用 `cargo run --manifest-path src-tauri/Cargo.toml --bin cropmark-native` 启动原生应用;迁移期旧的 Tauri 壳仍保留,但不再参与发布。发布校验与打包使用独立的 `xtask` package:`cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check`。三平台配置与打包细节见 [`packaging/README.md`](packaging/README.md)。
+AppImage 需要 `appimagetool`,可参考 `.github/scripts/install-appimagetool.sh`。日常开发用 `cargo run --manifest-path src-tauri/Cargo.toml` 启动原生应用（托盘常驻，可用 `--help` 查看调试窗口参数）。发布校验与打包使用独立的 `xtask` package:`cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check`。三平台配置与打包细节见 [`packaging/README.md`](packaging/README.md)。
 
 ## 质量与发布
 
 [CI 工作流](.github/workflows/ci.yml) 在 PR 和 `main` 推送时校验版本一致性、离线模型与打包资产,在 Windows / macOS / Linux 三平台运行 Rust 测试与 Clippy,并构建安装包(Windows 静默安装检查 `DirectML.dll` 与启动,Linux 解包执行 DEB/AppImage)。CI 不再运行前端构建、Node 发布脚本测试或 `npm ci`。
 
-发布遵循:以 `src-tauri/Cargo.toml` 为版本源(迁移期还需同步 `package.json`、`package-lock.json` 两处根版本、`src-tauri/Cargo.lock` 的 `cropmark` 条目与 `src-tauri/tauri.conf.json`) → `cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check --tag vX.Y.Z` 校验 → 提交并推送 `main` → 创建并推送 annotated tag。[发布工作流](.github/workflows/release.yml) 自动构建三平台安装包、校验 macOS 签名、updater 资产与 `latest.json` 完整性后发布 Release。详细研发与发布约定见 [AGENTS.md](AGENTS.md)。
+发布遵循:以 `src-tauri/Cargo.toml` 为唯一版本源（同步 `src-tauri/Cargo.lock` 的 `cropmark` 条目） → `cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check --tag vX.Y.Z` 校验 → 提交并推送 `main` → 创建并推送 annotated tag。[发布工作流](.github/workflows/release.yml) 自动构建三平台安装包、校验 macOS 签名、updater 资产与 `latest.json` 完整性后发布 Release。详细研发与发布约定见 [AGENTS.md](AGENTS.md)。
 
 ## 许可
 

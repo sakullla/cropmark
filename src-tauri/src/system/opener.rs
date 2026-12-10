@@ -1,8 +1,8 @@
 //! 使用系统默认程序打开 URL/目录（R6）。
 //!
-//! 取代 `tauri-plugin-opener`：URL 只接受 http(s)，路径交给 `open` crate，
+//! URL 只接受 http(s)，路径交给 `open` crate，
 //! 由各平台调用 `open` / `ShellExecuteW` / `xdg-open`。不经过 shell 拼接，
-//! 也不依赖 Tauri 运行时。
+//! 也不依赖 WebView 运行时。
 
 use std::path::Path;
 

@@ -1,14 +1,12 @@
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::annotate::{parse_hex_color, DEFAULT_COLOR};
-use crate::autostart::{self, AutostartRejection, AutostartState};
+use crate::autostart::{AutostartRejection, AutostartState};
 use crate::beautify::BeautifyOptions;
-use crate::hotkeys::{self, CaptureMode, HotkeyErrors, Hotkeys};
+use crate::hotkeys::{HotkeyErrors, Hotkeys};
 use crate::i18n::{self, Language};
 
 /// 序号工具起始值允许范围；超出时钳制。
@@ -589,48 +587,6 @@ impl SessionState {
     }
 }
 
-/// 供选区即时标注(R21)读取当前标注样式默认值;只读克隆,不做平台查询,
-/// 不进入启动路径。
-pub fn current_annotation_defaults(app: &AppHandle) -> AnnotationDefaults {
-    lock(&app.state::<SessionState>().annotation_defaults).clone()
-}
-
-/// 供托盘菜单读取当前热键,在 macOS 上显示成系统符号。
-pub fn current_hotkeys(app: &AppHandle) -> Hotkeys {
-    lock(&app.state::<SessionState>().hotkeys).clone()
-}
-
-/// 供截取链路读取延时与采集普通选项(R9);设置变更下一次截取即生效,无需重启。
-pub fn current_capture(app: &AppHandle) -> CaptureSettings {
-    *lock(&app.state::<SessionState>().capture)
-}
-
-/// 供完成路径判断是否写入历史记录(内存值即时生效)。
-pub fn current_history(app: &AppHandle) -> HistorySettings {
-    *lock(&app.state::<SessionState>().history)
-}
-
-/// 供导出路径(预览保存/静默保存)读取上次格式、目录、质量档位与套用选项。
-pub fn current_export(app: &AppHandle) -> ExportSettings {
-    lock(&app.state::<SessionState>().export).clone()
-}
-
-/// 供贴图恢复读取「重启后恢复」普通选项(R9);只在启动恢复路径消费。
-pub fn current_pin(app: &AppHandle) -> PinSettings {
-    *lock(&app.state::<SessionState>().pin)
-}
-
-/// 供启动静默检查读取「启动时检查更新」开关;只读克隆,不做平台查询。
-pub fn current_update(app: &AppHandle) -> UpdateSettings {
-    *lock(&app.state::<SessionState>().update)
-}
-
-/// 供录屏入口读取录屏开关与录制格式(R3):默认关闭,关闭时不出现入口;
-/// 格式在每次启动录制前读取,无需重启。
-pub fn current_recording(app: &AppHandle) -> RecordingSettings {
-    *lock(&app.state::<SessionState>().recording)
-}
-
 /// 选区与预览里出现哪些标注工具。工具实现都保留;关闭的只是不放进工具条。
 /// 新默认打开箭头、矩形、椭圆、荧光笔、马赛克、文字和取字。
 /// 直线/模糊/贴图不再是独立开关:旧 JSON 里的键仍能读入,但界面不展示,
@@ -746,81 +702,6 @@ pub fn migrate_chrome_defaults(stored: &mut StoredSettings) -> bool {
     true
 }
 
-pub fn current_region_tools(app: &AppHandle) -> RegionTools {
-    *lock(&app.state::<SessionState>().region_tools)
-}
-
-/// 保存成功后更新导出记忆:扩展名推导出的实际格式、目标目录与本次档位,
-/// 写盘失败只影响 notice,不影响已完成的文件写入。
-pub fn remember_export(
-    app: &AppHandle,
-    format: ExportFormat,
-    quality: ExportQuality,
-    directory: Option<&std::path::Path>,
-) {
-    let mut next = current_export(app);
-    next.last_format = format;
-    next.last_dir = directory.map(|dir| dir.to_string_lossy().into_owned());
-    next.quality = quality;
-    let next = next.sanitized();
-    *lock(&app.state::<SessionState>().export) = next;
-    let applied = i18n::t("notice.export_remembered");
-    persist_settings(app, &applied);
-}
-
-/// 保存成功后只更新目录记忆(录制格式不在单帧导出格式表里,不写 last_format)。
-pub fn remember_export_directory(app: &AppHandle, directory: Option<&std::path::Path>) {
-    let mut next = current_export(app);
-    next.last_dir = directory.map(|dir| dir.to_string_lossy().into_owned());
-    let next = next.sanitized();
-    *lock(&app.state::<SessionState>().export) = next;
-    let applied = i18n::t("notice.export_remembered");
-    persist_settings(app, &applied);
-}
-
-/// 供托盘读取"上次区域"是否存在:决定菜单项可用状态与标签。
-pub fn current_last_region(app: &AppHandle) -> Option<LastRegion> {
-    *lock(&app.state::<SessionState>().last_region)
-}
-
-/// 区域截图成功后覆盖记录并重建托盘菜单(R6),"上次区域"立即直取同一区域;
-/// 写盘失败只影响 notice,不丢内存记录。R19:旧 lastRegion 开关按常开语义
-/// 移除,记录行为保持开启。
-pub fn remember_last_region(app: &AppHandle, region: LastRegion) {
-    let Some(region) = region.sanitized() else {
-        return;
-    };
-    *lock(&app.state::<SessionState>().last_region) = Some(region);
-    let applied = i18n::t("notice.last_region_saved");
-    persist_settings(app, &applied);
-    crate::tray::refresh_menu(app);
-}
-
-/// 使用时发现记录与当前显示环境无有效交集:清除记录并重建菜单,
-/// 让"上次区域"回到禁用+提示状态(缺记录时调用为无操作)。
-pub fn forget_last_region(app: &AppHandle) {
-    let state = app.state::<SessionState>();
-    if lock(&state.last_region).take().is_none() {
-        return;
-    }
-    let applied = i18n::t("notice.last_region_cleared");
-    persist_settings(app, &applied);
-    crate::tray::refresh_menu(app);
-}
-
-/// R16:托盘构建失败后标记为无托盘运行。设置窗口据此常驻展示提示与退出入口;
-/// 热键、截取与预览链路保持原样,后续托盘菜单重建自动跳过。
-pub fn mark_tray_unavailable(app: &AppHandle, message: String) {
-    *lock(&app.state::<SessionState>().tray) = TrayState {
-        available: false,
-        message: Some(message),
-    };
-}
-
-pub fn load_from_app(app: &AppHandle) -> StoredSettings {
-    load_from_path(&settings_path(app))
-}
-
 pub fn load_from_path(path: &std::path::Path) -> StoredSettings {
     match fs::read_to_string(path) {
         Ok(text) => {
@@ -850,359 +731,13 @@ pub fn save_to_path(path: &std::path::Path, settings: &StoredSettings) -> Result
     fs::write(path, text).map_err(|error| error.to_string())
 }
 
-pub fn open_settings(app: &AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("settings") {
-        crate::front::reveal(app, &window);
-        return Ok(());
-    }
-
-    let window = WebviewWindowBuilder::new(
-        app,
-        "settings",
-        WebviewUrl::App("index.html?view=settings".into()),
-    )
-    .title("Cropmark")
-    // R8:宽版设置页 = 左侧分类导航 + 右侧单列独立滚动,宽度约为旧版两倍。
-    // 允许调整大小以容纳长文案(本地化提示),下限保住两栏布局。
-    .inner_size(960.0, 640.0)
-    .min_inner_size(720.0, 520.0)
-    .resizable(true)
-    .maximizable(false)
-    .minimizable(false)
-    .decorations(false)
-    .transparent(true)
-    .shadow(false)
-    .skip_taskbar(true)
-    .always_on_top(false)
-    .visible(true)
-    .center()
-    .build()
-    .map_err(|error| error.to_string())?;
-    crate::front::reveal(app, &window);
-    Ok(())
-}
-
-/// 全新配置且尚未看过引导时自动打开一次(R9:引导开关移除,只看是否已关闭过)。
-/// 关闭窗口后 `done` 为 true。
+/// 全新配置且尚未看过引导时自动打开一次。关闭窗口后 `done` 为 true。
 pub fn should_auto_open_onboarding(done: bool) -> bool {
     !done
 }
 
-/// 当前会话是否还应在托盘安装成功后自动打开引导。
-pub fn onboarding_pending(app: &AppHandle) -> bool {
-    should_auto_open_onboarding(*lock(&app.state::<SessionState>().onboarding_done))
-}
-
-/// 打开(或唤出)引导窗口。按需创建,关闭即销毁,不预建、不常驻。
-/// 设置里的「使用帮助」与首次自动打开共用这一扇窗口。
-pub fn open_guide_window(app: &AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(crate::front::GUIDE) {
-        crate::front::reveal(app, &window);
-        return Ok(());
-    }
-
-    let window = WebviewWindowBuilder::new(
-        app,
-        crate::front::GUIDE,
-        WebviewUrl::App("index.html?view=guide".into()),
-    )
-    .title("Cropmark")
-    .inner_size(760.0, 600.0)
-    .min_inner_size(520.0, 480.0)
-    .resizable(true)
-    .maximizable(false)
-    .minimizable(false)
-    .decorations(false)
-    .transparent(true)
-    .shadow(false)
-    .skip_taskbar(true)
-    .always_on_top(false)
-    .visible(true)
-    .center()
-    .build()
-    .map_err(|error| error.to_string())?;
-    crate::front::reveal(app, &window);
-    Ok(())
-}
-
-/// 从设置页重开引导。async 与 `open_history` 同因:窗口构建要泵平台消息,
-/// 同步 command 会占住主线程。
-#[tauri::command]
-pub async fn open_guide(app: AppHandle) -> Result<(), String> {
-    open_guide_window(&app)
-}
-
-/// 引导窗口关闭(包括中途关闭)后记为已完成。已完成则不再写盘。
-/// 写盘失败时回退内存标记,下次启动仍会自动打开;不清除设置页已有提示。
-pub fn complete_onboarding(app: &AppHandle) {
-    let state = app.state::<SessionState>();
-    {
-        let mut done = lock(&state.onboarding_done);
-        if *done {
-            return;
-        }
-        *done = true;
-    }
-    let stored = stored_from_state(&state);
-    if let Err(error) = save_to_path(&settings_path(app), &stored) {
-        *lock(&state.onboarding_done) = false;
-        *lock(&state.notice) = Some(i18n::tp(
-            "notice.persist_failed",
-            &[
-                ("applied", &i18n::t("notice.onboarding_applied")),
-                ("error", &error),
-            ],
-        ));
-    }
-}
-
-/// 供启动与语言切换调用:读取设置值、解析系统语言并写入进程级当前语言。
-pub fn apply_language(app: &AppHandle) -> Language {
-    let setting = lock(&app.state::<SessionState>().language).clone();
-    let resolved = i18n::resolve_setting(&setting);
-    i18n::set_language(resolved);
-    resolved
-}
-
-/// 语言设置值 + 解析结果;各 webview 启动时据此初始化词条语言。
-#[tauri::command]
-pub fn get_language(app: AppHandle) -> LanguageInfo {
-    let state = app.state::<SessionState>();
-    let language = lock(&state.language).clone();
-    LanguageInfo {
-        resolved_language: i18n::resolve_setting(&language),
-        language,
-    }
-}
-
-/// 切换界面语言(R12):写设置并持久化,更新进程级语言,重建托盘菜单,
-/// 广播 `language-changed` 让所有已打开窗口即时重渲染;无需重启。
-#[tauri::command]
-pub fn set_language(app: AppHandle, language: String) -> UiSettings {
-    let sanitized = sanitize_language(&language);
-    *lock(&app.state::<SessionState>().language) = sanitized;
-    // 先切换进程级语言,持久化提示与托盘菜单再按新语言生成。
-    apply_language(&app);
-    let applied = i18n::t("notice.language_applied");
-    persist_settings(&app, &applied);
-    // 无托盘提示按新语言刷新(提示在启动时生成,语言切换后不能残留旧语言)。
-    {
-        let state = app.state::<SessionState>();
-        let mut tray = lock(&state.tray);
-        if !tray.available {
-            tray.message = Some(crate::tray::unavailable_message());
-        }
-    }
-    crate::tray::refresh_menu(&app);
-    let info = get_language(app.clone());
-    let _ = tauri::Emitter::emit(&app, "language-changed", info);
-    snapshot(&app)
-}
-
-/// 切换主题与强调色：写入设置并持久化，广播事件让所有窗口即时重绘。
-#[tauri::command]
-pub fn set_ui_appearance(app: AppHandle, theme: String, accent: String) -> UiSettings {
-    let theme = sanitize_theme(&theme);
-    let accent = sanitize_accent(&accent);
-    {
-        let state = app.state::<SessionState>();
-        *lock(&state.theme) = theme.clone();
-        *lock(&state.accent) = accent.clone();
-    }
-    let applied = i18n::t("notice.appearance_applied");
-    persist_settings(&app, &applied);
-    let _ = tauri::Emitter::emit(&app, "theme-changed", theme);
-    let _ = tauri::Emitter::emit(&app, "accent-changed", accent);
-    snapshot(&app)
-}
-
-pub fn snapshot(app: &AppHandle) -> UiSettings {
-    let state = app.state::<SessionState>();
-    let hotkeys = lock(&state.hotkeys).clone();
-    // 热键错误按当前语言解析(存储为词条键,语言切换后不残留旧语言)。
-    let hotkey_errors = lock(&state.hotkey_errors).clone().localized();
-    let notice = lock(&state.notice).clone();
-    let autostart_rejection = lock(&state.autostart_rejection).clone();
-    let annotation_defaults = lock(&state.annotation_defaults).clone();
-    let capture = *lock(&state.capture);
-    let history = *lock(&state.history);
-    let export = lock(&state.export).clone();
-    let pin = *lock(&state.pin);
-    let update = *lock(&state.update);
-    let recording = *lock(&state.recording);
-    let region_tools = *lock(&state.region_tools);
-    let tray = lock(&state.tray).clone();
-    let language = lock(&state.language).clone();
-    let theme = lock(&state.theme).clone();
-    let accent = lock(&state.accent).clone();
-    let resolved_language = i18n::resolve_setting(&language);
-    UiSettings {
-        hotkeys,
-        hotkey_errors,
-        autostart: autostart::merge_autostart_ui(autostart::current_state(), autostart_rejection),
-        notice,
-        annotation_defaults,
-        capture,
-        history,
-        export,
-        pin,
-        update,
-        recording,
-        region_tools,
-        tray,
-        language,
-        theme,
-        accent,
-        resolved_language,
-    }
-}
-
-#[tauri::command]
-pub fn get_ui_settings(app: AppHandle) -> UiSettings {
-    snapshot(&app)
-}
-
-#[tauri::command]
-pub fn set_hotkey(app: AppHandle, mode: CaptureMode, accelerator: String) -> UiSettings {
-    let mut hotkeys = lock(&app.state::<SessionState>().hotkeys).clone();
-    hotkeys.set(mode, accelerator);
-    // 先写入会话再落盘,托盘上的符号和重启后读到的是同一次修改。
-    hotkeys::apply_to_app(&app, &hotkeys);
-    let applied = i18n::t("notice.hotkey_applied");
-    persist_settings(&app, &applied);
-    crate::tray::refresh_menu(&app);
-    snapshot(&app)
-}
-
-/// R8:设置/清除剪贴板贴图全局快捷键(空串清除绑定)。默认未绑定,未绑定时
-/// 不注册也不报错;非法/冲突组合与既有热键一致地保存并展示可见错误。
-#[tauri::command]
-pub fn set_pin_clipboard_hotkey(app: AppHandle, accelerator: String) -> UiSettings {
-    let mut hotkeys = lock(&app.state::<SessionState>().hotkeys).clone();
-    hotkeys.set_pin_clipboard(accelerator);
-    hotkeys::apply_to_app(&app, &hotkeys);
-    let applied = i18n::t("notice.hotkey_applied");
-    persist_settings(&app, &applied);
-    crate::tray::refresh_menu(&app);
-    snapshot(&app)
-}
-
-#[tauri::command]
-pub fn set_autostart_enabled(app: AppHandle, enabled: bool) -> UiSettings {
-    let result = autostart::set_enabled(enabled);
-    *lock(&app.state::<SessionState>().autostart_rejection) =
-        autostart::remember_autostart_result(&result);
-    let mut ui = snapshot(&app);
-    ui.autostart = result;
-    ui
-}
-
-#[tauri::command]
-pub fn set_annotation_defaults(app: AppHandle, defaults: AnnotationDefaults) -> UiSettings {
-    *lock(&app.state::<SessionState>().annotation_defaults) = defaults.sanitized();
-    let applied = i18n::t("notice.style_applied");
-    persist_settings(&app, &applied);
-    snapshot(&app)
-}
-
-/// 美化参数、套用开关、文件名模板与模板启用项(R3/R11/R9)。不改上次格式、
-/// 目录与质量档位。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExportAppearance {
-    pub beautify: BeautifyOptions,
-    pub filename_template: String,
-    /// 复制/保存/静默复制是否套用美化;与模板启用项都是普通选项(默认关闭)。
-    #[serde(default)]
-    pub apply_beautify: bool,
-    #[serde(default)]
-    pub use_filename_template: bool,
-}
-
-#[tauri::command]
-pub fn set_export_appearance(app: AppHandle, appearance: ExportAppearance) -> UiSettings {
-    {
-        let state = app.state::<SessionState>();
-        let mut export = lock(&state.export).clone();
-        export.beautify = appearance.beautify;
-        export.filename_template = appearance.filename_template;
-        export.apply_beautify = appearance.apply_beautify;
-        export.use_filename_template = appearance.use_filename_template;
-        *lock(&state.export) = export.sanitized();
-    }
-    let applied = i18n::t("notice.export_remembered");
-    persist_settings(&app, &applied);
-    emit_export_appearance(&app);
-    snapshot(&app)
-}
-
-fn emit_export_appearance(app: &AppHandle) {
-    let _ = app.emit("export-appearance-changed", ());
-}
-
-/// 设置「重启后恢复贴图」普通选项(R9);只影响下次启动的恢复路径。
-#[tauri::command]
-pub fn set_pin_settings(app: AppHandle, settings: PinSettings) -> UiSettings {
-    *lock(&app.state::<SessionState>().pin) = settings;
-    let applied = i18n::t("notice.pin_applied");
-    persist_settings(&app, &applied);
-    snapshot(&app)
-}
-
-/// 设置「启动时检查更新」开关;只影响下次启动的静默检查,
-/// 托盘与设置页的手动检查不受该开关门控。
-#[tauri::command]
-pub fn set_update_settings(app: AppHandle, settings: UpdateSettings) -> UiSettings {
-    *lock(&app.state::<SessionState>().update) = settings;
-    let applied = i18n::t("notice.update_applied");
-    persist_settings(&app, &applied);
-    snapshot(&app)
-}
-
-/// 选区工具开关。下一次截图和已经打开的预览按新值显示,工具实现不删除。
-#[tauri::command]
-pub fn set_region_tools(app: AppHandle, tools: RegionTools) -> UiSettings {
-    *lock(&app.state::<SessionState>().region_tools) = tools;
-    let applied = i18n::t("notice.region_tools_applied");
-    persist_settings(&app, &applied);
-    snapshot(&app)
-}
-
-/// 设置录屏开关与录制格式(R3):开关默认关闭;入口(托盘/选区)按当前值
-/// 门控,无需重启。托盘菜单按新开关立即重建(与采集设置同语义),选区入口
-/// 与录制启动在打开/开始时读取当前值与格式。
-#[tauri::command]
-pub fn set_recording_settings(app: AppHandle, settings: RecordingSettings) -> UiSettings {
-    *lock(&app.state::<SessionState>().recording) = settings.sanitized();
-    let applied = i18n::t("notice.recording_applied");
-    persist_settings(&app, &applied);
-    crate::tray::refresh_menu(&app);
-    snapshot(&app)
-}
-
-/// 设置延时与采集普通选项;内存值立即生效(下一次截取起),随 persist_settings
-/// 写盘,并按新设置重建托盘菜单(多屏全屏行为决定菜单结构)。不写回已删除的
-/// 完成动作与自动复制。
-#[tauri::command]
-pub fn set_capture_settings(app: AppHandle, settings: CaptureSettings) -> UiSettings {
-    *lock(&app.state::<SessionState>().capture) = settings.sanitized();
-    let applied = i18n::t("notice.capture_applied");
-    persist_settings(&app, &applied);
-    crate::tray::refresh_menu(&app);
-    snapshot(&app)
-}
-
-/// 设置历史开关与上限;上限调低时异步裁剪最旧记录,不阻塞设置窗口。
-#[tauri::command]
-pub fn set_history_settings(app: AppHandle, settings: HistorySettings) -> UiSettings {
-    let next = settings.sanitized();
-    *lock(&app.state::<SessionState>().history) = next;
-    let applied = i18n::t("notice.history_applied");
-    persist_settings(&app, &applied);
-    crate::history::prune_async(&app, next.limit);
-    snapshot(&app)
-}
-
+/// 把会话状态折叠回持久化结构；设置测试与旧配置迁移校验使用。
+#[cfg_attr(not(test), allow(dead_code))]
 fn stored_from_state(state: &SessionState) -> StoredSettings {
     StoredSettings {
         hotkeys: lock(&state.hotkeys).clone(),
@@ -1223,37 +758,6 @@ fn stored_from_state(state: &SessionState) -> StoredSettings {
     }
 }
 
-fn persist_settings(app: &AppHandle, applied: &str) {
-    let state = app.state::<SessionState>();
-    let stored = stored_from_state(&state);
-    match save_to_path(&settings_path(app), &stored) {
-        Ok(()) => {
-            if let Some(ctx) = crate::context::get() {
-                ctx.replace_settings(stored.clone());
-            }
-            log::info!("settings persisted");
-            *lock(&state.notice) = None;
-        }
-        Err(error) => {
-            log::warn!("settings persist failed kind=io");
-            *lock(&state.notice) = Some(i18n::tp(
-                "notice.persist_failed",
-                &[("applied", applied), ("error", &error)],
-            ));
-        }
-    }
-}
-
-fn settings_path(app: &AppHandle) -> PathBuf {
-    if let Some(ctx) = crate::context::get() {
-        return ctx.paths.settings_file();
-    }
-    app.path()
-        .app_config_dir()
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join("settings.json")
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -1263,6 +767,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autostart;
     use std::fs;
 
     #[test]

@@ -1,12 +1,10 @@
 //! 全局热键（R6）。
 //!
-//! 保留 0.3.48 的解析/校验/冲突文案，注册层从 `tauri-plugin-global-shortcut`
-//! 换成独立的 `global-hotkey`：四个槽位（区域/窗口/全屏/剪贴板贴图）、符号键
+//! 保留 0.3.48 的解析/校验/冲突文案，注册层使用独立的 `global-hotkey`：四个槽位（区域/窗口/全屏/剪贴板贴图）、符号键
 //! 按物理键码注册、注销后重注册，注册失败回写设置页错误。
 //!
-//! 事件接收线程只做一次：读取 `GlobalHotKeyEvent`，按 id 找到动作后调用当前
-//! 宿主安装的分发器。legacy 分发器使用 `AppHandle`，native 分发器投递
-//! winit 用户事件。
+//! 事件接收线程只做一次：读取 `GlobalHotKeyEvent`，按 id 找到动作后调用
+//! native 分发器，由它投递 winit 用户事件。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +14,6 @@ use std::thread;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
 
 use crate::i18n;
 
@@ -484,42 +481,12 @@ fn ensure_listener() {
     }
 }
 
-/// legacy Tauri 壳：注册后把按下事件映射回现有采集/贴图入口。
-pub fn apply_to_app(app: &tauri::AppHandle, hotkeys: &Hotkeys) -> HotkeyErrors {
-    let dispatch_app = app.clone();
-    let dispatcher: Dispatcher = Arc::new(move |target| dispatch_target(&dispatch_app, target));
-    let errors = apply_with(hotkeys, dispatcher);
-
-    if let Some(state) = app.try_state::<crate::settings::SessionState>() {
-        *lock_settings(&state.hotkeys) = hotkeys.clone();
-        *lock_settings(&state.hotkey_errors) = errors.clone();
-    }
-    log::info!("hotkeys applied failed={}", errors.failed_count());
-    errors
-}
-
 /// native 壳：注册结果写入进程上下文，原生设置窗口据此显示可见失败项。
-/// 没有 `SessionState`（纯 winit 宿主），legacy 路径保持不变。
 pub fn apply_to_native(hotkeys: &Hotkeys, dispatcher: Dispatcher) -> HotkeyErrors {
     let errors = apply_with(hotkeys, dispatcher);
     crate::context::set_hotkey_registration(hotkeys.clone(), errors.clone());
     log::info!("native hotkeys applied failed={}", errors.failed_count());
     errors
-}
-
-fn lock_settings<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// 快捷键按下后的动作分发:R8 剪贴板贴图走开关感知入口(关闭时静默失效),
-/// 其余仍走既有采集链路。
-fn dispatch_target(app: &tauri::AppHandle, target: HotkeyTarget) {
-    match target {
-        HotkeyTarget::Capture(mode) => crate::dispatch_capture(app, mode),
-        HotkeyTarget::ClipboardPin => crate::pin::pin_from_clipboard(app),
-    }
 }
 
 fn target_for_hotkey(hotkeys: &Hotkeys, hotkey: &HotKey) -> Option<HotkeyTarget> {

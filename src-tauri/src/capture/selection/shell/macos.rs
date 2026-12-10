@@ -4,7 +4,7 @@
 //! 鼠标(左/右/移动/拖拽)与键盘(方向键/Shift/Enter/Esc/C)事件以物理像素
 //! 坐标喂给引擎,并把引擎的合成位图 present 到屏幕(ADR-001/006)。右键=菜单、
 //! Esc=取消;Enter 确认;操作条/菜单动作经 `RegionOutcome` 交回会话层分发,
-//! 与 `shell/windows.rs` 同构(ShellHooks 零 tauri 依赖模式)。
+//! 与 `shell/windows.rs` 同构(ShellHooks 零 WebView 依赖模式)。
 //!
 //! 窗口模式对标 Apple screencapture:每屏一个 borderless NSPanel
 //! (NonactivatingPanel + screen saver window level + CanJoinAllSpaces).

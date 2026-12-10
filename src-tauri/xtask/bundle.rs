@@ -1,6 +1,6 @@
 //! 平台安装包生成（ADR-10）。
 //!
-//! 编译 `cropmark-native` 后，用平台工具生成与旧发布资产同名的安装包：
+//! 编译 `cropmark` 后，用平台工具生成发布安装包：
 //! - macOS：`Cropmark.app`、`Cropmark_<version>_<arch>.dmg`、`.app.tar.gz`；
 //! - Windows：`Cropmark_<version>_x64-setup.exe`（makensis）；
 //! - Linux：`Cropmark_<version>_amd64.deb`、`Cropmark_<version>_amd64.AppImage`。
@@ -18,23 +18,14 @@ mod linux;
 mod macos;
 mod windows;
 
-/// 迁移期原生二进制名；cutover 删除旧壳后自动回退到 `cropmark`。
-pub const NATIVE_BINARY: &str = "cropmark-native";
 pub const CUTOVER_BINARY: &str = "cropmark";
 pub const APP_NAME: &str = "Cropmark";
 pub const APP_IDENTIFIER: &str = "app.cropmark.desktop";
 pub const MINIMUM_SYSTEM_VERSION: &str = "14.0";
 
-/// 没有 `--binary` 时按源码里实际存在的入口选择默认二进制。
-///
-/// 迁移期同时有 `src/bin/cropmark-native.rs` 与 legacy `main.rs`；cutover 删除
-/// `cropmark-native` 入口后（默认入口变为 `cropmark`）不需要再改打包脚本。
-pub fn default_binary(src_tauri: &Path) -> &'static str {
-    if src_tauri.join("src/bin/cropmark-native.rs").is_file() {
-        NATIVE_BINARY
-    } else {
-        CUTOVER_BINARY
-    }
+/// 没有 `--binary` 时使用唯一入口 `cropmark`。
+pub fn default_binary(_src_tauri: &Path) -> &'static str {
+    CUTOVER_BINARY
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,7 +206,7 @@ impl Bundle {
         self.binary
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or(NATIVE_BINARY)
+            .unwrap_or(CUTOVER_BINARY)
             .to_string()
     }
 
@@ -292,15 +283,9 @@ mod tests {
     }
 
     #[test]
-    fn default_binary_follows_the_native_entry_until_cutover() {
+    fn default_binary_is_cropmark() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let src_tauri = dir.path();
-        std::fs::create_dir_all(src_tauri.join("src/bin")).expect("bin dir");
-        std::fs::write(src_tauri.join("src/bin/cropmark-native.rs"), "").expect("native bin");
-        assert_eq!(default_binary(src_tauri), NATIVE_BINARY);
-        // cutover 删除原生入口后，默认入口就是 `cropmark`，命令无需再改。
-        std::fs::remove_file(src_tauri.join("src/bin/cropmark-native.rs")).expect("remove");
-        assert_eq!(default_binary(src_tauri), CUTOVER_BINARY);
+        assert_eq!(default_binary(dir.path()), CUTOVER_BINARY);
     }
 
     #[test]
