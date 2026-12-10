@@ -21,6 +21,8 @@ pub type UiTask = Box<dyn FnOnce() + Send + 'static>;
 /// 跨线程投递的 UI 命令。
 pub enum UiCommand {
     Open(WindowKey),
+    /// 隐藏但保留窗口与视图状态；抓取前后恢复时走 `Open` 唤回。
+    Hide(WindowKey),
     Close(WindowKey),
     Focus(WindowKey),
     Task(UiTask),
@@ -32,6 +34,7 @@ impl fmt::Debug for UiCommand {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Open(key) => formatter.debug_tuple("Open").field(key).finish(),
+            Self::Hide(key) => formatter.debug_tuple("Hide").field(key).finish(),
             Self::Close(key) => formatter.debug_tuple("Close").field(key).finish(),
             Self::Focus(key) => formatter.debug_tuple("Focus").field(key).finish(),
             Self::Task(_) => formatter.write_str("Task(..)"),
@@ -207,5 +210,22 @@ mod tests {
         assert_eq!(format!("{:?}", UiCommand::Quit), "Quit");
         let task: UiTask = Box::new(|| {});
         assert_eq!(format!("{:?}", UiCommand::Task(task)), "Task(..)");
+    }
+
+    #[test]
+    fn hide_is_distinct_from_close_and_reveal_reuses_open() {
+        assert_eq!(
+            format!("{:?}", UiCommand::Hide(WindowKey::Preview)),
+            "Hide(Preview)"
+        );
+        assert_eq!(
+            format!("{:?}", UiCommand::Close(WindowKey::Preview)),
+            "Close(Preview)"
+        );
+        // 恢复走 Open：已隐藏窗口的记录仍在，native 会唤出而不是重建。
+        assert_eq!(
+            format!("{:?}", UiCommand::Open(WindowKey::Preview)),
+            "Open(Preview)"
+        );
     }
 }

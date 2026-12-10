@@ -1381,6 +1381,32 @@ fn native_region_mode(app: &CaptureHost) -> NativeWorkspaceMode {
     }
 }
 
+/// Linux portal 只能做一次性抓取：区域走交互截图；录屏与其它误入模式必须
+/// 返回可读错误，不能退化成一张静止预览。全屏有独立的非交互路径。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PortalCapturePlan {
+    InteractiveRegion,
+    Fullscreen(FullscreenTarget),
+    Unsupported(&'static str),
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn plan_portal_region(mode: Option<CaptureMode>) -> PortalCapturePlan {
+    match mode {
+        Some(CaptureMode::Region) => PortalCapturePlan::InteractiveRegion,
+        Some(CaptureMode::Recording) => {
+            PortalCapturePlan::Unsupported("error.capture.no_interface")
+        }
+        Some(_) | None => PortalCapturePlan::Unsupported("error.capture.platform_no_interface"),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn plan_portal_fullscreen(target: FullscreenTarget) -> PortalCapturePlan {
+    PortalCapturePlan::Fullscreen(target)
+}
+
 /// Linux 区域路径按会话类型分派:判定复用 `platform::linux_capture_backend`
 /// (WAYLAND_DISPLAY 非空 → portal/Wayland),并额外要求 `$DISPLAY` 可用
 /// (含 XWayland);其余情况与既有行为一致走 Web 覆盖层(portal 抓屏不变)。
@@ -1392,15 +1418,41 @@ async fn capture_region(app: &CaptureHost, generation: u64) -> Result<(), Captur
             capture_region_native(app, generation, native_region_mode(app), None).await
         }
         super::native_overlay::LinuxWorkspaceShell::Portal => {
-            capture_portal_preview(app, generation).await
+            match plan_portal_region(current_capture_mode_core(app)) {
+                PortalCapturePlan::InteractiveRegion => {
+                    capture_portal_region(app, generation).await
+                }
+                PortalCapturePlan::Unsupported(key) => Err(CaptureError::unavailable(key)),
+                PortalCapturePlan::Fullscreen(_) => {
+                    // 全屏由 capture_fullscreen 自行分派,不经过本函数。
+                    Err(CaptureError::unavailable(
+                        "error.capture.platform_no_interface",
+                    ))
+                }
+            }
         }
     }
 }
 
-/// GNOME 等无 layer-shell 的 Wayland 会话:portal 交互截图拿到帧后直接进入
-/// Cropmark 预览,不再打开 WebView 覆盖层。
+/// portal 抓取结果同样更新「上次区域」:区域交互使用门户返回的帧矩形,
+/// 全屏使用抓取到的显示器/虚拟画布几何,与原生壳确认路径保持一致。
 #[cfg(target_os = "linux")]
-async fn capture_portal_preview(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
+fn remember_portal_region(monitor: &MonitorGeom) {
+    let region = crate::settings::LastRegion {
+        x: monitor.physical_x,
+        y: monitor.physical_y,
+        width: monitor.physical_width,
+        height: monitor.physical_height,
+    };
+    if let Some(region) = region.sanitized() {
+        host::remember_last_region(region);
+    }
+}
+
+/// GNOME 等无 layer-shell 的 Wayland 会话:portal 交互截图拿到帧后直接进入
+/// Cropmark 预览,不再打开 WebView 覆盖层。交互结果同时按区域记录上次区域。
+#[cfg(target_os = "linux")]
+async fn capture_portal_region(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
     let handle = app.clone();
     host::spawn_blocking(move || {
         let frame = super::native_overlay::portal_interactive_screenshot()?;
@@ -1411,10 +1463,46 @@ async fn capture_portal_preview(app: &CaptureHost, generation: u64) -> Result<()
         with_session_mut(&handle, |session| {
             if let Some(current) = session.as_mut() {
                 current.freeze = Some(frame.clone());
-                current.monitor = Some(monitor);
+                current.monitor = Some(monitor.clone());
             }
         });
+        remember_portal_region(&monitor);
         open_workspace_preview(&handle, frame, Vec::new(), Some(generation))
+    })
+    .await
+    .map_err(|_| CaptureError::api("error.capture.thread_failed"))??;
+    Ok(())
+}
+
+/// portal 全屏使用非交互抓取:指针屏/指定屏裁切或整桌面拼接后直接进入预览,
+/// 保留 Pointer/Monitor/All 目标,不再要求用户重新交互选区。
+#[cfg(target_os = "linux")]
+async fn capture_portal_fullscreen(
+    app: &CaptureHost,
+    generation: u64,
+    target: FullscreenTarget,
+) -> Result<(), CaptureError> {
+    let handle = app.clone();
+    host::spawn_blocking(move || {
+        let (frame, monitor) = match plan_portal_fullscreen(target) {
+            PortalCapturePlan::Fullscreen(FullscreenTarget::Pointer) => {
+                grab_pointer_screen(&handle)?
+            }
+            PortalCapturePlan::Fullscreen(FullscreenTarget::Monitor(key)) => {
+                capture_keyed_monitor(&handle, &key)?
+            }
+            PortalCapturePlan::Fullscreen(FullscreenTarget::All) => capture_all_monitors(&handle)?,
+            PortalCapturePlan::InteractiveRegion | PortalCapturePlan::Unsupported(_) => {
+                return Err(CaptureError::unavailable(
+                    "error.capture.platform_no_interface",
+                ));
+            }
+        };
+        if !session_matches_generation(&handle, generation) {
+            return Ok(());
+        }
+        remember_portal_region(&monitor);
+        deliver_fixed_frame(&handle, frame, Vec::new(), Some(monitor), Some(generation))
     })
     .await
     .map_err(|_| CaptureError::api("error.capture.thread_failed"))??;
@@ -1678,7 +1766,7 @@ async fn capture_fullscreen(app: &CaptureHost, generation: u64) -> Result<(), Ca
         super::native_overlay::linux_workspace_shell(),
         super::native_overlay::LinuxWorkspaceShell::Portal
     ) {
-        return capture_portal_preview(app, generation).await;
+        return capture_portal_fullscreen(app, generation, target).await;
     }
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
@@ -3709,6 +3797,46 @@ mod tests {
             effective_fullscreen_target(true, FullscreenTarget::All),
             FullscreenTarget::All
         );
+    }
+
+    #[test]
+    fn portal_region_routes_mode_instead_of_always_previewing() {
+        // 区域保留 portal 交互选区；录屏与其它误入模式必须报可读错误。
+        assert_eq!(
+            plan_portal_region(Some(CaptureMode::Region)),
+            PortalCapturePlan::InteractiveRegion
+        );
+        assert_eq!(
+            plan_portal_region(Some(CaptureMode::Recording)),
+            PortalCapturePlan::Unsupported("error.capture.no_interface")
+        );
+        assert_eq!(
+            plan_portal_region(None),
+            PortalCapturePlan::Unsupported("error.capture.platform_no_interface")
+        );
+        for key in [
+            "error.capture.no_interface",
+            "error.capture.platform_no_interface",
+        ] {
+            let text = i18n::t(key);
+            assert!(!text.trim().is_empty(), "{key}");
+            assert_ne!(text, key, "error key must resolve to readable text");
+        }
+    }
+
+    #[test]
+    fn portal_fullscreen_keeps_pointer_monitor_and_all_targets() {
+        // 全屏目标不得被交互选区替换：三档都进入非交互 portal 抓取。
+        for target in [
+            FullscreenTarget::Pointer,
+            FullscreenTarget::Monitor("a|0|0|1|1".into()),
+            FullscreenTarget::All,
+        ] {
+            assert_eq!(
+                plan_portal_fullscreen(target.clone()),
+                PortalCapturePlan::Fullscreen(target)
+            );
+        }
     }
 
     #[test]

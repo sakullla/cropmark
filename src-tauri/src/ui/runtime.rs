@@ -104,6 +104,24 @@ impl fmt::Display for NativeError {
 
 impl std::error::Error for NativeError {}
 
+/// 窗口释放方式。抓取隐藏与用户真实关闭必须走不同路径：隐藏保留窗口与
+/// 视图状态，只有关闭才按 `WindowSpec` 销毁。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowDisposal {
+    Hide,
+    Destroy,
+}
+
+/// 抓取前后隐藏产品窗：始终隐藏复用，不因窗口规格的 `Destroy` 而销毁。
+fn disposal_for_capture_hide(_key: WindowKey) -> WindowDisposal {
+    WindowDisposal::Hide
+}
+
+/// 首次引导只在用户真实关闭帮助窗时算完成；抓取隐藏/取消不写状态。
+fn disposal_finishes_onboarding(disposal: WindowDisposal, key: WindowKey) -> bool {
+    disposal == WindowDisposal::Destroy && key == WindowKey::Guide
+}
+
 impl From<winit::error::EventLoopError> for NativeError {
     fn from(error: winit::error::EventLoopError) -> Self {
         Self(format!("winit event loop: {error}"))
@@ -482,6 +500,7 @@ impl NativeApp {
             }
             window.request_redraw();
             self.manager.created(key);
+            self.sync_activation_policy();
             return;
         }
         // 记录还在但渲染器已丢失（例如创建中途失败）：重建一次。
@@ -494,31 +513,40 @@ impl NativeApp {
     fn close_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
         match self.manager.request_close(key) {
             CloseAction::None => {}
-            CloseAction::Hide(_) => {
-                if let Some(renderer) = self.renderers.get(&key) {
-                    renderer.window().set_visible(false);
-                }
-                crate::host::set_native_window_visible(key, false);
-                self.manager.hidden(key);
-                self.sync_activation_policy();
-                log::info!("native window hidden: {}", key.label());
-            }
-            CloseAction::Destroy(_) => {
-                crate::host::set_native_window_visible(key, false);
-                self.renderers.remove(&key);
-                self.views.remove(&key);
-                self.window_keys.retain(|_, value| *value != key);
-                self.repaint_deadlines.remove(&key);
-                if key == WindowKey::Guide {
-                    self.finish_onboarding();
-                }
-                self.manager.closed(key);
-                self.sync_activation_policy();
-                log::info!("native window closed: {}", key.label());
-                if self.options.exit_when_empty && self.renderers.is_empty() {
-                    event_loop.exit();
-                }
-            }
+            CloseAction::Hide(_) => self.hide_window(key),
+            CloseAction::Destroy(_) => self.destroy_window(event_loop, key),
+        }
+    }
+
+    /// 抓取前隐藏：保留窗口、视图与渲染器，取消/结束抓取后 `Open` 直接唤回。
+    /// 不写 onboarding 状态，也不移除任何产品窗状态。
+    fn hide_window(&mut self, key: WindowKey) {
+        debug_assert_eq!(disposal_for_capture_hide(key), WindowDisposal::Hide);
+        let Some(renderer) = self.renderers.get(&key) else {
+            return;
+        };
+        renderer.window().set_visible(false);
+        crate::host::set_native_window_visible(key, false);
+        self.manager.hidden(key);
+        self.repaint_deadlines.remove(&key);
+        self.sync_activation_policy();
+        log::info!("native window hidden for reuse: {}", key.label());
+    }
+
+    fn destroy_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
+        crate::host::set_native_window_visible(key, false);
+        self.renderers.remove(&key);
+        self.views.remove(&key);
+        self.window_keys.retain(|_, value| *value != key);
+        self.repaint_deadlines.remove(&key);
+        if disposal_finishes_onboarding(WindowDisposal::Destroy, key) {
+            self.finish_onboarding();
+        }
+        self.manager.closed(key);
+        self.sync_activation_policy();
+        log::info!("native window closed: {}", key.label());
+        if self.options.exit_when_empty && self.renderers.is_empty() {
+            event_loop.exit();
         }
     }
 
@@ -835,6 +863,7 @@ impl NativeApp {
                 }
             }
             UiCommand::Close(key) => self.close_window(event_loop, key),
+            UiCommand::Hide(key) => self.hide_window(key),
             UiCommand::Focus(key) => self.reveal_window(event_loop, key),
             UiCommand::Task(task) => {
                 task();
@@ -1037,7 +1066,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 self.views.remove(&key);
                 self.window_keys.retain(|_, value| *value != key);
                 self.repaint_deadlines.remove(&key);
-                if key == WindowKey::Guide {
+                if disposal_finishes_onboarding(WindowDisposal::Destroy, key) {
                     self.finish_onboarding();
                 }
                 self.manager.closed(key);
@@ -1576,6 +1605,57 @@ mod tests {
         assert_eq!(
             bottom_right_origin((0.0, 0.0), (1920.0, 1008.0), (320.0, 180.0), 32.0),
             (1568.0, 796.0)
+        );
+    }
+
+    #[test]
+    fn capture_hide_keeps_windows_and_does_not_finish_onboarding() {
+        // 抓取隐藏必须走 Hide，与窗口规格的 Destroy 关闭语义分离。
+        for key in [
+            WindowKey::Settings,
+            WindowKey::Preview,
+            WindowKey::History,
+            WindowKey::Guide,
+        ] {
+            let disposal = disposal_for_capture_hide(key);
+            assert_eq!(disposal, WindowDisposal::Hide);
+            assert!(
+                !disposal_finishes_onboarding(disposal, key),
+                "capture hide must not finish onboarding for {key:?}"
+            );
+        }
+        // 用户真实关闭帮助窗仍按规格销毁并记录引导完成；隐藏永远不记录。
+        assert_eq!(
+            WindowKey::Guide.spec().close_behavior,
+            crate::ui::window::CloseBehavior::Destroy
+        );
+        assert!(disposal_finishes_onboarding(
+            WindowDisposal::Destroy,
+            WindowKey::Guide
+        ));
+        assert!(!disposal_finishes_onboarding(
+            WindowDisposal::Hide,
+            WindowKey::Guide
+        ));
+        assert!(!disposal_finishes_onboarding(
+            WindowDisposal::Destroy,
+            WindowKey::Preview
+        ));
+    }
+
+    #[test]
+    fn capture_hidden_product_window_reveals_instead_of_recreating() {
+        let mut manager = WindowManager::new();
+        assert_eq!(
+            manager.request_open(WindowKey::Guide),
+            OpenAction::Create(WindowKey::Guide)
+        );
+        // hide_window 只标记隐藏并保留记录，不进入关闭/销毁流程。
+        manager.hidden(WindowKey::Guide);
+        assert!(manager.is_open(WindowKey::Guide));
+        assert_eq!(
+            manager.request_open(WindowKey::Guide),
+            OpenAction::Reveal(WindowKey::Guide)
         );
     }
 }

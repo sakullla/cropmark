@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tauri::{
@@ -33,6 +34,27 @@ static LEGACY_APP: OnceLock<AppHandle> = OnceLock::new();
 static NATIVE_DISPATCH: OnceLock<Arc<dyn UiDispatcher>> = OnceLock::new();
 /// native 窗口可见性镜像；由 winit 窗口生命周期更新，供后台抓取线程查询。
 static NATIVE_VISIBLE: Mutex<Option<HashSet<WindowKey>>> = Mutex::new(None);
+
+/// Toast 代际：只有最新一次提示的定时器可以隐藏窗口，旧定时器到点后变成
+/// no-op。与旧壳移除前的 `TOAST_GENERATION` 语义一致。
+#[derive(Debug, Default)]
+struct ToastEpoch {
+    current: AtomicU64,
+}
+
+impl ToastEpoch {
+    fn next(&self) -> u64 {
+        self.current.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.current.load(Ordering::SeqCst) == generation
+    }
+}
+
+static TOAST_EPOCH: ToastEpoch = ToastEpoch {
+    current: AtomicU64::new(0),
+};
 
 pub fn set_native_window_visible(key: WindowKey, visible: bool) {
     let mut guard = NATIVE_VISIBLE
@@ -156,13 +178,32 @@ fn window_key(label: &str) -> Option<WindowKey> {
     WindowKey::from_label(label)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureWindowOp {
+    /// 抓取前隐藏产品窗/会话窗：只隐藏，不销毁，也不触发引导完成。
+    Hide,
+    /// 取消/结束抓取后唤回：优先复用已隐藏的窗口。
+    Show,
+    /// 明确关闭并销毁生命周期已结束的会话窗。
+    Close,
+}
+
+fn capture_window_command(op: CaptureWindowOp, label: &str) -> Option<UiCommand> {
+    let key = window_key(label)?;
+    Some(match op {
+        CaptureWindowOp::Hide => UiCommand::Hide(key),
+        CaptureWindowOp::Show => UiCommand::Open(key),
+        CaptureWindowOp::Close => UiCommand::Close(key),
+    })
+}
+
 pub fn hide_capture_window(label: &str) {
     if let Some(app) = legacy_app() {
         legacy_hide_window(app, label);
         return;
     }
-    if let Some(key) = window_key(label) {
-        dispatch_ui(UiCommand::Close(key));
+    if let Some(command) = capture_window_command(CaptureWindowOp::Hide, label) {
+        dispatch_ui(command);
     }
 }
 
@@ -171,8 +212,8 @@ pub fn show_capture_window(label: &str) {
         legacy_show_window(app, label);
         return;
     }
-    if let Some(key) = window_key(label) {
-        dispatch_ui(UiCommand::Open(key));
+    if let Some(command) = capture_window_command(CaptureWindowOp::Show, label) {
+        dispatch_ui(command);
     }
 }
 
@@ -183,8 +224,8 @@ pub fn close_capture_window(label: &str) {
         }
         return;
     }
-    if let Some(key) = window_key(label) {
-        dispatch_ui(UiCommand::Close(key));
+    if let Some(command) = capture_window_command(CaptureWindowOp::Close, label) {
+        dispatch_ui(command);
     }
 }
 
@@ -273,8 +314,10 @@ pub fn show_capture_toast(message: &str) {
     if message.is_empty() {
         return;
     }
+    // 每次显示都推进代际：只有最新提示的定时器能隐藏 shared toast 窗。
+    let generation = TOAST_EPOCH.next();
     if let Some(app) = legacy_app() {
-        legacy_show_toast(app, message);
+        legacy_show_toast(app, message, generation);
         return;
     }
     if let Some(ui) = crate::context::ui() {
@@ -677,7 +720,7 @@ fn legacy_open_error(app: &AppHandle, error: &CaptureError) -> Result<(), Captur
     Ok(())
 }
 
-fn legacy_show_toast(app: &AppHandle, message: &str) {
+fn legacy_show_toast(app: &AppHandle, message: &str, generation: u64) {
     let message = message.trim().to_string();
     if message.is_empty() {
         return;
@@ -704,7 +747,10 @@ fn legacy_show_toast(app: &AppHandle, message: &str) {
     let handle = app.clone();
     spawn(async move {
         let _ = spawn_blocking(move || std::thread::sleep(ui::TOAST_DURATION)).await;
-        legacy_hide_window(&handle, ui::TOAST);
+        // 新提示已出现时旧定时器不得隐藏它；只允许最新代际收尾。
+        if TOAST_EPOCH.is_current(generation) {
+            legacy_hide_window(&handle, ui::TOAST);
+        }
     });
 }
 
@@ -1062,5 +1108,44 @@ mod tests {
         assert!(!ui::window_uses_shadow(ui::OVERLAY, true));
         assert!(ui::window_uses_shadow(ui::PREVIEW, false));
         assert!(!ui::window_uses_shadow(ui::PREVIEW, true));
+    }
+
+    #[test]
+    fn capture_hide_uses_hide_and_restore_uses_open() {
+        // 回归：抓取前隐藏产品窗必须是 Hide，不能用 Close 销毁窗口状态。
+        assert_eq!(
+            capture_window_command(CaptureWindowOp::Hide, ui::PREVIEW)
+                .map(|command| format!("{command:?}")),
+            Some("Hide(Preview)".to_string())
+        );
+        // 取消/结束抓取恢复时走 Open，native 宿主会唤出已隐藏的同一窗口。
+        assert_eq!(
+            capture_window_command(CaptureWindowOp::Show, ui::PREVIEW)
+                .map(|command| format!("{command:?}")),
+            Some("Open(Preview)".to_string())
+        );
+        // 只有明确关闭会话窗时才销毁。
+        assert_eq!(
+            capture_window_command(CaptureWindowOp::Close, ui::ERROR)
+                .map(|command| format!("{command:?}")),
+            Some("Close(CaptureError)".to_string())
+        );
+        assert!(capture_window_command(CaptureWindowOp::Hide, "unknown").is_none());
+    }
+
+    #[test]
+    fn only_the_latest_toast_generation_may_hide() {
+        let epoch = ToastEpoch::default();
+        let first = epoch.next();
+        assert!(epoch.is_current(first));
+        let second = epoch.next();
+        assert!(
+            !epoch.is_current(first),
+            "older toast timer must be a no-op"
+        );
+        assert!(epoch.is_current(second));
+        let third = epoch.next();
+        assert!(!epoch.is_current(second));
+        assert!(epoch.is_current(third));
     }
 }
