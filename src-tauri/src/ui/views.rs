@@ -17,6 +17,7 @@ use super::error::{ErrorOutcome, ErrorView};
 use super::guide::{self, GuideOutcome, GuideView};
 use super::history::{self, HistoryCommand, HistoryOutcome, HistoryView};
 use super::icons::{Icon, IconCache};
+use super::pin::{self as pin_view, PinCommand, PinOutcome, PinView};
 use super::settings::{self, SettingsCommand, SettingsOutcome, SettingsView};
 use super::theme::{Accent, Theme, ThemeMode};
 use super::toast::{ToastOutcome, ToastView};
@@ -30,6 +31,7 @@ pub enum ViewRequest {
     ApplyAppearance { mode: ThemeMode, accent: Accent },
     Settings(Vec<SettingsCommand>),
     History(Vec<HistoryCommand>),
+    Pin(Vec<PinCommand>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +190,7 @@ pub enum WindowView {
     Toast(ToastView),
     Delay(DelayView),
     Error(ErrorView),
+    Pin(PinView),
 }
 
 impl WindowView {
@@ -202,6 +205,10 @@ impl WindowView {
             WindowKey::Toast => Self::Toast(ToastView::new()),
             WindowKey::CaptureDelay => Self::Delay(DelayView::new()),
             WindowKey::CaptureError => Self::Error(ErrorView::new()),
+            WindowKey::Pin(slot) => Self::Pin(PinView::placeholder(
+                WindowKey::Pin(slot).label().into_owned(),
+                crate::pin::native_options(settings.pin.restore, crate::context::tray_available()),
+            )),
             _ => Self::Shell(ShellView::new(theme.mode, theme.accent)),
         }
     }
@@ -219,6 +226,10 @@ impl WindowView {
             Self::Settings(view) => view.sync(settings),
             Self::History(view) => view.sync(settings),
             Self::Guide(view) => view.sync(settings),
+            Self::Pin(view) => view.set_options(crate::pin::native_options(
+                settings.pin.restore,
+                crate::context::tray_available(),
+            )),
             // 提示窗口的文案每帧从 i18n 解析，不需要快照；主题由 egui 上下文提供。
             Self::Toast(_) | Self::Delay(_) | Self::Error(_) => {}
         }
@@ -233,6 +244,7 @@ impl WindowView {
             Self::Toast(view) => view.take_dirty(),
             Self::Delay(view) => view.take_dirty(),
             Self::Error(view) => view.take_dirty(),
+            Self::Pin(view) => view.take_dirty(),
         }
     }
 
@@ -267,6 +279,13 @@ impl WindowView {
     pub fn error(&mut self) -> Option<&mut ErrorView> {
         match self {
             Self::Error(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn pin(&mut self) -> Option<&mut PinView> {
+        match self {
+            Self::Pin(view) => Some(view),
             _ => None,
         }
     }
@@ -315,6 +334,10 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
         WindowView::Error(view) => match view.ui(root) {
             ErrorOutcome::None => None,
             ErrorOutcome::Close => Some(ViewRequest::Close(WindowKey::CaptureError)),
+        },
+        WindowView::Pin(view) => match pin_view::pin_ui(root, view) {
+            PinOutcome::None => None,
+            PinOutcome::Commands(commands) => Some(ViewRequest::Pin(commands)),
         },
     }
 }
@@ -592,6 +615,10 @@ mod tests {
         assert!(matches!(
             WindowView::new(WindowKey::Preview, &settings, theme),
             WindowView::Shell(_)
+        ));
+        assert!(matches!(
+            WindowView::new(WindowKey::Pin(2), &settings, theme),
+            WindowView::Pin(_)
         ));
     }
 

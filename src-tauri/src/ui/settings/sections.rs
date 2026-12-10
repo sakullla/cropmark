@@ -1228,6 +1228,12 @@ impl SettingsView {
             ui.label(RichText::new(i18n::t("settings.update.check_label")).strong());
             ui.label(RichText::new(i18n::t("settings.update.check_hint")).weak());
             ui.add_space(4.0);
+            let install_version = match &self.update.result {
+                Some(Ok(crate::updates::UpdateStatus::Available { latest, .. })) => {
+                    Some(latest.clone())
+                }
+                _ => None,
+            };
             ui.horizontal_wrapped(|ui| {
                 let checking = self.update.checking;
                 if ui
@@ -1237,14 +1243,10 @@ impl SettingsView {
                     self.start_update_check();
                     ui.ctx().request_repaint();
                 }
-                if let Some(Ok(crate::updates::UpdateStatus::Available { url, .. })) =
-                    &self.update.result
-                {
-                    let url = url.clone();
+                if let Some(version) = install_version {
                     if ui.button(i18n::t("settings.update.open_button")).clicked() {
-                        if let Err(error) = super::logs::open_url(&url) {
-                            self.set_error(error);
-                        }
+                        self.commands
+                            .push(SettingsCommand::InstallUpdate { version });
                     }
                 }
             });

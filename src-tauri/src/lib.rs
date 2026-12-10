@@ -18,6 +18,8 @@ mod ocr;
 mod paths;
 mod pin;
 mod pin_store;
+// R7:winit 覆盖不到的窗口效果（点击穿透、跳过任务栏、所有空间可见）。
+mod platform;
 mod qr;
 // R3:录屏引擎在录制入口/HUD 任务接入前先作为库面提供,由后续任务消费。
 pub mod record;
@@ -28,6 +30,7 @@ mod tray;
 // R2:原生普通窗口体系。legacy Tauri 壳不经过 winit 实现,但共享窗口键与
 // UiHost/UiDispatcher 契约;cropmark-native 二进制从这里启动。
 pub mod ui;
+mod updater;
 mod updates;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -299,9 +302,9 @@ pub fn run() {
     };
 
     tauri::Builder::default()
-        // 更新器仍由 updater 任务替换；其余插件已由 system-integration 换成
+        // R15:更新由 src/updater 自研实现（ureq + minisign-verify），不再装载
+        // tauri-plugin-updater；其余插件已由 system-integration 换成
         // tray-icon/global-hotkey、自定义日志与 system::opener。
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             logging::install(app.handle());
             let _ = settings_slot.set(app.handle().clone());
@@ -330,8 +333,6 @@ pub fn run() {
             settings::apply_language(app.handle());
             app.manage(ocr::OcrRuntime::default());
             app.manage(qr::QrRuntime::default());
-            // 托盘菜单构建会读取已记录的新版本,状态必须先于托盘安装托管。
-            app.manage(updates::UpdateState::default());
             // R16:托盘构建失败(典型为缺少 AppIndicator 的 Linux 桌面)不再
             // 中止启动:`install_guarded` 把构建 Err 与构建期 panic(锁定依赖
             // 在 AppIndicator dlopen 失败时直接 panic)统一记为不可用,继续注册

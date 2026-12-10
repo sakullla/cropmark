@@ -11,6 +11,7 @@ pub mod guide;
 pub mod history;
 pub mod icons;
 pub mod manager;
+pub mod pin;
 pub mod runtime;
 pub mod settings;
 pub mod theme;

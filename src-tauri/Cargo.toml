@@ -60,9 +60,13 @@ ort = { version = "=2.0.0-rc.10", default-features = false, features = ["ndarray
 ndarray = "0.16"
 # R16:结构化日志、有界轮转，以及从设置/帮助打开日志目录。
 log = "0.4"
-# 确认后的验签安装走 tauri.conf.json 里已有的公钥和端点,不另设签名密码。
-# 用 native-tls,避免再引入 rustls/ring;zip 用于 macOS 与 AppImage 归档。
-tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "zip", "system-proxy"] }
+# R15/ADR-8:自研更新器,不再依赖 tauri-plugin-updater。清单、下载与平台
+# 安装计划见 src/updater;验签沿用现有 minisign 公钥与 latest.json。
+minisign-verify = "0.3"
+# macOS .app 更新包为 .app.tar.gz;AppImage/NSIS 直接使用下载文件。
+flate2 = "1"
+tar = "0.4"
+tempfile = "3"
 # R4:纯本地二维码解码(无网络、无运行时资源);仅解码二维码,不含一维条码。
 rqrr = { version = "0.11.0", default-features = false }
 # R3:录屏编码。GIF 流式编码、纯 Rust MP4 muxer,以及构建期随包编译的

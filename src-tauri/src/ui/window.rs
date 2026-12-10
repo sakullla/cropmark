@@ -223,13 +223,15 @@ impl WindowKey {
             },
             Self::Pin(_) => WindowSpec {
                 initial_size: (1.0, 1.0),
-                min_size: None,
-                resizable: false,
+                min_size: Some((80.0, 60.0)),
+                // 贴图窗口按内容尺寸创建，用户可拖动右下角手柄或窗口边缘改变
+                // 显示尺寸（缩放比例随之变化）；内容本身仍按窗口拉伸。
+                resizable: true,
                 decorations: false,
                 transparent: false,
                 always_on_top: true,
                 skip_taskbar: true,
-                focus_on_create: false,
+                focus_on_create: true,
                 visible_on_all_workspaces: true,
                 close_behavior: CloseBehavior::Hide,
             },

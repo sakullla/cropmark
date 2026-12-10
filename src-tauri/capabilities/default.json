@@ -16,7 +16,6 @@
     "core:window:allow-center",
     "core:window:allow-set-skip-taskbar",
     "core:window:allow-inner-position",
-    "core:window:allow-scale-factor",
-    "updater:default"
+    "core:window:allow-scale-factor"
   ]
 }

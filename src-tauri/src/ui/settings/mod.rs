@@ -147,6 +147,10 @@ pub enum SettingsCommand {
     Autostart(bool),
     PruneHistory(u32),
     Open(crate::ui::window::WindowKey),
+    /// 关于页确认下载并安装指定版本；运行时重新读取清单、验签并启动平台安装。
+    InstallUpdate {
+        version: String,
+    },
     Quit,
 }
 
@@ -362,8 +366,7 @@ impl SettingsView {
         let slot = self.update.slot.clone();
         // 网络检查放在后台线程，事件循环用延迟重绘轮询结果。
         std::thread::spawn(move || {
-            let result =
-                crate::updates::fetch_latest_release().and_then(crate::updates::evaluate_release);
+            let result = crate::updates::check_update_status();
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(result);
             }

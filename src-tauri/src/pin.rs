@@ -744,26 +744,17 @@ fn occupied_state_labels(slots: &[Option<PinEntry>; PIN_MAX]) -> Vec<String> {
         .collect()
 }
 
-/// 平台能力:Linux 仅在 X11 会话下可用(GTK 输入区在 Wayland 无对应语义);
-/// Windows/macOS 走原生窗口属性。
-#[cfg(target_os = "linux")]
-fn wayland_session(xdg_session_type: Option<&str>, wayland_display: bool) -> bool {
-    wayland_display
-        || xdg_session_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("wayland"))
+/// 平台能力：Linux 仅在 X11 会话下可用（GTK 输入区在 Wayland 无对应语义）；
+/// Windows/macOS 走原生窗口属性。判定逻辑集中在
+/// [`crate::platform::window_effects`]，native 与 legacy 共用同一结论。
+pub fn click_through_supported() -> bool {
+    crate::platform::window_effects::click_through_supported()
 }
 
-pub fn click_through_supported() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        !wayland_session(
-            std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
-            std::env::var_os("WAYLAND_DISPLAY").is_some(),
-        )
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        true
-    }
+/// Wayland 会话检测（保留给单测与平台分支的可读性；实际判定在 platform 模块）。
+#[allow(dead_code)]
+fn wayland_session(xdg_session_type: Option<&str>, wayland_display: bool) -> bool {
+    crate::platform::window_effects::wayland_session(xdg_session_type, wayland_display)
 }
 
 pub fn has_click_through() -> bool {
@@ -899,6 +890,640 @@ fn close_target_labels(slots: &[Option<PinEntry>; PIN_MAX], label: &str) -> Vec<
         .filter(|(_, member)| member.as_ref().is_some_and(|member| member.group == group))
         .map(|(index, _)| slot_label(index))
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// native 宿主接口(R7)。
+//
+// 状态、几何、变换、分组与磁盘仍由本模块维护；窗口/事件循环在
+// `ui::pin` 与 `ui::runtime`。legacy WebView 适配器(`pin::webview`)与 native
+// 共用同一份 STORE 与 `pin_store` 磁盘格式，因此「关闭即删除、防抖落盘、
+// 重启恢复」在两条宿主上语义一致；同一进程只会运行其中一条。
+// ---------------------------------------------------------------------------
+
+/// native 宿主需要的一张时贴图快照。窗口尺寸/缩放比例都在 `state` 里。
+#[derive(Debug, Clone)]
+pub(crate) struct NativePin {
+    pub slot: usize,
+    pub state: PinState,
+    pub position: LogicalPoint,
+}
+
+impl NativePin {
+    pub fn label(&self) -> &str {
+        &self.state.label
+    }
+}
+
+fn native_from(slots: &[Option<PinEntry>; PIN_MAX], slot: usize) -> Option<NativePin> {
+    let entry = slots[slot].as_ref()?;
+    let label = slot_label(slot);
+    Some(NativePin {
+        slot,
+        state: state_from(slots, &label, entry),
+        position: entry.position,
+    })
+}
+
+/// 指定 label 的当前状态；窗口已关闭或 label 非法时返回 `None`。
+pub(crate) fn native_pin(label: &str) -> Option<NativePin> {
+    with_store(|slots| {
+        let slot = slot_from_label(label)?;
+        native_from(slots, slot)
+    })
+}
+
+/// 当前所有贴图快照，按槽位顺序。
+pub(crate) fn native_pins() -> Vec<NativePin> {
+    with_store(|slots| {
+        (0..PIN_MAX)
+            .filter_map(|slot| native_from(slots, slot))
+            .collect()
+    })
+}
+
+pub(crate) fn native_pin_count() -> usize {
+    with_store(|slots| slots.iter().filter(|entry| entry.is_some()).count())
+}
+
+/// 打开一张贴图：按轮转游标分配空闲槽位，位置以光标为中心钳入工作区。
+/// 逻辑尺寸沿用 `pin_logical_size`（物理帧 ÷ scale，超工作区 80% 等比缩小）。
+pub(crate) fn native_open_pin(
+    frame: Frame,
+    text: Option<String>,
+    cursor: Option<LogicalPoint>,
+    work: Option<LogicalRect>,
+) -> Result<NativePin, String> {
+    let cursor_slot = NEXT_SLOT.load(Ordering::SeqCst);
+    let slot = with_store(|slots| pick_slot(cursor_slot, |slot| slots[slot].is_some()))
+        .ok_or_else(|| {
+            log::warn!("pin create failed kind=full");
+            pin_full_message()
+        })?;
+    NEXT_SLOT.store((slot + 1) % PIN_MAX, Ordering::SeqCst);
+
+    let (work_w, work_h) = work
+        .map(|(.., width, height)| (width, height))
+        .unwrap_or((1920.0, 1080.0));
+    let (logical_w, logical_h) =
+        pin_logical_size(frame.width, frame.height, frame.scale, work_w, work_h);
+    let position = pin_origin(cursor, work, logical_w, logical_h);
+    let pixel = (frame.width, frame.height);
+
+    let pin = with_store(|slots| {
+        let mut entry = PinEntry::new(next_token('p'), frame, logical_w, logical_h, position);
+        entry.text = text;
+        slots[slot] = Some(entry);
+        native_from(slots, slot)
+    })
+    .ok_or_else(|| i18n::t("error.pin.failed"))?;
+    schedule_native_persist();
+    log::info!(
+        "pin created host=native label={} size={}x{}",
+        pin.label(),
+        pixel.0,
+        pixel.1
+    );
+    Ok(pin)
+}
+
+/// 从历史记录等外部 PNG 打开贴图：按工作区适配逻辑尺寸（与旧壳
+/// `open_pin_from_frame` 同一规则）。索引记录的 scale 优先于 PNG 内嵌值，
+/// 避免旧文件缺少 DPI 元数据时逻辑尺寸与历史列表不一致。
+pub(crate) fn native_open_png(
+    png: Vec<u8>,
+    scale: f64,
+    cursor: Option<LogicalPoint>,
+    work: Option<LogicalRect>,
+) -> Result<NativePin, String> {
+    let mut frame = crate::capture::buffer::decode_png(&png).map_err(fail)?;
+    if scale.is_finite() && scale > 0.0 {
+        frame.scale = scale;
+    }
+    native_open_pin(frame, None, cursor, work)
+}
+
+/// 关闭贴图：已编组时整组关闭。返回实际关闭的 label（用于销毁窗口）。
+/// 关闭即从索引与磁盘删除，不会在下次恢复时重现。
+pub(crate) fn native_close_pin(label: &str) -> Vec<String> {
+    let targets = close_targets(label);
+    let targets = if targets.is_empty() {
+        vec![label.to_string()]
+    } else {
+        targets
+    };
+    let mut ids = Vec::new();
+    let mut closed = Vec::new();
+    for target in targets {
+        let Some(slot) = slot_from_label(&target) else {
+            continue;
+        };
+        let removed = with_store(|slots| slots[slot].take());
+        let Some(entry) = removed else {
+            continue;
+        };
+        ids.push(entry.id);
+        closed.push(target);
+    }
+    if closed.is_empty() {
+        return closed;
+    }
+    normalize_groups();
+    if let Err(error) = delete_native_entries(&ids) {
+        log::warn!("pin index update failed: {error}");
+        crate::host::show_capture_toast(&i18n::t("toast.pin_index_failed"));
+    }
+    log::info!("pin closed host=native count={}", closed.len());
+    closed
+}
+
+fn delete_native_entries(ids: &[String]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let dir = pin_store::dir();
+    let _io = pin_store::io_lock();
+    for id in ids {
+        pin_store::remove_files(&dir, id);
+    }
+    let records = snapshot_records();
+    pin_store::write_index_to_dir(&dir, &records)
+}
+
+/// 启动恢复：仅在设置开启时由宿主调用。内容缺失的记录被剔除，位置按当前
+/// 显示器可见区钳制；已关闭的贴图早已从索引删除，不会重现。
+pub(crate) fn native_restore_pins(areas: &[LogicalRect]) -> Vec<NativePin> {
+    let dir = pin_store::dir();
+    let records = pin_store::load_from_dir(&dir);
+    if records.is_empty() {
+        return Vec::new();
+    }
+    let mut kept: Vec<(NativePin, PinRecord)> = Vec::new();
+    let mut cursor = NEXT_SLOT.load(Ordering::SeqCst);
+    for record in records {
+        if kept.len() >= PIN_MAX {
+            break;
+        }
+        let Some(frame) = pin_store::read_frame_from_dir(&dir, &record) else {
+            log::warn!("pin restore skipped id={} kind=missing", record.id);
+            continue;
+        };
+        // R8：文本贴图的原文随 PNG 元数据恢复，复制语义与本次会话一致。
+        let text = std::fs::read(dir.join(record.file_name()))
+            .ok()
+            .and_then(|bytes| crate::clipboard::text_render::extract_text(&bytes));
+        let Some(slot) = with_store(|slots| pick_slot(cursor, |slot| slots[slot].is_some())) else {
+            break;
+        };
+        cursor = (slot + 1) % PIN_MAX;
+        let logical =
+            rotated_logical_size(frame.width, frame.height, record.scale, record.rotation);
+        let size = sanitize_window_size(record.width, record.height, logical);
+        let position = clamp_pin_position((record.x, record.y), size, areas);
+        let restored = with_store(|slots| {
+            let mut entry = PinEntry::new(record.id.clone(), frame, logical.0, logical.1, position);
+            entry.window_width = size.0;
+            entry.window_height = size.1;
+            entry.rotation = record.rotation;
+            entry.flip_h = record.flip_h;
+            entry.flip_v = record.flip_v;
+            entry.opacity = record.opacity;
+            entry.group = record.group.clone();
+            entry.text = text;
+            // 内容直接来自磁盘，无需再写一次 PNG。
+            entry.persisted_seq = entry.content_seq;
+            slots[slot] = Some(entry);
+            let record = slots[slot].as_ref().map(PinEntry::record)?;
+            let pin = native_from(slots, slot)?;
+            Some((pin, record))
+        });
+        if let Some((pin, record)) = restored {
+            kept.push((pin, record));
+        }
+    }
+    NEXT_SLOT.store(cursor, Ordering::SeqCst);
+    let written: Vec<PinRecord> = kept.iter().map(|(_, record)| record.clone()).collect();
+    let _io = pin_store::io_lock();
+    if let Err(error) = pin_store::write_index_to_dir(&dir, &written) {
+        log::warn!("pin restore index update failed: {error}");
+        crate::host::show_capture_toast(&i18n::t("toast.pin_index_failed"));
+    }
+    log::info!("pin restore host=native count={}", kept.len());
+    kept.into_iter().map(|(pin, _)| pin).collect()
+}
+
+/// 顺时针旋转 90°：窗口尺寸换向、以中心为不动点。
+pub(crate) fn native_rotate_pin(label: &str) -> Result<NativePin, String> {
+    with_entry(label, |entry| {
+        let (position, size) =
+            rotated_geometry(entry.position, (entry.window_width, entry.window_height));
+        entry.rotation = (entry.rotation + 90) % 360;
+        std::mem::swap(&mut entry.logical_width, &mut entry.logical_height);
+        entry.position = position;
+        entry.window_width = size.0;
+        entry.window_height = size.1;
+    })?;
+    schedule_native_persist();
+    native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+/// 水平/垂直翻转：只改显示变换，复制/保存/再标注走同一变换。
+pub(crate) fn native_flip_pin(label: &str, horizontal: bool) -> Result<NativePin, String> {
+    with_entry(label, |entry| {
+        if horizontal {
+            entry.flip_h = !entry.flip_h;
+        } else {
+            entry.flip_v = !entry.flip_v;
+        }
+    })?;
+    schedule_native_persist();
+    native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+pub(crate) fn native_set_opacity(label: &str, opacity: f32) -> Result<NativePin, String> {
+    let opacity = opacity.clamp(MIN_OPACITY, 1.0);
+    with_entry(label, |entry| entry.opacity = opacity)?;
+    schedule_native_persist();
+    native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+/// 只更新穿透状态；窗口属性由宿主调用平台实现后再调用本函数。
+pub(crate) fn native_set_click_through(label: &str, enabled: bool) -> Result<NativePin, String> {
+    with_entry(label, |entry| entry.click_through = enabled)?;
+    native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+/// 托盘「退出贴图穿透」：清掉所有贴图的穿透标记，返回受影响的 label。
+pub(crate) fn native_exit_click_through() -> Vec<String> {
+    with_store(|slots| {
+        let mut changed = Vec::new();
+        for (slot, entry) in slots.iter_mut().enumerate() {
+            let Some(entry) = entry else {
+                continue;
+            };
+            if std::mem::replace(&mut entry.click_through, false) {
+                changed.push(slot_label(slot));
+            }
+        }
+        changed
+    })
+}
+
+/// 编组全部贴图（至少两张）；组 id 随索引持久化。
+pub(crate) fn native_group_all_pins() -> Result<usize, String> {
+    let count = native_pin_count();
+    if count < 2 {
+        return Err(i18n::t("pin.error.group_need_two"));
+    }
+    let group = next_token('g');
+    with_store(|slots| {
+        for entry in slots.iter_mut().flatten() {
+            entry.group = Some(group.clone());
+        }
+    });
+    schedule_native_persist();
+    Ok(count)
+}
+
+/// 从编组中解组当前贴图；只剩一个成员的组自动消散。
+pub(crate) fn native_ungroup_pin(label: &str) -> Result<NativePin, String> {
+    with_entry(label, |entry| entry.group = None)?;
+    normalize_groups();
+    schedule_native_persist();
+    native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+/// 窗口移动回执：以自身为增量起点，编组时同步移动其它成员。返回所有被
+/// 移动的贴图（含自身），宿主据此更新其它窗口位置。
+pub(crate) fn native_move_pin(label: &str, position: LogicalPoint) -> Vec<NativePin> {
+    if !position.0.is_finite() || !position.1.is_finite() {
+        return Vec::new();
+    }
+    let plan = with_store(|slots| {
+        let slot = slot_from_label(label)?;
+        let entry = slots[slot].as_ref()?;
+        Some((
+            position.0 - entry.position.0,
+            position.1 - entry.position.1,
+            group_targets(slots, slot),
+        ))
+    });
+    let Some((dx, dy, targets)) = plan else {
+        return Vec::new();
+    };
+    if dx.abs() < MOVE_EPSILON && dy.abs() < MOVE_EPSILON {
+        return Vec::new();
+    }
+    let moved = with_store(|slots| {
+        for &slot in &targets {
+            let Some(entry) = slots[slot].as_mut() else {
+                continue;
+            };
+            entry.position.0 += dx;
+            entry.position.1 += dy;
+        }
+        targets
+            .iter()
+            .filter_map(|&slot| native_from(slots, slot))
+            .collect::<Vec<_>>()
+    });
+    if !moved.is_empty() {
+        schedule_native_persist();
+    }
+    moved
+}
+
+/// 用户拖动窗口边缘改变尺寸：窗口尺寸即显示尺寸，缩放比例随之变化。
+pub(crate) fn native_resize_pin(label: &str, size: (f64, f64)) -> Option<NativePin> {
+    if !size.0.is_finite() || !size.1.is_finite() {
+        return None;
+    }
+    let (width, height) = (size.0.max(1.0), size.1.max(1.0));
+    let changed = with_entry(label, |entry| {
+        if (entry.window_width - width).abs() < MOVE_EPSILON
+            && (entry.window_height - height).abs() < MOVE_EPSILON
+        {
+            return false;
+        }
+        entry.window_width = width;
+        entry.window_height = height;
+        true
+    })
+    .ok()?;
+    if changed {
+        schedule_native_persist();
+    }
+    native_pin(label)
+}
+
+/// 滚轮缩放一步（±10%，越界钳制）；编组成员以同一锚点等比缩放。
+/// `anchor` 为屏幕逻辑坐标，`None` 时以窗口中心为锚点。
+pub(crate) fn native_zoom_pin(
+    label: &str,
+    zoom_in: bool,
+    anchor: Option<LogicalPoint>,
+) -> Result<Vec<NativePin>, String> {
+    let current = with_entry(label, |entry| entry.zoom())?;
+    let target = if zoom_in {
+        current * ZOOM_STEP
+    } else {
+        current / ZOOM_STEP
+    };
+    let target = target.clamp(MIN_ZOOM, MAX_ZOOM);
+    let factor = target / current.max(f64::EPSILON);
+    if (factor - 1.0).abs() < 1e-9 {
+        // 已到缩放上下限：不产生无意义的几何变更与落盘。
+        return Ok(Vec::new());
+    }
+    match anchor {
+        Some(anchor) => native_scale_pin_at(label, factor, anchor),
+        None => native_scale_pin(label, factor),
+    }
+}
+
+/// 缩放重置为 1x，以窗口中心为锚点。
+pub(crate) fn native_reset_zoom(label: &str) -> Result<Vec<NativePin>, String> {
+    let current = with_entry(label, |entry| entry.zoom())?;
+    let anchor = with_entry(label, |entry| {
+        (
+            entry.position.0 + entry.window_width / 2.0,
+            entry.position.1 + entry.window_height / 2.0,
+        )
+    })?;
+    native_scale_pin_at(label, 1.0 / current.max(f64::EPSILON), anchor)
+}
+
+fn native_scale_pin(label: &str, factor: f64) -> Result<Vec<NativePin>, String> {
+    let anchor = with_entry(label, |entry| {
+        (
+            entry.position.0 + entry.window_width / 2.0,
+            entry.position.1 + entry.window_height / 2.0,
+        )
+    })?;
+    native_scale_pin_at(label, factor, anchor)
+}
+
+fn native_scale_pin_at(
+    label: &str,
+    factor: f64,
+    anchor: LogicalPoint,
+) -> Result<Vec<NativePin>, String> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let targets = with_store(|slots| -> Result<Vec<usize>, String> {
+        let slot = slot_from_label(label).ok_or_else(|| i18n::t("error.pin.window_unknown"))?;
+        if slots[slot].is_none() {
+            return Err(i18n::t("error.pin.source_gone"));
+        }
+        Ok(group_targets(slots, slot))
+    })?;
+    let scaled = with_store(|slots| {
+        for &slot in &targets {
+            let Some(entry) = slots[slot].as_mut() else {
+                continue;
+            };
+            let (position, size) = scaled_geometry(
+                entry.position,
+                (entry.window_width, entry.window_height),
+                factor,
+                anchor,
+            );
+            entry.position = position;
+            entry.window_width = size.0;
+            entry.window_height = size.1;
+        }
+        targets
+            .iter()
+            .filter_map(|&slot| native_from(slots, slot))
+            .collect::<Vec<_>>()
+    });
+    if !scaled.is_empty() {
+        schedule_native_persist();
+    }
+    Ok(scaled)
+}
+
+/// 显示器布局变化后把越界贴图钳回可见区；返回被调整的贴图。
+pub(crate) fn native_clamp_pins(areas: &[LogicalRect]) -> Vec<NativePin> {
+    if areas.is_empty() {
+        return Vec::new();
+    }
+    let updates = with_store(|slots| {
+        let mut moved = Vec::new();
+        for (slot, entry) in slots.iter_mut().enumerate() {
+            let Some(entry) = entry else {
+                continue;
+            };
+            let clamped = clamp_pin_position(
+                entry.position,
+                (entry.window_width, entry.window_height),
+                areas,
+            );
+            if (clamped.0 - entry.position.0).abs() < MOVE_EPSILON
+                && (clamped.1 - entry.position.1).abs() < MOVE_EPSILON
+            {
+                continue;
+            }
+            entry.position = clamped;
+            moved.push(slot);
+        }
+        moved
+            .iter()
+            .filter_map(|&slot| native_from(slots, slot))
+            .collect::<Vec<_>>()
+    });
+    if !updates.is_empty() {
+        schedule_native_persist();
+    }
+    updates
+}
+
+/// 当前显示内容（旋转/翻转/透明度已应用）；画面、复制、保存、再标注同源。
+pub(crate) fn native_frame(label: &str) -> Result<Frame, String> {
+    let entry = entry_snapshot(label)?;
+    Ok(transformed_frame(&entry))
+}
+
+/// R8 文本贴图的原文；图片贴图为 `None`。
+pub(crate) fn native_text(label: &str) -> Option<String> {
+    with_entry(label, |entry| entry.text.clone()).ok().flatten()
+}
+
+/// 再标注回写：渲染结果替换源像素，变换归零（渲染帧已含旋转/翻转/透明度）。
+/// 预览编辑器任务确认时调用；当前 native 预览仍是骨架，先把入口备好。
+#[allow(dead_code)]
+pub(crate) fn native_replace_content(label: &str, rendered: Frame) -> Result<NativePin, String> {
+    let size = (rendered.width, rendered.height);
+    with_entry(label, |entry| replace_source_content(entry, rendered))?;
+    schedule_native_persist();
+    log::info!("pin writeback label={label} size={}x{}", size.0, size.1);
+    native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+/// 贴图入口能力：增强常开；穿透能力按平台与托盘退出路径判定。
+pub(crate) fn native_options(restore: bool, tray_available: bool) -> PinOptions {
+    let supported = click_through_supported();
+    let reason = if !supported {
+        Some(i18n::t("pin.click_through.unsupported"))
+    } else if !tray_available {
+        Some(i18n::t("pin.click_through.no_tray"))
+    } else {
+        None
+    };
+    PinOptions {
+        // R9：贴图增强去门控常开，增强动作入口固定可用。
+        enhance: true,
+        restore,
+        click_through_supported: supported,
+        click_through_reason: reason,
+        tray_available,
+    }
+}
+
+/// 保存写盘：沿用按 ` (n)` 追加不覆盖 + 临时文件改名的原子语义。
+pub(crate) fn native_write_png(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    write_pin_png(path, bytes)
+}
+
+/// 退出清理：先同步落盘（防抖窗口内的变化不丢），再清空内存。退出不删除
+/// 存储，下次启动由「重启后恢复」决定是否恢复。
+pub(crate) fn native_shutdown() {
+    let already_exiting = EXITING.swap(true, Ordering::SeqCst);
+    if !already_exiting {
+        if let Err(error) = write_native_snapshot() {
+            log::warn!("pin persist on exit failed: {error}");
+        }
+    }
+    with_store(|slots| {
+        for slot in slots.iter_mut() {
+            *slot = None;
+        }
+    });
+}
+
+fn write_native_snapshot() -> Result<(), String> {
+    let dir = pin_store::dir();
+    // 索引与内存状态在同一把锁下快照，避免与「关闭删除」交错写回旧记录。
+    let _io = pin_store::io_lock();
+    let records = snapshot_records();
+    let mut contents = Vec::new();
+    let mut written = Vec::new();
+    for item in snapshot_pending_content() {
+        let encoded = match item.text.as_deref() {
+            Some(text) => crate::clipboard::text_render::encode_png_with_text(&item.frame, text),
+            None => crate::capture::buffer::encode_png(&item.frame),
+        };
+        match encoded {
+            Ok(png) => {
+                contents.push((item.id.clone(), png));
+                written.push((item.id, item.seq));
+            }
+            Err(error) => log::warn!("pin content encode failed: {}", error.user_message()),
+        }
+    }
+    pin_store::persist_to_dir(&dir, &records, &contents)?;
+    mark_persisted(&written);
+    Ok(())
+}
+
+/// 防抖落盘：静默 `PERSIST_DEBOUNCE` 后写盘，期间再次变更重新计时。
+fn schedule_native_persist() {
+    let (lock, cv) = persist_slot();
+    {
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.dirty = true;
+        if state.worker {
+            cv.notify_all();
+            return;
+        }
+        state.worker = true;
+        cv.notify_all();
+    }
+    let spawned = std::thread::Builder::new()
+        .name("cropmark-pin-persist".into())
+        .spawn(native_persist_worker);
+    if let Err(error) = spawned {
+        log::warn!("pin persist worker failed to start: {error}");
+        let (lock, _) = persist_slot();
+        lock.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .worker = false;
+    }
+}
+
+fn native_persist_worker() {
+    loop {
+        let (lock, cv) = persist_slot();
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !state.dirty {
+            state = cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        state.dirty = false;
+        drop(state);
+        std::thread::sleep(PERSIST_DEBOUNCE);
+        let dirty_again = {
+            let state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.dirty
+        };
+        if dirty_again {
+            continue;
+        }
+        {
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.worker = false;
+        }
+        if EXITING.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Err(error) = write_native_snapshot() {
+            log::warn!("pin persist failed: {error}");
+            crate::host::show_capture_toast(&i18n::t("toast.pin_persist_failed"));
+        }
+        return;
+    }
 }
 
 #[cfg(test)]
@@ -1580,5 +2205,213 @@ mod tests {
         assert!(wayland_session(Some("Wayland"), false));
         assert!(!wayland_session(Some("x11"), false));
         assert!(!wayland_session(None, false));
+    }
+
+    // -----------------------------------------------------------------------
+    // native 宿主接口：共享全局 STORE，测试串行执行并在结束时清空。
+    // -----------------------------------------------------------------------
+
+    fn native_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        with_store(|slots| {
+            for slot in slots.iter_mut() {
+                *slot = None;
+            }
+        });
+        guard
+    }
+
+    fn tiny_frame(tint: u8) -> Frame {
+        Frame {
+            width: 2,
+            height: 1,
+            rgba: vec![tint, 0, 0, 255, tint, 0, 0, 255],
+            scale: 1.0,
+        }
+    }
+
+    fn open_native(tint: u8) -> NativePin {
+        native_open_pin(
+            tiny_frame(tint),
+            None,
+            Some((500.0, 400.0)),
+            Some((0.0, 0.0, 1920.0, 1080.0)),
+        )
+        .expect("native pin should open")
+    }
+
+    fn close_all_for_test() {
+        let labels: Vec<String> = native_pins()
+            .into_iter()
+            .map(|pin| pin.label().to_owned())
+            .collect();
+        for label in labels {
+            native_close_pin(&label);
+        }
+    }
+
+    #[test]
+    fn native_pins_rotate_through_slots_and_reject_the_ninth() {
+        let _guard = native_test_guard();
+        let mut labels = Vec::new();
+        for index in 0..PIN_MAX {
+            let pin = open_native(index as u8);
+            labels.push(pin.label().to_owned());
+            // 2x1 物理帧在 1x 下逻辑尺寸也是 2x1（工作区足够大，不缩小）。
+            assert!((pin.state.window_width - 2.0).abs() < 1e-6);
+            assert!((pin.state.window_height - 1.0).abs() < 1e-6);
+            // 以光标为中心，钳入工作区。
+            assert!((pin.position.0 - 499.0).abs() < 1e-6);
+            assert!((pin.position.1 - 399.5).abs() < 1e-6);
+        }
+        let mut sorted = labels.clone();
+        sorted.sort();
+        let mut expected: Vec<String> = (1..=PIN_MAX).map(|slot| format!("pin-{slot}")).collect();
+        expected.sort();
+        assert_eq!(sorted, expected);
+        assert!(native_open_pin(tiny_frame(9), None, None, None).is_err());
+        close_all_for_test();
+        assert_eq!(native_pin_count(), 0);
+    }
+
+    #[test]
+    fn native_close_removes_state_and_closes_the_group() {
+        let _guard = native_test_guard();
+        let first = open_native(1);
+        let second = open_native(2);
+        let third = open_native(3);
+        assert_eq!(native_group_all_pins().unwrap(), 3);
+        let closed = native_close_pin(first.label());
+        assert!(closed.contains(&second.label().to_owned()));
+        assert!(closed.contains(&third.label().to_owned()));
+        assert_eq!(native_pin_count(), 0);
+        assert!(native_pin(second.label()).is_none());
+    }
+
+    #[test]
+    fn native_move_and_zoom_keep_grouped_pins_in_sync() {
+        let _guard = native_test_guard();
+        let first = open_native(1);
+        let second = open_native(2);
+        native_group_all_pins().unwrap();
+
+        let moved = native_move_pin(
+            first.label(),
+            (first.position.0 + 30.0, first.position.1 + 20.0),
+        );
+        assert_eq!(moved.len(), 2);
+        let partner = native_pin(second.label()).unwrap();
+        assert!((partner.position.0 - (second.position.0 + 30.0)).abs() < 1e-6);
+        assert!((partner.position.1 - (second.position.1 + 20.0)).abs() < 1e-6);
+
+        let before = native_pin(first.label()).unwrap().state.window_width;
+        let zoomed = native_zoom_pin(first.label(), true, None).unwrap();
+        assert_eq!(zoomed.len(), 2);
+        let after = native_pin(first.label()).unwrap().state.window_width;
+        assert!(after > before);
+        // 编组内成员按同一倍率缩放。
+        let partner_after = native_pin(second.label()).unwrap();
+        assert!((partner_after.state.window_width - after).abs() < 1e-6);
+
+        native_reset_zoom(first.label()).unwrap();
+        let reset = native_pin(first.label()).unwrap();
+        assert!((reset.state.window_width - 2.0).abs() < 1e-6);
+        close_all_for_test();
+    }
+
+    #[test]
+    fn native_rotate_resize_flip_and_opacity_update_the_snapshot() {
+        let _guard = native_test_guard();
+        let pin = open_native(4);
+        let rotated = native_rotate_pin(pin.label()).unwrap();
+        assert_eq!(rotated.state.rotation, 90);
+        assert!((rotated.state.window_width - 1.0).abs() < 1e-6);
+        assert!((rotated.state.window_height - 2.0).abs() < 1e-6);
+        // 以中心为不动点：旋转前后窗口中心一致。
+        let before_center = (
+            pin.position.0 + pin.state.window_width / 2.0,
+            pin.position.1 + pin.state.window_height / 2.0,
+        );
+        let after_center = (
+            rotated.position.0 + rotated.state.window_width / 2.0,
+            rotated.position.1 + rotated.state.window_height / 2.0,
+        );
+        assert!((before_center.0 - after_center.0).abs() < 1e-6);
+        assert!((before_center.1 - after_center.1).abs() < 1e-6);
+
+        let flipped = native_flip_pin(pin.label(), true).unwrap();
+        assert!(flipped.state.flip_h);
+        let faded = native_set_opacity(pin.label(), 0.5).unwrap();
+        assert!((faded.state.opacity - 0.5).abs() < 1e-6);
+        // 低于下限的透明度被钳制，避免完全不可见。
+        let clamped = native_set_opacity(pin.label(), 0.0).unwrap();
+        assert!((clamped.state.opacity - MIN_OPACITY).abs() < 1e-6);
+
+        let resized = native_resize_pin(pin.label(), (300.0, 240.0)).unwrap();
+        assert!((resized.state.window_width - 300.0).abs() < 1e-6);
+        assert!((resized.state.window_height - 240.0).abs() < 1e-6);
+        close_all_for_test();
+    }
+
+    #[test]
+    fn native_open_png_uses_the_history_scale_for_logical_size() {
+        let _guard = native_test_guard();
+        let frame = Frame {
+            width: 40,
+            height: 20,
+            rgba: vec![255; 40 * 20 * 4],
+            scale: 1.0,
+        };
+        let png = crate::capture::buffer::encode_png(&frame).unwrap();
+        // 历史索引记录 2x 缩放：窗口逻辑尺寸应为 20x10，而不是文件里的 40x20。
+        let pin = native_open_png(png, 2.0, None, Some((0.0, 0.0, 1920.0, 1080.0))).unwrap();
+        assert!((pin.state.window_width - 20.0).abs() < 1e-6);
+        assert!((pin.state.window_height - 10.0).abs() < 1e-6);
+        assert_eq!(pin.state.copy_kind, PinCopyKind::Image);
+        close_all_for_test();
+    }
+
+    #[test]
+    fn native_close_deletes_index_and_content() {
+        let _guard = native_test_guard();
+        let pin = open_native(7);
+        write_native_snapshot().expect("snapshot should write");
+        let dir = pin_store::dir();
+        let record = pin_store::load_from_dir(&dir)
+            .into_iter()
+            .find(|record| (record.width - 2.0).abs() < 1e-6 && (record.height - 1.0).abs() < 1e-6)
+            .expect("open pin should be persisted with its geometry");
+        assert!(dir.join(record.file_name()).exists());
+
+        let id = record.id.clone();
+        native_close_pin(pin.label());
+        let dir = pin_store::dir();
+        assert!(
+            !pin_store::load_from_dir(&dir)
+                .iter()
+                .any(|record| record.id == id),
+            "closed pins must leave the index so they are not restored"
+        );
+        assert!(
+            !dir.join(format!("{id}.png")).exists(),
+            "closed pins must delete their content PNG"
+        );
+    }
+
+    #[test]
+    fn native_click_through_flags_clear_globally() {
+        let _guard = native_test_guard();
+        let first = open_native(1);
+        let second = open_native(2);
+        native_set_click_through(first.label(), true).unwrap();
+        native_set_click_through(second.label(), true).unwrap();
+        assert!(native_pin(first.label()).unwrap().state.click_through);
+        assert!(has_click_through());
+        let cleared = native_exit_click_through();
+        assert_eq!(cleared.len(), 2);
+        assert!(!native_pin(first.label()).unwrap().state.click_through);
+        assert!(!has_click_through());
+        close_all_for_test();
     }
 }

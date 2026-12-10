@@ -21,15 +21,20 @@ use crate::hotkeys::{self, HotkeyTarget};
 use crate::i18n;
 use crate::system::menu::{self, MenuCommand, MenuMonitor, MenuState};
 use crate::tray;
+use crate::updater::InstallForm;
+use crate::updates::UpdateStatus;
 
 use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand, UiDispatcher};
 use super::history::HistoryCommand;
 use super::manager::{CloseAction, OpenAction, WindowManager};
+use super::pin::PinCommand;
 use super::settings::SettingsCommand;
 use super::theme::{Theme, ThemeMode};
 use super::toast::{work_area, TOAST_MARGIN};
 use super::views::{self, ViewRequest, WindowView};
 use super::window::WindowKey;
+
+use crate::platform::window_effects;
 
 pub const USAGE: &str = "\
 cropmark-native — Cropmark 原生窗口骨架
@@ -111,6 +116,14 @@ impl std::error::Error for NativeError {}
 enum WindowDisposal {
     Hide,
     Destroy,
+}
+
+/// 新建窗口的首次几何（逻辑像素）：位置 + 尺寸。贴图窗口按内容尺寸创建，
+/// 不走默认居中。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PinPlacement {
+    position: (f64, f64),
+    size: (f64, f64),
 }
 
 /// 抓取前后隐藏产品窗：始终隐藏复用，不因窗口规格的 `Destroy` 而销毁。
@@ -227,6 +240,11 @@ struct NativeApp {
     views: BTreeMap<WindowKey, WindowView>,
     window_keys: HashMap<WindowId, WindowKey>,
     repaint_deadlines: BTreeMap<WindowKey, Instant>,
+    /// 新建贴图窗口的首次位置/尺寸：窗口以 `visible(false)` 创建，显示前就
+    /// 落到目标位置，避免先居中再跳到光标处的闪烁。
+    pin_placements: HashMap<WindowKey, PinPlacement>,
+    /// 最近一次指针交互的逻辑坐标（跨窗口），贴图沿光标位置创建时使用。
+    last_cursor: Option<(f64, f64)>,
     gpu: Option<GpuShared>,
     fonts: egui::FontDefinitions,
     settings: crate::settings::StoredSettings,
@@ -237,6 +255,8 @@ struct NativeApp {
     tray: Option<tray::NativeTray>,
     next_monitor_check: Instant,
     monitor_signature: String,
+    /// 会话内已知新版本；由更新检查线程经进程级状态同步到托盘菜单。
+    known_update: Option<String>,
 }
 
 impl NativeApp {
@@ -262,6 +282,8 @@ impl NativeApp {
             views: BTreeMap::new(),
             window_keys: HashMap::new(),
             repaint_deadlines: BTreeMap::new(),
+            pin_placements: HashMap::new(),
+            last_cursor: None,
             gpu: None,
             fonts,
             theme: Theme::from_settings(&settings),
@@ -272,6 +294,7 @@ impl NativeApp {
             tray: None,
             next_monitor_check: Instant::now(),
             monitor_signature: String::new(),
+            known_update: None,
         }
     }
 
@@ -305,10 +328,11 @@ impl NativeApp {
             })
             .collect();
         crate::host::set_native_monitors(monitor_geoms);
-        // 录屏/贴图穿透/更新状态在对应任务接入前保持最近一次记录。
+        // 录屏状态保持最近一次记录；贴图穿透以核心实际状态为准，避免
+        // 托盘菜单在参数/显示器刷新后显示过期的「退出穿透」。
         state.recording_active = previous.recording_active;
-        state.click_through = previous.click_through;
-        state.known_update = previous.known_update;
+        state.click_through = crate::pin::has_click_through();
+        state.known_update = self.known_update.clone();
         menu::set_state(state.clone());
         state
     }
@@ -362,8 +386,8 @@ impl NativeApp {
         let mut state = MenuState::from_settings(&self.settings);
         state.monitors = previous.monitors;
         state.recording_active = previous.recording_active;
-        state.click_through = previous.click_through;
-        state.known_update = previous.known_update;
+        state.click_through = crate::pin::has_click_through();
+        state.known_update = self.known_update.clone();
         menu::set_state(state.clone());
         let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
         if let Some(Err(error)) = outcome {
@@ -393,6 +417,77 @@ impl NativeApp {
             view.set_hotkey_errors(self.settings.hotkeys.clone(), errors.clone());
         }
         self.request_redraw(WindowKey::Settings);
+    }
+
+    /// 把后台检查写入的进程级已知更新同步到托盘/设置页。只在版本变化时重建。
+    fn sync_known_update(&mut self) {
+        let next = crate::updates::known_update_snapshot().map(|known| known.version);
+        if next == self.known_update {
+            return;
+        }
+        self.known_update = next;
+        self.refresh_tray_from_settings();
+        self.request_redraw(WindowKey::Settings);
+    }
+
+    /// 启动静默检查：设置开关在 4 秒延迟后重新读取，期间关闭则不联网。
+    fn spawn_startup_update_check(&self) {
+        if !self.settings.update.check_on_startup {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            if let Some(context) = crate::context::get() {
+                if !context.settings().update.check_on_startup {
+                    return;
+                }
+            }
+            match crate::updates::check_update_status() {
+                Ok(UpdateStatus::Available { latest, .. }) => {
+                    log::info!("update available latest={latest}");
+                    let _ =
+                        proxy.send_event(NativeEvent::Command(UiCommand::Task(Box::new(|| {}))));
+                }
+                Ok(UpdateStatus::UpToDate { .. }) => log::info!("update check up to date"),
+                Err(error) => log::warn!("update check failed: {error}"),
+            }
+        });
+    }
+
+    /// 托盘「检查更新」：后台联网，结果回主线程提示；发现新版本走显式确认。
+    fn start_update_check(&mut self) {
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let outcome = crate::updates::check_update_status();
+            let task_proxy = proxy.clone();
+            let _ =
+                proxy.send_event(NativeEvent::Command(UiCommand::Task(Box::new(
+                    move || match outcome {
+                        Ok(UpdateStatus::Available { latest, .. }) => {
+                            confirm_and_install_update(&task_proxy, &latest);
+                        }
+                        Ok(UpdateStatus::UpToDate { current }) => show_update_dialog(
+                            &task_proxy,
+                            i18n::tp("updates.uptodate", &[("version", &current)]),
+                            rfd::MessageLevel::Info,
+                        ),
+                        Err(error) => show_update_dialog(
+                            &task_proxy,
+                            i18n::tp("updates.check_failed", &[("error", &error)]),
+                            rfd::MessageLevel::Warning,
+                        ),
+                    },
+                ))));
+        });
+    }
+
+    /// 托盘下载项：已知版本在主线程再次确认，拒绝时不做任何副作用。
+    fn start_update_action(&mut self) {
+        let Some(known) = crate::updates::known_update_snapshot() else {
+            return;
+        };
+        confirm_and_install_update(&self.proxy, &known.version);
     }
 
     fn product_ui_visible(&self) -> bool {
@@ -439,9 +534,14 @@ impl NativeApp {
         key: WindowKey,
     ) -> Result<(), NativeError> {
         let spec = key.spec();
+        let placement = self.pin_placements.remove(&key);
+        let initial_size = placement.map(|placement| placement.size).unwrap_or((
+            f64::from(spec.initial_size.0),
+            f64::from(spec.initial_size.1),
+        ));
         let mut attributes = Window::default_attributes()
             .with_title(key.title())
-            .with_inner_size(LogicalSize::new(spec.initial_size.0, spec.initial_size.1))
+            .with_inner_size(LogicalSize::new(initial_size.0, initial_size.1))
             .with_resizable(spec.resizable)
             .with_decorations(spec.decorations)
             .with_transparent(spec.transparent)
@@ -452,6 +552,12 @@ impl NativeApp {
             } else {
                 WindowLevel::Normal
             });
+        if let Some(placement) = placement {
+            attributes = attributes.with_position(LogicalPosition::new(
+                placement.position.0,
+                placement.position.1,
+            ));
+        }
         if let Some((width, height)) = spec.min_size {
             attributes = attributes.with_min_inner_size(LogicalSize::new(width, height));
         }
@@ -503,10 +609,14 @@ impl NativeApp {
         if key == WindowKey::Settings {
             self.seed_settings_feedback();
         }
+        if matches!(key, WindowKey::Pin(_)) {
+            window_effects::apply_pin_effects(&window);
+            self.seed_pin_view(key);
+        }
         self.manager.created(key);
         if key == WindowKey::Toast {
             place_toast_bottom_right(&window, event_loop);
-        } else {
+        } else if placement.is_none() && !matches!(key, WindowKey::Pin(_)) {
             center_on_current_monitor(&window);
         }
         window.set_visible(true);
@@ -518,6 +628,203 @@ impl NativeApp {
         self.sync_activation_policy();
         log::info!("native window created: {}", key.label());
         Ok(())
+    }
+
+    /// 贴图窗口创建/唤出时把核心快照灌进视图：状态、图片与入口能力。
+    fn seed_pin_view(&mut self, key: WindowKey) {
+        let label = key.label().into_owned();
+        let Some(pin) = crate::pin::native_pin(&label) else {
+            return;
+        };
+        let frame = crate::pin::native_frame(&label).ok();
+        let count = crate::pin::native_pin_count();
+        let options =
+            crate::pin::native_options(self.settings.pin.restore, crate::context::tray_available());
+        if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
+            view.set_state(pin.state);
+            view.set_options(options);
+            view.set_pin_count(count);
+            if let Some(frame) = frame {
+                view.set_frame(frame);
+            }
+        }
+        self.request_redraw(key);
+    }
+
+    /// 只同步状态（编组/穿透/缩放），不重拉像素。
+    fn refresh_pin_view(&mut self, label: &str) {
+        let Some(key) = WindowKey::from_label(label) else {
+            return;
+        };
+        let Some(pin) = crate::pin::native_pin(label) else {
+            return;
+        };
+        let count = crate::pin::native_pin_count();
+        if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
+            view.set_state(pin.state);
+            view.set_pin_count(count);
+        }
+        self.request_redraw(key);
+    }
+
+    /// 状态与画面一起刷新（旋转/翻转/透明度/再标注回写）。
+    fn refresh_pin_frame(&mut self, label: &str) {
+        let Some(key) = WindowKey::from_label(label) else {
+            return;
+        };
+        let Some(pin) = crate::pin::native_pin(label) else {
+            return;
+        };
+        let frame = crate::pin::native_frame(label).ok();
+        let count = crate::pin::native_pin_count();
+        if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
+            view.set_state(pin.state);
+            view.set_pin_count(count);
+            if let Some(frame) = frame {
+                view.set_frame(frame);
+            }
+        }
+        self.request_redraw(key);
+    }
+
+    fn refresh_all_pin_views(&mut self) {
+        let labels: Vec<String> = crate::pin::native_pins()
+            .into_iter()
+            .map(|pin| pin.label().to_owned())
+            .collect();
+        for label in labels {
+            self.refresh_pin_view(&label);
+        }
+    }
+
+    /// 把核心几何应用到窗口：位置 + 逻辑尺寸。缩放/旋转/编组联动共用。
+    fn apply_pin_geometry(&self, pin: &crate::pin::NativePin) {
+        let Some(key) = WindowKey::from_label(pin.label()) else {
+            return;
+        };
+        let Some(renderer) = self.renderers.get(&key) else {
+            return;
+        };
+        let window = renderer.window();
+        window.set_outer_position(LogicalPosition::new(pin.position.0, pin.position.1));
+        let _ = window.request_inner_size(LogicalSize::new(
+            pin.state.window_width,
+            pin.state.window_height,
+        ));
+        window.request_redraw();
+    }
+
+    /// 打开（或唤出）一张贴图窗口。几何通过 `pin_placements` 在显示前应用，
+    /// 避免窗口先居中再跳到光标处的闪烁。
+    fn open_pin_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        pin: crate::pin::NativePin,
+    ) -> Result<(), NativeError> {
+        let slot = u32::try_from(pin.slot + 1)
+            .map_err(|_| NativeError(format!("贴图槽位非法: {}", pin.slot)))?;
+        let key = WindowKey::Pin(slot);
+        debug_assert_eq!(key.label().as_ref(), pin.label());
+        self.pin_placements.insert(
+            key,
+            PinPlacement {
+                position: pin.position,
+                size: (pin.state.window_width, pin.state.window_height),
+            },
+        );
+        if self.renderers.contains_key(&key) {
+            self.apply_pin_geometry(&pin);
+            self.seed_pin_view(key);
+            self.reveal_window(event_loop, key);
+            return Ok(());
+        }
+        self.open_window(event_loop, key)
+    }
+
+    /// 启动恢复：设置开启时从索引重建贴图并打开窗口；已关闭的贴图不在索引
+    /// 里，不会重现。
+    fn restore_pins(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.settings.pin.restore {
+            log::debug!("pin restore skipped kind=disabled");
+            return;
+        }
+        let areas = self.monitor_areas(event_loop);
+        let pins = crate::pin::native_restore_pins(&areas);
+        for pin in pins {
+            if let Err(error) = self.open_pin_window(event_loop, pin) {
+                log::warn!("restore pin window failed: {error}");
+            }
+        }
+        self.refresh_tray_click_through();
+    }
+
+    /// 显示器布局变化后把越界贴图拉回可见区；只调整位置，不改尺寸。
+    fn clamp_pins(&mut self, event_loop: &ActiveEventLoop) {
+        let areas = self.monitor_areas(event_loop);
+        for pin in crate::pin::native_clamp_pins(&areas) {
+            let label = pin.label().to_owned();
+            self.apply_pin_geometry(&pin);
+            self.refresh_pin_view(&label);
+        }
+    }
+
+    fn pin_note(&mut self, label: &str, text: impl Into<String>, is_error: bool) {
+        let Some(key) = WindowKey::from_label(label) else {
+            return;
+        };
+        if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
+            view.note(text, is_error);
+        }
+        self.request_redraw(key);
+    }
+
+    fn finish_pin_note(&mut self, label: &str, result: Result<String, String>) {
+        match result {
+            Ok(text) => {
+                if !text.is_empty() {
+                    self.pin_note(label, text, false);
+                }
+            }
+            Err(text) => self.pin_note(label, text, true),
+        }
+    }
+
+    /// 全部显示器逻辑矩形（左上原点、Y 向下），用于恢复/钳制贴图。
+    fn monitor_areas(&self, event_loop: &ActiveEventLoop) -> Vec<(f64, f64, f64, f64)> {
+        event_loop
+            .available_monitors()
+            .map(|monitor| {
+                let scale = monitor.scale_factor().max(f64::EPSILON);
+                let position = monitor.position().to_logical::<f64>(scale);
+                let size = monitor.size().to_logical::<f64>(scale);
+                (position.x, position.y, size.width, size.height)
+            })
+            .collect()
+    }
+
+    /// 光标所在显示器的工作区；没有窗口可查询时退回第一块显示器的全尺寸。
+    fn pin_work_area(&self, event_loop: &ActiveEventLoop) -> Option<(f64, f64, f64, f64)> {
+        let window = self
+            .renderers
+            .values()
+            .next()
+            .map(|renderer| renderer.window().clone());
+        if let Some(window) = window {
+            if let Some(area) = work_area::cursor_work_area(&window, event_loop) {
+                return Some((area.position.0, area.position.1, area.size.0, area.size.1));
+            }
+        }
+        self.monitor_areas(event_loop).into_iter().next()
+    }
+
+    /// 贴图滚轮缩放的锚点：窗口逻辑原点 + 窗口内坐标。
+    fn pin_zoom_anchor(&self, label: &str, local: egui::Vec2) -> Option<(f64, f64)> {
+        crate::pin::native_pin(label).map(|pin| {
+            (
+                pin.position.0 + f64::from(local.x),
+                pin.position.1 + f64::from(local.y),
+            )
+        })
     }
 
     fn reveal_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
@@ -541,6 +848,9 @@ impl NativeApp {
                     view.request_reload();
                 }
             }
+            if matches!(key, WindowKey::Pin(_)) {
+                self.seed_pin_view(key);
+            }
             return;
         }
         // 记录还在但渲染器已丢失（例如创建中途失败）：重建一次。
@@ -551,11 +861,34 @@ impl NativeApp {
     }
 
     fn close_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
+        // 贴图窗口的「关闭」是产品语义：删索引/内容、整组关闭、销毁窗口。
+        // 窗口规格里的 `Hide` 只服务于抓取隐藏复用，用户关闭不能走它。
+        if matches!(key, WindowKey::Pin(_)) {
+            self.close_pin_window(event_loop, key);
+            return;
+        }
         match self.manager.request_close(key) {
             CloseAction::None => {}
             CloseAction::Hide(_) => self.hide_window(key),
             CloseAction::Destroy(_) => self.destroy_window(event_loop, key),
         }
+    }
+
+    /// 关闭贴图（编组时整组）。核心先删除索引与 PNG，再销毁对应窗口，
+    /// 顺序保证「已关闭的贴图不会因恢复重现」。
+    fn close_pin_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
+        let label = key.label().into_owned();
+        let closed = crate::pin::native_close_pin(&label);
+        if closed.is_empty() {
+            self.destroy_window(event_loop, key);
+        } else {
+            for closed_label in closed {
+                if let Some(closed_key) = WindowKey::from_label(&closed_label) {
+                    self.destroy_window(event_loop, closed_key);
+                }
+            }
+        }
+        self.refresh_tray_click_through();
     }
 
     /// 抓取前隐藏：保留窗口、视图与渲染器，取消/结束抓取后 `Open` 直接唤回。
@@ -579,14 +912,37 @@ impl NativeApp {
         self.views.remove(&key);
         self.window_keys.retain(|_, value| *value != key);
         self.repaint_deadlines.remove(&key);
+        self.pin_placements.remove(&key);
         if disposal_finishes_onboarding(WindowDisposal::Destroy, key) {
             self.finish_onboarding();
+        }
+        // 预览关闭：再标注来源贴图恢复置顶；内容由确认路径决定（取消不改图）。
+        if key == WindowKey::Preview {
+            self.finish_native_pin_edit();
+        }
+        if matches!(key, WindowKey::Pin(_)) {
+            self.refresh_tray_click_through();
         }
         self.manager.closed(key);
         self.sync_activation_policy();
         log::info!("native window closed: {}", key.label());
         if self.options.exit_when_empty && self.renderers.is_empty() {
             event_loop.exit();
+        }
+    }
+
+    /// 再标注预览关闭后把来源贴图重新置顶；取消不修改贴图内容。
+    fn finish_native_pin_edit(&mut self) {
+        let Some(label) = crate::capture::session::writeback_target(&crate::capture::CaptureHost)
+        else {
+            return;
+        };
+        let Some(key) = WindowKey::from_label(&label) else {
+            return;
+        };
+        if let Some(renderer) = self.renderers.get(&key) {
+            renderer.window().set_window_level(WindowLevel::AlwaysOnTop);
+            renderer.window().request_redraw();
         }
     }
 
@@ -635,7 +991,10 @@ impl NativeApp {
                     }
                 }
                 ViewRequest::History(commands) => {
-                    self.handle_history_commands(commands);
+                    self.handle_history_commands(event_loop, commands);
+                }
+                ViewRequest::Pin(commands) => {
+                    self.handle_pin_commands(event_loop, key, commands);
                 }
             }
         }
@@ -687,6 +1046,9 @@ impl NativeApp {
                 self.request_all_redraw();
             }
         }
+        if key == WindowKey::Settings {
+            self.sync_known_update();
+        }
     }
 
     fn handle_settings_command(&mut self, event_loop: &ActiveEventLoop, command: SettingsCommand) {
@@ -720,13 +1082,251 @@ impl NativeApp {
                     log::error!("open {} failed: {error}", target.label());
                 }
             }
+            SettingsCommand::InstallUpdate { version } => {
+                confirm_and_install_update(&self.proxy, &version);
+            }
             SettingsCommand::Quit => event_loop.exit(),
+        }
+    }
+
+    /// 贴图窗口动作：命令都作用在核心状态与窗口/剪贴板/导出上，执行后把
+    /// 最新快照送回各贴图视图。返回 `true` 表示当前窗口已被关闭。
+    fn handle_pin_commands(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        key: WindowKey,
+        commands: Vec<PinCommand>,
+    ) {
+        if !matches!(key, WindowKey::Pin(_)) {
+            return;
+        }
+        let label = key.label().into_owned();
+        for command in commands {
+            if self.handle_pin_command(event_loop, &label, command) {
+                break;
+            }
+        }
+    }
+
+    fn handle_pin_command(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        label: &str,
+        command: PinCommand,
+    ) -> bool {
+        match command {
+            PinCommand::Copy => {
+                let result = if let Some(text) = crate::pin::native_text(label) {
+                    crate::clipboard::copy_text(&text)
+                        .map(|()| i18n::t("pin.note.copied_text"))
+                        .map_err(|error| error.user_message())
+                } else {
+                    crate::pin::native_frame(label).and_then(|frame| {
+                        let png = crate::capture::buffer::encode_png(&frame)
+                            .map_err(|error| error.user_message())?;
+                        crate::clipboard::copy_frame_with_png(&frame, &png)
+                            .map_err(|error| error.user_message())?;
+                        Ok(i18n::t("pin.note.copied"))
+                    })
+                };
+                self.finish_pin_note(label, result);
+            }
+            PinCommand::Save => {
+                let result = self.save_pin_frame(label);
+                self.finish_pin_note(label, result);
+            }
+            PinCommand::Rotate => match crate::pin::native_rotate_pin(label) {
+                Ok(pin) => {
+                    self.apply_pin_geometry(&pin);
+                    self.refresh_pin_frame(label);
+                }
+                Err(error) => self.pin_note(label, error, true),
+            },
+            PinCommand::FlipHorizontal | PinCommand::FlipVertical => {
+                let horizontal = matches!(command, PinCommand::FlipHorizontal);
+                match crate::pin::native_flip_pin(label, horizontal) {
+                    Ok(_) => self.refresh_pin_frame(label),
+                    Err(error) => self.pin_note(label, error, true),
+                }
+            }
+            PinCommand::SetOpacity(opacity) => match crate::pin::native_set_opacity(label, opacity)
+            {
+                Ok(_) => self.refresh_pin_frame(label),
+                Err(error) => self.pin_note(label, error, true),
+            },
+            PinCommand::SetClickThrough(enabled) => {
+                self.apply_pin_click_through(label, enabled);
+            }
+            PinCommand::GroupAll => match crate::pin::native_group_all_pins() {
+                Ok(count) => {
+                    self.refresh_all_pin_views();
+                    let text = i18n::tp("pin.note.grouped", &[("count", &count.to_string())]);
+                    self.pin_note(label, text, false);
+                }
+                Err(error) => self.pin_note(label, error, true),
+            },
+            PinCommand::Ungroup => match crate::pin::native_ungroup_pin(label) {
+                Ok(_) => {
+                    self.refresh_all_pin_views();
+                    self.pin_note(label, i18n::t("pin.note.ungrouped"), false);
+                }
+                Err(error) => self.pin_note(label, error, true),
+            },
+            PinCommand::Annotate => self.begin_pin_edit(label),
+            PinCommand::ResetZoom => match crate::pin::native_reset_zoom(label) {
+                Ok(pins) => self.apply_pin_geometry_set(pins),
+                Err(error) => self.pin_note(label, error, true),
+            },
+            PinCommand::Zoom { zoom_in, anchor } => {
+                let anchor = self.pin_zoom_anchor(label, anchor);
+                match crate::pin::native_zoom_pin(label, zoom_in, anchor) {
+                    Ok(pins) => self.apply_pin_geometry_set(pins),
+                    Err(error) => self.pin_note(label, error, true),
+                }
+            }
+            PinCommand::Resize { size } => {
+                if let Some(pin) =
+                    crate::pin::native_resize_pin(label, (f64::from(size.x), f64::from(size.y)))
+                {
+                    self.apply_pin_geometry(&pin);
+                    self.refresh_pin_view(label);
+                }
+            }
+            PinCommand::Close => {
+                if let Some(key) = WindowKey::from_label(label) {
+                    self.close_pin_window(event_loop, key);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 缩放/旋转可能联动整组：逐个应用几何并同步状态。
+    fn apply_pin_geometry_set(&mut self, pins: Vec<crate::pin::NativePin>) {
+        for pin in pins {
+            let label = pin.label().to_owned();
+            self.apply_pin_geometry(&pin);
+            self.refresh_pin_view(&label);
+        }
+    }
+
+    fn save_pin_frame(&mut self, label: &str) -> Result<String, String> {
+        let frame = crate::pin::native_frame(label)?;
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter(i18n::t("dialog.png_filter"), &["png"])
+            .set_file_name(crate::export::default_pin_file_name())
+            .set_title(i18n::t("dialog.save_pin_title"));
+        if let Some(directory) = self.settings.export.existing_directory() {
+            dialog = dialog.set_directory(directory);
+        }
+        let Some(path) = dialog.save_file() else {
+            return Ok(String::new());
+        };
+        let bytes =
+            crate::capture::buffer::encode_png(&frame).map_err(|error| error.user_message())?;
+        let written = crate::pin::native_write_png(&path, &bytes)?;
+        let name = written
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| i18n::t("pin.save_default_name"));
+        Ok(i18n::tp("pin.note.saved", &[("name", &name)]))
+    }
+
+    fn apply_pin_click_through(&mut self, label: &str, enabled: bool) {
+        if enabled && !window_effects::click_through_supported() {
+            self.pin_note(label, i18n::t("pin.click_through.unsupported"), true);
+            return;
+        }
+        if enabled && !crate::context::tray_available() {
+            self.pin_note(label, i18n::t("pin.click_through.no_tray"), true);
+            return;
+        }
+        let Some(key) = WindowKey::from_label(label) else {
+            return;
+        };
+        let Some(renderer) = self.renderers.get(&key) else {
+            return;
+        };
+        match window_effects::set_click_through(renderer.window(), enabled) {
+            Ok(()) => match crate::pin::native_set_click_through(label, enabled) {
+                Ok(_) => {
+                    self.refresh_pin_view(label);
+                    let note = i18n::t(if enabled {
+                        "pin.note.click_through_on"
+                    } else {
+                        "pin.note.click_through_off"
+                    });
+                    self.pin_note(label, note, false);
+                    self.refresh_tray_click_through();
+                }
+                Err(error) => self.pin_note(label, error, true),
+            },
+            Err(error) => self.pin_note(label, error.0, true),
+        }
+    }
+
+    /// 再标注：把当前显示内容装入预览会话并标记回写目标；打开期间来源贴图
+    /// 取消置顶，预览关闭/取消后由 `finish_native_pin_edit` 恢复。
+    fn begin_pin_edit(&mut self, label: &str) {
+        let frame = match crate::pin::native_frame(label) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.pin_note(label, error, true);
+                return;
+            }
+        };
+        let Some(key) = WindowKey::from_label(label) else {
+            return;
+        };
+        if let Some(previous) =
+            crate::capture::session::writeback_target(&crate::capture::CaptureHost)
+        {
+            if previous != label {
+                if let Some(previous_key) = WindowKey::from_label(&previous) {
+                    if let Some(renderer) = self.renderers.get(&previous_key) {
+                        renderer.window().set_window_level(WindowLevel::AlwaysOnTop);
+                    }
+                }
+            }
+        }
+        if let Some(renderer) = self.renderers.get(&key) {
+            renderer.window().set_window_level(WindowLevel::Normal);
+        }
+        if let Err(error) = crate::capture::open_pin_edit_preview(
+            &crate::capture::CaptureHost,
+            frame,
+            label.to_owned(),
+        ) {
+            if let Some(renderer) = self.renderers.get(&key) {
+                renderer.window().set_window_level(WindowLevel::AlwaysOnTop);
+            }
+            self.pin_note(label, error.user_message(), true);
+        }
+    }
+
+    /// 托盘「退出贴图穿透」/穿透状态变化后刷新菜单项。
+    fn refresh_tray_click_through(&mut self) {
+        let previous = menu::state();
+        let mut state = MenuState::from_settings(&self.settings);
+        state.monitors = previous.monitors;
+        state.recording_active = previous.recording_active;
+        state.click_through = crate::pin::has_click_through();
+        state.known_update = self.known_update.clone();
+        menu::set_state(state.clone());
+        let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
+        if let Some(Err(error)) = outcome {
+            self.report_tray_unavailable(error);
         }
     }
 
     /// 历史窗口动作：磁盘索引由核心模块保证一致，视图只接收最新快照。
     /// 复制/保存等在 UI 线程同步执行；文件很小，且保存对话框本身是模态的。
-    fn handle_history_commands(&mut self, commands: Vec<HistoryCommand>) {
+    fn handle_history_commands(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        commands: Vec<HistoryCommand>,
+    ) {
         let Some(context) = crate::context::get() else {
             log::warn!("history command skipped: app context is not installed");
             return;
@@ -751,12 +1351,26 @@ impl NativeApp {
                     },
                     Err(error) => self.set_history_error(error),
                 },
-                HistoryCommand::Pin { id } => {
-                    // native 贴图窗由 pin 任务提供宿主入口；在此之前保持可读错误，
-                    // 不把历史条目误报成已贴图。
-                    log::warn!("history pin pending native pin window: {id}");
-                    self.set_history_error(i18n::t("error.pin.window_create"));
-                }
+                HistoryCommand::Pin { id } => match crate::history::read_entry(&dir, &id) {
+                    Ok((entry, png)) => match crate::pin::native_open_png(
+                        png,
+                        entry.scale,
+                        self.last_cursor,
+                        self.pin_work_area(event_loop),
+                    ) {
+                        Ok(pin) => {
+                            if let Err(error) = self.open_pin_window(event_loop, pin) {
+                                log::error!("history pin window failed: {error}");
+                                self.set_history_error(i18n::tp(
+                                    "error.pin.window_create",
+                                    &[("error", &error.to_string())],
+                                ));
+                            }
+                        }
+                        Err(error) => self.set_history_error(error),
+                    },
+                    Err(error) => self.set_history_error(error),
+                },
                 HistoryCommand::Reedit { id } => {
                     match crate::history::load_entry_frame(&dir, &id) {
                         Ok(frame) => {
@@ -1054,10 +1668,27 @@ impl NativeApp {
             MenuCommand::RecordingStop => {
                 crate::capture::stop_recording_core(crate::capture::CaptureHost);
             }
-            MenuCommand::ClipboardPin
-            | MenuCommand::CheckUpdates
-            | MenuCommand::DownloadUpdate
-            | MenuCommand::ExitClickThrough => {}
+            MenuCommand::CheckUpdates => self.start_update_check(),
+            MenuCommand::DownloadUpdate => self.start_update_action(),
+            MenuCommand::ExitClickThrough => {
+                let changed = crate::pin::native_exit_click_through();
+                for label in &changed {
+                    if let Some(key) = WindowKey::from_label(label) {
+                        if let Some(renderer) = self.renderers.get(&key) {
+                            let _ = window_effects::set_click_through(renderer.window(), false);
+                        }
+                    }
+                }
+                if !changed.is_empty() {
+                    for label in &changed {
+                        self.refresh_pin_view(label);
+                        self.pin_note(label, i18n::t("pin.note.click_through_off"), false);
+                    }
+                    self.refresh_tray_click_through();
+                }
+            }
+            // 剪贴板贴图入口由 system-integration 任务接入热键/托盘分发。
+            MenuCommand::ClipboardPin => {}
         }
     }
 
@@ -1074,6 +1705,7 @@ impl NativeApp {
             UiCommand::Task(task) => {
                 task();
                 self.pump_feedback_requests(event_loop);
+                self.sync_known_update();
             }
             UiCommand::Event(event) => self.handle_app_event(event_loop, event),
             UiCommand::Quit => event_loop.exit(),
@@ -1176,6 +1808,119 @@ impl NativeApp {
     }
 }
 
+/// 更新确认：主线程模态框；不可自更新形态确认后打开发布页，否则启动后台安装。
+fn confirm_and_install_update(proxy: &EventLoopProxy<NativeEvent>, version: &str) {
+    let form = crate::updater::current_install_form();
+    let prompt = crate::updates::confirm_prompt(form, version);
+    let accepted = rfd::MessageDialog::new()
+        .set_title("Cropmark")
+        .set_level(rfd::MessageLevel::Info)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .set_description(prompt)
+        .show()
+        == rfd::MessageDialogResult::Yes;
+    if !accepted {
+        return;
+    }
+    if form == InstallForm::Unrecognized {
+        let url = crate::updates::known_update_snapshot()
+            .map(|known| known.url)
+            .unwrap_or_else(|| crate::updater::RELEASES_PAGE.to_string());
+        if let Err(error) = crate::system::opener::open_url(&url) {
+            show_update_dialog(
+                proxy,
+                i18n::tp("updates.check_failed", &[("error", &error)]),
+                rfd::MessageLevel::Warning,
+            );
+        }
+        return;
+    }
+    start_native_install(proxy.clone(), version.to_owned());
+}
+
+enum NativeInstallError {
+    Busy,
+    Unavailable,
+    Failed(String),
+}
+
+impl NativeInstallError {
+    fn message(&self) -> String {
+        match self {
+            Self::Busy => i18n::t("updates.busy"),
+            Self::Unavailable => i18n::t("updates.install_unavailable"),
+            Self::Failed(error) => i18n::tp("updates.install_failed", &[("error", error)]),
+        }
+    }
+}
+
+fn start_native_install(proxy: EventLoopProxy<NativeEvent>, expected_version: String) {
+    std::thread::spawn(move || match run_native_install(&expected_version) {
+        Ok(()) => {
+            // 安装器/替换助手要求当前进程退出；事件循环退出后由助手完成安装。
+            let _ = proxy.send_event(NativeEvent::Command(UiCommand::Quit));
+        }
+        Err(error) => {
+            let level = if matches!(error, NativeInstallError::Busy) {
+                rfd::MessageLevel::Info
+            } else {
+                rfd::MessageLevel::Warning
+            };
+            show_update_dialog(&proxy, error.message(), level);
+        }
+    });
+}
+
+fn run_native_install(expected_version: &str) -> Result<(), NativeInstallError> {
+    let form = crate::updater::current_install_form();
+    if form == InstallForm::Unrecognized {
+        return Err(NativeInstallError::Unavailable);
+    }
+    if crate::updater::update_install_blocked(crate::updates::native_update_blockers()) {
+        return Err(NativeInstallError::Busy);
+    }
+    let manifest = crate::updater::fetch_manifest().map_err(NativeInstallError::Failed)?;
+    let current =
+        semver::Version::parse(crate::updater::current_version()).expect("app version is semver");
+    let offer = crate::updater::evaluate_manifest(&manifest, &current, form)
+        .map_err(NativeInstallError::Failed)?
+        .ok_or(NativeInstallError::Unavailable)?;
+    if offer.version != expected_version {
+        return Err(NativeInstallError::Unavailable);
+    }
+    let entry = offer.package.ok_or(NativeInstallError::Unavailable)?;
+    if crate::updater::update_install_blocked(crate::updates::native_update_blockers()) {
+        return Err(NativeInstallError::Busy);
+    }
+    let package =
+        crate::updater::download_and_verify(&entry).map_err(NativeInstallError::Failed)?;
+    if crate::updater::update_install_blocked(crate::updates::native_update_blockers()) {
+        return Err(NativeInstallError::Busy);
+    }
+    let executable =
+        std::env::current_exe().map_err(|error| NativeInstallError::Failed(error.to_string()))?;
+    crate::updater::install_package(
+        form,
+        package,
+        &executable,
+        std::env::var_os("APPIMAGE").as_deref(),
+    )
+    .map_err(NativeInstallError::Failed)?;
+    Ok(())
+}
+
+fn show_update_dialog(proxy: &EventLoopProxy<NativeEvent>, text: String, level: rfd::MessageLevel) {
+    let proxy = proxy.clone();
+    let _ = proxy.send_event(NativeEvent::Command(UiCommand::Task(Box::new(move || {
+        rfd::MessageDialog::new()
+            .set_title("Cropmark")
+            .set_level(level)
+            .set_buttons(rfd::MessageButtons::Ok)
+            .set_description(text)
+            .show();
+    }))));
+}
+
 impl ApplicationHandler<NativeEvent> for NativeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.resumed {
@@ -1186,6 +1931,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         crate::dock::install_native();
         self.install_tray(event_loop);
         self.apply_hotkeys();
+        self.spawn_startup_update_check();
         crate::front::native_demote();
         // 托盘不可用的反馈先于空窗口早退：无托盘时必须留下设置入口与可见
         // 通知，`--no-windows` 不能把这些一并压掉。
@@ -1194,6 +1940,9 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             // 设置页常驻提示之外，再显示一次可见通知（不是只有日志）。
             self.handle_app_event(event_loop, AppEvent::Toast(tray::unavailable_message()));
         }
+        // 贴图恢复独立于启动窗口计划：托盘常驻（`--no-windows`）时也要恢复
+        // 上次仍存在且开启「重启后恢复」的贴图。
+        self.restore_pins(event_loop);
         if plan.windows.is_empty() {
             log::info!("native shell started without windows; waiting for UI events");
             return;
@@ -1249,11 +1998,60 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 self.request_redraw(WindowKey::History);
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop, key),
+            WindowEvent::CursorMoved { position, .. } => {
+                // 记录跨窗口的光标逻辑坐标：贴图沿光标位置创建，而 winit 的
+                // 事件循环没有全局光标查询接口。
+                if let Some(renderer) = self.renderers.get(&key) {
+                    let window = renderer.window();
+                    let scale = window.scale_factor().max(f64::EPSILON);
+                    if let Ok(origin) = window.outer_position() {
+                        self.last_cursor = Some((
+                            (f64::from(origin.x) + position.x) / scale,
+                            (f64::from(origin.y) + position.y) / scale,
+                        ));
+                    }
+                }
+            }
+            WindowEvent::Moved(position) => {
+                if let WindowKey::Pin(_) = key {
+                    let label = key.label().into_owned();
+                    let scale = self
+                        .renderers
+                        .get(&key)
+                        .map(|renderer| renderer.window().scale_factor())
+                        .unwrap_or(1.0)
+                        .max(f64::EPSILON);
+                    let logical = position.to_logical::<f64>(scale);
+                    let moved = crate::pin::native_move_pin(&label, (logical.x, logical.y));
+                    for pin in &moved {
+                        if pin.label() != label {
+                            self.apply_pin_geometry(pin);
+                        }
+                        self.refresh_pin_view(pin.label());
+                    }
+                }
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = self.gpu.as_ref() {
                     if let Some(renderer) = self.renderers.get_mut(&key) {
                         renderer.resize(gpu, size);
                         renderer.window().request_redraw();
+                    }
+                }
+                // 窗口边缘/缩放手柄改变贴图尺寸：窗口尺寸即显示尺寸。
+                if let WindowKey::Pin(_) = key {
+                    let label = key.label().into_owned();
+                    let scale = self
+                        .renderers
+                        .get(&key)
+                        .map(|renderer| renderer.window().scale_factor())
+                        .unwrap_or(1.0)
+                        .max(f64::EPSILON);
+                    let logical = size.to_logical::<f64>(scale);
+                    if crate::pin::native_resize_pin(&label, (logical.width, logical.height))
+                        .is_some()
+                    {
+                        self.refresh_pin_view(&label);
                     }
                 }
                 // 展开全文会改变窗口高度；保持底边不动重新贴回工作区右下。
@@ -1267,6 +2065,9 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
                 if key == WindowKey::Toast {
                     self.place_toast(event_loop);
+                }
+                if matches!(key, WindowKey::Pin(_)) {
+                    self.clamp_pins(event_loop);
                 }
             }
             WindowEvent::ThemeChanged(theme) => {
@@ -1283,6 +2084,16 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 self.repaint_deadlines.remove(&key);
                 if disposal_finishes_onboarding(WindowDisposal::Destroy, key) {
                     self.finish_onboarding();
+                }
+                // 系统销毁贴图窗口（显示器断开/合成器回收）按用户关闭处理：
+                // 清索引与内容，保证下次恢复不重现。主动关闭路径已先删状态，
+                // 这里对空 label 是 no-op。
+                if matches!(key, WindowKey::Pin(_)) {
+                    let label = key.label().into_owned();
+                    if crate::pin::native_pin(&label).is_some() {
+                        let _ = crate::pin::native_close_pin(&label);
+                    }
+                    self.refresh_tray_click_through();
                 }
                 self.manager.closed(key);
                 self.sync_activation_policy();
@@ -1332,6 +2143,8 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                     if let Some(Err(error)) = outcome {
                         self.report_tray_unavailable(error);
                     }
+                    // 分辨率/显示器数量变化：把越界贴图拉回可见区域。
+                    self.clamp_pins(event_loop);
                 }
             }
         }
@@ -1376,6 +2189,9 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         hotkeys::unregister_active();
         self.tray = None;
+        // 退出前同步落盘贴图（防抖窗口内的几何/变换不丢），但不删除存储：
+        // 下次启动由「重启后恢复」决定是否恢复。
+        crate::pin::native_shutdown();
         for key in self.manager.close_all() {
             log::info!("native window released at exit: {}", key.label());
         }
@@ -1383,6 +2199,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         self.views.clear();
         self.window_keys.clear();
         self.repaint_deadlines.clear();
+        self.pin_placements.clear();
     }
 }
 
