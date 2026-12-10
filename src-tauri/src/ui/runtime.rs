@@ -1,0 +1,930 @@
+//! 原生应用主线程事件循环。
+//!
+//! 一个 `winit` 事件循环驱动多个普通窗口；每个窗口拥有独立的 egui 上下文与
+//! wgpu surface，但共享同一个 adapter/device/queue。关闭/唤出由
+//! [`WindowManager`] 决定，后台线程通过 [`MainThreadDispatch`] 投递命令。
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::Arc;
+
+use egui::ViewportId;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::window::{Window, WindowId, WindowLevel};
+
+use crate::events::AppEvent;
+
+use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand};
+use super::manager::{CloseAction, OpenAction, WindowManager};
+use super::theme::{Theme, ThemeMode};
+use super::views::{self, ShellText, ShellView, ViewRequest};
+use super::window::WindowKey;
+
+pub const USAGE: &str = "\
+cropmark-native — Cropmark 原生窗口骨架
+
+用法:
+  cropmark-native [--window <label>]... [--demo] [--no-windows] [--exit-when-empty]
+
+选项:
+  --window <label>      打开指定窗口，可重复：settings、preview、history、guide、
+                        scroll、record-control、record-overlay、toast、
+                        capture-delay、capture-error、pin-<n>
+  --demo                打开设置、历史与使用帮助三个窗口
+  --no-windows          启动后不创建窗口（托盘常驻语义）
+  --exit-when-empty     最后一个窗口关闭后退出，便于自动化/手工验收
+  -h, --help            显示本帮助
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeOptions {
+    /// 启动时依次创建（或唤出）的窗口。
+    pub initial_windows: Vec<WindowKey>,
+    /// 最后一个窗口销毁后退出；正式常驻应用保持 false。
+    pub exit_when_empty: bool,
+}
+
+impl Default for NativeOptions {
+    fn default() -> Self {
+        Self {
+            initial_windows: vec![WindowKey::Settings],
+            exit_when_empty: false,
+        }
+    }
+}
+
+impl NativeOptions {
+    pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Self, String> {
+        let mut options = Self::default();
+        let mut args = args.into_iter();
+        while let Some(argument) = args.next() {
+            match argument.as_str() {
+                "--demo" => {
+                    options.initial_windows =
+                        vec![WindowKey::Settings, WindowKey::History, WindowKey::Guide];
+                }
+                "--no-windows" => options.initial_windows.clear(),
+                "--exit-when-empty" => options.exit_when_empty = true,
+                "--window" | "-w" => {
+                    let label = args
+                        .next()
+                        .ok_or_else(|| "`--window` 需要一个 label".to_owned())?;
+                    let key = WindowKey::from_label(&label).ok_or_else(|| {
+                        format!("未知窗口 label `{label}`；可用值见 `cropmark-native --help`")
+                    })?;
+                    if !options.initial_windows.contains(&key) {
+                        options.initial_windows.push(key);
+                    }
+                }
+                other => return Err(format!("未知参数 `{other}`；使用 `--help` 查看用法")),
+            }
+        }
+        Ok(options)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeError(pub String);
+
+impl fmt::Display for NativeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NativeError {}
+
+impl From<winit::error::EventLoopError> for NativeError {
+    fn from(error: winit::error::EventLoopError) -> Self {
+        Self(format!("winit event loop: {error}"))
+    }
+}
+
+/// 原生入口：加载设置、安装 AppCtx/UiHost 并运行主线程事件循环。
+pub fn run(options: NativeOptions) -> Result<(), NativeError> {
+    let paths = crate::paths::AppPaths::platform();
+    let stored = crate::settings::load_from_path(&paths.settings_file());
+    crate::i18n::set_language(crate::i18n::resolve_setting(&stored.language));
+
+    let event_loop = EventLoop::<NativeEvent>::with_user_event().build()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    let dispatcher = Arc::new(MainThreadDispatch::new(proxy.clone()));
+    let context = crate::context::install(paths, stored.clone());
+    let _ = crate::context::set_ui(Box::new(NativeUi::new(dispatcher)));
+
+    // 后台事件总线 → winit 用户事件。线程在事件循环退出后因发送失败自然结束。
+    let events = context.events.subscribe();
+    let event_proxy = proxy.clone();
+    std::thread::Builder::new()
+        .name("cropmark-ui-events".into())
+        .spawn(move || {
+            while let Ok(event) = events.recv() {
+                if event_proxy
+                    .send_event(NativeEvent::Command(UiCommand::Event(event)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| NativeError(format!("启动 UI 事件转发线程失败: {error}")))?;
+
+    let mut application = NativeApp::new(proxy, stored, options);
+    event_loop.run_app(&mut application)?;
+    Ok(())
+}
+
+struct NativeApp {
+    proxy: EventLoopProxy<NativeEvent>,
+    manager: WindowManager,
+    renderers: BTreeMap<WindowKey, WindowRenderer>,
+    views: BTreeMap<WindowKey, ShellView>,
+    window_keys: HashMap<WindowId, WindowKey>,
+    gpu: Option<GpuShared>,
+    fonts: egui::FontDefinitions,
+    settings: crate::settings::StoredSettings,
+    theme: Theme,
+    system_dark: bool,
+    options: NativeOptions,
+    resumed: bool,
+}
+
+impl NativeApp {
+    fn new(
+        proxy: EventLoopProxy<NativeEvent>,
+        settings: crate::settings::StoredSettings,
+        options: NativeOptions,
+    ) -> Self {
+        let (fonts, report) = super::fonts::font_definitions();
+        for warning in report.warnings {
+            log::warn!("{warning}");
+        }
+        if report.bundled_cjk {
+            log::info!("native UI fonts: Inter + bundled Noto Sans SC subset");
+        }
+        if let Some(path) = report.system_cjk.as_ref() {
+            log::info!("native UI system CJK fallback: {}", path.display());
+        }
+        Self {
+            proxy,
+            manager: WindowManager::new(),
+            renderers: BTreeMap::new(),
+            views: BTreeMap::new(),
+            window_keys: HashMap::new(),
+            gpu: None,
+            fonts,
+            theme: Theme::from_settings(&settings),
+            settings,
+            system_dark: false,
+            options,
+            resumed: false,
+        }
+    }
+
+    fn open_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        key: WindowKey,
+    ) -> Result<(), NativeError> {
+        match self.manager.request_open(key) {
+            OpenAction::Create(_) => self.create_window(event_loop, key),
+            OpenAction::Reveal(_) => {
+                self.reveal_window(event_loop, key);
+                Ok(())
+            }
+        }
+    }
+
+    fn create_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        key: WindowKey,
+    ) -> Result<(), NativeError> {
+        let spec = key.spec();
+        let mut attributes = Window::default_attributes()
+            .with_title(key.title())
+            .with_inner_size(LogicalSize::new(spec.initial_size.0, spec.initial_size.1))
+            .with_resizable(spec.resizable)
+            .with_decorations(spec.decorations)
+            .with_transparent(spec.transparent)
+            .with_visible(false)
+            .with_active(spec.focus_on_create)
+            .with_window_level(if spec.always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+        if let Some((width, height)) = spec.min_size {
+            attributes = attributes.with_min_inner_size(LogicalSize::new(width, height));
+        }
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attributes = attributes.with_skip_taskbar(spec.skip_taskbar);
+        }
+        #[cfg(not(windows))]
+        {
+            // Linux X11/Wayland 与 macOS 的“跳过任务栏/空间”需要平台扩展，
+            // 由后续窗口效果任务接入；这里保留规格，不影响窗口创建。
+            let _ = spec.skip_taskbar;
+        }
+
+        let window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .map_err(|error| NativeError(format!("创建窗口 {} 失败: {error}", key.label())))?,
+        );
+
+        if self.theme.mode == ThemeMode::System {
+            if let Some(theme) = window.theme() {
+                self.system_dark = theme == winit::window::Theme::Dark;
+            }
+        }
+
+        let init = RenderInit {
+            event_loop,
+            proxy: &self.proxy,
+            theme: self.theme,
+            system_dark: self.system_dark,
+            fonts: &self.fonts,
+        };
+        let renderer = match self.gpu.as_ref() {
+            Some(gpu) => WindowRenderer::new(gpu, window.clone(), &init)?,
+            None => {
+                let (renderer, gpu) = WindowRenderer::create_first(window.clone(), &init)?;
+                self.gpu = Some(gpu);
+                renderer
+            }
+        };
+        self.renderers.insert(key, renderer);
+
+        self.window_keys.insert(window.id(), key);
+        let theme = self.theme;
+        self.views.entry(key).or_insert_with(|| {
+            let mut view = ShellView::new(theme.mode, theme.accent);
+            view.set_status(format!(
+                "{} · {}",
+                views::text(ShellText::NativeSkeleton),
+                key.label()
+            ));
+            view
+        });
+        self.manager.created(key);
+        center_on_current_monitor(&window);
+        window.set_visible(true);
+        if spec.focus_on_create {
+            window.focus_window();
+        }
+        window.request_redraw();
+        log::info!("native window created: {}", key.label());
+        Ok(())
+    }
+
+    fn reveal_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
+        if let Some(renderer) = self.renderers.get(&key) {
+            let window = renderer.window();
+            window.set_minimized(false);
+            window.set_visible(true);
+            if key.spec().focus_on_create {
+                window.focus_window();
+            }
+            window.request_redraw();
+            self.manager.created(key);
+            return;
+        }
+        // 记录还在但渲染器已丢失（例如创建中途失败）：重建一次。
+        self.manager.closed(key);
+        if let Err(error) = self.create_window(event_loop, key) {
+            log::error!("reveal {} failed: {error}", key.label());
+        }
+    }
+
+    fn close_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
+        match self.manager.request_close(key) {
+            CloseAction::None => {}
+            CloseAction::Hide(_) => {
+                if let Some(renderer) = self.renderers.get(&key) {
+                    renderer.window().set_visible(false);
+                }
+                self.manager.hidden(key);
+                log::info!("native window hidden: {}", key.label());
+            }
+            CloseAction::Destroy(_) => {
+                self.renderers.remove(&key);
+                self.views.remove(&key);
+                self.window_keys.retain(|_, value| *value != key);
+                self.manager.closed(key);
+                log::info!("native window closed: {}", key.label());
+                if self.options.exit_when_empty && self.renderers.is_empty() {
+                    event_loop.exit();
+                }
+            }
+        }
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return;
+        };
+        let Some(renderer) = self.renderers.get_mut(&key) else {
+            return;
+        };
+        let theme = self.theme;
+        let view = self
+            .views
+            .entry(key)
+            .or_insert_with(|| ShellView::new(theme.mode, theme.accent));
+        let outcome = renderer.render(gpu, theme, self.system_dark, |root| {
+            views::window_ui(root, key, view)
+        });
+        let repaint = std::mem::take(&mut view.dirty) || outcome.repaint;
+
+        if let Some(request) = outcome.request {
+            match request {
+                ViewRequest::Open(target) => {
+                    if target == key {
+                        self.reveal_window(event_loop, target);
+                    } else if let Err(error) = self.open_window(event_loop, target) {
+                        log::error!("open {} failed: {error}", target.label());
+                    }
+                }
+                ViewRequest::Close(target) => self.close_window(event_loop, target),
+                ViewRequest::Quit => event_loop.exit(),
+                ViewRequest::ApplyAppearance { mode, accent } => {
+                    self.theme = Theme::with(mode, accent);
+                    self.settings.theme = mode.setting().to_owned();
+                    self.settings.accent = accent.setting().to_owned();
+                    self.persist_settings();
+                    self.apply_theme_all();
+                    if let Some(view) = self.views.get_mut(&key) {
+                        view.theme_mode = mode;
+                        view.accent = accent;
+                        view.set_status(format!(
+                            "{}: {} / {}",
+                            views::text(ShellText::Appearance),
+                            mode.label(),
+                            accent.label()
+                        ));
+                    }
+                }
+            }
+        }
+
+        if repaint {
+            if let Some(renderer) = self.renderers.get(&key) {
+                renderer.window().request_redraw();
+            }
+        }
+    }
+
+    fn persist_settings(&self) {
+        let Some(context) = crate::context::get() else {
+            return;
+        };
+        context.replace_settings(self.settings.clone());
+        if let Err(error) =
+            crate::settings::save_to_path(&context.paths.settings_file(), &self.settings)
+        {
+            log::warn!("save settings failed: {error}");
+        }
+    }
+
+    fn apply_theme_all(&mut self) {
+        for renderer in self.renderers.values_mut() {
+            renderer.apply_theme(self.theme, self.system_dark);
+        }
+        self.request_all_redraw();
+    }
+
+    fn request_all_redraw(&self) {
+        for renderer in self.renderers.values() {
+            renderer.window().request_redraw();
+        }
+    }
+
+    fn handle_command(&mut self, event_loop: &ActiveEventLoop, command: UiCommand) {
+        match command {
+            UiCommand::Open(key) => {
+                if let Err(error) = self.open_window(event_loop, key) {
+                    log::error!("open {} failed: {error}", key.label());
+                }
+            }
+            UiCommand::Close(key) => self.close_window(event_loop, key),
+            UiCommand::Focus(key) => self.reveal_window(event_loop, key),
+            UiCommand::Task(task) => task(),
+            UiCommand::Event(event) => self.handle_app_event(event_loop, event),
+            UiCommand::Quit => event_loop.exit(),
+        }
+    }
+
+    fn handle_app_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::OpenSettings => {
+                let _ = self.open_window(event_loop, WindowKey::Settings);
+            }
+            AppEvent::OpenHistory => {
+                let _ = self.open_window(event_loop, WindowKey::History);
+            }
+            AppEvent::OpenGuide => {
+                let _ = self.open_window(event_loop, WindowKey::Guide);
+            }
+            AppEvent::Toast(message) => {
+                if let Err(error) = self.open_window(event_loop, WindowKey::Toast) {
+                    log::error!("open toast failed: {error}");
+                }
+                if let Some(view) = self.views.get_mut(&WindowKey::Toast) {
+                    view.set_status(message);
+                }
+                if let Some(renderer) = self.renderers.get(&WindowKey::Toast) {
+                    renderer.window().request_redraw();
+                }
+            }
+            AppEvent::ThemeChanged | AppEvent::SettingsChanged | AppEvent::LanguageChanged => {
+                self.reload_settings();
+            }
+            AppEvent::CaptureRequested => {
+                // 抓取调度在 capture-host 任务接入；原生壳只保证事件不会丢失。
+                log::debug!("capture requested before capture-host migration");
+            }
+            AppEvent::Quit => event_loop.exit(),
+        }
+    }
+
+    fn reload_settings(&mut self) {
+        let Some(context) = crate::context::get() else {
+            return;
+        };
+        self.settings = context.settings();
+        crate::i18n::set_language(crate::i18n::resolve_setting(&self.settings.language));
+        self.theme = Theme::from_settings(&self.settings);
+        for view in self.views.values_mut() {
+            view.theme_mode = self.theme.mode;
+            view.accent = self.theme.accent;
+        }
+        self.apply_theme_all();
+    }
+}
+
+impl ApplicationHandler<NativeEvent> for NativeApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.resumed {
+            return;
+        }
+        self.resumed = true;
+        if self.options.initial_windows.is_empty() {
+            log::info!("native shell started without windows; waiting for UI events");
+            return;
+        }
+        let mut failures = 0;
+        for key in self.options.initial_windows.clone() {
+            if let Err(error) = self.open_window(event_loop, key) {
+                failures += 1;
+                eprintln!("Cropmark: 无法打开窗口 {}: {error}", key.label());
+                log::error!("open initial window {} failed: {error}", key.label());
+            }
+        }
+        if failures > 0 && self.renderers.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(key) = self.window_keys.get(&window_id).copied() else {
+            return;
+        };
+
+        if let Some(renderer) = self.renderers.get_mut(&key) {
+            let response = renderer.on_window_event(&event);
+            if response.repaint {
+                renderer.window().request_redraw();
+            }
+        }
+
+        match event {
+            WindowEvent::CloseRequested => self.close_window(event_loop, key),
+            WindowEvent::RedrawRequested => self.redraw(event_loop, key),
+            WindowEvent::Resized(size) => {
+                if let Some(gpu) = self.gpu.as_ref() {
+                    if let Some(renderer) = self.renderers.get_mut(&key) {
+                        renderer.resize(gpu, size);
+                        renderer.window().request_redraw();
+                    }
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(renderer) = self.renderers.get(&key) {
+                    renderer.window().request_redraw();
+                }
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                if self.theme.mode == ThemeMode::System {
+                    self.system_dark = theme == winit::window::Theme::Dark;
+                    self.apply_theme_all();
+                }
+            }
+            WindowEvent::Destroyed => {
+                self.renderers.remove(&key);
+                self.views.remove(&key);
+                self.window_keys.retain(|_, value| *value != key);
+                self.manager.closed(key);
+                if self.options.exit_when_empty && self.renderers.is_empty() {
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: NativeEvent) {
+        match event {
+            NativeEvent::Command(command) => self.handle_command(event_loop, command),
+            NativeEvent::AccessKit(event) => {
+                let Some(key) = self.window_keys.get(&event.window_id).copied() else {
+                    return;
+                };
+                if let egui_winit::accesskit_winit::WindowEvent::ActionRequested(request) =
+                    event.window_event
+                {
+                    if let Some(renderer) = self.renderers.get_mut(&key) {
+                        renderer.on_accesskit_action_request(request);
+                    }
+                }
+                if let Some(renderer) = self.renderers.get(&key) {
+                    renderer.window().request_redraw();
+                }
+            }
+            NativeEvent::RedrawAll => self.request_all_redraw(),
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        for key in self.manager.close_all() {
+            log::info!("native window released at exit: {}", key.label());
+        }
+        self.renderers.clear();
+        self.views.clear();
+        self.window_keys.clear();
+    }
+}
+
+/// 共享的 wgpu 设备。多个窗口各有一个 surface/renderer，设备只创建一次。
+struct GpuShared {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    max_texture_side: usize,
+}
+
+impl GpuShared {
+    fn new(
+        instance: wgpu::Instance,
+        surface: &wgpu::Surface<'static>,
+    ) -> Result<Self, NativeError> {
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(surface),
+            ..Default::default()
+        }))
+        .map_err(|error| NativeError(format!("没有可用的 GPU adapter: {error}")))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .map_err(|error| NativeError(format!("创建 wgpu 设备失败: {error}")))?;
+        let max_texture_side = device.limits().max_texture_dimension_2d as usize;
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            max_texture_side,
+        })
+    }
+}
+
+struct WindowRenderer {
+    window: Arc<Window>,
+    context: egui::Context,
+    input: egui_winit::State,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    renderer: egui_wgpu::Renderer,
+}
+
+struct RenderOutcome {
+    request: Option<ViewRequest>,
+    repaint: bool,
+}
+
+struct RenderInit<'a> {
+    event_loop: &'a ActiveEventLoop,
+    proxy: &'a EventLoopProxy<NativeEvent>,
+    theme: Theme,
+    system_dark: bool,
+    fonts: &'a egui::FontDefinitions,
+}
+
+impl WindowRenderer {
+    fn create_first(
+        window: Arc<Window>,
+        init: &RenderInit<'_>,
+    ) -> Result<(Self, GpuShared), NativeError> {
+        let instance = wgpu::Instance::default();
+        let surface = create_surface(&instance, &window)?;
+        let gpu = GpuShared::new(instance, &surface)?;
+        let renderer = Self::build(&gpu, surface, window, init)?;
+        Ok((renderer, gpu))
+    }
+
+    fn new(
+        gpu: &GpuShared,
+        window: Arc<Window>,
+        init: &RenderInit<'_>,
+    ) -> Result<Self, NativeError> {
+        let surface = create_surface(&gpu.instance, &window)?;
+        Self::build(gpu, surface, window, init)
+    }
+
+    fn build(
+        gpu: &GpuShared,
+        surface: wgpu::Surface<'static>,
+        window: Arc<Window>,
+        init: &RenderInit<'_>,
+    ) -> Result<Self, NativeError> {
+        let size = window.inner_size();
+        let mut config = surface
+            .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
+            .ok_or_else(|| NativeError("窗口 surface 不支持任何格式".into()))?;
+        config.present_mode = wgpu::PresentMode::Fifo;
+        config.desired_maximum_frame_latency = 2;
+        config.alpha_mode = wgpu::CompositeAlphaMode::Auto;
+        surface.configure(&gpu.device, &config);
+
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        context.set_fonts(init.fonts.clone());
+        init.theme.apply(&context, init.system_dark);
+
+        let mut input = egui_winit::State::new(
+            context.clone(),
+            ViewportId::ROOT,
+            &*window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            Some(gpu.max_texture_side),
+        );
+        input.init_accesskit(init.event_loop, &window, init.proxy.clone());
+
+        let renderer = egui_wgpu::Renderer::new(
+            &gpu.device,
+            config.format,
+            egui_wgpu::RendererOptions::default(),
+        );
+
+        Ok(Self {
+            window,
+            context,
+            input,
+            surface,
+            config,
+            renderer,
+        })
+    }
+
+    fn window(&self) -> &Arc<Window> {
+        &self.window
+    }
+
+    fn apply_theme(&self, theme: Theme, system_dark: bool) {
+        theme.apply(&self.context, system_dark);
+    }
+
+    fn on_window_event(&mut self, event: &WindowEvent) -> egui_winit::EventResponse {
+        self.input.on_window_event(&self.window, event)
+    }
+
+    fn on_accesskit_action_request(&mut self, request: egui::accesskit::ActionRequest) {
+        self.input.on_accesskit_action_request(request);
+    }
+
+    fn resize(&mut self, gpu: &GpuShared, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if self.config.width == size.width && self.config.height == size.height {
+            return;
+        }
+        self.config.width = size.width;
+        self.config.height = size.height;
+        self.surface.configure(&gpu.device, &self.config);
+    }
+
+    fn render(
+        &mut self,
+        gpu: &GpuShared,
+        theme: Theme,
+        system_dark: bool,
+        mut draw: impl FnMut(&mut egui::Ui) -> Option<ViewRequest>,
+    ) -> RenderOutcome {
+        let raw_input = self.input.take_egui_input(&self.window);
+        let mut request = None;
+        let full_output = self.context.run_ui(raw_input, |root| {
+            request = draw(root);
+        });
+        let egui::FullOutput {
+            platform_output,
+            mut textures_delta,
+            shapes,
+            pixels_per_point,
+            ..
+        } = full_output;
+        self.input
+            .handle_platform_output(&self.window, platform_output);
+        let clipped = self.context.tessellate(shapes, pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point,
+        };
+        for (id, deltas) in textures_delta.set.drain() {
+            for delta in deltas {
+                self.renderer
+                    .update_texture(&gpu.device, &gpu.queue, id, &delta);
+            }
+        }
+
+        let palette = theme.palette(system_dark);
+        let clear = egui::Rgba::from(palette.bg);
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&gpu.device, &self.config);
+                return RenderOutcome {
+                    request,
+                    repaint: true,
+                };
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => {
+                return RenderOutcome {
+                    request,
+                    repaint: false,
+                };
+            }
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cropmark-ui"),
+            });
+        let user_command_buffers =
+            self.renderer
+                .update_buffers(&gpu.device, &gpu.queue, &mut encoder, &clipped, &screen);
+        {
+            let attachment = Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: clear.r() as f64,
+                        g: clear.g() as f64,
+                        b: clear.b() as f64,
+                        a: clear.a() as f64,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            });
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cropmark-ui"),
+                color_attachments: &[attachment],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.renderer
+                .render(&mut pass.forget_lifetime(), &clipped, &screen);
+        }
+        gpu.queue
+            .submit(user_command_buffers.into_iter().chain([encoder.finish()]));
+        gpu.queue.present(frame);
+        for id in textures_delta.free.drain() {
+            self.renderer.free_texture(&id);
+        }
+
+        RenderOutcome {
+            request,
+            repaint: self.context.has_requested_repaint(),
+        }
+    }
+}
+
+/// `raw-window-handle` 为 `Arc<Window>` 同时实现 window 与 display handle，
+/// `create_surface` 会把 Arc 的所有权收进 surface，因此返回 `'static` surface；
+/// surface 与 `Arc<Window>` 一起存于 `WindowRenderer`，窗口销毁前先 drop。
+fn create_surface(
+    instance: &wgpu::Instance,
+    window: &Arc<Window>,
+) -> Result<wgpu::Surface<'static>, NativeError> {
+    instance
+        .create_surface(window.clone())
+        .map_err(|error| NativeError(format!("创建 wgpu surface 失败: {error}")))
+}
+
+fn center_on_current_monitor(window: &Window) {
+    let Some(monitor) = window.current_monitor() else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let monitor_position = monitor.position().to_logical::<f64>(scale);
+    let monitor_size = monitor.size().to_logical::<f64>(scale);
+    let window_size = window.outer_size().to_logical::<f64>(scale);
+    let (x, y) = centered_origin(
+        (monitor_position.x, monitor_position.y),
+        (monitor_size.width, monitor_size.height),
+        (window_size.width, window_size.height),
+    );
+    window.set_outer_position(LogicalPosition::new(x, y));
+}
+
+/// 把窗口居中到指定显示器（逻辑坐标）。负坐标显示器同样适用。
+pub fn centered_origin(
+    monitor_position: (f64, f64),
+    monitor_size: (f64, f64),
+    window_size: (f64, f64),
+) -> (f64, f64) {
+    let x = monitor_position.0 + (monitor_size.0 - window_size.0).max(0.0) / 2.0;
+    let y = monitor_position.1 + (monitor_size.1 - window_size.1).max(0.0) / 2.0;
+    (x.round(), y.round())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn honors_repeated_window_args_and_demo() {
+        let options = NativeOptions::from_args([
+            "--window".to_string(),
+            "history".to_string(),
+            "--window".to_string(),
+            "pin-2".to_string(),
+            "--exit-when-empty".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            options.initial_windows,
+            vec![WindowKey::Settings, WindowKey::History, WindowKey::Pin(2)]
+        );
+        assert!(options.exit_when_empty);
+
+        let demo = NativeOptions::from_args(["--demo".to_string()]).unwrap();
+        assert_eq!(
+            demo.initial_windows,
+            vec![WindowKey::Settings, WindowKey::History, WindowKey::Guide]
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_window_and_argument() {
+        assert!(NativeOptions::from_args(["--window".to_string(), "nope".to_string()]).is_err());
+        assert!(NativeOptions::from_args(["--wat".to_string()]).is_err());
+        assert!(NativeOptions::from_args(["--window".to_string()]).is_err());
+    }
+
+    #[test]
+    fn no_windows_wins_when_last() {
+        let options =
+            NativeOptions::from_args(["--demo".to_string(), "--no-windows".to_string()]).unwrap();
+        assert!(options.initial_windows.is_empty());
+    }
+
+    #[test]
+    fn centering_handles_fractional_and_negative_monitors() {
+        assert_eq!(
+            centered_origin((0.0, 0.0), (1920.0, 1080.0), (960.0, 640.0)),
+            (480.0, 220.0)
+        );
+        assert_eq!(
+            centered_origin((-1920.0, 120.0), (1920.0, 1080.0), (1000.0, 700.0)),
+            (-1460.0, 310.0)
+        );
+        assert_eq!(
+            centered_origin((0.0, 0.0), (800.0, 600.0), (1000.0, 900.0)),
+            (0.0, 0.0)
+        );
+    }
+}

@@ -1,0 +1,206 @@
+//! 主线程派发与 `UiHost` 适配。
+//!
+//! 后台线程不能直接操作窗口；它们通过 [`UiDispatcher`] 投递命令，native 宿主
+//! 把命令转成 winit `UserEvent`，legacy 宿主继续使用 `TauriUi::run_on_ui`。
+//! 两条路径共享同一组窗口键与命令，不共享具体窗口实现。
+
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use winit::event_loop::EventLoopProxy;
+
+use crate::events::AppEvent;
+use crate::host::UiHost;
+
+use super::window::WindowKey;
+
+/// 可在主线程执行的一次性任务。
+pub type UiTask = Box<dyn FnOnce() + Send + 'static>;
+
+/// 跨线程投递的 UI 命令。
+pub enum UiCommand {
+    Open(WindowKey),
+    Close(WindowKey),
+    Focus(WindowKey),
+    Task(UiTask),
+    Event(AppEvent),
+    Quit,
+}
+
+impl fmt::Debug for UiCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open(key) => formatter.debug_tuple("Open").field(key).finish(),
+            Self::Close(key) => formatter.debug_tuple("Close").field(key).finish(),
+            Self::Focus(key) => formatter.debug_tuple("Focus").field(key).finish(),
+            Self::Task(_) => formatter.write_str("Task(..)"),
+            Self::Event(event) => formatter.debug_tuple("Event").field(event).finish(),
+            Self::Quit => formatter.write_str("Quit"),
+        }
+    }
+}
+
+/// winit 事件循环收到的原生事件。
+pub enum NativeEvent {
+    Command(UiCommand),
+    AccessKit(egui_winit::accesskit_winit::Event),
+    RedrawAll,
+}
+
+impl fmt::Debug for NativeEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(command) => formatter.debug_tuple("Command").field(command).finish(),
+            Self::AccessKit(event) => formatter
+                .debug_tuple("AccessKit")
+                .field(&event.window_event)
+                .finish(),
+            Self::RedrawAll => formatter.write_str("RedrawAll"),
+        }
+    }
+}
+
+impl From<egui_winit::accesskit_winit::Event> for NativeEvent {
+    fn from(event: egui_winit::accesskit_winit::Event) -> Self {
+        Self::AccessKit(event)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchError(pub &'static str);
+
+impl fmt::Display for DispatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for DispatchError {}
+
+/// 可跨线程克隆的主线程派发器。事件循环退出后投递返回错误，不 panic。
+#[derive(Clone)]
+pub struct MainThreadDispatch {
+    proxy: Arc<Mutex<EventLoopProxy<NativeEvent>>>,
+}
+
+impl MainThreadDispatch {
+    pub fn new(proxy: EventLoopProxy<NativeEvent>) -> Self {
+        Self {
+            proxy: Arc::new(Mutex::new(proxy)),
+        }
+    }
+
+    pub fn send(&self, event: NativeEvent) -> Result<(), DispatchError> {
+        self.proxy
+            .lock()
+            .map_err(|_| DispatchError("UI dispatch lock poisoned"))?
+            .send_event(event)
+            .map_err(|_| DispatchError("UI event loop is closed"))
+    }
+}
+
+impl UiDispatcher for MainThreadDispatch {
+    fn dispatch(&self, command: UiCommand) -> Result<(), DispatchError> {
+        self.send(NativeEvent::Command(command))
+    }
+}
+
+/// 任意宿主可实现的 UI 命令接口。
+pub trait UiDispatcher: Send + Sync {
+    fn dispatch(&self, command: UiCommand) -> Result<(), DispatchError>;
+}
+
+/// native 的 `UiHost`：把核心模块的窗口请求转成主线程事件。
+#[derive(Clone)]
+pub struct NativeUi {
+    dispatch: Arc<dyn UiDispatcher>,
+}
+
+impl NativeUi {
+    pub fn new(dispatch: Arc<dyn UiDispatcher>) -> Self {
+        Self { dispatch }
+    }
+
+    /// 直接投递命令；`UiHost` 之外的原生入口也可复用。
+    pub fn dispatch(&self, command: UiCommand) -> Result<(), String> {
+        self.dispatch
+            .dispatch(command)
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl UiHost for NativeUi {
+    fn open_settings(&self) -> Result<(), String> {
+        self.dispatch(UiCommand::Open(WindowKey::Settings))
+    }
+
+    fn open_history(&self) -> Result<(), String> {
+        self.dispatch(UiCommand::Open(WindowKey::History))
+    }
+
+    fn open_guide(&self) -> Result<(), String> {
+        self.dispatch(UiCommand::Open(WindowKey::Guide))
+    }
+
+    fn show_toast(&self, message: &str) {
+        let _ = self
+            .dispatch
+            .dispatch(UiCommand::Event(AppEvent::Toast(message.to_owned())));
+    }
+
+    fn run_on_ui(&self, task: Box<dyn FnOnce() + Send>) {
+        let _ = self.dispatch.dispatch(UiCommand::Task(task));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Default)]
+    struct RecordingDispatcher {
+        commands: StdMutex<Vec<String>>,
+    }
+
+    impl UiDispatcher for RecordingDispatcher {
+        fn dispatch(&self, command: UiCommand) -> Result<(), DispatchError> {
+            self.commands
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(format!("{:?}", command));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn native_ui_maps_host_calls_to_window_commands() {
+        let recorder = Arc::new(RecordingDispatcher::default());
+        let ui = NativeUi::new(recorder.clone());
+        ui.open_settings().unwrap();
+        ui.open_history().unwrap();
+        ui.open_guide().unwrap();
+        ui.show_toast("saved");
+        let commands = recorder
+            .commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(
+            commands,
+            vec![
+                "Open(Settings)".to_string(),
+                "Open(History)".to_string(),
+                "Open(Guide)".to_string(),
+                "Event(Toast(\"saved\"))".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn quit_and_task_commands_are_debuggable() {
+        assert_eq!(format!("{:?}", UiCommand::Quit), "Quit");
+        let task: UiTask = Box::new(|| {});
+        assert_eq!(format!("{:?}", UiCommand::Task(task)), "Task(..)");
+    }
+}

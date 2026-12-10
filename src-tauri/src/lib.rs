@@ -24,6 +24,9 @@ pub mod record;
 mod settings;
 mod single_instance;
 mod tray;
+// R2:原生普通窗口体系。legacy Tauri 壳不经过 winit 实现,但共享窗口键与
+// UiHost/UiDispatcher 契约;cropmark-native 二进制从这里启动。
+pub mod ui;
 mod updates;
 
 use std::sync::{Arc, Mutex, OnceLock};

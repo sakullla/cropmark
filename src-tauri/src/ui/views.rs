@@ -1,0 +1,441 @@
+//! 原生窗口骨架内容。
+//!
+//! 这不是最终设置/历史/预览视图，而是 native-shell 的可运行验收入口：
+//! 每个窗口共享同一套标题、主题切换、快捷键可达的按钮与确认对话框，用来
+//! 验证多窗口、AccessKit 语义、键盘焦点与主题即时应用。后续视图任务替换
+//! `shell_ui` 即可，窗口管理接口不变。
+
+use egui::{Id, RichText, Ui, Vec2};
+
+use crate::i18n::{self, Language};
+
+use super::icons::{Icon, IconCache};
+use super::theme::{Accent, ThemeMode};
+use super::window::WindowKey;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewRequest {
+    Open(WindowKey),
+    Close(WindowKey),
+    Quit,
+    ApplyAppearance { mode: ThemeMode, accent: Accent },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellText {
+    OpenSettings,
+    OpenHistory,
+    OpenGuide,
+    Appearance,
+    ApplyAppearance,
+    Apply,
+    Cancel,
+    CloseWindow,
+    Quit,
+    NativeSkeleton,
+    Intro,
+    Ready,
+    DialogTitle,
+    DialogBody,
+}
+
+/// 骨架期文案。已有词条走 i18n catalog，新增的少量说明按当前语言回退。
+pub fn text(text: ShellText) -> String {
+    let zh = matches!(i18n::current(), Language::ZhCn);
+    match text {
+        ShellText::OpenSettings => i18n::t("tray.settings"),
+        ShellText::OpenHistory => i18n::t("history.title"),
+        ShellText::OpenGuide => {
+            if zh {
+                "打开使用帮助".to_owned()
+            } else {
+                "Open guide".to_owned()
+            }
+        }
+        ShellText::Appearance => i18n::t("settings.appearance.title"),
+        ShellText::ApplyAppearance => {
+            if zh {
+                "应用外观".to_owned()
+            } else {
+                "Apply appearance".to_owned()
+            }
+        }
+        ShellText::Apply => {
+            if zh {
+                "应用".to_owned()
+            } else {
+                "Apply".to_owned()
+            }
+        }
+        ShellText::Cancel => {
+            if zh {
+                "取消".to_owned()
+            } else {
+                "Cancel".to_owned()
+            }
+        }
+        ShellText::CloseWindow => {
+            if zh {
+                "关闭当前窗口".to_owned()
+            } else {
+                "Close window".to_owned()
+            }
+        }
+        ShellText::Quit => i18n::t("tray.quit"),
+        ShellText::NativeSkeleton => {
+            if zh {
+                "原生窗口骨架".to_owned()
+            } else {
+                "Native window skeleton".to_owned()
+            }
+        }
+        ShellText::Intro => {
+            if zh {
+                "winit + egui + wgpu 已就绪。打开其它窗口会唤出已有实例，关闭后按窗口用途销毁或隐藏。"
+                    .to_owned()
+            } else {
+                "winit + egui + wgpu are ready. Opening another window reveals the existing instance; closing destroys or hides it per window purpose."
+                    .to_owned()
+            }
+        }
+        ShellText::Ready => {
+            if zh {
+                "原生窗口骨架已就绪".to_owned()
+            } else {
+                "Native window skeleton ready".to_owned()
+            }
+        }
+        ShellText::DialogTitle => {
+            if zh {
+                "应用外观".to_owned()
+            } else {
+                "Apply appearance".to_owned()
+            }
+        }
+        ShellText::DialogBody => {
+            if zh {
+                "将主题切换到".to_owned()
+            } else {
+                "Switch theme to".to_owned()
+            }
+        }
+    }
+}
+
+pub fn icon_for(key: WindowKey) -> Icon {
+    match key {
+        WindowKey::Settings => Icon::Settings,
+        WindowKey::History => Icon::History,
+        WindowKey::Guide => Icon::Guide,
+        WindowKey::Preview
+        | WindowKey::Scroll
+        | WindowKey::RecordControl
+        | WindowKey::RecordOverlay => Icon::Capture,
+        WindowKey::Toast
+        | WindowKey::CaptureDelay
+        | WindowKey::CaptureError
+        | WindowKey::Pin(_) => Icon::Alert,
+    }
+}
+
+/// 每个原生窗口的轻量状态（主题草稿、状态行、图标纹理缓存）。
+#[derive(Debug, Default)]
+pub struct ShellView {
+    pub theme_mode: ThemeMode,
+    pub accent: Accent,
+    pub pending: Option<(ThemeMode, Accent)>,
+    pub status: String,
+    pub focused: Option<Id>,
+    pub dirty: bool,
+    pub icons: IconCache,
+}
+
+impl ShellView {
+    pub fn new(theme_mode: ThemeMode, accent: Accent) -> Self {
+        Self {
+            theme_mode,
+            accent,
+            status: text(ShellText::Ready),
+            ..Self::default()
+        }
+    }
+
+    pub fn set_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+        self.dirty = true;
+    }
+}
+
+/// 顶层窗口内容：在根 `Ui` 上放一个 CentralPanel，后续视图可直接替换。
+pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut ShellView) -> Option<ViewRequest> {
+    egui::CentralPanel::default()
+        .show(root, |ui| shell_ui(ui, key, view))
+        .inner
+}
+
+/// 可嵌入任意 `Ui` 的骨架内容；kittest 直接调用它，不需要窗口系统。
+pub fn shell_ui(ui: &mut Ui, key: WindowKey, view: &mut ShellView) -> Option<ViewRequest> {
+    if key.is_compact() {
+        return compact_ui(ui, key, view);
+    }
+    let mut request = None;
+
+    ui.horizontal(|ui| {
+        if let Ok(texture) = view.icons.texture(ui.ctx(), icon_for(key), 28) {
+            let tint = ui.visuals().selection.bg_fill;
+            ui.add(
+                egui::Image::from_texture(&texture)
+                    .fit_to_exact_size(Vec2::splat(28.0))
+                    .tint(tint),
+            );
+        }
+        ui.vertical(|ui| {
+            ui.heading(key.title());
+            ui.label(format!(
+                "{} · {}",
+                text(ShellText::NativeSkeleton),
+                key.label()
+            ));
+        });
+    });
+
+    ui.add_space(8.0);
+    ui.label(text(ShellText::Intro));
+    ui.add_space(8.0);
+    ui.separator();
+
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(text(ShellText::OpenSettings)).clicked() {
+            request = Some(ViewRequest::Open(WindowKey::Settings));
+        }
+        if ui.button(text(ShellText::OpenHistory)).clicked() {
+            request = Some(ViewRequest::Open(WindowKey::History));
+        }
+        if ui.button(text(ShellText::OpenGuide)).clicked() {
+            request = Some(ViewRequest::Open(WindowKey::Guide));
+        }
+    });
+
+    ui.separator();
+    ui.heading(text(ShellText::Appearance));
+    ui.horizontal(|ui| {
+        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            ui.radio_value(&mut view.theme_mode, mode, mode.label());
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for accent in Accent::ALL {
+            ui.selectable_value(&mut view.accent, accent, accent.label());
+        }
+    });
+    if ui.button(text(ShellText::ApplyAppearance)).clicked() {
+        view.pending = Some((view.theme_mode, view.accent));
+        view.dirty = true;
+    }
+
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui.button(text(ShellText::CloseWindow)).clicked() {
+            request = Some(ViewRequest::Close(key));
+        }
+        if ui.button(text(ShellText::Quit)).clicked() {
+            request = Some(ViewRequest::Quit);
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.label(RichText::new(&view.status).color(ui.visuals().weak_text_color()));
+
+    if let Some((mode, accent)) = view.pending {
+        let modal =
+            egui::Modal::new(Id::unique("cropmark-appearance-dialog")).show(ui.ctx(), |ui| {
+                ui.set_width(340.0);
+                ui.heading(text(ShellText::DialogTitle));
+                ui.label(format!(
+                    "{} {} / {}?",
+                    text(ShellText::DialogBody),
+                    mode.label(),
+                    accent.label()
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(text(ShellText::Apply)).clicked() {
+                        view.pending = None;
+                        view.dirty = true;
+                        request = Some(ViewRequest::ApplyAppearance { mode, accent });
+                    }
+                    if ui.button(text(ShellText::Cancel)).clicked() {
+                        view.pending = None;
+                        view.dirty = true;
+                    }
+                });
+            });
+        if modal.should_close() {
+            view.pending = None;
+            view.dirty = true;
+        }
+    }
+
+    view.focused = ui.ctx().memory(|memory| memory.focused());
+    request
+}
+
+fn compact_ui(ui: &mut Ui, key: WindowKey, view: &mut ShellView) -> Option<ViewRequest> {
+    let mut request = None;
+    ui.horizontal(|ui| {
+        if let Ok(texture) = view.icons.texture(ui.ctx(), icon_for(key), 20) {
+            let tint = ui.visuals().selection.bg_fill;
+            ui.add(
+                egui::Image::from_texture(&texture)
+                    .fit_to_exact_size(Vec2::splat(20.0))
+                    .tint(tint),
+            );
+        }
+        ui.vertical(|ui| {
+            ui.label(RichText::new(key.title()).strong());
+            ui.label(RichText::new(&view.status).color(ui.visuals().weak_text_color()));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(i18n::t("settings.close")).clicked() {
+                request = Some(ViewRequest::Close(key));
+            }
+        });
+    });
+    view.focused = ui.ctx().memory(|memory| memory.focused());
+    request
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Key;
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    type TestState = (ShellView, Vec<ViewRequest>);
+
+    fn test_fonts() -> egui::FontDefinitions {
+        static FONTS: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
+        FONTS
+            .get_or_init(|| crate::ui::fonts::font_definitions().0)
+            .clone()
+    }
+
+    fn harness(key: WindowKey) -> Harness<'static, TestState> {
+        Harness::builder()
+            .with_context_setup(|context| context.set_fonts(test_fonts()))
+            .build_ui_state(
+                move |ui, state: &mut TestState| {
+                    if let Some(request) = shell_ui(ui, key, &mut state.0) {
+                        state.1.push(request);
+                    }
+                },
+                (ShellView::default(), Vec::new()),
+            )
+    }
+
+    #[test]
+    fn every_interactive_widget_has_an_accessible_name() {
+        let mut harness = harness(WindowKey::Settings);
+        harness.run();
+        harness.check_accessibility();
+    }
+
+    #[test]
+    fn navigation_buttons_emit_open_requests() {
+        let mut harness = harness(WindowKey::Settings);
+        harness.run();
+        harness.get_by_label(&text(ShellText::OpenHistory)).click();
+        harness.run();
+        assert_eq!(
+            harness.state().1.last(),
+            Some(&ViewRequest::Open(WindowKey::History))
+        );
+
+        harness.get_by_label(&text(ShellText::OpenGuide)).click();
+        harness.run();
+        assert_eq!(
+            harness.state().1.last(),
+            Some(&ViewRequest::Open(WindowKey::Guide))
+        );
+    }
+
+    #[test]
+    fn appearance_dialog_apply_emits_theme_request() {
+        let mut harness = harness(WindowKey::History);
+        harness.run();
+        harness
+            .get_by_label(&text(ShellText::ApplyAppearance))
+            .click();
+        harness.run();
+        assert!(harness.state().0.pending.is_some());
+
+        harness.get_by_label(&text(ShellText::Apply)).click();
+        harness.run();
+        assert_eq!(
+            harness.state().1.last(),
+            Some(&ViewRequest::ApplyAppearance {
+                mode: ThemeMode::System,
+                accent: Accent::Cobalt,
+            })
+        );
+        assert_eq!(harness.state().0.pending, None);
+    }
+
+    #[test]
+    fn appearance_dialog_cancel_keeps_theme_and_emits_nothing() {
+        let mut harness = harness(WindowKey::Guide);
+        harness.run();
+        let before = harness.state().0.theme_mode;
+        harness
+            .get_by_label(&text(ShellText::ApplyAppearance))
+            .click();
+        harness.run();
+        harness.get_by_label(&text(ShellText::Cancel)).click();
+        harness.run();
+        assert_eq!(harness.state().0.theme_mode, before);
+        assert_eq!(harness.state().0.pending, None);
+        assert!(harness.state().1.is_empty());
+    }
+
+    #[test]
+    fn tab_moves_keyboard_focus_between_controls() {
+        let mut harness = harness(WindowKey::Settings);
+        harness.run();
+        let first = harness.state().0.focused;
+        harness.key_press(Key::Tab);
+        harness.run();
+        let second = harness.state().0.focused;
+        assert!(second.is_some(), "Tab should focus a control");
+        assert_ne!(first, second, "Tab should move focus");
+    }
+
+    #[test]
+    fn compact_floating_window_only_offers_status_and_close() {
+        let mut harness = harness(WindowKey::Toast);
+        harness.run();
+        harness.check_accessibility();
+        assert!(harness
+            .query_by_label(&text(ShellText::ApplyAppearance))
+            .is_none());
+        harness
+            .get_by_label(&crate::i18n::t("settings.close"))
+            .click();
+        harness.run();
+        assert_eq!(
+            harness.state().1.last(),
+            Some(&ViewRequest::Close(WindowKey::Toast))
+        );
+    }
+
+    #[test]
+    fn close_button_targets_the_current_window_only() {
+        let mut harness = harness(WindowKey::Preview);
+        harness.run();
+        harness.get_by_label(&text(ShellText::CloseWindow)).click();
+        harness.run();
+        assert_eq!(
+            harness.state().1.last(),
+            Some(&ViewRequest::Close(WindowKey::Preview))
+        );
+    }
+}

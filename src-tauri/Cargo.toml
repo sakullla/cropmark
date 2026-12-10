@@ -1,6 +1,9 @@
 [package]
 name = "cropmark"
 version = "0.3.48"
+# 迁移期同时存在 legacy `cropmark` 与 `cropmark-native` 两个 bin；默认仍指向
+# 旧壳，避免 `cargo run`/Tauri CLI 因多 bin 无法选择而破坏现有开发流程。
+default-run = "cropmark"
 description = "Cropmark screenshot tool"
 authors = ["Cropmark"]
 license = "GPL-3.0-only"
@@ -22,6 +25,18 @@ cc = "1"
 ab_glyph = "0.2.32"
 arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 base64 = "0.22"
+# R2/ADR-1:普通窗口的 winit 事件循环、egui 即时模式 UI 与 wgpu 渲染。
+# 只由 src/ui 与 cropmark-native 使用;旧 Tauri 壳不经过这些模块。
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.38", features = ["accesskit"] }
+egui-wgpu = { version = "0.38", features = ["winit"] }
+winit = { version = "0.30.13", features = ["rwh_06"] }
+wgpu = "30.0"
+# 建 surface/查询 adapter 需要把 wgpu 的 async API 阻塞到窗口初始化路径。
+pollster = "0.4"
+# R13:assets/icons/*.svg 在运行期栅格化并按强调色着色缓存。关闭默认的
+# 文本/系统字体/位图解码,只保留矢量渲染。
+resvg = { version = "0.51", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = "0.17.2"
 serde = { version = "1", features = ["derive"] }
@@ -134,7 +149,6 @@ objc2-foundation = { version = "0.3.2", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
-pollster = "0.4"
 url = "2"
 # 区域选区壳(selection/shell/linux.rs):X11 override-redirect 窗 +
 # MIT-SHM/XPutImage 呈现;libc 用于共享内存段(shmget/shmat)。
@@ -144,6 +158,8 @@ libc = "0.2"
 # R4 测试:按内容生成二维码样例图,验证解码成功/失败路径(仅测试构建,不随包分发)。
 [dev-dependencies]
 qrcode = { version = "0.14.1", default-features = false }
+# R2/R13:普通窗口的无头交互测试(键盘焦点、AccessKit 角色与标签)。
+egui_kittest = "0.38"
 
 # Keep the app debuggable without running full-resolution image codecs unoptimized.
 [profile.dev.package.cropmark]
