@@ -18,6 +18,7 @@ use super::guide::{self, GuideOutcome, GuideView};
 use super::history::{self, HistoryCommand, HistoryOutcome, HistoryView};
 use super::icons::{Icon, IconCache};
 use super::pin::{self as pin_view, PinCommand, PinOutcome, PinView};
+use super::preview::{self as preview_view, PreviewCommand, PreviewOutcome, PreviewView};
 use super::settings::{self, SettingsCommand, SettingsOutcome, SettingsView};
 use super::theme::{Accent, Theme, ThemeMode};
 use super::toast::{ToastOutcome, ToastView};
@@ -32,6 +33,7 @@ pub enum ViewRequest {
     Settings(Vec<SettingsCommand>),
     History(Vec<HistoryCommand>),
     Pin(Vec<PinCommand>),
+    Preview(Vec<PreviewCommand>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +193,7 @@ pub enum WindowView {
     Delay(DelayView),
     Error(ErrorView),
     Pin(PinView),
+    Preview(PreviewView),
 }
 
 impl WindowView {
@@ -209,6 +212,7 @@ impl WindowView {
                 WindowKey::Pin(slot).label().into_owned(),
                 crate::pin::native_options(settings.pin.restore, crate::context::tray_available()),
             )),
+            WindowKey::Preview => Self::Preview(PreviewView::new(settings)),
             _ => Self::Shell(ShellView::new(theme.mode, theme.accent)),
         }
     }
@@ -230,6 +234,7 @@ impl WindowView {
                 settings.pin.restore,
                 crate::context::tray_available(),
             )),
+            Self::Preview(view) => view.sync(settings),
             // 提示窗口的文案每帧从 i18n 解析，不需要快照；主题由 egui 上下文提供。
             Self::Toast(_) | Self::Delay(_) | Self::Error(_) => {}
         }
@@ -245,6 +250,7 @@ impl WindowView {
             Self::Delay(view) => view.take_dirty(),
             Self::Error(view) => view.take_dirty(),
             Self::Pin(view) => view.take_dirty(),
+            Self::Preview(view) => view.take_dirty(),
         }
     }
 
@@ -286,6 +292,13 @@ impl WindowView {
     pub fn pin(&mut self) -> Option<&mut PinView> {
         match self {
             Self::Pin(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn preview(&mut self) -> Option<&mut PreviewView> {
+        match self {
+            Self::Preview(view) => Some(view),
             _ => None,
         }
     }
@@ -338,6 +351,11 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
         WindowView::Pin(view) => match pin_view::pin_ui(root, view) {
             PinOutcome::None => None,
             PinOutcome::Commands(commands) => Some(ViewRequest::Pin(commands)),
+        },
+        WindowView::Preview(view) => match preview_view::preview_ui(root, view) {
+            PreviewOutcome::None => None,
+            PreviewOutcome::Commands(commands) => Some(ViewRequest::Preview(commands)),
+            PreviewOutcome::Close => Some(ViewRequest::Close(WindowKey::Preview)),
         },
     }
 }
@@ -614,7 +632,7 @@ mod tests {
         ));
         assert!(matches!(
             WindowView::new(WindowKey::Preview, &settings, theme),
-            WindowView::Shell(_)
+            WindowView::Preview(_)
         ));
         assert!(matches!(
             WindowView::new(WindowKey::Pin(2), &settings, theme),
@@ -652,13 +670,15 @@ mod tests {
 
     #[test]
     fn close_button_targets_the_current_window_only() {
-        let mut harness = harness(WindowKey::Preview);
+        let mut harness = harness(WindowKey::RecordOverlay);
         harness.run();
-        harness.get_by_label(&text(ShellText::CloseWindow)).click();
+        harness
+            .get_by_label(&crate::i18n::t("settings.close"))
+            .click();
         harness.run();
         assert_eq!(
             harness.state().1.last(),
-            Some(&ViewRequest::Close(WindowKey::Preview))
+            Some(&ViewRequest::Close(WindowKey::RecordOverlay))
         );
     }
 }

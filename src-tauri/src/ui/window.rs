@@ -115,7 +115,9 @@ impl WindowKey {
             },
             Self::Preview => WindowSpec {
                 initial_size: (960.0, 640.0),
-                min_size: Some((480.0, 360.0)),
+                // 编辑器有工具条、样式栏与 OCR 面板；比旧 WebView 预览的最小
+                // 尺寸略大，避免主操作在最小窗口里折行到不可点。
+                min_size: Some((640.0, 480.0)),
                 resizable: true,
                 decorations: true,
                 transparent: false,

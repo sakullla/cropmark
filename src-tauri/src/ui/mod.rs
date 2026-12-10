@@ -18,8 +18,12 @@ pub mod theme;
 pub mod views;
 pub mod window;
 
+pub mod annotation;
 pub mod delay;
 pub mod error;
+pub mod ocr;
+pub mod preview;
+pub mod qr;
 pub mod toast;
 
 pub use dispatch::{

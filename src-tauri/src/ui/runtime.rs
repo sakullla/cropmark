@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::ViewportId;
@@ -28,12 +28,19 @@ use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand, UiDi
 use super::history::HistoryCommand;
 use super::manager::{CloseAction, OpenAction, WindowManager};
 use super::pin::PinCommand;
+use super::preview::{
+    PreviewCommand, PreviewInput, PreviewView, TransformDirection,
+};
 use super::settings::SettingsCommand;
 use super::theme::{Theme, ThemeMode};
 use super::toast::{work_area, TOAST_MARGIN};
 use super::views::{self, ViewRequest, WindowView};
 use super::window::WindowKey;
 
+use crate::annotate::FrameTransform;
+use crate::capture::session::{
+    self, PreviewSnapshot, PreviewTransformOutcome, RotationDirection,
+};
 use crate::platform::window_effects;
 
 pub const USAGE: &str = "\
@@ -124,6 +131,33 @@ enum WindowDisposal {
 struct PinPlacement {
     position: (f64, f64),
     size: (f64, f64),
+}
+
+/// 预览几何变换的种类（来自视图命令）。
+#[derive(Debug, Clone, Copy)]
+enum PreviewTransformKind {
+    RotateLeft,
+    RotateRight,
+    Crop {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+    Undo,
+    Redo,
+}
+
+/// 预览后台任务结果：变换/识别在主线程之外计算，完成后经 `RedrawAll`
+/// 唤醒主线程取回并落到视图。
+enum PreviewJob {
+    Transform {
+        result: Result<PreviewTransformOutcome, String>,
+        direction: TransformDirection,
+        note_key: &'static str,
+    },
+    Ocr(Result<crate::ocr::OcrDocument, String>),
+    Qr(Result<crate::qr::QrPayload, String>),
 }
 
 /// 抓取前后隐藏产品窗：始终隐藏复用，不因窗口规格的 `Destroy` 而销毁。
@@ -243,6 +277,8 @@ struct NativeApp {
     /// 新建贴图窗口的首次位置/尺寸：窗口以 `visible(false)` 创建，显示前就
     /// 落到目标位置，避免先居中再跳到光标处的闪烁。
     pin_placements: HashMap<WindowKey, PinPlacement>,
+    /// 预览后台任务的结果槽：同一时间只允许一个预览重活（变换/识别）。
+    preview_jobs: Arc<Mutex<Option<PreviewJob>>>,
     /// 最近一次指针交互的逻辑坐标（跨窗口），贴图沿光标位置创建时使用。
     last_cursor: Option<(f64, f64)>,
     gpu: Option<GpuShared>,
@@ -283,6 +319,7 @@ impl NativeApp {
             window_keys: HashMap::new(),
             repaint_deadlines: BTreeMap::new(),
             pin_placements: HashMap::new(),
+            preview_jobs: Arc::new(Mutex::new(None)),
             last_cursor: None,
             gpu: None,
             fonts,
@@ -640,6 +677,9 @@ impl NativeApp {
             window_effects::apply_pin_effects(&window);
             self.seed_pin_view(key);
         }
+        if key == WindowKey::Preview {
+            self.seed_preview_view(key);
+        }
         self.manager.created(key);
         if key == WindowKey::Toast {
             place_toast_bottom_right(&window, event_loop);
@@ -963,6 +1003,9 @@ impl NativeApp {
             if matches!(key, WindowKey::Pin(_)) {
                 self.seed_pin_view(key);
             }
+            if key == WindowKey::Preview {
+                self.seed_preview_view(key);
+            }
             return;
         }
         // 记录还在但渲染器已丢失（例如创建中途失败）：重建一次。
@@ -1029,8 +1072,10 @@ impl NativeApp {
             self.finish_onboarding();
         }
         // 预览关闭：再标注来源贴图恢复置顶；内容由确认路径决定（取消不改图）。
+        // 关闭后清空会话，避免保留帧/标注在托盘常驻期间驻留内存。
         if key == WindowKey::Preview {
             self.finish_native_pin_edit();
+            session::close_preview(&crate::capture::CaptureHost);
         }
         if matches!(key, WindowKey::Pin(_)) {
             self.refresh_tray_click_through();
@@ -1107,6 +1152,11 @@ impl NativeApp {
                 }
                 ViewRequest::Pin(commands) => {
                     self.handle_pin_commands(event_loop, key, commands);
+                }
+                ViewRequest::Preview(commands) => {
+                    if key == WindowKey::Preview {
+                        self.handle_preview_commands(event_loop, commands);
+                    }
                 }
             }
         }
@@ -1321,6 +1371,597 @@ impl NativeApp {
             self.apply_pin_geometry(&pin);
             self.refresh_pin_view(&label);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 预览/标注编辑器（R4/R6/R11）
+    // -----------------------------------------------------------------------
+
+    fn preview_view(&mut self) -> Option<&mut PreviewView> {
+        self.views
+            .get_mut(&WindowKey::Preview)
+            .and_then(WindowView::preview)
+    }
+
+    fn preview_note(&mut self, key: &str) {
+        if let Some(view) = self.preview_view() {
+            view.set_note_key(key);
+        }
+        self.request_redraw(WindowKey::Preview);
+    }
+
+    fn preview_note_params(&mut self, key: &str, params: &[(&str, &str)]) {
+        if let Some(view) = self.preview_view() {
+            view.set_note_key_params(key, params);
+        }
+        self.request_redraw(WindowKey::Preview);
+    }
+
+    fn preview_error(&mut self, message: impl Into<String>) {
+        if let Some(view) = self.preview_view() {
+            view.set_error(message);
+        }
+        self.request_redraw(WindowKey::Preview);
+    }
+
+    /// 把当前预览会话灌入视图。同一代际重复唤出只重绘，不重置正在编辑的状态。
+    fn seed_preview_view(&mut self, key: WindowKey) {
+        if key != WindowKey::Preview {
+            return;
+        }
+        let host = crate::capture::CaptureHost;
+        let snapshot: PreviewSnapshot = match session::preview_snapshot(&host) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                // 已有画面时保留（例如抓取开始隐藏了预览又取消）：旧 WebView
+                // 也保留最后一次内容；只在从未载入过时显示载入失败。
+                if let Some(view) = self.preview_view() {
+                    if view.is_loaded() {
+                        view.set_error(error.user_message());
+                    } else {
+                        view.set_load_error(error.user_message());
+                    }
+                }
+                self.request_redraw(key);
+                return;
+            }
+        };
+        let same_session = self
+            .preview_view()
+            .is_some_and(|view| view.is_loaded() && view.generation() == snapshot.generation);
+        if !same_session {
+            let input = PreviewInput {
+                frame: snapshot.frame.clone(),
+                annotations: snapshot.annotations.clone(),
+                writeback: snapshot.writeback.clone(),
+                mode: snapshot.mode,
+                long_capture: snapshot.long_capture_enabled,
+                copy_state: snapshot.copy.code(),
+                generation: snapshot.generation,
+            };
+            let copy = snapshot.copy;
+            let writeback = snapshot.writeback.is_some();
+            let carried = !snapshot.annotations.is_empty();
+            if let Some(view) = self.preview_view() {
+                view.load(input);
+                // 携带说明与复制状态合并成一条提示（旧前端同一提示条语义）。
+                let mut notes = Vec::new();
+                if carried {
+                    notes.push(i18n::t("preview.note.inline_annotations"));
+                }
+                if writeback {
+                    notes.push(i18n::t("preview.copied_writeback"));
+                } else {
+                    match copy {
+                        crate::capture::ui::PreviewCopyState::Copied => {
+                            notes.push(i18n::t("preview.copied_clean"))
+                        }
+                        crate::capture::ui::PreviewCopyState::Failed => {}
+                        crate::capture::ui::PreviewCopyState::Disabled => {
+                            notes.push(i18n::t("preview.copied_disabled"))
+                        }
+                    }
+                }
+                if copy == crate::capture::ui::PreviewCopyState::Failed && !writeback {
+                    view.set_error(i18n::t("preview.copied_manual_failed"));
+                } else if !notes.is_empty() {
+                    view.set_note_text(notes.join(" · "), false);
+                }
+            }
+        }
+        // 壳上的「取字 / 识别二维码」标记在预览打开后消费一次。
+        let start_ocr = session::take_pending_preview_ocr(&host);
+        let start_qr = session::take_pending_preview_qr(&host);
+        if start_ocr {
+            self.start_preview_ocr();
+        } else if start_qr {
+            self.start_preview_qr();
+        }
+        self.request_redraw(key);
+    }
+
+    /// 预览帧 + 当前标注栅格化后的输出帧（未美化）。
+    fn preview_annotated_frame(&mut self) -> Result<crate::capture::buffer::Frame, String> {
+        let frame = session::current_preview_frame(&crate::capture::CaptureHost)
+            .map_err(|error| error.user_message())?;
+        // 复制/保存/贴图前提交进行中的文字，与旧前端一致：未提交的草稿不进入输出。
+        let annotations = match self.preview_view() {
+            Some(view) => {
+                view.editor.commit_text();
+                view.editor.export_list()
+            }
+            None => Vec::new(),
+        };
+        crate::export::annotated_frame(frame, &annotations)
+    }
+
+    fn start_preview_transform(&mut self, kind: PreviewTransformKind) {
+        let Some(view) = self.preview_view() else {
+            return;
+        };
+        // 一次只跑一个预览重活：忙时忽略重复点击/快捷键。
+        if view.busy {
+            return;
+        }
+        // 变换会重映射整份图元列表；先提交进行中的文字，避免草稿随结果丢失。
+        view.editor.commit_text();
+        let annotations = view.editor.annotations();
+        view.set_busy(true);
+        view.set_note_key("preview.note.transforming");
+        self.request_redraw(WindowKey::Preview);
+        // 坐标映射以变换前的帧尺寸为准（变换后宽高可能互换）；只读宽高，
+        // 不在 UI 线程复制整幅像素。
+        let size = session::preview_frame_size(&crate::capture::CaptureHost).unwrap_or((1, 1));
+        let (direction, note_key) = match kind {
+            PreviewTransformKind::RotateLeft => (
+                TransformDirection::Apply(FrameTransform::RotateCcw {
+                    width: f64::from(size.0),
+                }),
+                "preview.note.rotated_left",
+            ),
+            PreviewTransformKind::RotateRight => (
+                TransformDirection::Apply(FrameTransform::RotateCw {
+                    height: f64::from(size.1),
+                }),
+                "preview.note.rotated_right",
+            ),
+            PreviewTransformKind::Crop { x, y, .. } => (
+                TransformDirection::Apply(FrameTransform::Crop {
+                    dx: -f64::from(x),
+                    dy: -f64::from(y),
+                }),
+                "preview.note.cropped",
+            ),
+            PreviewTransformKind::Undo => (TransformDirection::Undo, "preview.note.transform_undone"),
+            PreviewTransformKind::Redo => (TransformDirection::Redo, "preview.note.transform_redone"),
+        };
+        let slot = self.preview_jobs.clone();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cropmark-preview-transform".into())
+            .spawn(move || {
+                let result = match kind {
+                    PreviewTransformKind::RotateLeft => {
+                        pollster::block_on(session::rotate_preview(
+                            RotationDirection::Left,
+                            annotations,
+                        ))
+                    }
+                    PreviewTransformKind::RotateRight => {
+                        pollster::block_on(session::rotate_preview(
+                            RotationDirection::Right,
+                            annotations,
+                        ))
+                    }
+                    PreviewTransformKind::Crop { x, y, width, height } => {
+                        pollster::block_on(session::crop_preview(
+                            x,
+                            y,
+                            width,
+                            height,
+                            annotations,
+                        ))
+                    }
+                    PreviewTransformKind::Undo => {
+                        pollster::block_on(session::undo_preview_transform())
+                    }
+                    PreviewTransformKind::Redo => {
+                        pollster::block_on(session::redo_preview_transform())
+                    }
+                }
+                .map_err(|error| error.user_message());
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(PreviewJob::Transform {
+                        result,
+                        direction,
+                        note_key,
+                    });
+                }
+                let _ = proxy.send_event(NativeEvent::RedrawAll);
+            });
+        if spawned.is_err() {
+            if let Some(view) = self.preview_view() {
+                view.set_busy(false);
+            }
+            self.preview_error(i18n::t("error.capture.thread_failed"));
+        }
+    }
+
+    fn start_preview_ocr(&mut self) {
+        if let Some(view) = self.preview_view() {
+            if view.busy {
+                return;
+            }
+            view.show_ocr();
+            view.ocr.start();
+            view.set_busy(true);
+        }
+        self.request_redraw(WindowKey::Preview);
+        let slot = self.preview_jobs.clone();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cropmark-preview-ocr".into())
+            .spawn(move || {
+                let result = session::current_preview_frame(&crate::capture::CaptureHost)
+                    .map_err(|error| error.user_message())
+                    .and_then(|frame| super::ocr::recognize(&frame));
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(PreviewJob::Ocr(result));
+                }
+                let _ = proxy.send_event(NativeEvent::RedrawAll);
+            });
+        if spawned.is_err() {
+            let message = i18n::t("error.capture.thread_failed");
+            if let Some(view) = self.preview_view() {
+                view.set_busy(false);
+                view.ocr.fail(message.clone());
+            }
+            self.preview_error(message);
+        }
+    }
+
+    fn start_preview_qr(&mut self) {
+        if let Some(view) = self.preview_view() {
+            if view.busy {
+                return;
+            }
+            view.show_qr();
+            view.qr.start();
+            view.set_busy(true);
+        }
+        self.request_redraw(WindowKey::Preview);
+        let slot = self.preview_jobs.clone();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cropmark-preview-qr".into())
+            .spawn(move || {
+                let result = session::current_preview_frame(&crate::capture::CaptureHost)
+                    .map_err(|error| error.user_message())
+                    .and_then(|frame| super::qr::recognize(&frame));
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(PreviewJob::Qr(result));
+                }
+                let _ = proxy.send_event(NativeEvent::RedrawAll);
+            });
+        if spawned.is_err() {
+            let message = i18n::t("error.capture.thread_failed");
+            if let Some(view) = self.preview_view() {
+                view.set_busy(false);
+                view.qr.fail(message.clone());
+            }
+            self.preview_error(message);
+        }
+    }
+
+    /// 取回后台预览任务结果并落到视图。窗口已关闭时静默丢弃。
+    fn poll_preview_jobs(&mut self, _event_loop: &ActiveEventLoop) {
+        let job = self
+            .preview_jobs
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let Some(job) = job else {
+            return;
+        };
+        if !self.renderers.contains_key(&WindowKey::Preview) {
+            return;
+        }
+        match job {
+            PreviewJob::Transform {
+                result,
+                direction,
+                note_key,
+            } => match result {
+                Ok(outcome) => {
+                    if let Some(view) = self.preview_view() {
+                        view.apply_transform(outcome, direction, note_key);
+                    }
+                    if let Ok(frame) =
+                        session::current_preview_frame(&crate::capture::CaptureHost)
+                    {
+                        if let Some(view) = self.preview_view() {
+                            view.set_frame_pixels(frame);
+                        }
+                    }
+                }
+                Err(message) => {
+                    if let Some(view) = self.preview_view() {
+                        view.set_busy(false);
+                        view.set_error(message);
+                    }
+                }
+            },
+            PreviewJob::Ocr(result) => {
+                if let Some(view) = self.preview_view() {
+                    view.apply_ocr(result);
+                }
+            }
+            PreviewJob::Qr(result) => {
+                if let Some(view) = self.preview_view() {
+                    view.apply_qr(result);
+                }
+            }
+        }
+        self.request_redraw(WindowKey::Preview);
+    }
+
+    fn handle_preview_commands(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        commands: Vec<PreviewCommand>,
+    ) {
+        for command in commands {
+            if self.handle_preview_command(event_loop, command) {
+                break;
+            }
+        }
+        self.request_redraw(WindowKey::Preview);
+    }
+
+    /// 返回 `true` 表示预览窗口已关闭，后续命令不再执行。
+    fn handle_preview_command(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        command: PreviewCommand,
+    ) -> bool {
+        match command {
+            PreviewCommand::Close => {
+                self.close_window(event_loop, WindowKey::Preview);
+                true
+            }
+            PreviewCommand::Copy => {
+                // 先复制（内部会提交进行中的文字），再据最终图元列表选择提示。
+                let result = self.preview_copy();
+                let annotated = self
+                    .preview_view()
+                    .is_some_and(|view| !view.editor.export_list().is_empty());
+                match result {
+                    Ok(()) => {
+                        if annotated {
+                            self.preview_note("preview.copied_annotated");
+                        } else {
+                            self.preview_note("preview.copied_clean");
+                        }
+                    }
+                    Err(message) => self.preview_error(message),
+                }
+                false
+            }
+            PreviewCommand::Save => {
+                match self.preview_save() {
+                    Ok(Some(name)) => self.preview_note_params("preview.note.saved", &[("name", &name)]),
+                    Ok(None) => self.preview_note("preview.note.save_canceled"),
+                    Err(message) => self.preview_error(message),
+                }
+                false
+            }
+            PreviewCommand::Pin => {
+                match self.preview_pin(event_loop) {
+                    Ok(()) => self.preview_note("preview.note.pinned"),
+                    Err(message) => self.preview_error(message),
+                }
+                false
+            }
+            PreviewCommand::UpdatePin => {
+                match self.preview_update_pin(event_loop) {
+                    Ok(()) => true,
+                    Err(message) => {
+                        self.preview_error(message);
+                        false
+                    }
+                }
+            }
+            PreviewCommand::CaptureAgain => {
+                match session::capture_again_long() {
+                    Ok(()) => {}
+                    Err(message) => self.preview_error(message),
+                }
+                false
+            }
+            PreviewCommand::RotateLeft => {
+                self.start_preview_transform(PreviewTransformKind::RotateLeft);
+                false
+            }
+            PreviewCommand::RotateRight => {
+                self.start_preview_transform(PreviewTransformKind::RotateRight);
+                false
+            }
+            PreviewCommand::Crop { x, y, width, height } => {
+                self.start_preview_transform(PreviewTransformKind::Crop {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+                false
+            }
+            PreviewCommand::UndoTransform => {
+                self.start_preview_transform(PreviewTransformKind::Undo);
+                false
+            }
+            PreviewCommand::RedoTransform => {
+                self.start_preview_transform(PreviewTransformKind::Redo);
+                false
+            }
+            PreviewCommand::RecognizeOcr => {
+                self.start_preview_ocr();
+                false
+            }
+            PreviewCommand::RecognizeQr => {
+                self.start_preview_qr();
+                false
+            }
+            PreviewCommand::CopyOcrAll => {
+                let text = self.preview_view().and_then(|view| view.ocr.all_text());
+                match text {
+                    Some(text) => match crate::clipboard::copy_text(&text) {
+                        Ok(()) => self.preview_note("preview.note.ocr_all_copied"),
+                        Err(error) => self.preview_error(error.user_message()),
+                    },
+                    None => self.preview_error(crate::ocr::OcrError::NoText.user_message()),
+                }
+                false
+            }
+            PreviewCommand::CopyOcrSelected => {
+                let text = self.preview_view().and_then(|view| view.ocr.selected_text());
+                match text {
+                    Some(text) => match crate::clipboard::copy_text(&text) {
+                        Ok(()) => self.preview_note("preview.note.ocr_copied"),
+                        Err(error) => self.preview_error(error.user_message()),
+                    },
+                    None => self.preview_error(crate::ocr::OcrError::NoSelection.user_message()),
+                }
+                false
+            }
+            PreviewCommand::CopyOcrFragment(fragment) => {
+                let full = self
+                    .preview_view()
+                    .map(|view| view.ocr.full_text())
+                    .unwrap_or_default();
+                let normalized = full.replace("\r\n", "\n").replace('\r', "\n");
+                let trimmed = fragment.trim();
+                if trimmed.is_empty() || !normalized.contains(trimmed) {
+                    self.preview_error(crate::ocr::OcrError::NoSelection.user_message());
+                } else {
+                    match crate::clipboard::copy_text(trimmed) {
+                        Ok(()) => self.preview_note("preview.note.ocr_fragment_copied"),
+                        Err(error) => self.preview_error(error.user_message()),
+                    }
+                }
+                false
+            }
+            PreviewCommand::CopyQr(text) => {
+                let known = self
+                    .preview_view()
+                    .is_some_and(|view| view.qr.codes.iter().any(|code| code.text == text));
+                if !known {
+                    self.preview_error(crate::qr::QrError::NoResult.user_message());
+                } else {
+                    match crate::qr::copy_content(super::qr::runtime(), &text) {
+                        Ok(_) => self.preview_note("preview.note.qr_copied"),
+                        Err(message) => self.preview_error(message),
+                    }
+                }
+                false
+            }
+            PreviewCommand::SetQuality(quality) => {
+                let mut next = self.settings.clone();
+                next.export.quality = quality;
+                self.apply_settings(next, true);
+                false
+            }
+            PreviewCommand::SetBeautify(enabled) => {
+                let mut next = self.settings.clone();
+                next.export.apply_beautify = enabled;
+                self.apply_settings(next, true);
+                false
+            }
+            PreviewCommand::SetBeautifyPreset(preset) => {
+                let mut next = self.settings.clone();
+                next.export.beautify.preset = preset;
+                self.apply_settings(next, true);
+                false
+            }
+            PreviewCommand::Reload => {
+                if let Some(view) = self.preview_view() {
+                    view.invalidate_session();
+                }
+                self.seed_preview_view(WindowKey::Preview);
+                false
+            }
+        }
+    }
+
+    fn preview_copy(&mut self) -> Result<(), String> {
+        let rendered = self.preview_annotated_frame()?;
+        let output = crate::export::compose_output(rendered, &self.settings.export)?;
+        crate::clipboard::copy_frame(&output).map_err(|error| error.user_message())
+    }
+
+    /// 预览保存：对话框扩展名决定格式，返回 `Ok(None)` 表示取消。
+    fn preview_save(&mut self) -> Result<Option<String>, String> {
+        let rendered = self.preview_annotated_frame()?;
+        let export = self.settings.export.clone();
+        let fallback = export.last_format;
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter(
+                i18n::t("dialog.images_filter"),
+                &["png", "jpg", "jpeg", "webp"],
+            )
+            .set_file_name(crate::export::suggested_file_name(
+                &export,
+                session::current_capture_mode(&crate::capture::CaptureHost),
+                crate::export::FileNaming::Preview,
+                fallback.extension(),
+            ))
+            .set_title(i18n::t("dialog.save_capture_title"));
+        if let Some(directory) = export.existing_directory() {
+            dialog = dialog.set_directory(directory);
+        }
+        let Some(file) = dialog.save_file() else {
+            return Ok(None);
+        };
+        let output = crate::export::compose_output(rendered, &export)?;
+        let (path, format) = crate::export::resolve_target(file, fallback);
+        let path = crate::filename_template::unique_path(&path);
+        write_preview_export(&path, &output, format, export.quality.value())?;
+        session::mark_preview_file_written(&crate::capture::CaptureHost);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| crate::export::default_capture_file_name(format.extension()));
+
+        let mut next = self.settings.clone();
+        next.export.last_format = format;
+        next.export.last_dir = path
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned());
+        next.export.quality = export.quality;
+        self.apply_settings(next, true);
+        Ok(Some(name))
+    }
+
+    fn preview_pin(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let rendered = self.preview_annotated_frame()?;
+        let work = self.pin_work_area(event_loop);
+        let pin = crate::pin::native_open_pin(rendered, None, self.last_cursor, work)?;
+        self.open_pin_window(event_loop, pin)
+            .map_err(|error| error.to_string())
+    }
+
+    /// 再标注确认：当前帧 + 标注栅格化后写回来源贴图并关闭预览。
+    fn preview_update_pin(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let Some(label) = session::writeback_target(&crate::capture::CaptureHost) else {
+            return Err(i18n::t("error.pin.not_editing"));
+        };
+        let rendered = self.preview_annotated_frame()?;
+        crate::pin::native_replace_content(&label, rendered)?;
+        if let Ok(pins) = crate::pin::native_reset_zoom(&label) {
+            self.apply_pin_geometry_set(pins);
+        }
+        self.refresh_pin_frame(&label);
+        self.close_window(event_loop, WindowKey::Preview);
+        Ok(())
     }
 
     fn save_pin_frame(&mut self, label: &str) -> Result<String, String> {
@@ -1920,6 +2561,58 @@ impl NativeApp {
     }
 }
 
+/// 预览保存的原子写盘：编码在写盘前完成，同目录临时文件改名，失败不留半成品
+/// （与 `export::write_export` 同一约定；该函数未导出给视图层）。
+fn write_preview_export(
+    path: &std::path::Path,
+    frame: &crate::capture::buffer::Frame,
+    format: crate::settings::ExportFormat,
+    quality: u8,
+) -> Result<(), String> {
+    use crate::capture::buffer as buffer;
+    let encoded = match format {
+        crate::settings::ExportFormat::Png => buffer::encode_png(frame),
+        crate::settings::ExportFormat::Jpeg => buffer::encode_jpeg(frame, quality),
+        crate::settings::ExportFormat::Webp => buffer::encode_webp(frame, quality),
+    }
+    .map_err(|error| {
+        let message = error.user_message();
+        if message.is_empty() {
+            i18n::t("error.capture.export")
+        } else {
+            message
+        }
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cropmark");
+    let partial = path.with_file_name(format!(".{name}.{}.cropmark-part", std::process::id()));
+    std::fs::write(&partial, &encoded).map_err(|error| save_path_error(path, &error))?;
+    if let Err(error) = std::fs::rename(&partial, path) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(save_path_error(path, &error));
+    }
+    log::info!(
+        "preview save wrote format={} bytes={} size={}x{}",
+        format.extension(),
+        encoded.len(),
+        frame.width,
+        frame.height
+    );
+    Ok(())
+}
+
+fn save_path_error(path: &std::path::Path, error: &std::io::Error) -> String {
+    i18n::tp(
+        "error.capture.save_to_path",
+        &[
+            ("path", &path.display().to_string()),
+            ("error", &error.to_string()),
+        ],
+    )
+}
+
 /// 更新确认：主线程模态框；不可自更新形态确认后打开发布页，否则启动后台安装。
 fn confirm_and_install_update(proxy: &EventLoopProxy<NativeEvent>, version: &str) {
     let form = crate::updater::current_install_form();
@@ -2239,12 +2932,16 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                     renderer.window().request_redraw();
                 }
             }
-            NativeEvent::RedrawAll => self.request_all_redraw(),
+            NativeEvent::RedrawAll => {
+                self.poll_preview_jobs(event_loop);
+                self.request_all_redraw();
+            }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // 事件循环醒来时的兜底：宿主也可能通过 `run_on_ui` 以外的路径投递。
+        self.poll_preview_jobs(event_loop);
         self.pump_feedback_requests(event_loop);
         let now = Instant::now();
         if now >= self.next_monitor_check {
@@ -2820,6 +3517,45 @@ mod tests {
             WindowDisposal::Destroy,
             WindowKey::Preview
         ));
+    }
+
+    #[test]
+    fn preview_export_writes_png_jpeg_and_webp_and_reports_failures() {
+        use crate::capture::buffer::{accept_buffer, decode_png, RawBuffer};
+        use crate::settings::ExportFormat;
+
+        let frame = accept_buffer(RawBuffer::ready(
+            16,
+            12,
+            vec![40u8; 16 * 12 * 4],
+        ))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "cropmark-preview-save-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png = dir.join("shot.png");
+        write_preview_export(&png, &frame, ExportFormat::Png, 90).unwrap();
+        assert_eq!(decode_png(&std::fs::read(&png).unwrap()).unwrap().rgba, frame.rgba);
+
+        let jpeg = dir.join("shot.jpg");
+        write_preview_export(&jpeg, &frame, ExportFormat::Jpeg, 75).unwrap();
+        assert!(std::fs::read(&jpeg).unwrap().starts_with(&[0xFF, 0xD8]));
+
+        let webp = dir.join("shot.webp");
+        write_preview_export(&webp, &frame, ExportFormat::Webp, 75).unwrap();
+        let bytes = std::fs::read(&webp).unwrap();
+        assert!(bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP");
+
+        let missing = dir.join("missing").join("shot.png");
+        let error = write_preview_export(&missing, &frame, ExportFormat::Png, 90).unwrap_err();
+        assert!(error.contains("无法保存到"), "got {error}");
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

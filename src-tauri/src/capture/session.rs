@@ -2176,6 +2176,102 @@ pub fn preview_frame(app: &CaptureHost) -> Result<PreviewPayload, CaptureError> 
     })
 }
 
+/// 原生预览窗口的只读会话快照：冻结帧、随帧携带的标注、复制状态、贴图
+/// 回写目标与采集模式。视图初始化、OCR/二维码识别与保存/复制都从这里取
+/// 同一代际的数据，避免多次读取之间会话被替换。
+#[derive(Debug, Clone)]
+pub struct PreviewSnapshot {
+    pub frame: Frame,
+    pub annotations: Vec<Annotation>,
+    pub copy: ui::PreviewCopyState,
+    pub writeback: Option<String>,
+    pub mode: CaptureMode,
+    pub long_capture_enabled: bool,
+    pub generation: u64,
+}
+
+/// 当前预览帧尺寸；只读宽高，不复制整幅像素（变换前后的坐标映射用）。
+pub fn preview_frame_size(host: &impl HostArg) -> Option<(u32, u32)> {
+    with_session(&host.capture_host(), |session| {
+        session
+            .as_ref()
+            .and_then(|current| current.freeze.as_ref())
+            .map(|frame| (frame.width, frame.height))
+    })
+}
+
+pub fn preview_snapshot(host: &impl HostArg) -> Result<PreviewSnapshot, CaptureError> {
+    preview_snapshot_core(&host.capture_host())
+}
+
+fn preview_snapshot_core(app: &CaptureHost) -> Result<PreviewSnapshot, CaptureError> {
+    let now = Instant::now();
+    let (frame, annotations, copy, writeback, mode, generation) =
+        with_session_mut(app, |session| {
+            let current = session
+                .as_mut()
+                .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
+            if current.cancelled {
+                return Err(CaptureError::cancelled());
+            }
+            if frame_expired(current, now) {
+                current.freeze = None;
+                current.frame_deadline = None;
+            }
+            let frame = current
+                .freeze
+                .clone()
+                .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
+            let (annotations, copy) = current
+                .preview
+                .as_ref()
+                .and_then(|payload| preview_carried(&payload.bytes))
+                .unwrap_or_else(|| (Vec::new(), ui::PreviewCopyState::Disabled));
+            Ok((
+                frame,
+                annotations,
+                copy,
+                current.writeback.clone(),
+                current.mode,
+                current.generation,
+            ))
+        })?;
+    Ok(PreviewSnapshot {
+        frame,
+        annotations,
+        copy,
+        writeback,
+        mode,
+        long_capture_enabled: super::capture_settings().long_capture,
+        generation,
+    })
+}
+
+/// 预览载荷头部（宽度/高度/缩放/复制状态/标注长度）之后是标注 JSON 与 PNG。
+/// 头部不完整或越界时返回 `None`，由调用方按无标注处理，不伪造内容。
+fn preview_carried(bytes: &[u8]) -> Option<(Vec<Annotation>, ui::PreviewCopyState)> {
+    const HEADER: usize = 24;
+    if bytes.len() < HEADER {
+        return None;
+    }
+    let mut copy = [0u8; 4];
+    copy.copy_from_slice(&bytes[16..20]);
+    let copy = match u32::from_le_bytes(copy) {
+        1 => ui::PreviewCopyState::Copied,
+        2 => ui::PreviewCopyState::Failed,
+        _ => ui::PreviewCopyState::Disabled,
+    };
+    let mut length = [0u8; 4];
+    length.copy_from_slice(&bytes[20..24]);
+    let length = u32::from_le_bytes(length) as usize;
+    let end = HEADER.checked_add(length)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let annotations = serde_json::from_slice(&bytes[HEADER..end]).unwrap_or_default();
+    Some((annotations, copy))
+}
+
 /// 当前预览/静默会话的采集模式,供文件名模板 `{mode}` 使用。
 pub fn current_capture_mode(host: &impl HostArg) -> Option<CaptureMode> {
     current_capture_mode_core(&host.capture_host())
@@ -5264,6 +5360,39 @@ mod tests {
         let error = CaptureError::cancelled();
         assert!(finish_error(&CaptureHost, error).is_ok());
         assert!(last_error(&CaptureHost).is_none());
+    }
+
+    #[test]
+    fn preview_payload_header_round_trips_carried_annotations() {
+        let frame = Frame {
+            width: 2,
+            height: 1,
+            rgba: vec![0u8; 8],
+            scale: 2.0,
+        };
+        let annotations = vec![Annotation::Rect {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+            color: crate::annotate::DEFAULT_COLOR.into(),
+            stroke_width: None,
+        }];
+        let payload = ui::preview_payload(
+            &frame,
+            b"PNG",
+            ui::PreviewCopyState::Copied,
+            &annotations,
+        );
+        let (carried, copy) = preview_carried(&payload.bytes).expect("header parses");
+        assert_eq!(carried, annotations);
+        assert_eq!(copy, ui::PreviewCopyState::Copied);
+
+        // 头部不完整或标注长度越界都按“无标注”处理，不越界读取。
+        assert!(preview_carried(&payload.bytes[..10]).is_none());
+        let mut broken = payload.bytes.clone();
+        broken[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(preview_carried(&broken).is_none());
     }
 
     #[test]
