@@ -5,15 +5,20 @@
 //! 验证多窗口、AccessKit 语义、键盘焦点与主题即时应用。后续视图任务替换
 //! `shell_ui` 即可，窗口管理接口不变。
 
+use std::time::Instant;
+
 use egui::{Id, RichText, Ui, Vec2};
 
 use crate::i18n::{self, Language};
 use crate::settings::StoredSettings;
 
+use super::delay::{self, DelayOutcome, DelayView};
+use super::error::{ErrorOutcome, ErrorView};
 use super::guide::{self, GuideOutcome, GuideView};
 use super::icons::{Icon, IconCache};
 use super::settings::{self, SettingsCommand, SettingsOutcome, SettingsView};
 use super::theme::{Accent, Theme, ThemeMode};
+use super::toast::{ToastOutcome, ToastView};
 use super::window::WindowKey;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -177,6 +182,9 @@ pub enum WindowView {
     Shell(ShellView),
     Settings(SettingsView),
     Guide(GuideView),
+    Toast(ToastView),
+    Delay(DelayView),
+    Error(ErrorView),
 }
 
 impl WindowView {
@@ -187,6 +195,9 @@ impl WindowView {
                 crate::autostart::current_state(),
             )),
             WindowKey::Guide => Self::Guide(GuideView::new(settings.clone())),
+            WindowKey::Toast => Self::Toast(ToastView::new()),
+            WindowKey::CaptureDelay => Self::Delay(DelayView::new()),
+            WindowKey::CaptureError => Self::Error(ErrorView::new()),
             _ => Self::Shell(ShellView::new(theme.mode, theme.accent)),
         }
     }
@@ -203,6 +214,8 @@ impl WindowView {
             }
             Self::Settings(view) => view.sync(settings),
             Self::Guide(view) => view.sync(settings),
+            // 提示窗口的文案每帧从 i18n 解析，不需要快照；主题由 egui 上下文提供。
+            Self::Toast(_) | Self::Delay(_) | Self::Error(_) => {}
         }
     }
 
@@ -211,6 +224,9 @@ impl WindowView {
             Self::Shell(view) => std::mem::take(&mut view.dirty),
             Self::Settings(view) => std::mem::take(&mut view.dirty),
             Self::Guide(view) => std::mem::take(&mut view.dirty),
+            Self::Toast(view) => view.take_dirty(),
+            Self::Delay(view) => view.take_dirty(),
+            Self::Error(view) => view.take_dirty(),
         }
     }
 
@@ -220,9 +236,30 @@ impl WindowView {
             _ => None,
         }
     }
+
+    pub fn toast(&mut self) -> Option<&mut ToastView> {
+        match self {
+            Self::Toast(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn delay(&mut self) -> Option<&mut DelayView> {
+        match self {
+            Self::Delay(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn error(&mut self) -> Option<&mut ErrorView> {
+        match self {
+            Self::Error(view) => Some(view),
+            _ => None,
+        }
+    }
 }
 
-/// 顶层窗口内容：设置/帮助使用各自布局，其余窗口沿用骨架占位。
+/// 顶层窗口内容：设置/帮助使用各自布局，其它窗口沿用骨架占位。
 pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option<ViewRequest> {
     match view {
         WindowView::Shell(shell) => {
@@ -244,6 +281,22 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
         WindowView::Guide(guide) => match guide::guide_ui(root, guide) {
             GuideOutcome::None => None,
             GuideOutcome::Close => Some(ViewRequest::Close(WindowKey::Guide)),
+        },
+        WindowView::Toast(view) => match view.ui(root, Instant::now()) {
+            ToastOutcome::None => None,
+            ToastOutcome::Hide => Some(ViewRequest::Close(WindowKey::Toast)),
+        },
+        WindowView::Delay(view) => match view.ui(root, Instant::now()) {
+            DelayOutcome::None => None,
+            DelayOutcome::Cancel => {
+                delay::request_cancel();
+                Some(ViewRequest::Close(WindowKey::CaptureDelay))
+            }
+            DelayOutcome::Elapsed => Some(ViewRequest::Close(WindowKey::CaptureDelay)),
+        },
+        WindowView::Error(view) => match view.ui(root) {
+            ErrorOutcome::None => None,
+            ErrorOutcome::Close => Some(ViewRequest::Close(WindowKey::CaptureError)),
         },
     }
 }
@@ -486,7 +539,7 @@ mod tests {
 
     #[test]
     fn compact_floating_window_only_offers_status_and_close() {
-        let mut harness = harness(WindowKey::Toast);
+        let mut harness = harness(WindowKey::RecordControl);
         harness.run();
         harness.check_accessibility();
         assert!(harness
@@ -498,8 +551,30 @@ mod tests {
         harness.run();
         assert_eq!(
             harness.state().1.last(),
-            Some(&ViewRequest::Close(WindowKey::Toast))
+            Some(&ViewRequest::Close(WindowKey::RecordControl))
         );
+    }
+
+    #[test]
+    fn feedback_windows_use_dedicated_views() {
+        let settings = StoredSettings::default();
+        let theme = Theme::with(ThemeMode::Light, Accent::Cobalt);
+        assert!(matches!(
+            WindowView::new(WindowKey::Toast, &settings, theme),
+            WindowView::Toast(_)
+        ));
+        assert!(matches!(
+            WindowView::new(WindowKey::CaptureDelay, &settings, theme),
+            WindowView::Delay(_)
+        ));
+        assert!(matches!(
+            WindowView::new(WindowKey::CaptureError, &settings, theme),
+            WindowView::Error(_)
+        ));
+        assert!(matches!(
+            WindowView::new(WindowKey::Preview, &settings, theme),
+            WindowView::Shell(_)
+        ));
     }
 
     #[test]

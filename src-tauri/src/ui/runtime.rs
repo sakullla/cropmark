@@ -23,6 +23,7 @@ use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand};
 use super::manager::{CloseAction, OpenAction, WindowManager};
 use super::settings::SettingsCommand;
 use super::theme::{Theme, ThemeMode};
+use super::toast::TOAST_MARGIN;
 use super::views::{self, ViewRequest, WindowView};
 use super::window::WindowKey;
 
@@ -272,7 +273,11 @@ impl NativeApp {
             .entry(key)
             .or_insert_with(|| WindowView::new(key, &self.settings, self.theme));
         self.manager.created(key);
-        center_on_current_monitor(&window);
+        if key == WindowKey::Toast {
+            place_bottom_right(&window);
+        } else {
+            center_on_current_monitor(&window);
+        }
         window.set_visible(true);
         if spec.focus_on_create {
             window.focus_window();
@@ -394,7 +399,9 @@ impl NativeApp {
         }
 
         if repaint {
-            self.repaint_deadlines.remove(&key);
+            // 立即重绘时保留本帧登记的 delayed deadline：视图可能只在这一帧
+            // 调用一次 `request_repaint_after`（自动隐藏、tooltip 等），删掉会
+            // 让事件循环睡过截止时间。下一帧若不再需要，会按 None 自然清除。
             if let Some(renderer) = self.renderers.get(&key) {
                 renderer.window().request_redraw();
             }
@@ -538,9 +545,51 @@ impl NativeApp {
             }
             UiCommand::Close(key) => self.close_window(event_loop, key),
             UiCommand::Focus(key) => self.reveal_window(event_loop, key),
-            UiCommand::Task(task) => task(),
+            UiCommand::Task(task) => {
+                task();
+                self.pump_feedback_requests(event_loop);
+            }
             UiCommand::Event(event) => self.handle_app_event(event_loop, event),
             UiCommand::Quit => event_loop.exit(),
+        }
+    }
+
+    /// 取走抓取宿主投递的延时/失败窗请求。两者都不带自己的计时线程，
+    /// 窗口生命周期完全由主线程状态机管理。
+    fn pump_feedback_requests(&mut self, event_loop: &ActiveEventLoop) {
+        while let Some(request) = super::delay::take_request() {
+            if let Err(error) = self.open_window(event_loop, WindowKey::CaptureDelay) {
+                log::error!("open capture-delay failed: {error}");
+                continue;
+            }
+            if let Some(view) = self
+                .views
+                .get_mut(&WindowKey::CaptureDelay)
+                .and_then(WindowView::delay)
+            {
+                view.begin(request.delay_ms, Instant::now());
+            }
+            self.request_redraw(WindowKey::CaptureDelay);
+        }
+        if let Some(error) = super::error::take_request() {
+            if let Err(open_error) = self.open_window(event_loop, WindowKey::CaptureError) {
+                log::error!("open capture-error failed: {open_error}");
+                return;
+            }
+            if let Some(view) = self
+                .views
+                .get_mut(&WindowKey::CaptureError)
+                .and_then(WindowView::error)
+            {
+                view.show(error);
+            }
+            self.request_redraw(WindowKey::CaptureError);
+        }
+    }
+
+    fn request_redraw(&self, key: WindowKey) {
+        if let Some(renderer) = self.renderers.get(&key) {
+            renderer.window().request_redraw();
         }
     }
 
@@ -556,15 +605,22 @@ impl NativeApp {
                 let _ = self.open_window(event_loop, WindowKey::Guide);
             }
             AppEvent::Toast(message) => {
+                let message = message.trim();
+                if message.is_empty() {
+                    return;
+                }
                 if let Err(error) = self.open_window(event_loop, WindowKey::Toast) {
                     log::error!("open toast failed: {error}");
+                    return;
                 }
-                if let Some(WindowView::Shell(view)) = self.views.get_mut(&WindowKey::Toast) {
-                    view.set_status(message);
+                if let Some(view) = self
+                    .views
+                    .get_mut(&WindowKey::Toast)
+                    .and_then(WindowView::toast)
+                {
+                    view.show(message, Instant::now());
                 }
-                if let Some(renderer) = self.renderers.get(&WindowKey::Toast) {
-                    renderer.window().request_redraw();
-                }
+                self.request_redraw(WindowKey::Toast);
             }
             AppEvent::ThemeChanged | AppEvent::SettingsChanged | AppEvent::LanguageChanged => {
                 self.reload_settings();
@@ -696,6 +752,8 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // 事件循环醒来时的兜底：宿主也可能通过 `run_on_ui` 以外的路径投递。
+        self.pump_feedback_requests(event_loop);
         let now = Instant::now();
         let mut due = Vec::new();
         self.repaint_deadlines.retain(|key, deadline| {
@@ -1022,6 +1080,36 @@ fn center_on_current_monitor(window: &Window) {
     window.set_outer_position(LogicalPosition::new(x, y));
 }
 
+/// Toast 固定在工作区右下角，使用与旧实现相同的 32px 留白。
+fn place_bottom_right(window: &Window) {
+    let Some(monitor) = window.current_monitor() else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let monitor_position = monitor.position().to_logical::<f64>(scale);
+    let monitor_size = monitor.size().to_logical::<f64>(scale);
+    let window_size = window.outer_size().to_logical::<f64>(scale);
+    let (x, y) = bottom_right_origin(
+        (monitor_position.x, monitor_position.y),
+        (monitor_size.width, monitor_size.height),
+        (window_size.width, window_size.height),
+        TOAST_MARGIN as f64,
+    );
+    window.set_outer_position(LogicalPosition::new(x, y));
+}
+
+/// 右下角锚点（逻辑坐标）。负坐标显示器同样适用，窗口不会被推到工作区外。
+pub fn bottom_right_origin(
+    monitor_position: (f64, f64),
+    monitor_size: (f64, f64),
+    window_size: (f64, f64),
+    margin: f64,
+) -> (f64, f64) {
+    let x = monitor_position.0 + (monitor_size.0 - window_size.0 - margin).max(margin);
+    let y = monitor_position.1 + (monitor_size.1 - window_size.1 - margin).max(margin);
+    (x.round(), y.round())
+}
+
 /// 把窗口居中到指定显示器（逻辑坐标）。负坐标显示器同样适用。
 pub fn centered_origin(
     monitor_position: (f64, f64),
@@ -1087,6 +1175,23 @@ mod tests {
         assert_eq!(
             centered_origin((0.0, 0.0), (800.0, 600.0), (1000.0, 900.0)),
             (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn toast_anchor_uses_bottom_right_margin() {
+        assert_eq!(
+            bottom_right_origin((0.0, 0.0), (1920.0, 1080.0), (320.0, 62.0), 32.0),
+            (1568.0, 986.0)
+        );
+        // 负坐标显示器与过小的屏幕都不把窗口推到工作区外。
+        assert_eq!(
+            bottom_right_origin((-1920.0, 120.0), (1920.0, 1080.0), (320.0, 62.0), 32.0),
+            (-352.0, 1106.0)
+        );
+        assert_eq!(
+            bottom_right_origin((0.0, 0.0), (200.0, 50.0), (320.0, 62.0), 32.0),
+            (32.0, 32.0)
         );
     }
 }
