@@ -458,6 +458,9 @@ pub fn restore_pins() {
 pub fn pin_retained() {
     if let Some(app) = legacy_app() {
         crate::pin::pin_retained(app);
+    } else {
+        // native：抓取保留帧在主线程读取并建窗，后台线程只投递动作。
+        dispatch_ui(UiCommand::PinRetained);
     }
 }
 

@@ -427,7 +427,22 @@ impl NativeApp {
         }
         self.known_update = next;
         self.refresh_tray_from_settings();
+        self.seed_settings_known_update();
         self.request_redraw(WindowKey::Settings);
+    }
+
+    /// 启动静默检查/托盘检查写入的已知更新要落到设置页的「下载并安装」入口；
+    /// 窗口晚于检查创建时由本节重新灌入。
+    fn seed_settings_known_update(&mut self) {
+        let known = crate::updates::known_update_snapshot().map(|known| (known.version, known.url));
+        let changed = self
+            .views
+            .get_mut(&WindowKey::Settings)
+            .and_then(WindowView::settings)
+            .is_some_and(|view| view.seed_known_update(known));
+        if changed {
+            self.request_redraw(WindowKey::Settings);
+        }
     }
 
     /// 启动静默检查：设置开关在 4 秒延迟后重新读取，期间关闭则不联网。
@@ -561,6 +576,14 @@ impl NativeApp {
         if let Some((width, height)) = spec.min_size {
             attributes = attributes.with_min_inner_size(LogicalSize::new(width, height));
         }
+        // 贴图最小尺寸由 1x 逻辑尺寸动态决定；固定值会压制小图的 1:1/最小缩放。
+        if matches!(key, WindowKey::Pin(_)) {
+            if let Some(pin) = crate::pin::native_pin(key.label().as_ref()) {
+                let (width, height) =
+                    crate::pin::pin_min_size(pin.state.logical_width, pin.state.logical_height);
+                attributes = attributes.with_min_inner_size(LogicalSize::new(width, height));
+            }
+        }
         #[cfg(windows)]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -568,9 +591,8 @@ impl NativeApp {
         }
         #[cfg(not(windows))]
         {
-            // Linux X11/Wayland 与 macOS 的“跳过任务栏/空间”需要平台扩展，
-            // 由后续窗口效果任务接入；这里保留规格，不影响窗口创建。
-            let _ = spec.skip_taskbar;
+            // Linux X11 的任务栏隐藏走 EWMH，winit 创建属性没有对应接口；
+            // 窗口创建后由 `window_effects` 应用（贴图统一走 apply_pin_effects）。
         }
 
         let window = Arc::new(
@@ -578,6 +600,10 @@ impl NativeApp {
                 .create_window(attributes)
                 .map_err(|error| NativeError(format!("创建窗口 {} 失败: {error}", key.label())))?,
         );
+        #[cfg(not(windows))]
+        if spec.skip_taskbar && !matches!(key, WindowKey::Pin(_)) {
+            window_effects::set_skip_taskbar(&window, true);
+        }
 
         if self.theme.mode == ThemeMode::System {
             if let Some(theme) = window.theme() {
@@ -608,6 +634,7 @@ impl NativeApp {
             .or_insert_with(|| WindowView::new(key, &self.settings, self.theme));
         if key == WindowKey::Settings {
             self.seed_settings_feedback();
+            self.seed_settings_known_update();
         }
         if matches!(key, WindowKey::Pin(_)) {
             window_effects::apply_pin_effects(&window);
@@ -707,6 +734,9 @@ impl NativeApp {
         };
         let window = renderer.window();
         window.set_outer_position(LogicalPosition::new(pin.position.0, pin.position.1));
+        let (min_width, min_height) =
+            crate::pin::pin_min_size(pin.state.logical_width, pin.state.logical_height);
+        window.set_min_inner_size(Some(LogicalSize::new(min_width, min_height)));
         let _ = window.request_inner_size(LogicalSize::new(
             pin.state.window_width,
             pin.state.window_height,
@@ -815,6 +845,88 @@ impl NativeApp {
             }
         }
         self.monitor_areas(event_loop).into_iter().next()
+    }
+
+    /// 光标所在显示器的缩放因子；没有光标/显示器信息时退回第一块显示器。
+    /// 剪贴板文本贴图按该缩放排版，窗口逻辑尺寸与视觉大小在 DPI 间一致。
+    fn pin_scale(&self, event_loop: &ActiveEventLoop) -> f64 {
+        let cursor = self.last_cursor;
+        let monitor = event_loop.available_monitors().find(|monitor| {
+            let Some((x, y)) = cursor else {
+                return false;
+            };
+            let scale = monitor.scale_factor().max(f64::EPSILON);
+            let position = monitor.position().to_logical::<f64>(scale);
+            let size = monitor.size().to_logical::<f64>(scale);
+            x >= position.x
+                && y >= position.y
+                && x < position.x + size.width
+                && y < position.y + size.height
+        });
+        monitor
+            .or_else(|| event_loop.available_monitors().next())
+            .map(|monitor| monitor.scale_factor().max(f64::EPSILON))
+            .unwrap_or(1.0)
+    }
+
+    fn show_pin_toast(&self, message: String) {
+        if !message.trim().is_empty() {
+            crate::capture::ui::show_toast(&crate::capture::CaptureHost, &message);
+        }
+    }
+
+    /// native 剪贴板贴图：读取剪贴板、按光标显示器排版，然后走统一的贴图
+    /// 建窗路径。空内容/不支持格式只提示，不建窗。
+    fn pin_from_clipboard(&mut self, event_loop: &ActiveEventLoop) {
+        let scale = self.pin_scale(event_loop);
+        let work = self.pin_work_area(event_loop);
+        match crate::pin::native_pin_from_clipboard(scale, self.last_cursor, work) {
+            Ok(result) => {
+                if let Err(error) = self.open_pin_window(event_loop, result.pin) {
+                    log::error!("clipboard pin window failed: {error}");
+                    self.show_pin_toast(i18n::tp(
+                        "error.pin.window_create",
+                        &[("error", &error.to_string())],
+                    ));
+                }
+                if result.truncated {
+                    crate::capture::ui::show_toast_key_params(
+                        &crate::capture::CaptureHost,
+                        "clipboard.hint.truncated",
+                        &[(
+                            "lines",
+                            &crate::clipboard::text_render::MAX_LINES.to_string(),
+                        )],
+                    );
+                }
+            }
+            Err(message) => self.show_pin_toast(message),
+        }
+    }
+
+    /// 静默抓取后的贴图：读取会话保留帧（含 TTL 校验）后建窗；失败只提示。
+    fn pin_retained(&mut self, event_loop: &ActiveEventLoop) {
+        let frame = match crate::capture::session::current_preview_frame(&crate::capture::CaptureHost)
+        {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.show_pin_toast(error.user_message());
+                return;
+            }
+        };
+        let work = self.pin_work_area(event_loop);
+        match crate::pin::native_open_pin(frame, None, self.last_cursor, work) {
+            Ok(pin) => {
+                if let Err(error) = self.open_pin_window(event_loop, pin) {
+                    log::error!("retained pin window failed: {error}");
+                    self.show_pin_toast(i18n::tp(
+                        "error.pin.window_create",
+                        &[("error", &error.to_string())],
+                    ));
+                }
+            }
+            Err(message) => self.show_pin_toast(message),
+        }
     }
 
     /// 贴图滚轮缩放的锚点：窗口逻辑原点 + 窗口内坐标。
@@ -1687,8 +1799,7 @@ impl NativeApp {
                     self.refresh_tray_click_through();
                 }
             }
-            // 剪贴板贴图入口由 system-integration 任务接入热键/托盘分发。
-            MenuCommand::ClipboardPin => {}
+            MenuCommand::ClipboardPin => self.pin_from_clipboard(event_loop),
         }
     }
 
@@ -1708,6 +1819,7 @@ impl NativeApp {
                 self.sync_known_update();
             }
             UiCommand::Event(event) => self.handle_app_event(event_loop, event),
+            UiCommand::PinRetained => self.pin_retained(event_loop),
             UiCommand::Quit => event_loop.exit(),
         }
     }
@@ -1879,15 +1991,9 @@ fn run_native_install(expected_version: &str) -> Result<(), NativeInstallError> 
     if crate::updater::update_install_blocked(crate::updates::native_update_blockers()) {
         return Err(NativeInstallError::Busy);
     }
-    let manifest = crate::updater::fetch_manifest().map_err(NativeInstallError::Failed)?;
-    let current =
-        semver::Version::parse(crate::updater::current_version()).expect("app version is semver");
-    let offer = crate::updater::evaluate_manifest(&manifest, &current, form)
+    let offer = crate::updates::offer_for_expected_version(expected_version, form)
         .map_err(NativeInstallError::Failed)?
         .ok_or(NativeInstallError::Unavailable)?;
-    if offer.version != expected_version {
-        return Err(NativeInstallError::Unavailable);
-    }
     let entry = offer.package.ok_or(NativeInstallError::Unavailable)?;
     if crate::updater::update_install_blocked(crate::updates::native_update_blockers()) {
         return Err(NativeInstallError::Busy);
@@ -1927,10 +2033,19 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             return;
         }
         self.resumed = true;
+        // 上次 Windows 更新留给 NSIS 的临时目录（以及异常退出残留）在启动时清理。
+        crate::updater::sweep_stale_downloads();
         #[cfg(target_os = "macos")]
         crate::dock::install_native();
         self.install_tray(event_loop);
         self.apply_hotkeys();
+        if crate::updates::take_relaunch_failure() {
+            show_update_dialog(
+                &self.proxy,
+                crate::updates::relaunch_failure_message(),
+                rfd::MessageLevel::Warning,
+            );
+        }
         self.spawn_startup_update_check();
         crate::front::native_demote();
         // 托盘不可用的反馈先于空窗口早退：无托盘时必须留下设置入口与可见

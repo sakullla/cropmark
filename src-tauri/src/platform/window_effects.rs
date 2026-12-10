@@ -6,11 +6,16 @@
 //!   `WS_EX_TOOLWINDOW`（跳过任务栏，创建期由 winit 属性设置）。
 //! - macOS：`setIgnoresMouseEvents:`（winit `set_cursor_hittest`）与
 //!   `NSWindowCollectionBehaviorCanJoinAllSpaces`（切换空间仍可见）。
-//! - X11：X Shape 输入区域（winit `set_cursor_hittest`）。
+//!   macOS 的任务栏/Alt+Tab 以应用为粒度，单个 NSWindow 没有“跳过任务栏”
+//!   属性，因此这里保持 no-op。
+//! - X11：X Shape 输入区域（winit `set_cursor_hittest`）；任务栏/Pager 隐藏
+//!   走 EWMH `_NET_WM_STATE_SKIP_TASKBAR` /
+//!   `_NET_WM_STATE_SKIP_PAGER`。
 //!
 //! Wayland 没有等价的输入区改写接口，winit 也未实现 `set_cursor_hittest`；
 //! 此时 [`click_through_supported`] 返回 false，界面必须把入口置灰而不是
-//! 进入无法退出的穿透状态。托盘「退出贴图穿透」始终是全局退出路径。
+//! 进入无法退出的穿透状态。Wayland 也没有任务栏隐藏的窗口级协议，任务栏
+//! 归属由合成器决定。托盘「退出贴图穿透」始终是全局退出路径。
 
 use winit::window::Window;
 
@@ -66,6 +71,16 @@ pub fn click_through_unsupported_reason() -> Option<String> {
     }
 }
 
+/// X11 会话是否可以尝试 EWMH 任务栏隐藏。
+///
+/// 只要求 `DISPLAY` 指向 X 服务器；是否真的是 X11 窗口由 `RawWindowHandle`
+/// 判定（Wayland 窗口不会带 Xlib/Xcb 句柄）。XWayland 下若 winit 返回 X
+/// 句柄，也尝试发送 EWMH；合成器忽略时不影响窗口本身。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn x11_skip_taskbar_available(display: Option<&str>) -> bool {
+    display.is_some_and(|value| !value.trim().is_empty())
+}
+
 /// 切换窗口是否忽略指针事件。
 ///
 /// `enabled = true` 表示点击穿透（指针事件落到下面的窗口/桌面），
@@ -93,15 +108,21 @@ pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), WindowEff
     }
 }
 
-/// 让贴图窗口不占任务栏/Dock 切换器。Windows 由创建属性完成；这里补
-/// 运行期重建窗口（例如恢复贴图池）的情况。其它平台无对应接口时 no-op。
+/// 让贴图窗口不占任务栏/Dock 切换器。Windows 由原生窗口属性完成；X11
+/// 通过 EWMH `_NET_WM_STATE` 标记 `SKIP_TASKBAR`/`SKIP_PAGER`。macOS 的
+/// 任务栏/Alt+Tab 以应用为粒度，其它平台（含 Wayland）没有对应窗口协议，
+/// 保持 no-op。
 pub fn set_skip_taskbar(window: &Window, skip: bool) {
     #[cfg(target_os = "windows")]
     {
         use winit::platform::windows::WindowExtWindows;
         window.set_skip_taskbar(skip);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::set_skip_taskbar(window, skip);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (window, skip);
     }
@@ -127,6 +148,122 @@ pub fn apply_pin_effects(window: &Window) {
     set_skip_taskbar(window, true);
     set_visible_on_all_workspaces(window, true);
     let _ = window.set_cursor_hittest(true);
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        self, AtomEnum, ClientMessageEvent, ConnectionExt as XprotoExt, EventMask, PropMode,
+    };
+    use x11rb::wrapper::ConnectionExt as WrapperExt;
+
+    /// EWMH `_NET_WM_STATE` 的添加/移除 action。
+    const NET_WM_STATE_REMOVE: u32 = 0;
+    const NET_WM_STATE_ADD: u32 = 1;
+
+    /// 给已创建窗口补 EWMH 任务栏隐藏状态。
+    ///
+    /// winit 0.30 的 X11 后端没有 skip-taskbar API，这里直接和窗口管理器
+    /// 通信：先写 `_NET_WM_STATE` 属性（窗口尚未 map 时 WM 会在 MapRequest
+    /// 读取），再向根窗口发标准 client message（已 map 的窗口由 WM 即时
+    /// 应用）。两步都失败时静默返回，贴图仍可正常使用。
+    pub fn set_skip_taskbar(window: &Window, skip: bool) {
+        if !super::x11_skip_taskbar_available(std::env::var("DISPLAY").ok().as_deref()) {
+            return;
+        }
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let window_id: xproto::Window = match handle.as_raw() {
+            RawWindowHandle::Xlib(handle) => match u32::try_from(handle.window) {
+                Ok(id) => id,
+                Err(_) => return,
+            },
+            RawWindowHandle::Xcb(handle) => handle.window.get(),
+            _ => return,
+        };
+        let Ok((connection, screen_num)) = x11rb::connect(None) else {
+            return;
+        };
+        let Some(screen) = connection.setup().roots.get(screen_num) else {
+            return;
+        };
+        let Some(net_wm_state) = intern(&connection, b"_NET_WM_STATE") else {
+            return;
+        };
+        let Some(skip_taskbar) = intern(&connection, b"_NET_WM_STATE_SKIP_TASKBAR") else {
+            return;
+        };
+        let Some(skip_pager) = intern(&connection, b"_NET_WM_STATE_SKIP_PAGER") else {
+            return;
+        };
+        if net_wm_state == 0 || skip_taskbar == 0 {
+            return;
+        }
+
+        let mut states = current_states(&connection, window_id, net_wm_state);
+        if skip {
+            for atom in [skip_taskbar, skip_pager] {
+                if atom != 0 && !states.contains(&atom) {
+                    states.push(atom);
+                }
+            }
+        } else {
+            states.retain(|atom| *atom != skip_taskbar && *atom != skip_pager);
+        }
+        let _ = connection.change_property32(
+            PropMode::REPLACE,
+            window_id,
+            net_wm_state,
+            AtomEnum::ATOM,
+            &states,
+        );
+
+        // EWMH 客户端消息:data.l[0]=action, l[1]/l[2]=属性, l[3]=来源(1=普通应用)。
+        let action = if skip {
+            NET_WM_STATE_ADD
+        } else {
+            NET_WM_STATE_REMOVE
+        };
+        let event = ClientMessageEvent::new(
+            32,
+            window_id,
+            net_wm_state,
+            [action, skip_taskbar, skip_pager, 1, 0],
+        );
+        let _ = connection.send_event(
+            false,
+            screen.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        );
+        let _ = connection.flush();
+    }
+
+    fn intern(connection: &impl Connection, name: &[u8]) -> Option<u32> {
+        connection
+            .intern_atom(false, name)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|reply| reply.atom)
+    }
+
+    fn current_states(
+        connection: &impl Connection,
+        window_id: xproto::Window,
+        net_wm_state: u32,
+    ) -> Vec<u32> {
+        connection
+            .get_property(false, window_id, net_wm_state, AtomEnum::ATOM, 0, 1024)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| reply.value32().map(|values| values.collect()))
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -173,6 +310,14 @@ mod tests {
         assert!(wayland_session(Some(" Wayland "), false));
         assert!(!wayland_session(Some("x11"), false));
         assert!(!wayland_session(None, false));
+    }
+
+    #[test]
+    fn x11_skip_taskbar_requires_a_display() {
+        assert!(x11_skip_taskbar_available(Some(":0")));
+        assert!(x11_skip_taskbar_available(Some("host:10.0")));
+        assert!(!x11_skip_taskbar_available(None));
+        assert!(!x11_skip_taskbar_available(Some("  ")));
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]

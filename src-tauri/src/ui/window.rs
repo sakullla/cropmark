@@ -223,7 +223,10 @@ impl WindowKey {
             },
             Self::Pin(_) => WindowSpec {
                 initial_size: (1.0, 1.0),
-                min_size: Some((80.0, 60.0)),
+                // 贴图最小尺寸由核心按 1x 逻辑尺寸 × MIN_ZOOM 动态计算（见
+                // `pin::pin_min_size`），不能固定成 80×60：小图会被系统放大，
+                // 菜单里的「重置缩放」就永远回不到 1:1。
+                min_size: None,
                 // 贴图窗口按内容尺寸创建，用户可拖动右下角手柄或窗口边缘改变
                 // 显示尺寸（缩放比例随之变化）；内容本身仍按窗口拉伸。
                 resizable: true,
@@ -329,6 +332,9 @@ mod tests {
         let pin = WindowKey::Pin(1).spec();
         assert_eq!(pin.close_behavior, CloseBehavior::Hide);
         assert!(pin.visible_on_all_workspaces);
+        assert!(pin.skip_taskbar);
+        // 最小尺寸随 1x 逻辑尺寸动态计算，固定 80×60 会破坏小图 1:1。
+        assert_eq!(pin.min_size, None);
         assert_eq!(
             WindowKey::Toast.spec().close_behavior,
             CloseBehavior::Destroy

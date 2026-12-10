@@ -27,6 +27,8 @@ pub enum UiCommand {
     Focus(WindowKey),
     Task(UiTask),
     Event(AppEvent),
+    /// 静默抓取后的「贴图」动作：在 UI 线程读取保留帧并打开贴图窗口。
+    PinRetained,
     Quit,
 }
 
@@ -39,6 +41,7 @@ impl fmt::Debug for UiCommand {
             Self::Focus(key) => formatter.debug_tuple("Focus").field(key).finish(),
             Self::Task(_) => formatter.write_str("Task(..)"),
             Self::Event(event) => formatter.debug_tuple("Event").field(event).finish(),
+            Self::PinRetained => formatter.write_str("PinRetained"),
             Self::Quit => formatter.write_str("Quit"),
         }
     }
@@ -208,6 +211,7 @@ mod tests {
     #[test]
     fn quit_and_task_commands_are_debuggable() {
         assert_eq!(format!("{:?}", UiCommand::Quit), "Quit");
+        assert_eq!(format!("{:?}", UiCommand::PinRetained), "PinRetained");
         let task: UiTask = Box::new(|| {});
         assert_eq!(format!("{:?}", UiCommand::Task(task)), "Task(..)");
     }

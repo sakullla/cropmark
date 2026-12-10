@@ -47,6 +47,14 @@ pub const PIN_LABEL_PREFIX: &str = "pin-";
 /// 缩放上下限:与前端滚轮步进一致,越界在 Rust 侧钳制。
 pub const MIN_ZOOM: f64 = 0.2;
 pub const MAX_ZOOM: f64 = 5.0;
+
+/// 贴图窗口的 OS 最小尺寸：随 1x 逻辑尺寸和 [`MIN_ZOOM`] 变化，而不是固定
+/// 80×60。固定下限会把小图创建/重置时强行放大，导致永远回不到 1:1。
+pub(crate) fn pin_min_size(logical_width: f64, logical_height: f64) -> (f64, f64) {
+    let min = |logical: f64| (logical * MIN_ZOOM).floor().max(1.0);
+    (min(logical_width), min(logical_height))
+}
+
 /// 透明度下限:0 会让贴图完全不可见且难以再选中。
 pub const MIN_OPACITY: f32 = pin_store::MIN_PIN_OPACITY;
 /// 几何/变换变更的合并写盘窗口。
@@ -542,10 +550,20 @@ struct ClipboardPinPrepare {
 /// 剪贴板内容 → 贴图内容:图片直接贴;整段色值生成色块;
 /// 其余文本按目标显示器缩放排版为文本贴图。空/不支持格式返回提示文案。
 fn prepare_clipboard_pin(scale: f64) -> Result<ClipboardPinPrepare, String> {
+    use crate::clipboard::read::read_content;
+    prepare_clipboard_content(read_content()?, scale)
+}
+
+/// 剪贴板内容分类后的纯排版步骤；读取剪贴板与建窗分离，便于单测覆盖
+/// 图片/色值/空内容分支。
+fn prepare_clipboard_content(
+    content: crate::clipboard::read::ClipboardContent,
+    scale: f64,
+) -> Result<ClipboardPinPrepare, String> {
     use crate::clipboard::read::ClipboardContent;
     use crate::clipboard::text_render;
 
-    match crate::clipboard::read::read_content()? {
+    match content {
         ClipboardContent::Image(frame) => Ok(ClipboardPinPrepare {
             frame,
             text: None,
@@ -569,6 +587,36 @@ fn prepare_clipboard_pin(scale: f64) -> Result<ClipboardPinPrepare, String> {
         ClipboardContent::Empty => Err(i18n::t("clipboard.hint.empty")),
         ClipboardContent::Unsupported => Err(i18n::t("clipboard.hint.unsupported")),
     }
+}
+
+/// native 宿主从剪贴板创建贴图的结果：窗口由运行时打开，`truncated` 用于
+/// 文本贴图超长时的提示。
+pub(crate) struct NativeClipboardPin {
+    pub pin: NativePin,
+    pub truncated: bool,
+}
+
+/// native 剪贴板贴图入口：与 legacy `pin_from_clipboard` 共用
+/// [`prepare_clipboard_content`] 的内容规则，只把窗口创建交给 native 运行时。
+pub(crate) fn native_pin_from_clipboard(
+    scale: f64,
+    cursor: Option<LogicalPoint>,
+    work: Option<LogicalRect>,
+) -> Result<NativeClipboardPin, String> {
+    let prepared = prepare_clipboard_pin(scale)?;
+    native_pin_from_prepared(prepared, cursor, work)
+}
+
+fn native_pin_from_prepared(
+    prepared: ClipboardPinPrepare,
+    cursor: Option<LogicalPoint>,
+    work: Option<LogicalRect>,
+) -> Result<NativeClipboardPin, String> {
+    let pin = native_open_pin(prepared.frame, prepared.text, cursor, work)?;
+    Ok(NativeClipboardPin {
+        pin,
+        truncated: prepared.truncated,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1428,10 +1476,14 @@ pub(crate) fn native_write_png(path: &Path, bytes: &[u8]) -> Result<PathBuf, Str
 
 /// 退出清理：先同步落盘（防抖窗口内的变化不丢），再清空内存。退出不删除
 /// 存储，下次启动由「重启后恢复」决定是否恢复。
+///
+/// `io_lock` 覆盖「置 EXITING → 写快照 → 清内存」整段：后台 worker 在同一
+/// 把锁内复查 EXITING，因此不会在清空内存后把空索引写回并 prune 掉 PNG。
 pub(crate) fn native_shutdown() {
+    let _io = pin_store::io_lock();
     let already_exiting = EXITING.swap(true, Ordering::SeqCst);
     if !already_exiting {
-        if let Err(error) = write_native_snapshot() {
+        if let Err(error) = write_native_snapshot_locked() {
             log::warn!("pin persist on exit failed: {error}");
         }
     }
@@ -1442,10 +1494,33 @@ pub(crate) fn native_shutdown() {
     });
 }
 
-fn write_native_snapshot() -> Result<(), String> {
-    let dir = pin_store::dir();
-    // 索引与内存状态在同一把锁下快照，避免与「关闭删除」交错写回旧记录。
+/// 后台 worker 的落盘入口：在 `io_lock` 内复查退出闸门。返回 `Ok(false)`
+/// 表示进程已进入退出流程，调用方不应再写盘或提示。
+fn write_worker_snapshot() -> Result<bool, String> {
+    write_worker_snapshot_with_gate(&EXITING)
+}
+
+/// 与 [`write_worker_snapshot`] 相同，但闸门显式传入，便于单测覆盖
+/// 「shutdown 置位后晚到的 worker 不得再写空快照」这一策略。
+fn write_worker_snapshot_with_gate(exiting: &AtomicBool) -> Result<bool, String> {
     let _io = pin_store::io_lock();
+    if exiting.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    write_native_snapshot_locked()?;
+    Ok(true)
+}
+
+#[cfg(test)]
+fn write_native_snapshot() -> Result<(), String> {
+    let _io = pin_store::io_lock();
+    write_native_snapshot_locked()
+}
+
+/// 调用方必须持有 [`pin_store::io_lock`]：索引与内存状态在同一把锁下快照，
+/// 避免与「关闭删除」或退出清空交错写回旧/空记录。
+fn write_native_snapshot_locked() -> Result<(), String> {
+    let dir = pin_store::dir();
     let records = snapshot_records();
     let mut contents = Vec::new();
     let mut written = Vec::new();
@@ -1515,12 +1590,12 @@ fn native_persist_worker() {
             let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             state.worker = false;
         }
-        if EXITING.load(Ordering::SeqCst) {
-            return;
-        }
-        if let Err(error) = write_native_snapshot() {
-            log::warn!("pin persist failed: {error}");
-            crate::host::show_capture_toast(&i18n::t("toast.pin_persist_failed"));
+        match write_worker_snapshot() {
+            Ok(_) => {}
+            Err(error) => {
+                log::warn!("pin persist failed: {error}");
+                crate::host::show_capture_toast(&i18n::t("toast.pin_persist_failed"));
+            }
         }
         return;
     }
@@ -1684,6 +1759,17 @@ mod tests {
         // 0 倍防御:非法 scale 不至于除零崩溃。
         let (w, h) = pin_logical_size(10, 10, 0.0, 1920.0, 1080.0);
         assert!(w.is_finite() && h.is_finite());
+    }
+
+    #[test]
+    fn pin_min_size_tracks_min_zoom_without_blocking_small_pins() {
+        // 大图的最小窗口是 1x 的 20%:仍可缩到 MIN_ZOOM。
+        assert_eq!(pin_min_size(400.0, 300.0), (80.0, 60.0));
+        // 小图不能沿用 80×60 的固定下限，否则创建/重置时被系统放大。
+        assert_eq!(pin_min_size(2.0, 1.0), (1.0, 1.0));
+        assert_eq!(pin_min_size(30.0, 12.0), (6.0, 2.0));
+        // 非法尺寸防御：最小 1×1。
+        assert_eq!(pin_min_size(f64::NAN, 0.0), (1.0, 1.0));
     }
 
     #[test]
@@ -2351,6 +2437,123 @@ mod tests {
         let resized = native_resize_pin(pin.label(), (300.0, 240.0)).unwrap();
         assert!((resized.state.window_width - 300.0).abs() < 1e-6);
         assert!((resized.state.window_height - 240.0).abs() < 1e-6);
+        close_all_for_test();
+    }
+
+    #[test]
+    fn clipboard_pin_content_maps_images_colors_and_rejects_empty() {
+        use crate::clipboard::read::ClipboardContent;
+
+        let image = Frame {
+            width: 4,
+            height: 3,
+            rgba: vec![10; 4 * 3 * 4],
+            scale: 1.0,
+        };
+        let prepared = prepare_clipboard_content(ClipboardContent::Image(image), 1.0).unwrap();
+        assert_eq!((prepared.frame.width, prepared.frame.height), (4, 3));
+        assert!(prepared.text.is_none());
+        assert!(!prepared.truncated);
+
+        // 整段色值走色块渲染，不产生文本贴图文案。
+        let color = prepare_clipboard_content(ClipboardContent::Text("#ff0000".into()), 1.0)
+            .expect("color text should render a block");
+        assert!(color.frame.width > 0 && color.frame.height > 0);
+        assert!(color.text.is_none());
+
+        assert!(prepare_clipboard_content(ClipboardContent::Empty, 1.0).is_err());
+        assert!(prepare_clipboard_content(ClipboardContent::Unsupported, 1.0).is_err());
+    }
+
+    #[test]
+    fn native_clipboard_entry_opens_a_pin_from_prepared_content() {
+        let _guard = native_test_guard();
+        use crate::clipboard::read::ClipboardContent;
+
+        let image = Frame {
+            width: 6,
+            height: 4,
+            rgba: vec![42; 6 * 4 * 4],
+            scale: 1.0,
+        };
+        let prepared = prepare_clipboard_content(ClipboardContent::Image(image), 1.0).unwrap();
+        let result = native_pin_from_prepared(
+            prepared,
+            Some((500.0, 400.0)),
+            Some((0.0, 0.0, 1920.0, 1080.0)),
+        )
+        .expect("clipboard content should open a native pin");
+        assert!(!result.truncated);
+        assert_eq!(result.pin.state.copy_kind, PinCopyKind::Image);
+        assert!((result.pin.state.window_width - 6.0).abs() < 1e-6);
+        assert_eq!(native_pin_count(), 1);
+        close_all_for_test();
+    }
+
+    #[test]
+    fn shutdown_blocks_late_worker_snapshot_from_pruning_content() {
+        let _guard = native_test_guard();
+        let pin = open_native(5);
+        write_native_snapshot().expect("snapshot should write");
+        let dir = pin_store::dir();
+        let record = pin_store::load_from_dir(&dir)
+            .into_iter()
+            .find(|record| (record.width - 2.0).abs() < 1e-6 && (record.height - 1.0).abs() < 1e-6)
+            .expect("open pin should be persisted");
+        let id = record.id.clone();
+
+        // 模拟退出：在 io_lock 内推进闸门并清空内存；晚到的 worker 必须被
+        // 同一把锁内的闸门拦住，不能写空索引把 PNG prune 掉。
+        let exiting = AtomicBool::new(false);
+        assert!(write_worker_snapshot_with_gate(&exiting).unwrap());
+        {
+            let _io = pin_store::io_lock();
+            exiting.store(true, Ordering::SeqCst);
+            with_store(|slots| {
+                for slot in slots.iter_mut() {
+                    *slot = None;
+                }
+            });
+        }
+        assert!(!write_worker_snapshot_with_gate(&exiting).unwrap());
+        assert_eq!(native_pin_count(), 0);
+        assert!(pin_store::load_from_dir(&dir)
+            .iter()
+            .any(|record| record.id == id));
+        assert!(dir.join(format!("{id}.png")).exists());
+        assert!(is_pin_label(pin.label()));
+
+        // 清理测试目录，避免影响后续用例。
+        let _io = pin_store::io_lock();
+        pin_store::remove_files(&dir, &id);
+        let _ = pin_store::write_index_to_dir(&dir, &[]);
+    }
+
+    #[test]
+    fn native_reset_zoom_returns_a_small_pin_to_one_to_one() {
+        let _guard = native_test_guard();
+        let frame = Frame {
+            width: 3,
+            height: 2,
+            rgba: vec![1; 3 * 2 * 4],
+            scale: 1.0,
+        };
+        let pin = native_open_pin(frame, None, None, Some((0.0, 0.0, 1920.0, 1080.0)))
+            .expect("small pin should open");
+        assert!((pin.state.window_width - 3.0).abs() < 1e-6);
+
+        for _ in 0..4 {
+            let _ = native_zoom_pin(pin.label(), false, None).unwrap();
+        }
+        let zoomed = native_pin(pin.label()).unwrap();
+        assert!(zoomed.state.window_width < pin.state.window_width);
+
+        native_reset_zoom(pin.label()).unwrap();
+        let reset = native_pin(pin.label()).unwrap();
+        assert!((reset.state.window_width - 3.0).abs() < 1e-6);
+        assert!((reset.state.window_height - 2.0).abs() < 1e-6);
+        let (min_w, min_h) = pin_min_size(reset.state.logical_width, reset.state.logical_height);
+        assert!(min_w <= reset.state.window_width && min_h <= reset.state.window_height);
         close_all_for_test();
     }
 
