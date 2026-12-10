@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::ViewportId;
 use winit::application::ApplicationHandler;
@@ -16,11 +17,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Window, WindowId, WindowLevel};
 
 use crate::events::AppEvent;
+use crate::i18n;
 
 use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand};
 use super::manager::{CloseAction, OpenAction, WindowManager};
+use super::settings::SettingsCommand;
 use super::theme::{Theme, ThemeMode};
-use super::views::{self, ShellText, ShellView, ViewRequest};
+use super::views::{self, ViewRequest, WindowView};
 use super::window::WindowKey;
 
 pub const USAGE: &str = "\
@@ -106,7 +109,7 @@ impl From<winit::error::EventLoopError> for NativeError {
 /// 原生入口：加载设置、安装 AppCtx/UiHost 并运行主线程事件循环。
 pub fn run(options: NativeOptions) -> Result<(), NativeError> {
     let paths = crate::paths::AppPaths::platform();
-    let stored = crate::settings::load_from_path(&paths.settings_file());
+    let stored = crate::settings::load_from_path(&paths.settings_file()).sanitized();
     crate::i18n::set_language(crate::i18n::resolve_setting(&stored.language));
 
     let event_loop = EventLoop::<NativeEvent>::with_user_event().build()?;
@@ -142,8 +145,9 @@ struct NativeApp {
     proxy: EventLoopProxy<NativeEvent>,
     manager: WindowManager,
     renderers: BTreeMap<WindowKey, WindowRenderer>,
-    views: BTreeMap<WindowKey, ShellView>,
+    views: BTreeMap<WindowKey, WindowView>,
     window_keys: HashMap<WindowId, WindowKey>,
+    repaint_deadlines: BTreeMap<WindowKey, Instant>,
     gpu: Option<GpuShared>,
     fonts: egui::FontDefinitions,
     settings: crate::settings::StoredSettings,
@@ -175,6 +179,7 @@ impl NativeApp {
             renderers: BTreeMap::new(),
             views: BTreeMap::new(),
             window_keys: HashMap::new(),
+            repaint_deadlines: BTreeMap::new(),
             gpu: None,
             fonts,
             theme: Theme::from_settings(&settings),
@@ -263,16 +268,9 @@ impl NativeApp {
         self.renderers.insert(key, renderer);
 
         self.window_keys.insert(window.id(), key);
-        let theme = self.theme;
-        self.views.entry(key).or_insert_with(|| {
-            let mut view = ShellView::new(theme.mode, theme.accent);
-            view.set_status(format!(
-                "{} · {}",
-                views::text(ShellText::NativeSkeleton),
-                key.label()
-            ));
-            view
-        });
+        self.views
+            .entry(key)
+            .or_insert_with(|| WindowView::new(key, &self.settings, self.theme));
         self.manager.created(key);
         center_on_current_monitor(&window);
         window.set_visible(true);
@@ -317,6 +315,10 @@ impl NativeApp {
                 self.renderers.remove(&key);
                 self.views.remove(&key);
                 self.window_keys.retain(|_, value| *value != key);
+                self.repaint_deadlines.remove(&key);
+                if key == WindowKey::Guide {
+                    self.finish_onboarding();
+                }
                 self.manager.closed(key);
                 log::info!("native window closed: {}", key.label());
                 if self.options.exit_when_empty && self.renderers.is_empty() {
@@ -330,18 +332,22 @@ impl NativeApp {
         let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
+        let theme = self.theme;
+        let system_dark = self.system_dark;
+        let settings = self.settings.clone();
         let Some(renderer) = self.renderers.get_mut(&key) else {
             return;
         };
-        let theme = self.theme;
         let view = self
             .views
             .entry(key)
-            .or_insert_with(|| ShellView::new(theme.mode, theme.accent));
-        let outcome = renderer.render(gpu, theme, self.system_dark, |root| {
+            .or_insert_with(|| WindowView::new(key, &settings, theme));
+        let mut outcome = renderer.render(gpu, theme, system_dark, |root| {
             views::window_ui(root, key, view)
         });
-        let repaint = std::mem::take(&mut view.dirty) || outcome.repaint;
+        let dirty = view.take_dirty();
+        let repaint_delay = outcome.repaint_delay.take();
+        let repaint = dirty || outcome.repaint;
 
         if let Some(request) = outcome.request {
             match request {
@@ -355,41 +361,158 @@ impl NativeApp {
                 ViewRequest::Close(target) => self.close_window(event_loop, target),
                 ViewRequest::Quit => event_loop.exit(),
                 ViewRequest::ApplyAppearance { mode, accent } => {
-                    self.theme = Theme::with(mode, accent);
-                    self.settings.theme = mode.setting().to_owned();
-                    self.settings.accent = accent.setting().to_owned();
-                    self.persist_settings();
-                    self.apply_theme_all();
-                    if let Some(view) = self.views.get_mut(&key) {
-                        view.theme_mode = mode;
-                        view.accent = accent;
-                        view.set_status(format!(
-                            "{}: {} / {}",
-                            views::text(ShellText::Appearance),
-                            mode.label(),
-                            accent.label()
-                        ));
+                    let mut next = self.settings.clone();
+                    next.theme = mode.setting().to_owned();
+                    next.accent = accent.setting().to_owned();
+                    self.apply_settings(next, true);
+                }
+                ViewRequest::Settings(commands) => {
+                    for command in commands {
+                        self.handle_settings_command(event_loop, command);
                     }
                 }
             }
         }
 
+        match repaint_delay {
+            Some(delay) if delay.is_zero() => {
+                self.repaint_deadlines.remove(&key);
+                if let Some(renderer) = self.renderers.get(&key) {
+                    renderer.window().request_redraw();
+                }
+            }
+            Some(delay) => {
+                let deadline = Instant::now() + delay;
+                self.repaint_deadlines
+                    .entry(key)
+                    .and_modify(|current| *current = (*current).min(deadline))
+                    .or_insert(deadline);
+            }
+            None => {
+                self.repaint_deadlines.remove(&key);
+            }
+        }
+
         if repaint {
+            self.repaint_deadlines.remove(&key);
             if let Some(renderer) = self.renderers.get(&key) {
                 renderer.window().request_redraw();
+            }
+        } else {
+            // 处理请求时可能修改了其它视图（设置保存后同步、帮助热键），
+            // 这些视图的 repaint 标记在本帧绘制之后才置位。
+            let mut dirty = false;
+            for view in self.views.values_mut() {
+                dirty |= view.take_dirty();
+            }
+            if dirty {
+                self.request_all_redraw();
             }
         }
     }
 
-    fn persist_settings(&self) {
-        let Some(context) = crate::context::get() else {
+    fn handle_settings_command(&mut self, event_loop: &ActiveEventLoop, command: SettingsCommand) {
+        match command {
+            SettingsCommand::Save(next) => self.apply_settings(next, true),
+            SettingsCommand::Autostart(enabled) => {
+                let state = crate::autostart::set_enabled(enabled);
+                if let Some(view) = self
+                    .views
+                    .get_mut(&WindowKey::Settings)
+                    .and_then(WindowView::settings)
+                {
+                    view.set_autostart(state);
+                }
+                if let Some(renderer) = self.renderers.get(&WindowKey::Settings) {
+                    renderer.window().request_redraw();
+                }
+            }
+            SettingsCommand::PruneHistory(limit) => {
+                if let Some(context) = crate::context::get() {
+                    let dir = context.paths.history_dir();
+                    std::thread::spawn(move || {
+                        if let Err(error) = crate::history::prune_to_limit(&dir, limit) {
+                            log::warn!("history prune failed: {error}");
+                        }
+                    });
+                }
+            }
+            SettingsCommand::Open(target) => {
+                if let Err(error) = self.open_window(event_loop, target) {
+                    log::error!("open {} failed: {error}", target.label());
+                }
+            }
+            SettingsCommand::Quit => event_loop.exit(),
+        }
+    }
+
+    /// 设置写入的单一入口：更新内存/磁盘、i18n 与主题，并同步所有窗口。
+    fn apply_settings(&mut self, next: crate::settings::StoredSettings, persist: bool) {
+        let next = next.sanitized();
+        let language_changed = next.language != self.settings.language;
+        self.settings = next;
+
+        if let Some(context) = crate::context::get() {
+            context.replace_settings(self.settings.clone());
+            if persist {
+                if let Err(error) =
+                    crate::settings::save_to_path(&context.paths.settings_file(), &self.settings)
+                {
+                    log::warn!("save settings failed: {error}");
+                    if let Some(view) = self
+                        .views
+                        .get_mut(&WindowKey::Settings)
+                        .and_then(WindowView::settings)
+                    {
+                        view.set_error(i18n::tp(
+                            "notice.persist_failed",
+                            &[("applied", &i18n::t("settings.saved")), ("error", &error)],
+                        ));
+                    }
+                } else if let Some(view) = self
+                    .views
+                    .get_mut(&WindowKey::Settings)
+                    .and_then(WindowView::settings)
+                {
+                    view.set_saved();
+                }
+                context.events.emit(AppEvent::SettingsChanged);
+            }
+        } else if persist {
+            log::warn!("save settings skipped: app context is not installed");
+        }
+
+        crate::i18n::set_language(crate::i18n::resolve_setting(&self.settings.language));
+        self.theme = Theme::from_settings(&self.settings);
+        let theme = self.theme;
+        for view in self.views.values_mut() {
+            view.sync(&self.settings, theme);
+        }
+        if language_changed {
+            self.update_window_titles();
+        }
+        self.apply_theme_all();
+    }
+
+    fn update_window_titles(&self) {
+        for (key, renderer) in &self.renderers {
+            renderer.window().set_title(&key.title());
+        }
+    }
+
+    fn finish_onboarding(&mut self) {
+        if self.settings.onboarding_done {
             return;
-        };
-        context.replace_settings(self.settings.clone());
-        if let Err(error) =
-            crate::settings::save_to_path(&context.paths.settings_file(), &self.settings)
-        {
-            log::warn!("save settings failed: {error}");
+        }
+        self.settings.onboarding_done = true;
+        if let Some(context) = crate::context::get() {
+            context.replace_settings(self.settings.clone());
+            if let Err(error) =
+                crate::settings::save_to_path(&context.paths.settings_file(), &self.settings)
+            {
+                log::warn!("save onboarding state failed: {error}");
+            }
+            context.events.emit(AppEvent::SettingsChanged);
         }
     }
 
@@ -436,7 +559,7 @@ impl NativeApp {
                 if let Err(error) = self.open_window(event_loop, WindowKey::Toast) {
                     log::error!("open toast failed: {error}");
                 }
-                if let Some(view) = self.views.get_mut(&WindowKey::Toast) {
+                if let Some(WindowView::Shell(view)) = self.views.get_mut(&WindowKey::Toast) {
                     view.set_status(message);
                 }
                 if let Some(renderer) = self.renderers.get(&WindowKey::Toast) {
@@ -458,14 +581,8 @@ impl NativeApp {
         let Some(context) = crate::context::get() else {
             return;
         };
-        self.settings = context.settings();
-        crate::i18n::set_language(crate::i18n::resolve_setting(&self.settings.language));
-        self.theme = Theme::from_settings(&self.settings);
-        for view in self.views.values_mut() {
-            view.theme_mode = self.theme.mode;
-            view.accent = self.theme.accent;
-        }
-        self.apply_theme_all();
+        let settings = context.settings();
+        self.apply_settings(settings, false);
     }
 }
 
@@ -485,6 +602,14 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 failures += 1;
                 eprintln!("Cropmark: 无法打开窗口 {}: {error}", key.label());
                 log::error!("open initial window {} failed: {error}", key.label());
+            }
+        }
+        // 首次未完成引导时自动打开一次帮助；关闭后由 finish_onboarding 记录。
+        if crate::settings::should_auto_open_onboarding(self.settings.onboarding_done)
+            && !self.manager.is_open(WindowKey::Guide)
+        {
+            if let Err(error) = self.open_window(event_loop, WindowKey::Guide) {
+                log::warn!("open onboarding guide failed: {error}");
             }
         }
         if failures > 0 && self.renderers.is_empty() {
@@ -535,6 +660,10 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 self.renderers.remove(&key);
                 self.views.remove(&key);
                 self.window_keys.retain(|_, value| *value != key);
+                self.repaint_deadlines.remove(&key);
+                if key == WindowKey::Guide {
+                    self.finish_onboarding();
+                }
                 self.manager.closed(key);
                 if self.options.exit_when_empty && self.renderers.is_empty() {
                     event_loop.exit();
@@ -566,6 +695,29 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        self.repaint_deadlines.retain(|key, deadline| {
+            if *deadline <= now {
+                due.push(*key);
+                false
+            } else {
+                true
+            }
+        });
+        for key in due {
+            if let Some(renderer) = self.renderers.get(&key) {
+                renderer.window().request_redraw();
+            }
+        }
+        let next = self.repaint_deadlines.values().min().copied();
+        event_loop.set_control_flow(match next {
+            Some(deadline) => ControlFlow::WaitUntil(deadline),
+            None => ControlFlow::Wait,
+        });
+    }
+
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         for key in self.manager.close_all() {
             log::info!("native window released at exit: {}", key.label());
@@ -573,6 +725,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         self.renderers.clear();
         self.views.clear();
         self.window_keys.clear();
+        self.repaint_deadlines.clear();
     }
 }
 
@@ -622,6 +775,7 @@ struct WindowRenderer {
 struct RenderOutcome {
     request: Option<ViewRequest>,
     repaint: bool,
+    repaint_delay: Option<Duration>,
 }
 
 struct RenderInit<'a> {
@@ -744,8 +898,13 @@ impl WindowRenderer {
             mut textures_delta,
             shapes,
             pixels_per_point,
+            viewport_output,
             ..
         } = full_output;
+        let repaint_delay = viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|output| output.repaint_delay)
+            .filter(|delay| *delay < Duration::MAX);
         self.input
             .handle_platform_output(&self.window, platform_output);
         let clipped = self.context.tessellate(shapes, pixels_per_point);
@@ -770,6 +929,7 @@ impl WindowRenderer {
                 return RenderOutcome {
                     request,
                     repaint: true,
+                    repaint_delay,
                 };
             }
             wgpu::CurrentSurfaceTexture::Timeout
@@ -778,6 +938,7 @@ impl WindowRenderer {
                 return RenderOutcome {
                     request,
                     repaint: false,
+                    repaint_delay,
                 };
             }
         };
@@ -828,6 +989,7 @@ impl WindowRenderer {
         RenderOutcome {
             request,
             repaint: self.context.has_requested_repaint(),
+            repaint_delay,
         }
     }
 }

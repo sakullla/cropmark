@@ -8,17 +8,21 @@
 use egui::{Id, RichText, Ui, Vec2};
 
 use crate::i18n::{self, Language};
+use crate::settings::StoredSettings;
 
+use super::guide::{self, GuideOutcome, GuideView};
 use super::icons::{Icon, IconCache};
-use super::theme::{Accent, ThemeMode};
+use super::settings::{self, SettingsCommand, SettingsOutcome, SettingsView};
+use super::theme::{Accent, Theme, ThemeMode};
 use super::window::WindowKey;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ViewRequest {
     Open(WindowKey),
     Close(WindowKey),
     Quit,
     ApplyAppearance { mode: ThemeMode, accent: Accent },
+    Settings(Vec<SettingsCommand>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,11 +170,82 @@ impl ShellView {
     }
 }
 
-/// 顶层窗口内容：在根 `Ui` 上放一个 CentralPanel，后续视图可直接替换。
-pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut ShellView) -> Option<ViewRequest> {
-    egui::CentralPanel::default()
-        .show(root, |ui| shell_ui(ui, key, view))
-        .inner
+/// 每个原生窗口的内容状态。设置与帮助使用各自视图，其余窗口暂时沿用骨架。
+/// 一次只存在有限个窗口，枚举体积差异比拆 Box 更直接。
+#[allow(clippy::large_enum_variant)]
+pub enum WindowView {
+    Shell(ShellView),
+    Settings(SettingsView),
+    Guide(GuideView),
+}
+
+impl WindowView {
+    pub fn new(key: WindowKey, settings: &StoredSettings, theme: Theme) -> Self {
+        match key {
+            WindowKey::Settings => Self::Settings(SettingsView::new(
+                settings.clone(),
+                crate::autostart::current_state(),
+            )),
+            WindowKey::Guide => Self::Guide(GuideView::new(settings.clone())),
+            _ => Self::Shell(ShellView::new(theme.mode, theme.accent)),
+        }
+    }
+
+    /// 设置/主题/语言变化后同步所有窗口的本地快照。
+    pub fn sync(&mut self, settings: &StoredSettings, theme: Theme) {
+        match self {
+            Self::Shell(view) => {
+                if view.theme_mode != theme.mode || view.accent != theme.accent {
+                    view.theme_mode = theme.mode;
+                    view.accent = theme.accent;
+                    view.dirty = true;
+                }
+            }
+            Self::Settings(view) => view.sync(settings),
+            Self::Guide(view) => view.sync(settings),
+        }
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        match self {
+            Self::Shell(view) => std::mem::take(&mut view.dirty),
+            Self::Settings(view) => std::mem::take(&mut view.dirty),
+            Self::Guide(view) => std::mem::take(&mut view.dirty),
+        }
+    }
+
+    pub fn settings(&mut self) -> Option<&mut SettingsView> {
+        match self {
+            Self::Settings(view) => Some(view),
+            _ => None,
+        }
+    }
+}
+
+/// 顶层窗口内容：设置/帮助使用各自布局，其余窗口沿用骨架占位。
+pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option<ViewRequest> {
+    match view {
+        WindowView::Shell(shell) => {
+            egui::CentralPanel::default()
+                .show(root, |ui| {
+                    if key.is_compact() {
+                        compact_ui(ui, key, shell)
+                    } else {
+                        shell_ui(ui, key, shell)
+                    }
+                })
+                .inner
+        }
+        WindowView::Settings(settings) => match settings::settings_ui(root, settings) {
+            SettingsOutcome::None => None,
+            SettingsOutcome::Commands(commands) => Some(ViewRequest::Settings(commands)),
+            SettingsOutcome::Close => Some(ViewRequest::Close(WindowKey::Settings)),
+        },
+        WindowView::Guide(guide) => match guide::guide_ui(root, guide) {
+            GuideOutcome::None => None,
+            GuideOutcome::Close => Some(ViewRequest::Close(WindowKey::Guide)),
+        },
+    }
 }
 
 /// 可嵌入任意 `Ui` 的骨架内容；kittest 直接调用它，不需要窗口系统。
@@ -425,6 +500,34 @@ mod tests {
             harness.state().1.last(),
             Some(&ViewRequest::Close(WindowKey::Toast))
         );
+    }
+
+    #[test]
+    fn window_view_syncs_shared_settings_and_theme() {
+        let settings = StoredSettings::default();
+        let theme = Theme::with(ThemeMode::Light, Accent::Cobalt);
+        let mut settings_view = WindowView::new(WindowKey::Settings, &settings, theme);
+        let mut next = settings.clone();
+        next.language = "en".into();
+        next.theme = "dark".into();
+        next.accent = "jade".into();
+        settings_view.sync(&next, Theme::with(ThemeMode::Dark, Accent::Jade));
+        match &settings_view {
+            WindowView::Settings(view) => {
+                assert_eq!(view.settings.language, "en");
+                assert_eq!(view.settings.theme, "dark");
+                assert_eq!(view.settings.accent, "jade");
+            }
+            _ => panic!("settings window should use the settings view"),
+        }
+        assert!(settings_view.take_dirty());
+
+        let mut guide = WindowView::new(WindowKey::Guide, &settings, theme);
+        guide.sync(&next, Theme::with(ThemeMode::Dark, Accent::Jade));
+        match &guide {
+            WindowView::Guide(view) => assert_eq!(view.settings.language, "en"),
+            _ => panic!("guide window should use the guide view"),
+        }
     }
 
     #[test]

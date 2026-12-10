@@ -7,9 +7,11 @@
 
 pub mod dispatch;
 pub mod fonts;
+pub mod guide;
 pub mod icons;
 pub mod manager;
 pub mod runtime;
+pub mod settings;
 pub mod theme;
 pub mod views;
 pub mod window;

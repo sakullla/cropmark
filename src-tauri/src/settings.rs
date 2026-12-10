@@ -389,7 +389,7 @@ impl LastRegion {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredSettings {
     #[serde(default)]
@@ -429,6 +429,25 @@ pub struct StoredSettings {
     /// 选区工具与录屏格式的一次性修订号。0 表示还没迁移过。
     #[serde(default)]
     pub chrome_revision: u32,
+}
+
+impl StoredSettings {
+    /// 原生宿主读盘后的统一清洗：非法语言/主题/上限回退默认或钳制，
+    /// 与 legacy `SessionState::from_stored` 的运行时权威值一致。
+    pub fn sanitized(self) -> Self {
+        Self {
+            annotation_defaults: self.annotation_defaults.sanitized(),
+            capture: self.capture.sanitized(),
+            history: self.history.sanitized(),
+            export: self.export.sanitized(),
+            recording: self.recording.sanitized(),
+            last_region: self.last_region.and_then(LastRegion::sanitized),
+            language: sanitize_language(&self.language),
+            theme: sanitize_theme(&self.theme),
+            accent: sanitize_accent(&self.accent),
+            ..self
+        }
+    }
 }
 
 pub fn default_language_setting() -> String {

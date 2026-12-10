@@ -1,0 +1,310 @@
+//! `egui_kittest` 覆盖：分类导航、跨分类搜索、热键录入/冲突、非法输入与主题切换。
+
+use egui::Key;
+use egui_kittest::{kittest::Queryable, Harness};
+
+use crate::autostart::AutostartState;
+use crate::i18n;
+use crate::settings::StoredSettings;
+
+use super::{
+    display_accelerator, settings_ui, HotkeySlot, Section, SettingsCommand, SettingsOutcome,
+    SettingsView,
+};
+
+struct TestState {
+    view: SettingsView,
+    outcomes: Vec<SettingsOutcome>,
+}
+
+fn autostart() -> AutostartState {
+    AutostartState {
+        enabled: false,
+        message: None,
+        rejection: None,
+    }
+}
+
+fn test_fonts() -> egui::FontDefinitions {
+    static FONTS: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
+    FONTS
+        .get_or_init(|| crate::ui::fonts::font_definitions().0)
+        .clone()
+}
+
+fn harness() -> Harness<'static, TestState> {
+    Harness::builder()
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = settings_ui(ui, &mut state.view);
+                if !outcome.is_empty() {
+                    state.outcomes.push(outcome);
+                }
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        )
+}
+
+fn last_save(state: &TestState) -> Option<StoredSettings> {
+    state
+        .outcomes
+        .iter()
+        .rev()
+        .find_map(|outcome| match outcome {
+            SettingsOutcome::Commands(commands) => commands.iter().rev().find_map(|command| {
+                if let SettingsCommand::Save(settings) = command {
+                    Some(settings.clone())
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        })
+}
+
+#[test]
+fn loaded_settings_are_sanitized_before_the_view_uses_them() {
+    let mut settings = StoredSettings::default();
+    settings.capture.delay_seconds = 999;
+    settings.history.limit = 999;
+    settings.language = "klingon".into();
+    settings.theme = "neon".into();
+    settings.accent = "magenta".into();
+    let sanitized = settings.sanitized();
+    assert_eq!(sanitized.capture.delay_seconds, 60);
+    assert_eq!(sanitized.history.limit, 200);
+    assert_eq!(sanitized.language, "system");
+    assert_eq!(sanitized.theme, "system");
+    assert_eq!(sanitized.accent, "cobalt");
+}
+
+#[test]
+fn every_section_exposes_accessible_names() {
+    let mut harness = harness();
+    for section in Section::ALL {
+        harness.state_mut().view.section = section;
+        harness.run();
+        harness.check_accessibility();
+    }
+}
+
+#[test]
+fn navigation_clicks_and_keyboard_move_between_sections() {
+    let mut harness = harness();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("settings.group.export"))
+        .click();
+    harness.run();
+    assert_eq!(harness.state().view.section, Section::Export);
+
+    // 导航按钮保持焦点，方向键循环到下一个分类。
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    assert_eq!(harness.state().view.section, Section::General);
+
+    harness.key_press(Key::End);
+    harness.run();
+    assert_eq!(harness.state().view.section, Section::About);
+}
+
+#[test]
+fn search_locates_a_row_from_another_section() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::About;
+    harness.run();
+
+    let query = i18n::t("settings.capture.delay_label");
+    let search = i18n::t("settings.search.placeholder");
+    let input = harness.get_by_label(&search);
+    input.click();
+    input.type_text(&query);
+    harness.run();
+
+    assert_eq!(harness.state().view.search, query);
+    assert!(
+        harness.query_by_label(&query).is_some(),
+        "delay row should be visible while searching from About"
+    );
+}
+
+#[test]
+fn search_without_hits_shows_empty_state() {
+    let mut harness = harness();
+    harness.run();
+    let search = i18n::t("settings.search.placeholder");
+    let input = harness.get_by_label(&search);
+    input.click();
+    input.type_text("zzzz-no-such-setting");
+    harness.run();
+    assert!(harness
+        .query_by_label(&i18n::t("settings.search.empty"))
+        .is_some());
+}
+
+#[test]
+fn hotkey_capture_records_combination_and_reports_conflict() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::Shortcuts;
+    harness.run();
+
+    let window_accelerator = harness.state().view.settings.hotkeys.window.clone();
+    harness
+        .get_by_label(&display_accelerator(&window_accelerator))
+        .click();
+    harness.run();
+
+    harness.key_press_modifiers(egui::Modifiers::ALT | egui::Modifiers::SHIFT, Key::A);
+    harness.run();
+
+    assert_eq!(harness.state().view.settings.hotkeys.window, "Alt+Shift+A");
+    let error = harness
+        .state()
+        .view
+        .hotkey_errors
+        .window
+        .clone()
+        .expect("duplicate capture hotkey should conflict");
+    assert!(harness
+        .query_by_label_contains(&i18n::tp(
+            "settings.hotkey.error_prefix",
+            &[("detail", &error)],
+        ))
+        .is_some());
+}
+
+#[test]
+fn invalid_history_limit_is_rejected_with_readable_error() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::History;
+    harness.run();
+    let previous = harness.state().view.settings.history.limit;
+
+    let limit_label = i18n::t("settings.history.limit_label");
+    let input = harness.get_by_label(&limit_label);
+    input.click();
+    input.type_text("999");
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+
+    assert_eq!(harness.state().view.settings.history.limit, previous);
+    assert_eq!(
+        harness.state().view.history_error.as_deref(),
+        Some(i18n::t("settings.history.limit_error").as_str())
+    );
+    assert!(harness
+        .query_by_label(&i18n::t("settings.history.limit_error"))
+        .is_some());
+}
+
+#[test]
+fn theme_and_language_changes_are_saved_through_one_snapshot() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::General;
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("settings.appearance.dark"))
+        .click();
+    harness.run();
+    assert_eq!(harness.state().view.settings.theme, "dark");
+
+    harness.get_by_label(&i18n::t("language.en")).click();
+    harness.run();
+    assert_eq!(harness.state().view.settings.language, "en");
+
+    let saved = last_save(harness.state()).expect("changes should request a save");
+    assert_eq!(saved.theme, "dark");
+    assert_eq!(saved.language, "en");
+}
+
+#[test]
+fn theme_radio_group_roams_with_arrow_keys() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::General;
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("settings.appearance.dark"))
+        .click();
+    harness.run();
+    assert_eq!(harness.state().view.settings.theme, "dark");
+
+    harness.key_press(Key::ArrowRight);
+    harness.run();
+    assert_eq!(harness.state().view.settings.theme, "system");
+}
+
+#[test]
+fn clipboard_hotkey_row_can_be_cleared() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::Shortcuts;
+    harness.state_mut().view.settings.hotkeys.pin_clipboard = "Ctrl+Alt+P".into();
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("settings.hotkeys.clear"))
+        .click();
+    harness.run();
+    assert!(harness
+        .state()
+        .view
+        .settings
+        .hotkeys
+        .pin_clipboard
+        .is_empty());
+    assert_eq!(
+        HotkeySlot::ClipboardPin.get(&harness.state().view.settings.hotkeys),
+        ""
+    );
+}
+
+#[test]
+fn quit_requires_a_second_click() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::About;
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("settings.about.quit_button"))
+        .click();
+    harness.run();
+    assert!(!harness.state().outcomes.iter().any(|outcome| {
+        matches!(
+            outcome,
+            SettingsOutcome::Commands(commands)
+                if commands.iter().any(|command| matches!(command, SettingsCommand::Quit))
+        )
+    }));
+
+    harness
+        .get_by_label(&i18n::t("settings.about.quit_confirm"))
+        .click();
+    harness.run();
+    assert!(harness.state().outcomes.iter().any(|outcome| {
+        matches!(
+            outcome,
+            SettingsOutcome::Commands(commands)
+                if commands.iter().any(|command| matches!(command, SettingsCommand::Quit))
+        )
+    }));
+}
+
+#[test]
+fn tab_order_reaches_search_before_navigation() {
+    let mut harness = harness();
+    harness.run();
+    harness.key_press(Key::Tab);
+    harness.run();
+    assert!(
+        harness.state().view.focus_search
+            || harness
+                .get_by_label(&i18n::t("settings.search.placeholder"))
+                .is_focused(),
+        "search field should be reachable from the start"
+    );
+}
