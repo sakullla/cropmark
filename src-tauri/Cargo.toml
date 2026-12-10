@@ -11,6 +11,14 @@ edition = "2021"
 # openh264 0.9.8 与 openh264-sys2 0.9.8 声明 rust-version = "1.85"。
 rust-version = "1.85"
 
+# R16:xtask 是独立成员，只依赖 serde/semver/minisign 等轻量 crate；这样
+# `cargo run -p xtask` 不会编译 legacy tauri/wry，也不需要 WebKitGTK 开发包。
+# default-members 保留 `cargo test` 同时覆盖主 crate 与 xtask 测试。
+[workspace]
+members = [".", "xtask"]
+default-members = [".", "xtask"]
+resolver = "2"
+
 [lib]
 name = "cropmark_lib"
 # 纯桌面应用:bin 经 rlib 链接本库;staticlib/cdylib 仅供 Tauri 移动端

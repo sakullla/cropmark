@@ -32,7 +32,7 @@
 - **三大桌面平台全覆盖**:同一产品、同一交互,Windows、macOS、Linux 都有安装包。截图 + 贴图 + 长截图 + 录屏 + OCR 这一档功能里,同时支持三平台的选择几乎没有。
 - **完全离线**:OCR 模型打进安装包,断网可用;没有账号体系,没有云端同步,没有任何遥测。识别、录制、导出全部在本机完成。
 - **开源免费**:GPL-3.0,无广告、无功能订阅、无导出水印。
-- **轻量常驻**:Tauri 2 构建,安装包小、内存占用低,平时只待在托盘里。
+- **轻量常驻**:原生 Rust 构建,安装包小、内存占用低,平时只待在托盘里。
 
 ## 功能一览
 
@@ -126,44 +126,44 @@ Cropmark 的位置:**如果你只用一个平台,总有更强的单项工具;如
 
 ## 从源码构建
 
-需要 Node.js 22+、Rust stable 及各平台 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。仓库根目录执行 `npm install` 后,在对应主机上打包:
+原生应用只需要 Rust stable(1.85+)与各平台桌面构建依赖,不需要 Node/npm、Vite、Tauri CLI 或 WebView。在对应主机上执行:
 
 ### Windows
 
 ```powershell
-.\scripts\build-windows.ps1            # NSIS 安装包 -> src-tauri/target/release/bundle/nsis/
-.\scripts\build-windows.ps1 -Debug     # 或 npm run tauri -- build --debug,产物在 src-tauri/target/debug/
+.\scripts\package-windows.ps1            # NSIS 安装包 -> src-tauri/target/release/bundle/nsis/
+.\scripts\package-windows.ps1 -Debug     # debug 快速验证,产物在 src-tauri/target/debug/bundle/
 ```
+
+需要 NSIS 3.x(`choco install nsis`)。安装器会把 OCR 用到的 `DirectML.dll` 与 exe 一起安装,发布前需验证它能随 exe 启动。
 
 ### macOS(macOS 14+,Xcode Command Line Tools)
 
 ```bash
-bash scripts/build-macos.sh
+bash scripts/package-macos.sh
 # Cropmark.app 与 .dmg -> src-tauri/target/release/bundle/{macos,dmg}/
 ```
 
 ### Linux
 
-Ubuntu 22.04 示例:
+Ubuntu 22.04 示例(原生构建不需要 WebKitGTK/GTK/AppIndicator 开发包):
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
-  libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
-  libayatana-appindicator3-dev librsvg2-dev patchelf \
-  libx11-dev libxcb1-dev libxcb-randr0-dev pkg-config
-npm install
-bash scripts/build-linux.sh
+  build-essential curl wget file pkg-config libssl-dev patchelf \
+  libx11-dev libxcb1-dev libxcb-randr0-dev
+bash scripts/package-linux.sh
 # AppImage 与 .deb -> src-tauri/target/release/bundle/{appimage,deb}/
 ```
 
-日常开发用 `npm run tauri -- dev` 启动(带 Vite 热 reload);`npm run build` 做前端严格类型检查与产物构建。三平台配置见 `src-tauri/tauri.conf.json` 与 `src-tauri/tauri.{windows,macos,linux}.conf.json`。
+AppImage 需要 `appimagetool`,可参考 `.github/scripts/install-appimagetool.sh`。日常开发用 `cargo run --manifest-path src-tauri/Cargo.toml --bin cropmark-native` 启动原生应用;迁移期旧的 Tauri 壳仍保留,但不再参与发布。发布校验与打包使用独立的 `xtask` package:`cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check`。三平台配置与打包细节见 [`packaging/README.md`](packaging/README.md)。
 
 ## 质量与发布
 
-[CI 工作流](.github/workflows/ci.yml) 在 PR 和 `main` 推送时检查前端构建、版本一致性、离线模型完整性、发布脚本测试,并在 Windows / macOS / Linux 三平台运行 Rust 测试和 Clippy。
+[CI 工作流](.github/workflows/ci.yml) 在 PR 和 `main` 推送时校验版本一致性、离线模型与打包资产,在 Windows / macOS / Linux 三平台运行 Rust 测试与 Clippy,并构建安装包(Windows 静默安装检查 `DirectML.dll` 与启动,Linux 解包执行 DEB/AppImage)。CI 不再运行前端构建、Node 发布脚本测试或 `npm ci`。
 
-发布遵循:以 `src-tauri/Cargo.toml` 为版本源(迁移期还需同步 `package.json`、`package-lock.json` 两处根版本、`src-tauri/Cargo.lock` 的 `cropmark` 条目与 `src-tauri/tauri.conf.json`) → `cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- check --tag vX.Y.Z` 校验 → 提交并推送 `main` → 创建并推送 annotated tag。[发布工作流](.github/workflows/release.yml) 自动构建三平台安装包、校验 macOS 签名与四类附件完整性后发布 Release。详细研发与发布约定见 [AGENTS.md](AGENTS.md)。
+发布遵循:以 `src-tauri/Cargo.toml` 为版本源(迁移期还需同步 `package.json`、`package-lock.json` 两处根版本、`src-tauri/Cargo.lock` 的 `cropmark` 条目与 `src-tauri/tauri.conf.json`) → `cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check --tag vX.Y.Z` 校验 → 提交并推送 `main` → 创建并推送 annotated tag。[发布工作流](.github/workflows/release.yml) 自动构建三平台安装包、校验 macOS 签名、updater 资产与 `latest.json` 完整性后发布 Release。详细研发与发布约定见 [AGENTS.md](AGENTS.md)。
 
 ## 许可
 

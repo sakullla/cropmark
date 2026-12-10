@@ -1,9 +1,10 @@
 //! `xtask`：Cropmark 构建与发布任务（R16 / ADR-10）。
 //!
-//! 实现位于 `src-tauri/xtask/`，与 bin 一起编译/测试；这样 `cargo test` 能覆盖
-//! 版本、资产、签名清单与打包模板，而入口本身保持最小。
+//! 这是独立 package（`src-tauri/xtask/Cargo.toml`），不依赖主 crate 的
+//! tauri/wry，因此 `cargo run -p xtask` 在未安装 WebKitGTK 的干净环境里也能
+//! 完成版本与发布资产校验。实现位于同目录的 `mod.rs` 及子模块。
 
-#[path = "../../xtask/mod.rs"]
+#[path = "mod.rs"]
 mod xtask;
 
 use std::process::ExitCode;

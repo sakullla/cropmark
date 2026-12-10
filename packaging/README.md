@@ -4,15 +4,16 @@
 `src-tauri/Cargo.toml` 为唯一来源，全部打包动作由 Rust 的 `xtask` 完成：
 
 ```bash
-cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- check
-cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- bundle --format dmg
-cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- sign --artifacts <dir> --tag v0.3.48
+cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check
+cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- bundle --format dmg
+cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- sign --artifacts <dir> --tag v0.3.48
 ```
 
 迁移期仍保留旧 Tauri 壳：`scripts/build-macos.sh`、`scripts/build-linux.sh`、
-`scripts/build-windows.ps1` 继续可用，用于和原生窗口手工对照。原生二进制默认是
-`cropmark-native`，`--binary` 可切换；cutover 把默认入口改成 `cropmark` 后，
-打包命令不需要再变。
+`scripts/build-windows.ps1` 继续可用，用于和原生窗口手工对照。`xtask bundle`
+未给 `--binary` 时按源码自动选择入口：`src/bin/cropmark-native.rs` 存在时打包
+`cropmark-native`；cutover 删除该入口后自动改为 `cropmark`，打包命令不需要再变。
+`--binary` 仍可显式覆盖。
 
 ## 子命令
 
@@ -20,7 +21,7 @@ cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- sign --ar
 | --- | --- |
 | `xtask check [--tag vX.Y.Z]` | 版本一致性（Cargo.toml → Cargo.lock → 旧 Tauri/Node 元数据）、发布标签、OCR 模型（非 LFS 指针）、图标/字体/i18n/贴纸与打包模板 |
 | `xtask notes <tag> [--output <file>]` | 从 git 提交生成发布说明（新特性/修复/其他） |
-| `xtask verify <release.json> <tag>` | 草稿发布必须含唯一且非空的 NSIS/DMG/DEB/AppImage 与 updater 资产 |
+| `xtask verify <release.json> <tag>` | 草稿发布必须含唯一且非空的 NSIS/DMG/DEB/AppImage、updater 资产与 `latest.json` |
 | `xtask sign --artifacts <dir> --tag <tag>` | 用 minisign 生成 `.sig`，写 `latest.json`；签名后立即用生产公钥自检 |
 | `xtask bundle --format <app\|dmg\|app-tar\|nsis\|deb\|appimage>` | 编译并生成平台安装包 |
 
@@ -48,6 +49,27 @@ cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- sign --ar
 （另有 `Contents/MacOS/models` 相对链接）、DEB/AppImage 的
 `usr/lib/cropmark/models`（可执行文件也在该目录，`/usr/bin/cropmark` 只是链接）、
 NSIS 的 `$INSTDIR\models`。
+
+Windows 还必须把 `DirectML.dll` 放在 exe 同目录：`ort` 的 DirectML provider 是
+加载期导入，Windows 在 PATH 之前从 exe 目录解析。`src-tauri/build.rs` 会把 ort
+下载/缓存里的 DLL 放到 `target/<profile>/`，`xtask bundle --format nsis` 先检查
+该文件存在，再通过 `-DDIRECTML_DLL` 让 `cropmark.nsi` 安装到 `$INSTDIR`（卸载时
+一并删除）。缺 DLL 时打包直接失败，不会发布启动即崩溃或 OCR 不可用的安装包。
+
+Windows 安装包发布前必须完成以下验证（CI 的 packaging/release Windows 任务已自动
+执行静默安装、`DirectML.dll` 相邻检查与 `--help` 启动冒烟；`dumpbin` 依赖检查与
+OCR 需要 Windows 桌面会话，作为 Windows CI/验收前置条件记录）：
+
+```powershell
+# 1. 依赖检查：输出必须包含 DirectML.dll
+dumpbin /dependents "$env:LOCALAPPDATA\Cropmark\cropmark-native.exe"
+# 2. 启动冒烟：静默安装后 exe 能启动（证明 DirectML.dll 可解析）
+Start-Process "$env:LOCALAPPDATA\Cropmark\cropmark-native.exe" -ArgumentList '--help' -Wait
+# 3. OCR 冒烟：在真实桌面会话截一张中英文文本图，确认离线识别成功
+```
+
+AppImage 与 DEB 在 `ci.yml` 的 Linux packaging 任务里解包后执行
+`usr/lib/cropmark/cropmark --help`，作为安装包内容的启动证据。
 
 AppImage 只打包二进制、模型与桌面集成文件，不内置系统库（与旧配置
 `bundleMediaFramework: false` 一致）；目标系统需具备 libssl3、X11/XCB 等运行库。

@@ -18,11 +18,24 @@ mod linux;
 mod macos;
 mod windows;
 
-/// 默认打包的新二进制；cutover 改成 `cropmark` 时用 `--binary` 覆盖即可。
-pub const DEFAULT_BINARY: &str = "cropmark-native";
+/// 迁移期原生二进制名；cutover 删除旧壳后自动回退到 `cropmark`。
+pub const NATIVE_BINARY: &str = "cropmark-native";
+pub const CUTOVER_BINARY: &str = "cropmark";
 pub const APP_NAME: &str = "Cropmark";
 pub const APP_IDENTIFIER: &str = "app.cropmark.desktop";
 pub const MINIMUM_SYSTEM_VERSION: &str = "14.0";
+
+/// 没有 `--binary` 时按源码里实际存在的入口选择默认二进制。
+///
+/// 迁移期同时有 `src/bin/cropmark-native.rs` 与 legacy `main.rs`；cutover 删除
+/// `cropmark-native` 入口后（默认入口变为 `cropmark`）不需要再改打包脚本。
+pub fn default_binary(src_tauri: &Path) -> &'static str {
+    if src_tauri.join("src/bin/cropmark-native.rs").is_file() {
+        NATIVE_BINARY
+    } else {
+        CUTOVER_BINARY
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -55,7 +68,8 @@ impl Format {
 #[derive(Debug, Clone)]
 pub struct BundleOptions {
     pub format: Format,
-    pub binary: String,
+    /// `None` 表示按 [`default_binary`] 自动选择。
+    pub binary: Option<String>,
     pub target: Option<String>,
     pub debug: bool,
     pub no_build: bool,
@@ -79,16 +93,16 @@ pub fn run(repo: &Repo, options: &BundleOptions) -> Result<PathBuf, String> {
     let release = repo.version()?;
     let version = release.version.to_string();
     let target_dir = repo.target_dir()?;
+    let binary_name = match &options.binary {
+        Some(binary) => binary.clone(),
+        None => default_binary(&repo.src_tauri()).to_string(),
+    };
 
     if !options.no_build {
-        build(repo, options)?;
+        build(repo, options, &binary_name)?;
     }
     let profile = if options.debug { "debug" } else { "release" };
-    let exe = format!(
-        "{}{}",
-        options.binary,
-        if cfg!(windows) { ".exe" } else { "" }
-    );
+    let exe = format!("{}{}", binary_name, if cfg!(windows) { ".exe" } else { "" });
     let binary = match &options.target {
         Some(triple) => target_dir.join(triple).join(profile).join(&exe),
         None => target_dir.join(profile).join(&exe),
@@ -97,7 +111,7 @@ pub fn run(repo: &Repo, options: &BundleOptions) -> Result<PathBuf, String> {
         return Err(format!(
             "找不到二进制 {}：先运行 `cargo build --bin {}`，或去掉 --no-build",
             binary.display(),
-            options.binary
+            binary_name
         ));
     }
 
@@ -125,11 +139,11 @@ pub fn run(repo: &Repo, options: &BundleOptions) -> Result<PathBuf, String> {
 }
 
 /// 用与发布脚本相同的路径脱敏环境编译；`--debug` 跳过。
-fn build(repo: &Repo, options: &BundleOptions) -> Result<(), String> {
+fn build(repo: &Repo, options: &BundleOptions, binary: &str) -> Result<(), String> {
     let mut command = Command::new("cargo");
     command
         .current_dir(repo.src_tauri())
-        .args(["build", "--locked", "--bin", &options.binary]);
+        .args(["build", "--locked", "--bin", binary]);
     if options.debug {
         command.arg("--profile").arg("dev");
     } else {
@@ -143,10 +157,7 @@ fn build(repo: &Repo, options: &BundleOptions) -> Result<(), String> {
     if let Some(target) = &options.target {
         command.arg("--target").arg(target);
     }
-    util::run(
-        &mut command,
-        &format!("cargo build --bin {}", options.binary),
-    )
+    util::run(&mut command, &format!("cargo build --bin {binary}"))
 }
 
 fn remap_env(repo: &Repo) -> Result<Vec<(String, String)>, String> {
@@ -204,7 +215,7 @@ impl Bundle {
         self.binary
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or(DEFAULT_BINARY)
+            .unwrap_or(NATIVE_BINARY)
             .to_string()
     }
 
@@ -278,6 +289,18 @@ mod tests {
             assert_eq!(Format::parse(value).expect("format"), expected);
         }
         assert!(Format::parse("msi").is_err());
+    }
+
+    #[test]
+    fn default_binary_follows_the_native_entry_until_cutover() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let src_tauri = dir.path();
+        std::fs::create_dir_all(src_tauri.join("src/bin")).expect("bin dir");
+        std::fs::write(src_tauri.join("src/bin/cropmark-native.rs"), "").expect("native bin");
+        assert_eq!(default_binary(src_tauri), NATIVE_BINARY);
+        // cutover 删除原生入口后，默认入口就是 `cropmark`，命令无需再改。
+        std::fs::remove_file(src_tauri.join("src/bin/cropmark-native.rs")).expect("remove");
+        assert_eq!(default_binary(src_tauri), CUTOVER_BINARY);
     }
 
     #[test]

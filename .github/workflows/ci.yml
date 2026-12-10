@@ -21,9 +21,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux dependencies
-        timeout-minutes: 10
-        run: bash .github/scripts/install-linux-deps.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
@@ -31,10 +28,10 @@ jobs:
           cache-workspace-crates: true
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' }}
-      # xtask 取代了原来的 node .github/scripts/release.mjs：版本以 Cargo.toml
-      # 为源，同时校验 OCR 模型、图标、字体与打包模板。
+      # xtask 是独立 package，不依赖 legacy tauri/wry，因此这里不安装
+      # WebKitGTK/GTK 开发包（R16“不得要求 WebKitGTK 开发包”）。
       - name: Check versions, models and packaging assets
-        run: cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- check
+        run: cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check
 
   rust:
     name: Rust tests (${{ matrix.platform }})
@@ -103,6 +100,10 @@ jobs:
       - name: Install NSIS
         if: runner.os == 'Windows'
         run: choco install nsis -y --no-progress
+      - name: Install appimagetool
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: bash .github/scripts/install-appimagetool.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
@@ -115,22 +116,49 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $path = cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- bundle --format nsis --debug
-          if (-not (Test-Path $path)) { throw "NSIS installer missing: $path" }
+          $ErrorActionPreference = 'Stop'
+          $installer = (cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- bundle --format nsis --debug | Select-Object -Last 1).Trim()
+          if (-not (Test-Path $installer)) { throw "NSIS installer missing: $installer" }
+          # DirectML.dll 是 ort 的加载期导入，必须由安装器放到 exe 同目录；
+          # 静默安装后检查文件并运行 --help（进程能启动即证明 DLL 可解析）。
+          $install = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "NSIS install exited $($install.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA 'Cropmark'
+          $exe = Get-ChildItem $dir -Filter '*.exe' |
+            Where-Object { $_.Name -ne 'uninstall.exe' } | Select-Object -First 1
+          if (-not $exe) { throw "installed Cropmark binary missing in $dir" }
+          $dll = Join-Path $exe.DirectoryName 'DirectML.dll'
+          if (-not (Test-Path $dll)) { throw "DirectML.dll was not installed next to $($exe.FullName)" }
+          # dumpbin /dependents 应列出 DirectML.dll；本地/CI 有 VS 工具链时可显式运行。
+          $smoke = Start-Process -FilePath $exe.FullName -ArgumentList '--help' -Wait -PassThru
+          if ($smoke.ExitCode -ne 0) { throw "installed binary failed startup smoke: $($smoke.ExitCode)" }
+          Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait
       - name: Bundle (macOS)
         if: runner.os == 'macOS'
         run: |
-          app="$(cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- bundle --format app --debug --sign-identity -)"
+          app="$(cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- bundle --format app --debug --sign-identity -)"
           test -d "$app"
-          app_tar="$(cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- bundle --format app-tar --debug --sign-identity -)"
+          app_tar="$(cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- bundle --format app-tar --debug --sign-identity -)"
           test -s "$app_tar"
-          dmg="$(cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- bundle --format dmg --debug --sign-identity -)"
+          dmg="$(cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- bundle --format dmg --debug --sign-identity -)"
           test -s "$dmg"
-      - name: Bundle (Linux)
+      - name: Bundle and execute (Linux)
         if: runner.os == 'Linux'
         run: |
-          deb="$(cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- bundle --format deb --debug)"
+          set -euo pipefail
+          deb="$(cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- bundle --format deb --debug | tail -n 1)"
           test -s "$deb"
+          appimage="$(cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- bundle --format appimage --debug | tail -n 1)"
+          test -s "$appimage"
+          # 解包执行安装包内容，得到真实的启动证据（无需 FUSE/桌面会话）。
+          work="$RUNNER_TEMP/cropmark-package-smoke"
+          rm -rf "$work"
+          mkdir -p "$work/deb"
+          dpkg-deb -x "$deb" "$work/deb"
+          "$work/deb/usr/lib/cropmark/cropmark" --help
+          (cd "$work" && "$appimage" --appimage-extract >/dev/null && \
+            ./squashfs-root/AppRun --help && \
+            test -d ./squashfs-root/usr/lib/cropmark/models)
 
   dependency-check:
     name: Dependency and license checks

@@ -28,23 +28,21 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
-      - name: Install Linux dependencies
-        timeout-minutes: 10
-        run: bash .github/scripts/install-linux-deps.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
           cache-workspace-crates: true
           cache-bin: false
-      # 不再需要 setup-node/npm：版本、模型与资产校验全部由 xtask 完成。
+      # 不再需要 setup-node/npm：版本、模型与资产校验全部由独立 xtask
+      # package 完成，也不安装 legacy tauri 需要的 WebKitGTK 开发包。
       - name: Validate tag and generate changelog
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- check --tag "$RELEASE_TAG"
-          cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- notes "$RELEASE_TAG" --output release-notes.md
+          cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check --tag "$RELEASE_TAG"
+          cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- notes "$RELEASE_TAG" --output release-notes.md
       - name: Create or resume draft
         id: draft
         env:
@@ -154,7 +152,7 @@ jobs:
         run: |
           set -euo pipefail
           run_xtask() {
-            cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- "$@"
+            cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- "$@"
           }
           run_xtask bundle --format app --target "$TARGET" --sign-identity "$APPLE_SIGNING_IDENTITY"
           dmg="$(run_xtask bundle --format dmg --target "$TARGET" --sign-identity "$APPLE_SIGNING_IDENTITY" | tail -n 1)"
@@ -171,8 +169,21 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $installer = cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- bundle --format nsis --target $env:TARGET | Select-Object -Last 1
+          $installer = (cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- bundle --format nsis --target $env:TARGET | Select-Object -Last 1).Trim()
           if (-not (Test-Path $installer)) { throw "NSIS installer missing: $installer" }
+          # 发布前验证安装内容：DirectML.dll 必须与 exe 同目录，且进程能启动。
+          $install = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "NSIS install exited $($install.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA 'Cropmark'
+          $exe = Get-ChildItem $dir -Filter '*.exe' |
+            Where-Object { $_.Name -ne 'uninstall.exe' } | Select-Object -First 1
+          if (-not $exe) { throw "installed Cropmark binary missing in $dir" }
+          if (-not (Test-Path (Join-Path $exe.DirectoryName 'DirectML.dll'))) {
+            throw "DirectML.dll was not installed next to $($exe.FullName)"
+          }
+          $smoke = Start-Process -FilePath $exe.FullName -ArgumentList '--help' -Wait -PassThru
+          if ($smoke.ExitCode -ne 0) { throw "installed binary failed startup smoke: $($smoke.ExitCode)" }
+          Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait
           gh release upload $env:RELEASE_TAG $installer --clobber
       - name: Build and upload (Linux)
         if: runner.os == 'Linux'
@@ -183,7 +194,7 @@ jobs:
         run: |
           set -euo pipefail
           run_xtask() {
-            cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- "$@"
+            cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- "$@"
           }
           deb="$(run_xtask bundle --format deb --target "$TARGET" | tail -n 1)"
           appimage="$(run_xtask bundle --format appimage --target "$TARGET" | tail -n 1)"
@@ -203,9 +214,6 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
-      - name: Install Linux dependencies
-        timeout-minutes: 10
-        run: bash .github/scripts/install-linux-deps.sh
       - name: Install minisign
         timeout-minutes: 10
         run: bash .github/scripts/install-minisign.sh
@@ -229,8 +237,8 @@ jobs:
           mkdir -p "$workspace/artifacts"
           gh release download "$RELEASE_TAG" --pattern 'Cropmark_*' --dir "$workspace/artifacts" --clobber
           ls -l "$workspace/artifacts"
-          cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- notes "$RELEASE_TAG" --output "$workspace/release-notes.md"
-          cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- sign \
+          cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- notes "$RELEASE_TAG" --output "$workspace/release-notes.md"
+          cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- sign \
             --artifacts "$workspace/artifacts" \
             --tag "$RELEASE_TAG" \
             --notes "$workspace/release-notes.md"
@@ -242,7 +250,7 @@ jobs:
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > release.json
-          cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- verify release.json "$RELEASE_TAG"
+          cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- verify release.json "$RELEASE_TAG"
 
   publish:
     name: Publish verified release

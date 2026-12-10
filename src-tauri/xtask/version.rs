@@ -149,7 +149,59 @@ pub fn check(root: &Path, tag: Option<&str>) -> Result<Release, String> {
         }
     }
 
+    check_tauri_versions(root)?;
+
     Ok(Release { version, sources })
+}
+
+/// 迁移期的 legacy Tauri 壳仍要求 Rust crate 与 `@tauri-apps/api` 共享
+/// major/minor（Tauri CLI 的约束）。cutover 删除 `package-lock.json` 后自动跳过。
+fn check_tauri_versions(root: &Path) -> Result<(), String> {
+    let package_lock = root.join("package-lock.json");
+    if !package_lock.is_file() {
+        return Ok(());
+    }
+    let lock_json: serde_json::Value = serde_json::from_str(&util::read_to_string(&package_lock)?)
+        .map_err(|error| format!("解析 package-lock.json 失败: {error}"))?;
+    let Some(api) = lock_json
+        .get("packages")
+        .and_then(|packages| packages.get("node_modules/@tauri-apps/api"))
+        .and_then(|package| package.get("version"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        // 前端依赖已移除（cutover 进行中）时没有可比较的 JS API。
+        return Ok(());
+    };
+    validate(api).map_err(|error| format!("package-lock.json @tauri-apps/api: {error}"))?;
+
+    let lock = util::read_to_string(&root.join("src-tauri/Cargo.lock"))?;
+    let crates: Vec<&str> = lock
+        .split("[[package]]")
+        .filter(|block| {
+            block
+                .lines()
+                .find_map(|line| parse_assignment(line.trim(), "name"))
+                .is_some_and(|name| name == "tauri")
+        })
+        .collect();
+    if crates.len() != 1 {
+        return Err(format!(
+            "src-tauri/Cargo.lock 必须恰好有一个 tauri crate，实际 {}",
+            crates.len()
+        ));
+    }
+    let tauri = value_of(crates[0], "version")
+        .ok_or_else(|| "src-tauri/Cargo.lock 的 tauri crate 缺少 version".to_string())?;
+    if major_minor(&tauri) != major_minor(api) {
+        return Err(format!(
+            "Tauri 版本不一致：tauri {tauri}（src-tauri/Cargo.lock）与 @tauri-apps/api {api}（package-lock.json）必须同 major/minor；请同步两个锁文件"
+        ));
+    }
+    Ok(())
+}
+
+fn major_minor(version: &str) -> String {
+    version.split('.').take(2).collect::<Vec<_>>().join(".")
 }
 
 fn json_version(text: &str, label: &str) -> Result<String, String> {
@@ -279,5 +331,41 @@ dependencies = ["tauri"]
                 ("src-tauri/Cargo.lock".to_string(), "0.4.0".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn legacy_tauri_crate_and_js_api_must_match_major_minor() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        write(
+            &root.join("src-tauri/Cargo.toml"),
+            "[package]\nname = \"cropmark\"\nversion = \"0.3.48\"\n",
+        );
+        write(
+            &root.join("src-tauri/Cargo.lock"),
+            "[[package]]\nname = \"cropmark\"\nversion = \"0.3.48\"\n\n\
+             [[package]]\nname = \"tauri\"\nversion = \"2.12.4\"\n",
+        );
+        write(
+            &root.join("package-lock.json"),
+            "{\"version\":\"0.3.48\",\"packages\":{\"\":{\"version\":\"0.3.48\"},\
+             \"node_modules/@tauri-apps/api\":{\"version\":\"2.12.0\"}}}",
+        );
+        check(root, None).expect("matching major/minor");
+
+        write(
+            &root.join("package-lock.json"),
+            "{\"version\":\"0.3.48\",\"packages\":{\"\":{\"version\":\"0.3.48\"},\
+             \"node_modules/@tauri-apps/api\":{\"version\":\"2.9.0\"}}}",
+        );
+        let error = check(root, None).expect_err("mismatch");
+        assert!(error.contains("Tauri 版本不一致"), "{error}");
+
+        // cutover 删除前端依赖后不再比较。
+        write(
+            &root.join("package-lock.json"),
+            "{\"version\":\"0.3.48\",\"packages\":{\"\":{\"version\":\"0.3.48\"}}}",
+        );
+        check(root, None).expect("no JS api to compare");
     }
 }

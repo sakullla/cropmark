@@ -14,6 +14,8 @@ pub const UPDATER_ARTIFACTS: [&str; 4] = [
     "_aarch64.app.tar.gz",
     "_aarch64.app.tar.gz.sig",
 ];
+/// updater 清单；名字不以 `Cropmark_` 开头，单独校验。
+pub const MANIFEST: &str = "latest.json";
 
 #[derive(Debug, Deserialize)]
 pub struct Release {
@@ -72,6 +74,28 @@ pub fn verify(release_json: &str, tag: &str) -> Result<Vec<String>, String> {
             return Err(format!("资产为空：{}", asset.name));
         }
     }
+    // `latest.json` 不带 Cropmark 前缀，但同样缺一不发布。
+    let manifests: Vec<&Asset> = release
+        .assets
+        .iter()
+        .filter(|asset| asset.name == MANIFEST)
+        .collect();
+    if manifests.len() != 1 {
+        return Err(format!(
+            "期望恰好一个 {MANIFEST} 资产，实际 {}",
+            manifests.len()
+        ));
+    }
+    let manifest = manifests[0];
+    if manifest.state.as_deref() != Some("uploaded") {
+        return Err(format!(
+            "{MANIFEST} 未上传完成（state={}）",
+            manifest.state.as_deref().unwrap_or("<缺少>")
+        ));
+    }
+    if manifest.size.unwrap_or(0) == 0 {
+        return Err(format!("{MANIFEST} 为空"));
+    }
     Ok(release.assets.into_iter().map(|asset| asset.name).collect())
 }
 
@@ -98,7 +122,7 @@ mod tests {
         format!(r#"{{"tag_name":"v0.3.48","draft":true,"assets":[{assets}]}}"#)
     }
 
-    const COMPLETE: [(&str, u64); 8] = [
+    const COMPLETE: [(&str, u64); 9] = [
         ("Cropmark_0.3.48_x64-setup.exe", 42),
         ("Cropmark_0.3.48_aarch64.dmg", 42),
         ("Cropmark_0.3.48_amd64.deb", 42),
@@ -107,6 +131,7 @@ mod tests {
         ("Cropmark_0.3.48_amd64.AppImage.sig", 42),
         ("Cropmark_0.3.48_aarch64.app.tar.gz", 42),
         ("Cropmark_0.3.48_aarch64.app.tar.gz.sig", 42),
+        ("latest.json", 42),
     ];
 
     #[test]
@@ -148,5 +173,20 @@ mod tests {
         names.push(("other_0.3.48_amd64.deb", 42));
         let verified = verify(&release(&names), "v0.3.48").expect("verify");
         assert_eq!(verified.len(), names.len());
+    }
+
+    #[test]
+    fn requires_latest_json() {
+        let missing: Vec<(&str, u64)> = COMPLETE
+            .into_iter()
+            .filter(|(name, _)| *name != MANIFEST)
+            .collect();
+        let error = verify(&release(&missing), "v0.3.48").expect_err("missing manifest");
+        assert!(error.contains(MANIFEST), "{error}");
+
+        let mut empty = COMPLETE.to_vec();
+        empty.push((MANIFEST, 0));
+        let error = verify(&release(&empty), "v0.3.48").expect_err("duplicate manifest");
+        assert!(error.contains("恰好一个"), "{error}");
     }
 }

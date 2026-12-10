@@ -13,7 +13,7 @@ fi
 
 identity="${APPLE_SIGNING_IDENTITY:--}"
 xtask() {
-  cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- "$@"
+  cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- "$@"
 }
 
 app="$(xtask bundle --format app --sign-identity "$identity" | tail -n 1)"

@@ -10,7 +10,8 @@
 //! - `sign`：生成 updater 签名与 `latest.json`；
 //! - `bundle`：调用平台工具生成 `.app`/DMG/NSIS/DEB/AppImage。
 //!
-//! 入口见 `src/bin/xtask.rs`；模块放在 `src-tauri/xtask/` 以便随 bin 单测。
+//! 入口见同目录 `main.rs`；本 package 是 `src-tauri` 工作区成员，测试由
+//! `cargo test --manifest-path src-tauri/Cargo.toml` 的 default-members 覆盖。
 
 use std::path::{Path, PathBuf};
 
@@ -27,7 +28,7 @@ pub const USAGE: &str = "\
 xtask — Cropmark 构建与发布任务（无 Node/Tauri CLI）
 
 用法:
-  cargo run --bin xtask -- [--root <dir>] <子命令> [选项]
+  cargo run -p xtask -- [--root <dir>] <子命令> [选项]
 
 子命令:
   check [--tag vX.Y.Z]
@@ -35,16 +36,17 @@ xtask — Cropmark 构建与发布任务（无 Node/Tauri CLI）
   notes <tag> [--output <file>]
       从 git 提交生成发布说明；`<tag>` 必须存在且以 v 开头。
   verify <release.json> <tag>
-      校验 GitHub 草稿发布的安装包与 updater 资产唯一且非空。
+      校验 GitHub 草稿发布的安装包、updater 资产与 latest.json 唯一且非空。
   sign --artifacts <dir> --tag <tag> [--base-url <url>] [--notes <file>]
        [--secret-key <file>] [--minisign <path>] [--public-key <file>]
       为安装包生成 minisign 签名并写入 latest.json；密钥可用
       TAURI_SIGNING_PRIVATE_KEY（base64 或 minisign 文本）提供。
   bundle --format <app|dmg|app-tar|nsis|deb|appimage>
-       [--binary cropmark-native] [--target <triple>] [--debug] [--no-build]
+       [--binary <name>] [--target <triple>] [--debug] [--no-build]
        [--sign-identity <identity>] [--output <path>]
-      编译并生成平台安装包；macOS 使用 hdiutil/codesign，Windows 使用 makensis，
-      Linux 使用 dpkg-deb/appimagetool。
+      编译并生成平台安装包；未给 --binary 时按源码选择原生入口（迁移期为
+      cropmark-native，cutover 后为 cropmark）。macOS 使用 hdiutil/codesign，
+      Windows 使用 makensis，Linux 使用 dpkg-deb/appimagetool。
 
 选项:
   --root <dir>   仓库根目录（默认从当前目录向上查找 src-tauri/Cargo.toml）
@@ -77,34 +79,14 @@ impl Repo {
         let start = start
             .canonicalize()
             .map_err(|error| format!("解析 {} 失败: {error}", start.display()))?;
-        let mut dir = start.clone();
-        loop {
-            if dir.join("src-tauri").join("Cargo.toml").is_file() {
-                return Ok(Self { root: dir });
-            }
-            // 允许直接从 src-tauri 内部运行。
-            if dir.file_name().is_some_and(|name| name == "src-tauri")
-                && dir.join("Cargo.toml").is_file()
-            {
-                let root = dir
-                    .parent()
-                    .ok_or_else(|| format!("{} 没有父目录", dir.display()))?;
-                return Ok(Self {
-                    root: root.to_path_buf(),
-                });
-            }
-            if !dir.pop() {
-                break;
-            }
+        if let Some(root) = find_root(&start) {
+            return Ok(Self { root });
         }
         // 兜底：编译期 manifest 目录（`cargo test`/编辑器内直接运行）。
+        // xtask 现在是独立 package（src-tauri/xtask），向上两级才是仓库根。
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        if let Some(root) = manifest.parent() {
-            if manifest.join("Cargo.toml").is_file() {
-                return Ok(Self {
-                    root: root.to_path_buf(),
-                });
-            }
+        if let Some(root) = find_root(manifest) {
+            return Ok(Self { root });
         }
         Err(format!(
             "找不到仓库根目录：从 {} 向上未发现 src-tauri/Cargo.toml；请用 --root 指定",
@@ -149,6 +131,25 @@ impl Repo {
             .and_then(serde_json::Value::as_str)
             .map(PathBuf::from)
             .ok_or_else(|| "cargo metadata 输出缺少 target_directory".to_string())
+    }
+}
+
+/// 从 `start` 向上查找仓库根：含 `src-tauri/Cargo.toml`，或自身就是 `src-tauri`。
+fn find_root(start: &Path) -> Option<PathBuf> {
+    let mut dir = start.to_path_buf();
+    loop {
+        if dir.join("src-tauri").join("Cargo.toml").is_file() {
+            return Some(dir);
+        }
+        // 允许直接从 src-tauri 内部运行。
+        if dir.file_name().is_some_and(|name| name == "src-tauri")
+            && dir.join("Cargo.toml").is_file()
+        {
+            return dir.parent().map(Path::to_path_buf);
+        }
+        if !dir.pop() {
+            return None;
+        }
     }
 }
 
@@ -352,10 +353,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             let repo = Repo::discover(root)?;
             let options = bundle::BundleOptions {
                 format: bundle::Format::parse(format)?,
-                binary: flags
-                    .value("binary")
-                    .unwrap_or(bundle::DEFAULT_BINARY)
-                    .to_string(),
+                binary: flags.value("binary").map(str::to_string),
                 target: flags.value("target").map(str::to_string),
                 debug: flags.switch("debug"),
                 no_build: flags.switch("no-build"),
@@ -385,6 +383,22 @@ mod tests {
 
     fn tokens(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn find_root_walks_out_of_src_tauri_and_nested_xtask() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src-tauri/xtask")).expect("dirs");
+        std::fs::write(root.join("src-tauri/Cargo.toml"), "").expect("manifest");
+        assert_eq!(
+            find_root(&root.join("src-tauri/xtask")),
+            Some(root.to_path_buf())
+        );
+        assert_eq!(find_root(&root.join("src-tauri")), Some(root.to_path_buf()));
+        assert_eq!(find_root(root), Some(root.to_path_buf()));
+        let outside = tempfile::tempdir().expect("outside");
+        assert_eq!(find_root(outside.path()), None);
     }
 
     #[test]

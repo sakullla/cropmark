@@ -19,7 +19,7 @@ if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
 
 $xtaskArgs = @(
     "run", "--locked", "--manifest-path", "src-tauri/Cargo.toml",
-    "--bin", "xtask", "--", "bundle", "--format", "nsis"
+    "-p", "xtask", "--", "bundle", "--format", "nsis"
 )
 if ($Debug) { $xtaskArgs += "--debug" }
 

@@ -13,7 +13,7 @@ if [[ "$(uname -s)" != "Linux" ]]; then
 fi
 
 xtask() {
-  cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- "$@"
+  cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- "$@"
 }
 
 deb="$(xtask bundle --format deb | tail -n 1)"

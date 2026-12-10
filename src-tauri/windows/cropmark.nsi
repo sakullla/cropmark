@@ -1,6 +1,6 @@
 ; Cropmark NSIS installer (R16 / ADR-10).
 ;
-; Driven by `cargo run --bin xtask -- bundle --format nsis`; every path and the
+; Driven by `cargo run -p xtask -- bundle --format nsis`; every path and the
 ; version arrive through -D so this script has no hard-coded relative paths.
 ; Keep this file ASCII-only: makensis builds differ in encoding support, and the
 ; localized UI strings come from MUI_LANGUAGE instead.
@@ -43,6 +43,9 @@ SetCompressor /SOLID lzma
 
 !ifndef BINARY
 !error "xtask must pass -DBINARY=<path to cropmark binary>"
+!endif
+!ifndef DIRECTML_DLL
+!error "xtask must pass -DDIRECTML_DLL=<path to the DirectML.dll staged next to the binary>"
 !endif
 !ifndef ICON
 !error "xtask must pass -DICON=<path to icon.ico>"
@@ -118,6 +121,9 @@ Section "Install"
 
   SetOutPath "$INSTDIR"
   File "/oname=${APP_EXE}" "${BINARY}"
+  ; ort's DirectML provider is a load-time import: Windows resolves it from the
+  ; exe directory before PATH, so the DLL must ship beside the binary.
+  File "/oname=DirectML.dll" "${DIRECTML_DLL}"
   File "/oname=cropmark.ico" "${ICON}"
   File "/oname=LICENSE.txt" "${LICENSE_FILE}"
 
@@ -158,6 +164,7 @@ Section "Uninstall"
   Delete "$INSTDIR\models\*.onnx"
   RMDir "$INSTDIR\models"
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\DirectML.dll"
   Delete "$INSTDIR\cropmark.ico"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\uninstall.exe"

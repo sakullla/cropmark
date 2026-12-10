@@ -53,8 +53,9 @@ APT_OPTS=(
 )
 
 # libwebkit2gtk/libgtk/libayatana-appindicator 只服务迁移期仍随仓库编译的
-# legacy Tauri 壳；原生二进制与 xtask 打包不需要 WebKitGTK。cutover 删除旧壳后
-# 这些开发包会一并移除。
+# legacy Tauri 壳；独立 xtask package 与原生二进制/打包都不需要 WebKitGTK，
+# release-metadata 与 sign 任务因此不再调用本脚本。cutover 删除旧壳后这些
+# 开发包会一并移除。
 PACKAGES=(
   build-essential
   curl

@@ -1,10 +1,15 @@
 //! Windows NSIS 安装包。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{Bundle, APP_NAME};
 use crate::xtask::util;
+
+/// OCR 的 DirectML 执行提供程序（`ort`）以静态导入依赖 `DirectML.dll`；
+/// Windows 会先于 PATH 从 exe 同目录加载它。`build.rs` 已把 DLL 放到
+/// `target/<profile>`，打包时必须一起安装，否则应用启动或 OCR 直接失败。
+pub const DIRECTML_DLL: &str = "DirectML.dll";
 
 /// 生成与旧发布同名（`Cropmark_<version>_x64-setup.exe`）的 NSIS 安装包。
 pub(super) fn nsis(bundle: &Bundle) -> Result<PathBuf, String> {
@@ -12,6 +17,7 @@ pub(super) fn nsis(bundle: &Bundle) -> Result<PathBuf, String> {
     if !script.is_file() {
         return Err(format!("缺少 NSIS 脚本：{}", script.display()));
     }
+    let directml = directml_dll(&bundle.binary)?;
     let makensis = util::find_program(
         "MAKENSIS",
         "makensis",
@@ -52,6 +58,7 @@ pub(super) fn nsis(bundle: &Bundle) -> Result<PathBuf, String> {
             "-DLICENSE_FILE={}",
             bundle.repo_root.join("LICENSE").display()
         ))
+        .arg(format!("-DDIRECTML_DLL={}", directml.display()))
         .arg(format!("-DOUTFILE={}", output.display()))
         .arg(&script);
     util::run(&mut command, "makensis")?;
@@ -59,4 +66,48 @@ pub(super) fn nsis(bundle: &Bundle) -> Result<PathBuf, String> {
         return Err(format!("NSIS 安装包没有生成：{}", output.display()));
     }
     Ok(output)
+}
+
+/// exe 相邻的 `DirectML.dll`；缺失时给出可执行的修复提示而不是生成坏安装包。
+fn directml_dll(binary: &Path) -> Result<PathBuf, String> {
+    let directory = binary.parent().ok_or_else(|| {
+        format!(
+            "无法从二进制路径推导目录：{}；请在构建机上运行 `cargo build --bin <binary>`",
+            binary.display()
+        )
+    })?;
+    let dll = directory.join(DIRECTML_DLL);
+    if !util::is_nonempty_file(&dll) {
+        return Err(format!(
+            "缺少 {DIRECTML_DLL}：{}。build.rs 应把它放到 exe 同目录（ort 的 DirectML 包）；\
+             检查 ORT_LIB_LOCATION/LOCALAPPDATA\\ort.pyke.io 后重新构建，避免发布无法启动或 OCR 失败的安装包",
+            dll.display()
+        ));
+    }
+    Ok(dll)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_directml_next_to_the_binary() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let binary = dir.path().join("cropmark-native.exe");
+        std::fs::write(&binary, b"exe").expect("binary");
+
+        let error = directml_dll(&binary).expect_err("missing dll");
+        assert!(error.contains(DIRECTML_DLL), "{error}");
+        assert!(error.contains("重新构建"), "{error}");
+
+        std::fs::write(dir.path().join(DIRECTML_DLL), b"dll").expect("dll");
+        assert_eq!(
+            directml_dll(&binary).expect("dll"),
+            dir.path().join(DIRECTML_DLL)
+        );
+
+        std::fs::write(dir.path().join(DIRECTML_DLL), b"").expect("empty dll");
+        assert!(directml_dll(&binary).is_err(), "empty dll must fail");
+    }
 }

@@ -208,6 +208,11 @@ fn check_packaging(root: &Path, checked: &mut Checked) -> Result<(), String> {
         "NSIS 安装脚本",
         "APP_ID",
     )?;
+    checked.require_text(
+        &src_tauri.join("windows").join("cropmark.nsi"),
+        "NSIS 安装脚本",
+        "/oname=DirectML.dll",
+    )?;
     check_nsis_ascii(&src_tauri.join("windows").join("cropmark.nsi"), checked)?;
     Ok(())
 }
@@ -333,7 +338,7 @@ mod tests {
         fs::create_dir_all(&windows).expect("windows");
         fs::write(
             windows.join("cropmark.nsi"),
-            "!include \"MUI2.nsh\"\n!define APP_ID \"app.cropmark.desktop\"\n",
+            "!include \"MUI2.nsh\"\n!define APP_ID \"app.cropmark.desktop\"\nFile \"/oname=DirectML.dll\" \"${DIRECTML_DLL}\"\n",
         )
         .expect("nsi");
     }
@@ -376,11 +381,24 @@ mod tests {
         build_tree(dir.path(), None);
         fs::write(
             dir.path().join("src-tauri/windows/cropmark.nsi"),
-            "!include \"MUI2.nsh\"\n; 中文注释\n!define APP_ID \"app.cropmark.desktop\"\n",
+            "!include \"MUI2.nsh\"\n; 中文注释\n!define APP_ID \"app.cropmark.desktop\"\nFile \"/oname=DirectML.dll\" \"${DIRECTML_DLL}\"\n",
         )
         .expect("nsi");
         let error = check(dir.path()).expect_err("non ascii");
         assert!(error.contains("必须是 ASCII"), "{error}");
+    }
+
+    #[test]
+    fn nsis_script_must_install_directml() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        build_tree(dir.path(), None);
+        fs::write(
+            dir.path().join("src-tauri/windows/cropmark.nsi"),
+            "!include \"MUI2.nsh\"\n!define APP_ID \"app.cropmark.desktop\"\n",
+        )
+        .expect("nsi");
+        let error = check(dir.path()).expect_err("missing DirectML");
+        assert!(error.contains("DirectML.dll"), "{error}");
     }
 
     #[test]

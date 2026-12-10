@@ -1,0 +1,23 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Cropmark build and release tasks (no Node/Tauri CLI)"
+
+# 独立 package：只编译发布工具所需的轻量依赖，不经过主 crate 的 tauri/wry。
+# 入口与模块保持在同一目录，`cargo test` 由 src-tauri 工作区的 default-members
+# 覆盖。
+[[bin]]
+name = "xtask"
+path = "main.rs"
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+minisign-verify = "0.3"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+tempfile = "3"
