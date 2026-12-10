@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Builds Cropmark on macOS (.app and .dmg).
+# Legacy Tauri build for macOS (.app and .dmg). Kept until cutover so the old
+# shell can still be compared with the native windows; the native path is
+# `scripts/package-macos.sh` (xtask bundle, no Node/npm/Tauri CLI).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"

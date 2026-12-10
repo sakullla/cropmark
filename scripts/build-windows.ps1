@@ -1,4 +1,6 @@
-# Builds Cropmark on Windows (NSIS installer, or a debug binary with -Debug).
+# Legacy Tauri build for Windows (NSIS installer, or a debug binary with -Debug).
+# Kept until cutover; the native path is scripts/package-windows.ps1
+# (xtask bundle, no Node/npm/Tauri CLI).
 param(
     [switch]$Debug,
     [switch]$RemapOnly

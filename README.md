@@ -163,7 +163,7 @@ bash scripts/build-linux.sh
 
 [CI 工作流](.github/workflows/ci.yml) 在 PR 和 `main` 推送时检查前端构建、版本一致性、离线模型完整性、发布脚本测试,并在 Windows / macOS / Linux 三平台运行 Rust 测试和 Clippy。
 
-发布遵循:同步 `package.json`、`package-lock.json`(两处根版本)、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 的 `cropmark` 条目、`src-tauri/tauri.conf.json` 的版本号 → `node .github/scripts/release.mjs check vX.Y.Z` 校验 → 提交并推送 `main` → 创建并推送 annotated tag。[发布工作流](.github/workflows/release.yml) 自动构建三平台安装包、校验 macOS 签名与四类附件完整性后发布 Release。详细研发与发布约定见 [AGENTS.md](AGENTS.md)。
+发布遵循:以 `src-tauri/Cargo.toml` 为版本源(迁移期还需同步 `package.json`、`package-lock.json` 两处根版本、`src-tauri/Cargo.lock` 的 `cropmark` 条目与 `src-tauri/tauri.conf.json`) → `cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- check --tag vX.Y.Z` 校验 → 提交并推送 `main` → 创建并推送 annotated tag。[发布工作流](.github/workflows/release.yml) 自动构建三平台安装包、校验 macOS 签名与四类附件完整性后发布 Release。详细研发与发布约定见 [AGENTS.md](AGENTS.md)。
 
 ## 许可
 

@@ -1,0 +1,64 @@
+# Cropmark 打包与发布
+
+构建与发布链不再依赖 Node/npm、Vite 或 Tauri CLI（R16 / ADR-10）。版本以
+`src-tauri/Cargo.toml` 为唯一来源，全部打包动作由 Rust 的 `xtask` 完成：
+
+```bash
+cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- check
+cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- bundle --format dmg
+cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- sign --artifacts <dir> --tag v0.3.48
+```
+
+迁移期仍保留旧 Tauri 壳：`scripts/build-macos.sh`、`scripts/build-linux.sh`、
+`scripts/build-windows.ps1` 继续可用，用于和原生窗口手工对照。原生二进制默认是
+`cropmark-native`，`--binary` 可切换；cutover 把默认入口改成 `cropmark` 后，
+打包命令不需要再变。
+
+## 子命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `xtask check [--tag vX.Y.Z]` | 版本一致性（Cargo.toml → Cargo.lock → 旧 Tauri/Node 元数据）、发布标签、OCR 模型（非 LFS 指针）、图标/字体/i18n/贴纸与打包模板 |
+| `xtask notes <tag> [--output <file>]` | 从 git 提交生成发布说明（新特性/修复/其他） |
+| `xtask verify <release.json> <tag>` | 草稿发布必须含唯一且非空的 NSIS/DMG/DEB/AppImage 与 updater 资产 |
+| `xtask sign --artifacts <dir> --tag <tag>` | 用 minisign 生成 `.sig`，写 `latest.json`；签名后立即用生产公钥自检 |
+| `xtask bundle --format <app\|dmg\|app-tar\|nsis\|deb\|appimage>` | 编译并生成平台安装包 |
+
+`bundle` 默认 `--release`，并把完整 `--remap-path-prefix` 参数写进
+`CARGO_ENCODED_RUSTFLAGS`（当前 Cargo 不展开 `.cargo/config.toml` 里的
+`${VAR:default}` 占位符，直接导出变量并不会真正脱敏）。`--debug` 只用于 CI
+快速验证打包路径，`--no-build` 复用已编译二进制，`--output` 覆盖默认输出路径。
+
+本地验证签名时可以用自己的 minisign 密钥：`xtask sign --secret-key my.key
+--public-key my.pub`。`--public-key` 只用于自检；CI 从不传它，始终使用内嵌的
+生产公钥，`xtask check` 还会确认该公钥与 `src/updater/mod.rs` 一致。
+
+## 平台工具
+
+| 平台 | 产物 | 工具 |
+| --- | --- | --- |
+| macOS | `Cropmark.app`、`Cropmark_<version>_<arch>.dmg`、`.app.tar.gz` | `hdiutil`、`codesign`（系统自带） |
+| Windows | `Cropmark_<version>_x64-setup.exe` | `makensis`（NSIS 3.x） |
+| Linux | `Cropmark_<version>_amd64.deb`、`.AppImage` | `dpkg-deb`、`appimagetool` |
+| 签名 | `.sig`、`latest.json` | `minisign`（Linux 发布任务安装） |
+
+输出仍放在 `target/<triple?>/<profile>/bundle/` 下，与旧 Tauri bundle 布局和资产
+命名一致，`latest.json` 的 URL 不需要改动。OCR 模型都放在可执行文件的相邻目录，
+供 `ocr::resolve_model_dir` 的兜底查找使用：`.app/Contents/Resources/models`
+（另有 `Contents/MacOS/models` 相对链接）、DEB/AppImage 的
+`usr/lib/cropmark/models`（可执行文件也在该目录，`/usr/bin/cropmark` 只是链接）、
+NSIS 的 `$INSTDIR\models`。
+
+AppImage 只打包二进制、模型与桌面集成文件，不内置系统库（与旧配置
+`bundleMediaFramework: false` 一致）；目标系统需具备 libssl3、X11/XCB 等运行库。
+
+## 发布流程
+
+`.github/workflows/release.yml`：`validate`（复用 ci.yml）→ `prepare`（`xtask check`
++ `xtask notes` + 建草稿）→ 三平台 `bundle` 并上传安装包 → `sign`（统一下载、
+签名、写 `latest.json`、`xtask verify`）→ `publish`。任何一步失败都保持草稿。
+
+macOS 仍使用固定的自签证书、不提交 Apple 公证；证书由
+`APPLE_CERTIFICATE`/`APPLE_CERTIFICATE_PASSWORD`/`APPLE_SIGNING_IDENTITY` 提供。
+updater 私钥继续使用 `TAURI_SIGNING_PRIVATE_KEY`（base64 或 minisign 文本）；
+若密钥带口令，需要改成无口令密钥或本地签名，因为 CI 以 `minisign -W` 非交互运行。

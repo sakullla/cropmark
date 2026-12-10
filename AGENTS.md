@@ -18,8 +18,8 @@ Run from the Cropmark repository root. Use Node.js 22+ and Rust stable with the 
 - `cargo test --locked --manifest-path src-tauri/Cargo.toml`: run Rust unit and documentation tests.
 - `cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets`: run backend lint checks. Existing warnings are not promoted to errors in CI.
 - `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`: inspect Rust formatting. The repository has pre-existing formatting differences; this is not currently a CI gate. Keep formatting edits scoped to touched code.
-- `node .github/scripts/release.mjs check`: verify release versions and bundled OCR model files.
-- `node --test .github/scripts/release.test.mjs`: test release validation and changelog behavior.
+- `cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- check`: verify release versions, bundled OCR models and packaging assets (no Node).
+- `cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- bundle --format <app|dmg|nsis|deb|appimage>`: build platform installers with `hdiutil`/`codesign`, `makensis` or `dpkg-deb`/`appimagetool`; see `packaging/README.md`.
 - `powershell -File scripts/build-windows.ps1`: build the Windows NSIS installer; add `-Debug` for a debug build.
 - `bash scripts/build-macos.sh`: build the macOS app and DMG on macOS 14+ with Xcode Command Line Tools.
 - `bash scripts/build-linux.sh`: build the Linux AppImage and DEB on Linux with the documented system dependencies.
@@ -44,7 +44,7 @@ Use concise, scoped commit subjects with Conventional Commit prefixes such as `f
 
 ## Version Release Process
 
-Keep the release version identical in `package.json`, both root version entries in `package-lock.json`, `src-tauri/Cargo.toml`, the `cropmark` package in `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`. Use SemVer such as `0.1.1` or `0.1.1-rc.1`, without build metadata. Run the release checker with the intended tag, for example `node .github/scripts/release.mjs check v0.1.1`, plus the frontend build, release script tests, Cargo tests, and Clippy before tagging.
+`src-tauri/Cargo.toml` is the release version source. While the legacy Tauri shell still exists, `package.json`, both root version entries in `package-lock.json`, the `cropmark` package in `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json` must stay identical to it; `xtask check` enforces this and skips files that cutover has deleted. Use SemVer such as `0.1.1` or `0.1.1-rc.1`, without build metadata. Run the release checker with the intended tag, for example `cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- check --tag v0.1.1`, plus Cargo tests and Clippy before tagging.
 
 When a release is requested, commit the version change with a subject such as `chore(release): v0.1.1`, push `main`, create an annotated tag with `git tag -a v0.1.1 -m "Cropmark v0.1.1"`, and push it with `git push origin v0.1.1`. Preparing workflow files or documentation alone is not an instruction to tag or publish.
 

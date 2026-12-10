@@ -18,7 +18,7 @@ jobs:
   prepare:
     name: Prepare draft release
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 45
     permissions:
       contents: write
     outputs:
@@ -28,15 +28,23 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
-      - uses: actions/setup-node@v7
+      - name: Install Linux dependencies
+        timeout-minutes: 10
+        run: bash .github/scripts/install-linux-deps.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
         with:
-          node-version: 22
+          workspaces: src-tauri -> target
+          cache-workspace-crates: true
+          cache-bin: false
+      # 不再需要 setup-node/npm：版本、模型与资产校验全部由 xtask 完成。
       - name: Validate tag and generate changelog
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          node .github/scripts/release.mjs check "$RELEASE_TAG"
-          node .github/scripts/release.mjs notes "$RELEASE_TAG" > release-notes.md
+          set -euo pipefail
+          cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- check --tag "$RELEASE_TAG"
+          cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- notes "$RELEASE_TAG" --output release-notes.md
       - name: Create or resume draft
         id: draft
         env:
@@ -77,25 +85,25 @@ jobs:
           - os: windows-latest
             platform: Windows x64
             target: x86_64-pc-windows-msvc
-            bundles: nsis
           - os: macos-latest
             platform: macOS ARM64
             target: aarch64-apple-darwin
-            bundles: app,dmg
           - os: ubuntu-22.04
             platform: Linux x64
             target: x86_64-unknown-linux-gnu
-            bundles: appimage,deb
     steps:
       - uses: actions/checkout@v7
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: bash .github/scripts/install-linux-deps.sh
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        run: choco install nsis -y --no-progress
+      - name: Install appimagetool
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: bash .github/scripts/install-appimagetool.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -105,21 +113,6 @@ jobs:
           cache-workspace-crates: true
           cache-bin: false
           cache-on-failure: true
-      - run: npm ci --prefer-offline --no-audit --no-fund
-      # Prefixes are read by src-tauri/.cargo/config.toml. Windows also sets
-      # RUSTFLAGS because that replaces config rustflags.
-      - name: Remap host paths out of release binaries
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/build-windows.ps1 -RemapOnly
-      - name: Remap host paths out of release binaries
-        if: runner.os == 'macOS'
-        shell: bash
-        run: bash scripts/build-macos.sh --remap-only
-      - name: Remap host paths out of release binaries
-        if: runner.os == 'Linux'
-        shell: bash
-        run: bash scripts/build-linux.sh --remap-only
       - name: Require stable macOS signing certificate
         if: runner.os == 'macOS'
         env:
@@ -131,40 +124,15 @@ jobs:
           test -n "${APPLE_CERTIFICATE}"
           test -n "${APPLE_CERTIFICATE_PASSWORD}"
           test -n "${APPLE_SIGNING_IDENTITY}"
-      - name: Build and upload to draft release
-        if: runner.os != 'macOS'
-        uses: tauri-apps/tauri-action@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        with:
-          releaseId: ${{ needs.prepare.outputs.release-id }}
-          tagName: ${{ github.ref_name }}
-          releaseDraft: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          retryAttempts: 2
-          # latest.json is written after the NSIS, AppImage, and macOS signatures all exist.
-          uploadUpdaterJson: false
-          uploadUpdaterSignatures: true
-          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --verbose -- --locked
-      - name: Build and sign macOS disk image
+      # 固定自签证书：xtask bundle 使用 APPLE_SIGNING_IDENTITY 签名，
+      # 并立即 codesign --verify；证书缺失时发布中止。
+      - name: Import macOS signing certificate
         if: runner.os == 'macOS'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          # CI=true 时 Tauri 会加 --skip-jenkins，跳过安装页的窗口大小和图标位置。
-          export TAURI_BUNDLER_DMG_IGNORE_CI=true
-          env -u APPLE_CERTIFICATE -u APPLE_CERTIFICATE_PASSWORD -u APPLE_SIGNING_IDENTITY \
-            npm run tauri -- build --target "$TARGET" --bundles dmg --no-sign -- --locked
-          version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          arch="${TARGET%%-*}"
-          dmg="src-tauri/target/$TARGET/release/bundle/dmg/Cropmark_${version}_${arch}.dmg"
-          test -f "$dmg"
           keychain="$RUNNER_TEMP/cropmark.keychain-db"
           keychain_password="$(openssl rand -hex 16)"
           security create-keychain -p "$keychain_password" "$keychain"
@@ -175,159 +143,120 @@ jobs:
           base64 --decode > "$RUNNER_TEMP/cropmark.p12" <<< "${APPLE_CERTIFICATE}"
           security import "$RUNNER_TEMP/cropmark.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
-          rw="$RUNNER_TEMP/cropmark-rw.dmg"
-          rm -f "$rw"
-          hdiutil convert "$dmg" -format UDRW -o "$rw"
-          # Reserve room to replace the ad-hoc signed app with the certificate-signed app.
-          rw_size_mib=$(( ($(stat -f %z "$rw") + 1048575) / 1048576 + 64 ))
-          hdiutil resize -size "${rw_size_mib}m" "$rw"
-          mount="$RUNNER_TEMP/cropmark-mnt"
-          rm -rf "$mount"
-          mkdir -p "$mount"
-          hdiutil attach "$rw" -readwrite -mountpoint "$mount" -nobrowse -noverify -noautoopen
-          app="$mount/Cropmark.app"
-          test -d "$app"
-          test -L "$mount/Applications"
-          signing_app="$RUNNER_TEMP/Cropmark.app"
-          rm -rf "$signing_app"
-          ditto "$app" "$signing_app"
-          # Sign on the runner filesystem, then replace the app in the image.
-          # Sign nested Mach-O files before the app; --deep can break their signatures.
-          find "$signing_app" -type f -print0 | while IFS= read -r -d '' bin; do
-            if file -b "$bin" | grep -q 'Mach-O'; then
-              printf '%s\n' "$bin"
-            fi
-          done | awk '{ print length($0) "\t" $0 }' | sort -nr | cut -f2- | while IFS= read -r bin; do
-            codesign --force --options runtime --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" "$bin"
-          done
-          codesign --force --options runtime --entitlements src-tauri/entitlements.plist --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" "$signing_app"
-          codesign --verify --deep --strict --verbose=2 "$signing_app"
-          rm -rf "$app"
-          ditto "$signing_app" "$app"
           rm -f "$RUNNER_TEMP/cropmark.p12"
-          hdiutil detach "$mount"
-          rm -f "$dmg"
-          hdiutil convert "$rw" -format UDZO -o "$dmg"
-          security delete-keychain "$keychain"
-          # Updater archive is the re-signed .app, not the ad-hoc build inside the image.
-          test -n "${TAURI_SIGNING_PRIVATE_KEY}"
-          updater_dir="src-tauri/target/$TARGET/release/bundle/macos"
-          mkdir -p "$updater_dir"
-          updater_tgz="$updater_dir/Cropmark_${version}_${arch}.app.tar.gz"
-          tar -czf "$updater_tgz" -C "$RUNNER_TEMP" Cropmark.app
-          npm run tauri -- signer sign "$updater_tgz" --app-version "$version"
-          test -s "$updater_tgz"
-          test -s "$updater_tgz.sig"
-      - name: Verify macOS self-signed signature
+      - name: Build, sign and upload (macOS)
         if: runner.os == 'macOS'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
-          version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          arch="${TARGET%%-*}"
-          dmg="src-tauri/target/$TARGET/release/bundle/dmg/Cropmark_${version}_${arch}.dmg"
-          test -f "$dmg"
-          mount="$RUNNER_TEMP/cropmark-verify"
-          rm -rf "$mount"
-          mkdir -p "$mount"
-          hdiutil attach "$dmg" -mountpoint "$mount" -nobrowse -noverify -noautoopen
-          app="$mount/Cropmark.app"
-          test -d "$app"
-          test -n "${APPLE_SIGNING_IDENTITY}"
-          signature=$(codesign --display --verbose=4 "$app" 2>&1)
-          echo "$signature"
-          if grep -q '^Signature=adhoc$' <<< "$signature"; then
-            echo "release app is ad-hoc; expected ${APPLE_SIGNING_IDENTITY}" >&2
-            exit 1
-          fi
-          grep -F -x -q "Authority=${APPLE_SIGNING_IDENTITY}" <<< "$signature"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          hdiutil detach "$mount"
-      - name: Upload verified macOS disk image
-        if: runner.os == 'macOS'
+          run_xtask() {
+            cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- "$@"
+          }
+          run_xtask bundle --format app --target "$TARGET" --sign-identity "$APPLE_SIGNING_IDENTITY"
+          dmg="$(run_xtask bundle --format dmg --target "$TARGET" --sign-identity "$APPLE_SIGNING_IDENTITY" | tail -n 1)"
+          test -s "$dmg"
+          app_tar="$(run_xtask bundle --format app-tar --target "$TARGET" --sign-identity "$APPLE_SIGNING_IDENTITY" | tail -n 1)"
+          test -s "$app_tar"
+          gh release upload "$RELEASE_TAG" "$dmg" "$app_tar" --clobber
+      - name: Build and upload (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- bundle --format nsis --target $env:TARGET | Select-Object -Last 1
+          if (-not (Test-Path $installer)) { throw "NSIS installer missing: $installer" }
+          gh release upload $env:RELEASE_TAG $installer --clobber
+      - name: Build and upload (Linux)
+        if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          arch="${TARGET%%-*}"
-          dmg="src-tauri/target/$TARGET/release/bundle/dmg/Cropmark_${version}_${arch}.dmg"
-          updater_tgz="src-tauri/target/$TARGET/release/bundle/macos/Cropmark_${version}_${arch}.app.tar.gz"
-          test -s "$updater_tgz"
-          test -s "$updater_tgz.sig"
-          gh release upload "$RELEASE_TAG" "$dmg" "$updater_tgz" "$updater_tgz.sig" --clobber
+          run_xtask() {
+            cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- "$@"
+          }
+          deb="$(run_xtask bundle --format deb --target "$TARGET" | tail -n 1)"
+          appimage="$(run_xtask bundle --format appimage --target "$TARGET" | tail -n 1)"
+          test -s "$deb"
+          test -s "$appimage"
+          gh release upload "$RELEASE_TAG" "$deb" "$appimage" --clobber
 
-  verify-release:
-    name: Verify release assets and publish
-    needs: [validate, prepare, build]
+  sign:
+    name: Sign updater artifacts and verify release
+    needs: [prepare, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Install Linux dependencies
+        timeout-minutes: 10
+        run: bash .github/scripts/install-linux-deps.sh
+      - name: Install minisign
+        timeout-minutes: 10
+        run: bash .github/scripts/install-minisign.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          cache-workspace-crates: true
+          cache-bin: false
+      # 签名在 Linux 上统一完成：三个平台的包都从这里下载，签名格式由
+      # 应用内 minisign-verify 自检，签名算法/工具版本差异会在发布前失败。
+      - name: Sign packages and write latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          workspace="$RUNNER_TEMP/cropmark-release"
+          rm -rf "$workspace"
+          mkdir -p "$workspace/artifacts"
+          gh release download "$RELEASE_TAG" --pattern 'Cropmark_*' --dir "$workspace/artifacts" --clobber
+          ls -l "$workspace/artifacts"
+          cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- notes "$RELEASE_TAG" --output "$workspace/release-notes.md"
+          cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- sign \
+            --artifacts "$workspace/artifacts" \
+            --tag "$RELEASE_TAG" \
+            --notes "$workspace/release-notes.md"
+          gh release upload "$RELEASE_TAG" "$workspace"/artifacts/*.sig "$workspace/artifacts/latest.json" --clobber
+      - name: Require all platform installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > release.json
+          cargo run --locked --manifest-path src-tauri/Cargo.toml --bin xtask -- verify release.json "$RELEASE_TAG"
+
+  publish:
+    name: Publish verified release
+    needs: [validate, prepare, sign]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-      - name: Require all platform installers
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ID: ${{ needs.prepare.outputs.release-id }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > release.json
-          node .github/scripts/release.mjs verify release.json "$RELEASE_TAG"
-      - name: Generate and upload updater manifest
+      - name: Publish draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          version="${RELEASE_TAG#v}"
-          work="$RUNNER_TEMP/updater-manifest"
-          mkdir -p "$work"
-          gh release download "$RELEASE_TAG" --pattern "*.sig" --dir "$work" --clobber
-          win_sig="$work/Cropmark_${version}_x64-setup.exe.sig"
-          linux_sig="$work/Cropmark_${version}_amd64.AppImage.sig"
-          mac_sig="$work/Cropmark_${version}_aarch64.app.tar.gz.sig"
-          for file in "$win_sig" "$linux_sig" "$mac_sig"; do
-            test -s "$file"
-          done
-          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
-          notes="$(gh release view "$RELEASE_TAG" --json body --jq '.body')"
-          jq -n \
-            --arg version "$version" \
-            --arg notes "$notes" \
-            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg win_sig "$(cat "$win_sig")" \
-            --arg win_url "$base/Cropmark_${version}_x64-setup.exe" \
-            --arg linux_sig "$(cat "$linux_sig")" \
-            --arg linux_url "$base/Cropmark_${version}_amd64.AppImage" \
-            --arg mac_sig "$(cat "$mac_sig")" \
-            --arg mac_url "$base/Cropmark_${version}_aarch64.app.tar.gz" \
-            '{
-              version: $version,
-              notes: $notes,
-              pub_date: $pub_date,
-              platforms: {
-                "windows-x86_64": { signature: $win_sig, url: $win_url },
-                "windows-x86_64-nsis": { signature: $win_sig, url: $win_url },
-                "linux-x86_64": { signature: $linux_sig, url: $linux_url },
-                "linux-x86_64-appimage": { signature: $linux_sig, url: $linux_url },
-                "darwin-aarch64": { signature: $mac_sig, url: $mac_url },
-                "darwin-aarch64-app": { signature: $mac_sig, url: $mac_url }
-              }
-            }' > "$work/latest.json"
-          gh release upload "$RELEASE_TAG" "$work/latest.json" --clobber
-      - name: Publish verified release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ID: ${{ needs.prepare.outputs.release-id }}
-        run: |
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
             -F draft=false --jq '.html_url'

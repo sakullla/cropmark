@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds Cropmark on Linux (AppImage and .deb).
+# Legacy Tauri build for Linux (AppImage and .deb). Kept until cutover; the
+# native path is `scripts/package-linux.sh` (xtask bundle, no Node/npm/Tauri CLI).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Cropmark
+Comment=Cropmark 独立系统截图工具
+Exec=cropmark
+Icon=cropmark
+Terminal=false
+Categories=Graphics;Utility;
+Keywords=screenshot;capture;ocr;
+StartupNotify=false
+StartupWMClass=Cropmark

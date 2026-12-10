@@ -1,0 +1,5 @@
+#!/bin/sh
+# AppImage 入口：AppRun 是运行时设置的入口，转交给 AppDir 内的真实二进制。
+set -eu
+here="$(dirname "$(readlink -f "$0")")"
+exec "$here/usr/bin/cropmark" "$@"
