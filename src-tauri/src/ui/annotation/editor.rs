@@ -12,8 +12,10 @@ use super::registry::{self, ToolId, ToolKind, ToolMode};
 /// 气泡最小可创建尺寸，与 TS `MIN_BUBBLE_WIDTH/HEIGHT` 对齐。
 const MIN_BUBBLE_WIDTH: f64 = 40.0;
 const MIN_BUBBLE_HEIGHT: f64 = 28.0;
-/// 贴纸点击放置的默认边长（物理像素）。
-const STICKER_SIZE: f64 = 64.0;
+/// 贴纸点击放置的默认边长（逻辑像素，放置时按冻帧长边放大）。
+pub const DEFAULT_STICKER_SIZE: f64 = 96.0;
+/// 贴纸尺寸档位（逻辑像素），与 TS `STICKER_SIZES` 一致。
+pub const STICKER_SIZES: [f64; 3] = [64.0, 96.0, 144.0];
 
 /// 持久化样式：颜色、线宽、字号与序号起点。
 #[derive(Debug, Clone, PartialEq)]
@@ -71,10 +73,11 @@ pub struct DraftSettings {
     pub erase_fill: Option<String>,
 }
 
-/// 文字编辑目标：新建文字，或编辑已放置气泡的文本。
+/// 文字编辑目标：新建文字，或再编辑已放置文字/气泡的文本。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextTarget {
     NewText,
+    Text(usize),
     Bubble(usize),
 }
 
@@ -119,6 +122,15 @@ struct DragDraft {
     start: (f64, f64),
     current: (f64, f64),
     points: Vec<Point>,
+}
+
+/// 拖移已有图元的草稿：保留按下前的图元，松手时一次性写入撤销历史。
+#[derive(Debug, Clone)]
+struct MoveDraft {
+    index: usize,
+    before: Annotation,
+    grab: (f64, f64),
+    moved: bool,
 }
 
 impl DragDraft {
@@ -169,13 +181,19 @@ pub struct AnnotationEditor {
     pub mode: ToolMode,
     pub style: AnnotationStyle,
     pub sticker: usize,
+    /// 贴纸边长（逻辑像素），放置时按冻帧长边放大。
+    pub sticker_size: f64,
     pub spotlight_dim: f64,
     pub magnifier_zoom: f64,
     pub erase_fill: Option<String>,
     pub block: u32,
     pub text: Option<TextDraft>,
+    /// 文本输入框上一帧是否持有焦点；用于失焦自动提交。
+    pub text_focus: bool,
     pub enabled: Vec<ToolId>,
     drag: Option<DragDraft>,
+    move_state: Option<MoveDraft>,
+    selected: Option<usize>,
     next_number: u32,
     frame: (f64, f64),
     dirty: bool,
@@ -203,12 +221,16 @@ impl AnnotationEditor {
             spotlight_dim: crate::annotate::DEFAULT_SPOTLIGHT_DIM,
             magnifier_zoom: crate::annotate::DEFAULT_MAGNIFIER_ZOOM,
             sticker: 0,
+            sticker_size: DEFAULT_STICKER_SIZE,
             erase_fill: None,
             block: 12,
             text: None,
+            text_focus: false,
             enabled,
             style,
             drag: None,
+            move_state: None,
+            selected: None,
             next_number: registry::MIN_NUMBER_START,
             frame: (1.0, 1.0),
             dirty: true,
@@ -271,7 +293,10 @@ impl AnnotationEditor {
         self.undo.clear();
         self.redo.clear();
         self.drag = None;
+        self.move_state = None;
+        self.selected = None;
         self.text = None;
+        self.text_focus = false;
         self.dirty = true;
     }
 
@@ -292,6 +317,8 @@ impl AnnotationEditor {
         };
         self.redo.push(std::mem::replace(&mut self.ops, previous));
         self.drag = None;
+        self.move_state = None;
+        self.selected = None;
         self.dirty = true;
         true
     }
@@ -305,6 +332,8 @@ impl AnnotationEditor {
         };
         self.undo.push(std::mem::replace(&mut self.ops, next));
         self.drag = None;
+        self.move_state = None;
+        self.selected = None;
         self.dirty = true;
         true
     }
@@ -325,6 +354,7 @@ impl AnnotationEditor {
         }
         self.snapshot();
         self.ops.push(op);
+        self.selected = None;
         self.dirty = true;
         true
     }
@@ -336,6 +366,23 @@ impl AnnotationEditor {
         }
         self.snapshot();
         self.ops.pop();
+        self.selected = None;
+        self.dirty = true;
+        true
+    }
+
+    /// 删除当前选中的图元；没有选中时返回 `false`。
+    pub fn delete_selected(&mut self) -> bool {
+        let Some(index) = self.selected else {
+            return false;
+        };
+        if index >= self.ops.len() {
+            self.selected = None;
+            return false;
+        }
+        self.snapshot();
+        self.ops.remove(index);
+        self.selected = None;
         self.dirty = true;
         true
     }
@@ -347,6 +394,11 @@ impl AnnotationEditor {
         };
         self.snapshot();
         self.ops.remove(index);
+        self.selected = match self.selected {
+            Some(selected) if selected == index => None,
+            Some(selected) if selected > index => Some(selected - 1),
+            other => other,
+        };
         self.dirty = true;
         true
     }
@@ -382,11 +434,58 @@ impl AnnotationEditor {
         if !self.enabled.contains(&tool) {
             return;
         }
+        // 与旧编辑器一致：切工具先提交进行中的文字并清空选中/拖移。
+        self.commit_text();
         self.tool = tool;
         if let Some(mode) = tool.default_mode() {
             self.mode = mode;
         }
+        self.selected = None;
+        self.drag = None;
+        self.move_state = None;
         self.dirty = true;
+    }
+
+    /// 当前选中的图元下标。
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected.filter(|index| *index < self.ops.len())
+    }
+
+    /// 选中图元的近似包围盒（帧坐标）。
+    pub fn selected_bounds(&self) -> Option<(f64, f64, f64, f64)> {
+        self.selected_index()
+            .and_then(|index| self.ops.get(index))
+            .and_then(bounds_of)
+    }
+
+    /// 选中的是否为可双击再编辑的文字/气泡。
+    pub fn selected_textual(&self) -> bool {
+        matches!(
+            self.selected_index().and_then(|index| self.ops.get(index)),
+            Some(Annotation::Text { .. } | Annotation::Bubble { .. })
+        )
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self.selected.take().is_some() {
+            self.dirty = true;
+        }
+        self.move_state = None;
+    }
+
+    /// 命中并选中一个图元；返回是否命中。
+    pub fn select_at(&mut self, x: f64, y: f64) -> bool {
+        match self.hit(x, y) {
+            Some(index) => {
+                self.selected = Some(index);
+                self.dirty = true;
+                true
+            }
+            None => {
+                self.clear_selection();
+                false
+            }
+        }
     }
 
     pub fn set_mode(&mut self, mode: ToolMode) {
@@ -400,8 +499,18 @@ impl AnnotationEditor {
         self.text.is_none()
     }
 
-    /// 当前工具提示词条：模式专属提示优先。
+    /// 当前工具提示词条：编辑中/选中态优先，其次模式专属提示。
     pub fn hint(&self) -> String {
+        if self.text.is_some() {
+            return crate::i18n::t("preview.note.text_editing");
+        }
+        if self.selected_index().is_some() {
+            return crate::i18n::t(if self.selected_textual() {
+                "preview.note.selection_text_hint"
+            } else {
+                "preview.note.selection_hint"
+            });
+        }
         let key = self
             .tool
             .mode_hint(self.mode)
@@ -451,12 +560,37 @@ impl AnnotationEditor {
         )
     }
 
-    /// 指针按下：按当前工具开始拖拽、文字输入或点击放置。
+    /// 贴纸放置尺寸：逻辑档位按冻帧长边放大（与 TS `sizeBase` 同规则）。
+    fn sticker_placement_size(&self) -> f64 {
+        let longest = self.frame.0.max(self.frame.1);
+        let factor = (longest / 1920.0).max(1.0);
+        (self.sticker_size * factor).max(24.0)
+    }
+
+    /// 指针按下：先命中已有图元进入选中+拖移，否则按当前工具开始拖拽、
+    /// 文字输入或点击放置。文字工具保持旧语义：单击总是放置新文字框。
     pub fn pointer_down(&mut self, x: f64, y: f64) -> PointerFlow {
         if !self.is_editable() {
             return PointerFlow::Ignored;
         }
         let (x, y) = self.clamp_point(x, y);
+        if self.tool.kind() == ToolKind::Text {
+            self.begin_text(x, y);
+            return PointerFlow::Text;
+        }
+        if let Some(index) = self.hit(x, y) {
+            self.selected = Some(index);
+            self.drag = None;
+            self.move_state = Some(MoveDraft {
+                index,
+                before: self.ops[index].clone(),
+                grab: (x, y),
+                moved: false,
+            });
+            self.dirty = true;
+            return PointerFlow::Drafting;
+        }
+        self.selected = None;
         match self.tool.kind() {
             ToolKind::Text => {
                 self.begin_text(x, y);
@@ -483,11 +617,14 @@ impl AnnotationEditor {
                     .get(self.sticker.min(registry::STICKERS.len() - 1))
                     .copied()
                     .unwrap_or("star");
+                let size = self.sticker_placement_size();
+                let x = (x - size / 2.0).clamp(0.0, (self.frame.0 - size).max(0.0));
+                let y = (y - size / 2.0).clamp(0.0, (self.frame.1 - size).max(0.0));
                 let op = Annotation::Sticker {
                     x,
                     y,
-                    width: STICKER_SIZE,
-                    height: STICKER_SIZE,
+                    width: size,
+                    height: size,
                     sticker: sticker.to_owned(),
                 };
                 if self.push(op) {
@@ -506,9 +643,39 @@ impl AnnotationEditor {
         }
     }
 
-    /// 拖拽中的指针移动。
+    /// 拖拽中的指针移动；选中图元时平移而不是继续画新图元。
     pub fn pointer_move(&mut self, x: f64, y: f64) {
         let (x, y) = self.clamp_point(x, y);
+        if let Some(mut state) = self.move_state.take() {
+            if state.index >= self.ops.len() {
+                self.selected = None;
+                return;
+            }
+            let (mut dx, mut dy) = (x - state.grab.0, y - state.grab.1);
+            if let Some((bx, by, width, height)) = bounds_of(&state.before) {
+                let min_x = -bx;
+                let max_x = self.frame.0 - (bx + width);
+                let min_y = -by;
+                let max_y = self.frame.1 - (by + height);
+                dx = if min_x > max_x {
+                    min_x
+                } else {
+                    dx.clamp(min_x, max_x)
+                };
+                dy = if min_y > max_y {
+                    min_y
+                } else {
+                    dy.clamp(min_y, max_y)
+                };
+            }
+            if dx != 0.0 || dy != 0.0 {
+                state.moved = true;
+            }
+            self.ops[state.index] = translate_op(&state.before, dx, dy);
+            self.move_state = Some(state);
+            self.dirty = true;
+            return;
+        }
         let Some(drag) = self.drag.as_mut() else {
             return;
         };
@@ -524,8 +691,21 @@ impl AnnotationEditor {
         self.dirty = true;
     }
 
-    /// 指针抬起：完成拖拽并发图元。返回是否新增了图元。
+    /// 指针抬起：完成拖移或拖拽并发图元。返回是否改变了图元列表。
     pub fn pointer_up(&mut self) -> bool {
+        if let Some(state) = self.move_state.take() {
+            if state.moved && state.index < self.ops.len() {
+                let after = self.ops[state.index].clone();
+                // 撤销栈记录按下前状态：先临时还原再快照，随后写回拖移结果。
+                self.ops[state.index] = state.before;
+                self.snapshot();
+                self.ops[state.index] = after;
+                self.dirty = true;
+                return true;
+            }
+            self.dirty = true;
+            return false;
+        }
         let Some(drag) = self.drag.take() else {
             return false;
         };
@@ -536,6 +716,11 @@ impl AnnotationEditor {
     }
 
     pub fn cancel_draft(&mut self) {
+        if let Some(state) = self.move_state.take() {
+            if state.index < self.ops.len() {
+                self.ops[state.index] = state.before;
+            }
+        }
         self.drag = None;
         self.dirty = true;
     }
@@ -677,31 +862,11 @@ impl AnnotationEditor {
         }
     }
 
-    /// 开始文字输入；气泡命中时编辑气泡文本，否则新建文字图元。
+    /// 开始新建文字输入。
     pub fn begin_text(&mut self, x: f64, y: f64) {
-        if let Some(index) = self.hit(x, y) {
-            if let Some(Annotation::Bubble {
-                x,
-                y,
-                text,
-                size,
-                color,
-                ..
-            }) = self.ops.get(index)
-            {
-                self.text = Some(TextDraft {
-                    target: TextTarget::Bubble(index),
-                    x: *x,
-                    y: *y,
-                    text: text.clone(),
-                    size: *size,
-                    color: color.clone(),
-                    request_focus: true,
-                });
-                self.dirty = true;
-                return;
-            }
-        }
+        self.selected = None;
+        self.move_state = None;
+        self.text_focus = false;
         self.text = Some(TextDraft {
             target: TextTarget::NewText,
             x,
@@ -714,8 +879,63 @@ impl AnnotationEditor {
         self.dirty = true;
     }
 
+    /// 双击再编辑已放置的文字/气泡；其它图元返回 `false`。
+    pub fn begin_text_target(&mut self, index: usize) -> bool {
+        let Some(op) = self.ops.get(index) else {
+            return false;
+        };
+        let (target, x, y, text, size, color) = match op {
+            Annotation::Text {
+                x,
+                y,
+                text,
+                size,
+                color,
+            } => (
+                TextTarget::Text(index),
+                *x,
+                *y,
+                text.clone(),
+                *size,
+                color.clone(),
+            ),
+            Annotation::Bubble {
+                x,
+                y,
+                text,
+                size,
+                color,
+                ..
+            } => (
+                TextTarget::Bubble(index),
+                *x,
+                *y,
+                text.clone(),
+                *size,
+                color.clone(),
+            ),
+            _ => return false,
+        };
+        self.selected = None;
+        self.move_state = None;
+        self.drag = None;
+        self.text_focus = false;
+        self.text = Some(TextDraft {
+            target,
+            x,
+            y,
+            text,
+            size,
+            color,
+            request_focus: true,
+        });
+        self.dirty = true;
+        true
+    }
+
     /// 提交文字输入。空白文字被丢弃但不产生错误。
     pub fn commit_text(&mut self) -> bool {
+        self.text_focus = false;
         let Some(text) = self.text.take() else {
             return false;
         };
@@ -739,6 +959,34 @@ impl AnnotationEditor {
                 }
                 false
             }
+            TextTarget::Text(index) => {
+                let current = match self.ops.get(index) {
+                    Some(Annotation::Text { text, .. }) => text.clone(),
+                    _ => {
+                        self.dirty = true;
+                        return false;
+                    }
+                };
+                if trimmed.is_empty() {
+                    // 旧编辑器把清空的既有文字视为删除。
+                    self.snapshot();
+                    self.ops.remove(index);
+                    self.selected = None;
+                    self.dirty = true;
+                    return true;
+                }
+                if current == trimmed {
+                    self.dirty = true;
+                    return false;
+                }
+                self.snapshot();
+                if let Some(Annotation::Text { text, .. }) = self.ops.get_mut(index) {
+                    *text = trimmed;
+                }
+                self.selected = None;
+                self.dirty = true;
+                true
+            }
             TextTarget::Bubble(index) => {
                 let current = match self.ops.get(index) {
                     Some(Annotation::Bubble { text, .. }) => text.clone(),
@@ -755,6 +1003,7 @@ impl AnnotationEditor {
                 if let Some(Annotation::Bubble { text, .. }) = self.ops.get_mut(index) {
                     *text = trimmed;
                 }
+                self.selected = None;
                 self.dirty = true;
                 true
             }
@@ -762,6 +1011,7 @@ impl AnnotationEditor {
     }
 
     pub fn cancel_text(&mut self) {
+        self.text_focus = false;
         if self.text.take().is_some() {
             self.dirty = true;
         }
@@ -781,6 +1031,25 @@ impl AnnotationEditor {
                 }) => Some((*x, *y, (*width).max(60.0), (*height).max(28.0))),
                 _ => Some((text.x, text.y, 200.0, 32.0)),
             },
+            TextTarget::Text(index) => match self.ops.get(index) {
+                Some(Annotation::Text {
+                    x, y, text, size, ..
+                }) => {
+                    let lines = text.lines().count().max(1) as f64;
+                    let widest = text
+                        .lines()
+                        .map(|line| line.chars().count())
+                        .max()
+                        .unwrap_or(8) as f64;
+                    Some((
+                        *x,
+                        *y,
+                        (widest * size * 0.7).max(160.0),
+                        (lines * size * 1.5).max(28.0),
+                    ))
+                }
+                _ => Some((text.x, text.y, 200.0, 32.0)),
+            },
             TextTarget::NewText => Some((text.x, text.y, 220.0, (text.size * 1.6).max(28.0))),
         }
     }
@@ -791,6 +1060,209 @@ impl AnnotationEditor {
             return false;
         };
         std::mem::take(&mut text.request_focus)
+    }
+}
+
+/// 平移一份图元（帧坐标），与 TS `translateOp` 同语义。
+fn translate_op(op: &Annotation, dx: f64, dy: f64) -> Annotation {
+    let shift = |point: &Point| Point {
+        x: point.x + dx,
+        y: point.y + dy,
+    };
+    match op {
+        Annotation::Arrow {
+            from,
+            to,
+            color,
+            stroke_width,
+        } => Annotation::Arrow {
+            from: shift(from),
+            to: shift(to),
+            color: color.clone(),
+            stroke_width: *stroke_width,
+        },
+        Annotation::Line {
+            from,
+            to,
+            color,
+            stroke_width,
+        } => Annotation::Line {
+            from: shift(from),
+            to: shift(to),
+            color: color.clone(),
+            stroke_width: *stroke_width,
+        },
+        Annotation::Highlighter {
+            points,
+            color,
+            stroke_width,
+        } => Annotation::Highlighter {
+            points: points.iter().map(shift).collect(),
+            color: color.clone(),
+            stroke_width: *stroke_width,
+        },
+        Annotation::Pen {
+            points,
+            color,
+            stroke_width,
+        } => Annotation::Pen {
+            points: points.iter().map(shift).collect(),
+            color: color.clone(),
+            stroke_width: *stroke_width,
+        },
+        Annotation::Rect {
+            x,
+            y,
+            width,
+            height,
+            color,
+            stroke_width,
+        } => Annotation::Rect {
+            x: x + dx,
+            y: y + dy,
+            width: *width,
+            height: *height,
+            color: color.clone(),
+            stroke_width: *stroke_width,
+        },
+        Annotation::Ellipse {
+            x,
+            y,
+            width,
+            height,
+            color,
+            stroke_width,
+        } => Annotation::Ellipse {
+            x: x + dx,
+            y: y + dy,
+            width: *width,
+            height: *height,
+            color: color.clone(),
+            stroke_width: *stroke_width,
+        },
+        Annotation::Mosaic {
+            x,
+            y,
+            width,
+            height,
+            block,
+        } => Annotation::Mosaic {
+            x: x + dx,
+            y: y + dy,
+            width: *width,
+            height: *height,
+            block: *block,
+        },
+        Annotation::Blur {
+            x,
+            y,
+            width,
+            height,
+            sigma,
+        } => Annotation::Blur {
+            x: x + dx,
+            y: y + dy,
+            width: *width,
+            height: *height,
+            sigma: *sigma,
+        },
+        Annotation::Spotlight {
+            x,
+            y,
+            width,
+            height,
+            dim,
+        } => Annotation::Spotlight {
+            x: x + dx,
+            y: y + dy,
+            width: *width,
+            height: *height,
+            dim: *dim,
+        },
+        Annotation::Magnifier {
+            x,
+            y,
+            width,
+            height,
+            zoom,
+            color,
+        } => Annotation::Magnifier {
+            x: x + dx,
+            y: y + dy,
+            width: *width,
+            height: *height,
+            zoom: *zoom,
+            color: color.clone(),
+        },
+        Annotation::Text {
+            x,
+            y,
+            text,
+            size,
+            color,
+        } => Annotation::Text {
+            x: x + dx,
+            y: y + dy,
+            text: text.clone(),
+            size: *size,
+            color: color.clone(),
+        },
+        Annotation::Number {
+            x,
+            y,
+            value,
+            size,
+            color,
+        } => Annotation::Number {
+            x: x + dx,
+            y: y + dy,
+            value: *value,
+            size: *size,
+            color: color.clone(),
+        },
+        Annotation::Bubble {
+            x,
+            y,
+            width,
+            height,
+            text,
+            size,
+            color,
+        } => Annotation::Bubble {
+            x: x + dx,
+            y: y + dy,
+            width: *width,
+            height: *height,
+            text: text.clone(),
+            size: *size,
+            color: color.clone(),
+        },
+        Annotation::Sticker {
+            x,
+            y,
+            width,
+            height,
+            sticker,
+        } => Annotation::Sticker {
+            x: x + dx,
+            y: y + dy,
+            width: *width,
+            height: *height,
+            sticker: sticker.clone(),
+        },
+        Annotation::Erase {
+            x,
+            y,
+            width,
+            height,
+            color,
+        } => Annotation::Erase {
+            x: x + dx,
+            y: y + dy,
+            width: *width,
+            height: *height,
+            color: color.clone(),
+        },
     }
 }
 
@@ -979,8 +1451,9 @@ mod tests {
 
         editor.select_tool(ToolId::Highlighter);
         editor.set_mode(ToolMode::Pen);
-        editor.pointer_down(20.0, 20.0);
-        editor.pointer_move(60.0, 40.0);
+        // 从空白处起笔；命中已有模糊框会进入选中/拖移（与旧版一致）。
+        editor.pointer_down(60.0, 50.0);
+        editor.pointer_move(100.0, 80.0);
         assert!(editor.pointer_up());
         assert!(matches!(editor.ops[1], Annotation::Pen { .. }));
     }
@@ -1032,7 +1505,7 @@ mod tests {
         assert!(editor.pointer_up());
         assert!(matches!(editor.ops[0], Annotation::Bubble { .. }));
 
-        editor.begin_text(20.0, 20.0);
+        assert!(editor.begin_text_target(0));
         editor.text.as_mut().unwrap().text = "气泡".into();
         assert!(editor.commit_text());
         match &editor.ops[0] {
@@ -1051,6 +1524,141 @@ mod tests {
         assert!(editor.delete_at(20.0, 20.0));
         assert!(editor.is_empty());
         assert!(!editor.delete_at(20.0, 20.0));
+    }
+
+    #[test]
+    fn clicking_an_existing_annotation_selects_and_drags_it() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Rect);
+        editor.pointer_down(10.0, 10.0);
+        editor.pointer_move(60.0, 50.0);
+        editor.pointer_up();
+        editor.select_tool(ToolId::Rect);
+
+        // 命中已有矩形：进入选中+拖移，不新建第二个图元。
+        assert_eq!(editor.pointer_down(20.0, 20.0), PointerFlow::Drafting);
+        assert_eq!(editor.selected_index(), Some(0));
+        editor.pointer_move(50.0, 40.0);
+        assert!(editor.pointer_up());
+        assert_eq!(editor.len(), 1);
+        match &editor.ops[0] {
+            Annotation::Rect { x, y, .. } => {
+                assert!((*x - 40.0).abs() < f64::EPSILON);
+                assert!((*y - 30.0).abs() < f64::EPSILON);
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+
+        // 一次拖移只入栈一步：撤销回到按下前位置。
+        assert!(editor.undo());
+        match &editor.ops[0] {
+            Annotation::Rect { x, y, .. } => {
+                assert!((*x - 10.0).abs() < f64::EPSILON);
+                assert!((*y - 10.0).abs() < f64::EPSILON);
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+        assert_eq!(editor.selected_index(), None);
+    }
+
+    #[test]
+    fn moving_is_clamped_to_the_frame() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Rect);
+        editor.pointer_down(10.0, 10.0);
+        editor.pointer_move(60.0, 50.0);
+        editor.pointer_up();
+
+        editor.pointer_down(20.0, 20.0);
+        editor.pointer_move(9999.0, 9999.0);
+        editor.pointer_up();
+        match &editor.ops[0] {
+            Annotation::Rect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                assert!((*x + *width - 400.0).abs() < 0.001);
+                assert!((*y + *height - 300.0).abs() < 0.001);
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn double_click_target_edits_text_and_empty_text_removes_it() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Text);
+        editor.pointer_down(20.0, 20.0);
+        editor.text.as_mut().unwrap().text = "原文".into();
+        editor.commit_text();
+
+        assert!(editor.begin_text_target(0));
+        assert_eq!(editor.text.as_ref().unwrap().text, "原文");
+        editor.text.as_mut().unwrap().text = "改后".into();
+        assert!(editor.commit_text());
+        match &editor.ops[0] {
+            Annotation::Text { text, .. } => assert_eq!(text, "改后"),
+            other => panic!("expected text, got {other:?}"),
+        }
+
+        assert!(editor.begin_text_target(0));
+        editor.text.as_mut().unwrap().text = "   ".into();
+        assert!(editor.commit_text());
+        assert!(editor.is_empty());
+    }
+
+    #[test]
+    fn delete_selected_removes_the_selected_annotation_and_clears_selection() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Rect);
+        editor.pointer_down(10.0, 10.0);
+        editor.pointer_move(80.0, 60.0);
+        editor.pointer_up();
+        assert!(editor.select_at(20.0, 20.0));
+        assert!(editor.delete_selected());
+        assert!(editor.is_empty());
+        assert_eq!(editor.selected_index(), None);
+        assert!(!editor.delete_selected());
+    }
+
+    #[test]
+    fn sticker_placement_is_centered_and_sizeable() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Sticker);
+        editor.sticker_size = 64.0;
+        editor.pointer_down(100.0, 60.0);
+        match &editor.ops[0] {
+            Annotation::Sticker {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                assert!((*width - 64.0).abs() < f64::EPSILON);
+                assert!((*height - 64.0).abs() < f64::EPSILON);
+                assert!((*x - 68.0).abs() < f64::EPSILON);
+                assert!((*y - 28.0).abs() < f64::EPSILON);
+            }
+            other => panic!("expected sticker, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn selection_hint_mentions_double_click_for_text() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Text);
+        editor.pointer_down(20.0, 20.0);
+        editor.text.as_mut().unwrap().text = "字".into();
+        editor.commit_text();
+        assert!(editor.select_at(21.0, 21.0));
+        assert_eq!(
+            editor.hint(),
+            crate::i18n::t("preview.note.selection_text_hint")
+        );
     }
 
     #[test]

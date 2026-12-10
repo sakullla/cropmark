@@ -329,6 +329,144 @@ fn ocr_failure_state_shows_retry_and_emits_recognition() {
 }
 
 #[test]
+fn ocr_retry_does_not_preset_busy_and_failure_clears_it() {
+    let mut view = view_with(Vec::new());
+    view.show_ocr();
+    view.ocr.fail("无法识别");
+    let mut harness = harness(view);
+    harness.run_steps(2);
+    harness
+        .get_by_label(&i18n::t("preview.ocr_panel.retry"))
+        .click();
+    harness.run_steps(1);
+    assert!(commands(&harness).contains(&PreviewCommand::RecognizeOcr));
+    // 视图不能先把 busy 设上，否则运行时 start_preview_ocr 的守卫会拒绝重试。
+    assert!(!harness.state().0.busy);
+    assert!(matches!(
+        harness.state().0.ocr.state,
+        crate::ui::ocr::OcrState::Running
+    ));
+
+    let mut failed = harness.state_mut().0.clone_for_test();
+    failed.set_busy(true);
+    failed.apply_ocr(Err("无法识别".into()));
+    assert!(!failed.busy);
+    assert!(matches!(
+        failed.ocr.state,
+        crate::ui::ocr::OcrState::Failed(_)
+    ));
+}
+
+#[test]
+fn long_capture_again_only_shows_in_a_long_capture_session() {
+    let mut view = view_with(Vec::new());
+    view.long_capture = true;
+    view.mode = crate::hotkeys::CaptureMode::Region;
+    let mut harness = harness(view);
+    harness.run();
+    assert!(
+        harness
+            .query_by_label(&i18n::t("preview.action.again"))
+            .is_none(),
+        "普通预览即使开启了长截图功能也不应出现“再来一次”"
+    );
+
+    harness.state_mut().0.mode = crate::hotkeys::CaptureMode::LongCapture;
+    harness.run();
+    assert!(
+        harness
+            .query_by_label(&i18n::t("preview.action.again"))
+            .is_some(),
+        "长截图会话应出现“再来一次”"
+    );
+}
+
+#[test]
+fn text_enter_commits_and_shift_enter_keeps_a_line_break() {
+    let mut view = view_with(Vec::new());
+    view.editor.select_tool(ToolId::Text);
+    view.editor.begin_text(30.0, 30.0);
+    let mut harness = harness(view);
+    harness.run_steps(2);
+    harness
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .type_text("first");
+    harness.run_steps(1);
+    harness.key_press_modifiers(Modifiers::SHIFT, egui::Key::Enter);
+    harness.run_steps(1);
+    harness
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .type_text("second");
+    harness.run_steps(1);
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(2);
+    match &harness.state().0.editor.annotations()[0] {
+        Annotation::Text { text, .. } => assert_eq!(text, "first\nsecond"),
+        other => panic!("expected text annotation, got {other:?}"),
+    }
+}
+
+#[test]
+fn switching_tools_closes_the_ocr_panel() {
+    let mut view = view_with(Vec::new());
+    view.show_ocr();
+    let mut harness = harness(view);
+    harness.run();
+    harness.get_by_label(&i18n::t("preview.tool.rect")).click();
+    harness.run();
+    assert!(!harness.state().0.ocr.open);
+}
+
+#[test]
+fn crop_mode_isolates_other_shortcuts() {
+    let mut view = view_with(vec![rect(10.0, 10.0, 50.0, 40.0)]);
+    view.transform_can_undo = true;
+    view.enter_crop();
+    let mut harness = harness(view);
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::S);
+    harness.run();
+    assert!(!commands(&harness)
+        .iter()
+        .any(|command| matches!(command, PreviewCommand::UndoTransform)));
+    assert!(!commands(&harness).contains(&PreviewCommand::Save));
+    assert!(harness.state().0.crop.is_some());
+}
+
+#[test]
+fn recording_content_cannot_enter_crop_or_rotate() {
+    let mut view = view_with(Vec::new());
+    view.mode = crate::hotkeys::CaptureMode::Recording;
+    let mut harness = harness(view);
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("preview.action.crop"))
+        .click();
+    harness.run();
+    assert!(harness.state().0.crop.is_none());
+    harness
+        .get_by_label(&i18n::t("preview.action.rotate_left"))
+        .click();
+    harness.run();
+    assert!(!commands(&harness)
+        .iter()
+        .any(|command| matches!(command, PreviewCommand::RotateLeft)));
+}
+
+#[test]
+fn ctrl_1_selects_actual_size() {
+    let mut harness = harness(view_with(Vec::new()));
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Num1);
+    harness.run();
+    assert!(matches!(
+        harness.state().0.zoom,
+        super::ZoomMode::Manual(scale) if (scale - 1.0).abs() < f32::EPSILON
+    ));
+}
+
+#[test]
 fn qr_panel_lists_codes_and_copies_selected_text() {
     let mut view = view_with(Vec::new());
     view.show_qr();

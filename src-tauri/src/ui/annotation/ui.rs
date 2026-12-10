@@ -12,7 +12,7 @@ use egui::{
 
 use crate::annotate::Annotation;
 
-use super::editor::AnnotationEditor;
+use super::editor::{bounds_of, AnnotationEditor, STICKER_SIZES};
 use super::registry::{self, ToolId, ToolMode};
 
 /// 帧坐标 → 屏幕坐标。
@@ -59,12 +59,13 @@ fn stroke_width(value: Option<f64>, scale: f32) -> f32 {
     (logical * scale).clamp(1.5, 24.0)
 }
 
-/// 画一份图元列表（含进行中的草稿）。
+/// 画一份图元列表（含进行中的草稿与选中框）。
 pub fn paint_annotations(
     painter: &Painter,
     view: FrameView,
     ops: &[Annotation],
     draft: Option<&Annotation>,
+    selection: Option<(usize, Color32)>,
     scale: f32,
 ) {
     for op in ops {
@@ -72,6 +73,29 @@ pub fn paint_annotations(
     }
     if let Some(draft) = draft {
         paint_annotation(painter, view, draft, scale, true);
+    }
+    if let Some((index, color)) = selection {
+        if let Some(op) = ops.get(index) {
+            paint_selection_box(painter, view, op, color);
+        }
+    }
+}
+
+/// 选中框：虚线包围盒（帧坐标经 `FrameView` 映射）。
+fn paint_selection_box(painter: &Painter, view: FrameView, op: &Annotation, color: Color32) {
+    let Some((x, y, width, height)) = bounds_of(op) else {
+        return;
+    };
+    let rect = view.rect(x, y, width, height).expand(3.0);
+    let stroke = Stroke::new(1.0, color);
+    let corners = [
+        (rect.left_top(), rect.right_top()),
+        (rect.right_top(), rect.right_bottom()),
+        (rect.right_bottom(), rect.left_bottom()),
+        (rect.left_bottom(), rect.left_top()),
+    ];
+    for (from, to) in corners {
+        painter.extend(egui::Shape::dashed_line(&[from, to], stroke, 6.0, 4.0));
     }
 }
 
@@ -600,6 +624,39 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                     editor.mark_dirty();
                     changed = true;
                 }
+                if !auto {
+                    for preset in registry::STYLE_COLORS {
+                        let tint = color(preset);
+                        let selected = editor
+                            .erase_fill
+                            .as_deref()
+                            .is_some_and(|fill| fill.eq_ignore_ascii_case(preset));
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                        let painter = ui.painter();
+                        painter.circle_filled(rect.center(), 7.5, tint);
+                        if selected {
+                            painter.circle_stroke(
+                                rect.center(),
+                                8.5,
+                                Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                            );
+                        }
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::accesskit::Role::Button,
+                                true,
+                                format!("{} {preset}", crate::i18n::t("preview.style.erase_fill")),
+                            )
+                        });
+                        if response.clicked() {
+                            editor.erase_fill = Some(preset.to_owned());
+                            editor.mark_dirty();
+                            changed = true;
+                        }
+                        response.on_hover_text(crate::i18n::t("preview.style.erase_fill"));
+                    }
+                }
             }
             ToolId::Sticker => {
                 ui.separator();
@@ -611,6 +668,22 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                         .clicked()
                     {
                         editor.sticker = index;
+                        editor.mark_dirty();
+                        changed = true;
+                    }
+                }
+                ui.separator();
+                for size in STICKER_SIZES {
+                    let selected = (editor.sticker_size - size).abs() < f64::EPSILON;
+                    let label = crate::i18n::tp(
+                        "preview.style.option_title",
+                        &[
+                            ("label", &crate::i18n::t("preview.style.sticker_size")),
+                            ("value", &format!("{size:.0}px")),
+                        ],
+                    );
+                    if ui.selectable_label(selected, label).clicked() {
+                        editor.sticker_size = size;
                         editor.mark_dirty();
                         changed = true;
                     }

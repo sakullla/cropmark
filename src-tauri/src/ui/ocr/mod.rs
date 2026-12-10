@@ -31,8 +31,10 @@ pub fn runtime() -> &'static OcrRuntime {
     RUNTIME.get_or_init(OcrRuntime::default)
 }
 
-/// 模型目录：显式环境变量 → 可执行文件相邻/仓库目录，与核心解析规则一致。
-/// 原生打包把模型放在可执行文件旁的 `models/`；开发态从 target 向上找。
+/// 模型目录：显式环境变量 → 可执行文件相邻/资源目录/仓库目录，与核心
+/// `resolve_model_dir` 的候选顺序保持一致。原生打包把模型放在可执行文件
+/// 旁的 `models/`；macOS 还兼容 `.app/Contents/Resources/models`，Linux
+/// 兼容 `lib/cropmark/models` 与 `share/cropmark/models`。
 pub fn model_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("CROPMARK_OCR_MODEL_DIR") {
         let dir = PathBuf::from(dir);
@@ -52,6 +54,18 @@ pub fn model_dir() -> PathBuf {
         let adjacent = dir.join("models");
         if models_present(&adjacent) {
             return adjacent;
+        }
+        for relative in [
+            "Resources/models",
+            "../Resources/models",
+            "resources/models",
+            "lib/cropmark/models",
+            "share/cropmark/models",
+        ] {
+            let candidate = dir.join(relative);
+            if models_present(&candidate) {
+                return candidate;
+            }
         }
         if !dir.pop() {
             break;

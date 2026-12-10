@@ -1730,6 +1730,10 @@ impl NativeApp {
                 true
             }
             PreviewCommand::Copy => {
+                // 后台变换/识别期间帧与标注可能不同步，与旧版禁用语义一致直接忽略。
+                if self.preview_view().is_some_and(|view| view.busy) {
+                    return false;
+                }
                 // 先复制（内部会提交进行中的文字），再据最终图元列表选择提示。
                 let result = self.preview_copy();
                 let annotated = self
@@ -1748,6 +1752,9 @@ impl NativeApp {
                 false
             }
             PreviewCommand::Save => {
+                if self.preview_view().is_some_and(|view| view.busy) {
+                    return false;
+                }
                 match self.preview_save() {
                     Ok(Some(name)) => self.preview_note_params("preview.note.saved", &[("name", &name)]),
                     Ok(None) => self.preview_note("preview.note.save_canceled"),
@@ -1756,6 +1763,9 @@ impl NativeApp {
                 false
             }
             PreviewCommand::Pin => {
+                if self.preview_view().is_some_and(|view| view.busy) {
+                    return false;
+                }
                 match self.preview_pin(event_loop) {
                     Ok(()) => self.preview_note("preview.note.pinned"),
                     Err(message) => self.preview_error(message),
@@ -1763,6 +1773,9 @@ impl NativeApp {
                 false
             }
             PreviewCommand::UpdatePin => {
+                if self.preview_view().is_some_and(|view| view.busy) {
+                    return false;
+                }
                 match self.preview_update_pin(event_loop) {
                     Ok(()) => true,
                     Err(message) => {

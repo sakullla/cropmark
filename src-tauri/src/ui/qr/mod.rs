@@ -192,6 +192,9 @@ pub fn qr_panel_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
 
     if let Some(message) = panel.failure.clone() {
         ui.label(RichText::new(message).color(ui.visuals().error_fg_color));
+        if ui.button(i18n::t("preview.ocr_panel.retry")).clicked() {
+            outcome = QrOutcome::Retry;
+        }
         return outcome;
     }
 

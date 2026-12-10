@@ -41,14 +41,44 @@ const STATUS_HIDE: Duration = Duration::from_millis(3_600);
 const OCR_PANEL_WIDTH: f32 = 320.0;
 const RAIL_WIDTH: f32 = 78.0;
 
-/// 美化快捷预设；id 与 `crate::beautify` 的预设一致。
-const BEAUTIFY_PRESETS: [(&str, &str, [u8; 3]); 6] = [
-    ("paper", "settings.export.preset.paper", [0xF4, 0xF1, 0xEA]),
-    ("slate", "settings.export.preset.slate", [0x33, 0x41, 0x55]),
-    ("ink", "settings.export.preset.ink", [0x0B, 0x12, 0x20]),
-    ("dawn", "settings.export.preset.dawn", [0xFD, 0xE6, 0x8A]),
-    ("ocean", "settings.export.preset.ocean", [0x38, 0xBD, 0xF8]),
-    ("dusk", "settings.export.preset.dusk", [0x31, 0x2E, 0x81]),
+/// 美化快捷预设；id/渐变端点与 `crate::beautify` 的预设一致。
+const BEAUTIFY_PRESETS: [(&str, &str, [u8; 3], [u8; 3]); 6] = [
+    (
+        "paper",
+        "settings.export.preset.paper",
+        [0xF4, 0xF1, 0xEA],
+        [0xF4, 0xF1, 0xEA],
+    ),
+    (
+        "slate",
+        "settings.export.preset.slate",
+        [0x33, 0x41, 0x55],
+        [0x33, 0x41, 0x55],
+    ),
+    (
+        "ink",
+        "settings.export.preset.ink",
+        [0x0B, 0x12, 0x20],
+        [0x0B, 0x12, 0x20],
+    ),
+    (
+        "dawn",
+        "settings.export.preset.dawn",
+        [0xFD, 0xE6, 0x8A],
+        [0xFB, 0x71, 0x85],
+    ),
+    (
+        "ocean",
+        "settings.export.preset.ocean",
+        [0x38, 0xBD, 0xF8],
+        [0x1E, 0x3A, 0x8A],
+    ),
+    (
+        "dusk",
+        "settings.export.preset.dusk",
+        [0x31, 0x2E, 0x81],
+        [0xF4, 0x72, 0xB6],
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -415,15 +445,31 @@ impl PreviewView {
     }
 
     pub fn show_ocr(&mut self) {
+        // 与旧版激活取字一致：先提交文字、退出绘制与选中，画布只服务文本选择。
+        self.editor.commit_text();
+        self.editor.cancel_draft();
+        self.editor.clear_selection();
         self.ocr.show();
         self.qr.close();
         self.dirty = true;
     }
 
     pub fn show_qr(&mut self) {
+        self.editor.commit_text();
+        self.editor.cancel_draft();
+        self.editor.clear_selection();
         self.qr.show();
         self.ocr.close();
         self.dirty = true;
+    }
+
+    /// 手动切回标注工具时退出取字/二维码识别（旧版 onToolChange 语义）。
+    pub fn dismiss_recognition(&mut self) {
+        if self.ocr.open || self.qr.open {
+            self.ocr.close();
+            self.qr.close();
+            self.dirty = true;
+        }
     }
 
     pub fn set_busy(&mut self, busy: bool) {
@@ -691,9 +737,12 @@ pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
                             view.dirty = true;
                         }
                         OcrOutcome::Retry => {
-                            view.ocr.start();
-                            view.busy = true;
-                            commands.push(PreviewCommand::RecognizeOcr);
+                            // 运行时的 start_preview_ocr 自己会在真正派生线程前
+                            // 设 busy；这里提前设会让它被守卫直接拒绝。
+                            if !view.busy {
+                                view.ocr.start();
+                                commands.push(PreviewCommand::RecognizeOcr);
+                            }
                         }
                     }
                 }
@@ -706,9 +755,10 @@ pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
                         }
                         QrOutcome::Copy(text) => commands.push(PreviewCommand::CopyQr(text)),
                         QrOutcome::Retry => {
-                            view.qr.start();
-                            view.busy = true;
-                            commands.push(PreviewCommand::RecognizeQr);
+                            if !view.busy {
+                                view.qr.start();
+                                commands.push(PreviewCommand::RecognizeQr);
+                            }
                         }
                     }
                 }
@@ -754,29 +804,8 @@ fn keyboard(
     let typing = view.editor.text.is_some() || root.ctx().egui_wants_keyboard_input();
     let command = Modifiers::COMMAND;
 
-    // 文字输入中把 Ctrl+C / Ctrl+Z / Delete 留给输入框，不抢文本编辑语义。
-    let copy_pressed = !typing && root.input_mut(|input| input.consume_key(command, Key::C));
-    if copy_pressed {
-        commands.push(PreviewCommand::Copy);
-    }
-    if root.input_mut(|input| input.consume_key(command, Key::S)) {
-        commands.push(PreviewCommand::Save);
-    }
-    let redo_pressed = !typing
-        && (root.input_mut(|input| input.consume_key(command | Modifiers::SHIFT, Key::Z))
-            || root.input_mut(|input| input.consume_key(command, Key::Y)));
-    if redo_pressed && !view.editor.redo() && view.transform_can_redo {
-        commands.push(PreviewCommand::RedoTransform);
-    }
-    let undo_pressed = !typing && root.input_mut(|input| input.consume_key(command, Key::Z));
-    if undo_pressed && !view.editor.undo() && view.transform_can_undo {
-        commands.push(PreviewCommand::UndoTransform);
-    }
-    let delete_pressed =
-        !typing && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete));
-    if delete_pressed && view.editor.delete_last() {
-        view.dirty = true;
-    }
+    // Esc 与裁剪 Enter 先处理；裁剪模式随后整体让位，避免 Ctrl+S/Z/Delete
+    // 等快捷键在选区调整期间生效（旧版 cropping 分支只认 Enter/Esc）。
     if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
         if view.editor.text.is_some() {
             view.editor.cancel_text();
@@ -790,7 +819,7 @@ fn keyboard(
             *close = true;
         }
     }
-    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) && view.crop.is_some()
+    if view.crop.is_some() && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
     {
         if let Some((x, y, width, height)) = view.crop_rect_pixels() {
             if width >= MIN_CROP_EDGE && height >= MIN_CROP_EDGE {
@@ -808,10 +837,47 @@ fn keyboard(
             }
         }
     }
-    if typing {
+    if view.crop.is_some() {
         return;
     }
-    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::V)) {
+
+    // 文字输入中把 Ctrl+C / Ctrl+Z / Delete 留给输入框，不抢文本编辑语义；
+    // 变换/识别进行中也拦截同步复制/保存/撤销，避免拿到半更新状态。
+    let copy_pressed =
+        !typing && !view.busy && root.input_mut(|input| input.consume_key(command, Key::C));
+    if copy_pressed {
+        commands.push(PreviewCommand::Copy);
+    }
+    if !view.busy && root.input_mut(|input| input.consume_key(command, Key::S)) {
+        commands.push(PreviewCommand::Save);
+    }
+    let redo_pressed = !typing
+        && !view.busy
+        && (root.input_mut(|input| input.consume_key(command | Modifiers::SHIFT, Key::Z))
+            || root.input_mut(|input| input.consume_key(command, Key::Y)));
+    if redo_pressed && !view.editor.redo() && view.transform_can_redo {
+        commands.push(PreviewCommand::RedoTransform);
+    }
+    let undo_pressed =
+        !typing && !view.busy && root.input_mut(|input| input.consume_key(command, Key::Z));
+    if undo_pressed && !view.editor.undo() && view.transform_can_undo {
+        commands.push(PreviewCommand::UndoTransform);
+    }
+    let delete_pressed = !typing
+        && !view.busy
+        && (root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete))
+            || root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Backspace)));
+    if delete_pressed {
+        if !view.editor.delete_selected() && view.editor.delete_last() {
+            view.dirty = true;
+        }
+        view.dirty = true;
+    }
+    if typing || view.busy {
+        return;
+    }
+    let recording = view.mode == CaptureMode::Recording;
+    if !recording && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::V)) {
         if view.crop.is_some() {
             view.exit_crop();
         } else {
@@ -841,14 +907,23 @@ fn keyboard(
             commands.push(PreviewCommand::RecognizeQr);
         }
     }
-    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Comma)) {
+    if !recording && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Comma)) {
         commands.push(PreviewCommand::RotateLeft);
     }
-    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Period)) {
+    if !recording && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Period)) {
         commands.push(PreviewCommand::RotateRight);
     }
-    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Num0)) {
+    // Ctrl/⌘+0 适应窗口，Ctrl/⌘+1 实际大小（100%）。
+    if root.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Num0)) {
         view.fit();
+    }
+    if root.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Num1)) {
+        let rect = if view.canvas_rect.width() > 0.0 {
+            view.canvas_rect
+        } else {
+            root.ctx().content_rect()
+        };
+        view.set_scale(rect, 1.0, None);
     }
     // 单键工具切换（A/R/E/H/M/T/N/S/G/C/K/X + L/P/B 模式）。
     for key in [
@@ -878,6 +953,7 @@ fn keyboard(
                     if let Some(mode) = mode {
                         view.editor.set_mode(mode);
                     }
+                    view.dismiss_recognition();
                     view.dirty = true;
                 }
             }
@@ -907,9 +983,14 @@ fn top_bar(
             );
         }
         ui.separator();
-        if view.long_capture
+        // “再来一次”只属于长截图会话本身，而不是开启长截图功能后的所有预览。
+        if view.mode == CaptureMode::LongCapture
+            && view.long_capture
             && ui
-                .button(i18n::t("preview.action.again"))
+                .add_enabled(
+                    !view.busy,
+                    egui::Button::new(i18n::t("preview.action.again")),
+                )
                 .on_hover_text(i18n::t("preview.action.again_title"))
                 .clicked()
         {
@@ -917,21 +998,27 @@ fn top_bar(
         }
         if view.writeback.is_some()
             && ui
-                .button(i18n::t("preview.action.update_pin"))
+                .add_enabled(
+                    !view.busy,
+                    egui::Button::new(i18n::t("preview.action.update_pin")),
+                )
                 .on_hover_text(i18n::t("preview.action.update_pin_title"))
                 .clicked()
         {
             commands.push(PreviewCommand::UpdatePin);
         }
         if ui
-            .button(i18n::t("preview.action.pin"))
+            .add_enabled(!view.busy, egui::Button::new(i18n::t("preview.action.pin")))
             .on_hover_text(i18n::t("preview.action.pin_title"))
             .clicked()
         {
             commands.push(PreviewCommand::Pin);
         }
         if ui
-            .button(i18n::t("preview.action.save"))
+            .add_enabled(
+                !view.busy,
+                egui::Button::new(i18n::t("preview.action.save")),
+            )
             .on_hover_text(i18n::t("preview.action.save_title"))
             .clicked()
         {
@@ -946,7 +1033,10 @@ fn top_bar(
             view.dirty = true;
         }
         if ui
-            .button(RichText::new(i18n::t("preview.action.copy")).strong())
+            .add_enabled(
+                !view.busy,
+                egui::Button::new(RichText::new(i18n::t("preview.action.copy")).strong()),
+            )
             .on_hover_text(i18n::t("preview.action.copy_title"))
             .clicked()
         {
@@ -1041,6 +1131,7 @@ fn rail(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand>)
 
 fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand>) {
     if annotation_toolbar_ui(ui, &mut view.editor) {
+        view.dismiss_recognition();
         view.dirty = true;
     }
     ui.separator();
@@ -1076,11 +1167,19 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
             commands.push(PreviewCommand::RecognizeQr);
         }
     }
-    if ui
-        .add(egui::Button::new(i18n::t("preview.action.crop")).selected(view.crop.is_some()))
-        .on_hover_text(i18n::t("preview.action.crop_title"))
-        .clicked()
-    {
+    // 录制内容不支持旋转/裁剪（旧版 recordingContent 语义）。
+    let recording = view.mode == CaptureMode::Recording;
+    let crop_response = ui
+        .add_enabled(
+            !view.busy && !recording,
+            egui::Button::new(i18n::t("preview.action.crop")).selected(view.crop.is_some()),
+        )
+        .on_hover_text(if recording {
+            i18n::t("preview.action.recording_disabled")
+        } else {
+            i18n::t("preview.action.crop_title")
+        });
+    if crop_response.clicked() {
         if view.crop.is_some() {
             view.exit_crop();
         } else {
@@ -1088,15 +1187,29 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
         }
     }
     if ui
-        .button(i18n::t("preview.action.rotate_left"))
-        .on_hover_text(i18n::t("preview.action.rotate_left_title"))
+        .add_enabled(
+            !view.busy && !recording,
+            egui::Button::new(i18n::t("preview.action.rotate_left")),
+        )
+        .on_hover_text(if recording {
+            i18n::t("preview.action.recording_disabled")
+        } else {
+            i18n::t("preview.action.rotate_left_title")
+        })
         .clicked()
     {
         commands.push(PreviewCommand::RotateLeft);
     }
     if ui
-        .button(i18n::t("preview.action.rotate_right"))
-        .on_hover_text(i18n::t("preview.action.rotate_right_title"))
+        .add_enabled(
+            !view.busy && !recording,
+            egui::Button::new(i18n::t("preview.action.rotate_right")),
+        )
+        .on_hover_text(if recording {
+            i18n::t("preview.action.recording_disabled")
+        } else {
+            i18n::t("preview.action.rotate_right_title")
+        })
         .clicked()
     {
         commands.push(PreviewCommand::RotateRight);
@@ -1133,7 +1246,7 @@ fn context_bar(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCo
             commands.push(PreviewCommand::SetBeautify(!enabled));
         }
         if view.export.apply_beautify {
-            for (id, label_key, rgb) in BEAUTIFY_PRESETS {
+            for (id, label_key, rgb, _) in BEAUTIFY_PRESETS {
                 let selected = view.export.beautify.preset == id;
                 let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
                 ui.painter().circle_filled(
@@ -1243,6 +1356,42 @@ fn status_bar(ui: &mut Ui, view: &mut PreviewView, _commands: &mut Vec<PreviewCo
     });
 }
 
+fn beautify_colors(preset: &str) -> ([u8; 3], [u8; 3]) {
+    BEAUTIFY_PRESETS
+        .iter()
+        .find(|(id, _, _, _)| *id == preset)
+        .map(|(_, _, start, end)| (*start, *end))
+        .unwrap_or(([0xF4, 0xF1, 0xEA], [0xF4, 0xF1, 0xEA]))
+}
+
+fn image_corner_radius_for(radius: u32, scale: f32) -> u8 {
+    (radius as f32 * scale).round().clamp(0.0, 255.0) as u8
+}
+
+/// 预设渐变背景：与导出同一组起止色，沿左上→右下方向插值。
+fn paint_gradient_rect(painter: &egui::Painter, rect: Rect, start: [u8; 3], end: [u8; 3]) {
+    if start == end {
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(start[0], start[1], start[2]));
+        return;
+    }
+    let first = Color32::from_rgb(start[0], start[1], start[2]);
+    let last = Color32::from_rgb(end[0], end[1], end[2]);
+    let mid = Color32::from_rgb(
+        ((u16::from(start[0]) + u16::from(end[0])) / 2) as u8,
+        ((u16::from(start[1]) + u16::from(end[1])) / 2) as u8,
+        ((u16::from(start[2]) + u16::from(end[2])) / 2) as u8,
+    );
+    let mut mesh = egui::Mesh::default();
+    let base = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.left_top(), first);
+    mesh.colored_vertex(rect.right_top(), mid);
+    mesh.colored_vertex(rect.right_bottom(), last);
+    mesh.colored_vertex(rect.left_bottom(), mid);
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// 画布：图像、标注、裁剪层、OCR/二维码高亮与指针交互。
 fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand>) {
     let rect = ui.available_rect_before_wrap();
@@ -1282,27 +1431,50 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     let view_transform = view.frame_view(rect);
     let display = view.image_size() * view_transform.scale;
     let image_rect = Rect::from_min_size(view_transform.origin, display);
-    // 美化预览：在图像外围画预设色留白。
+    // 美化预览与 `beautify::layout` 同几何：留白 + 圆角 + 阴影边距。
+    let mut image_corner_radius = 0u8;
     if view.export.apply_beautify {
-        let rgb = BEAUTIFY_PRESETS
-            .iter()
-            .find(|(id, _, _)| *id == view.export.beautify.preset)
-            .map(|(_, _, rgb)| *rgb)
-            .unwrap_or([0xF4, 0xF1, 0xEA]);
-        let margin = view_transform.scale * view.export.beautify.padding.max(4) as f32;
-        painter.rect_filled(
-            image_rect.expand(margin),
-            8.0,
-            Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-        );
+        let options = &view.export.beautify;
+        let layout = crate::beautify::layout(view.size.0, view.size.1, options);
+        let scale = view_transform.scale;
+        let (start, end) = beautify_colors(&options.preset);
+        let inset = (layout.padding + layout.shadow_margin) as f32 * scale;
+        paint_gradient_rect(&painter, image_rect.expand(inset), start, end);
+        if layout.shadow_margin > 0 {
+            let dy = (layout.shadow_margin / 5).max(1) as f32 * scale;
+            let radius = image_corner_radius_for(layout.radius, scale);
+            painter.add(
+                egui::epaint::RectShape::filled(
+                    image_rect.translate(Vec2::new(0.0, dy)),
+                    egui::CornerRadius::same(radius),
+                    Color32::from_black_alpha(90),
+                )
+                .with_blur_width(layout.shadow_margin as f32 * scale),
+            );
+        }
+        image_corner_radius = image_corner_radius_for(layout.radius, scale);
     }
     if let Some(texture) = &view.texture {
-        painter.image(
-            texture.id(),
-            image_rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        if image_corner_radius > 0 {
+            painter.add(
+                egui::epaint::RectShape::filled(
+                    image_rect,
+                    egui::CornerRadius::same(image_corner_radius),
+                    Color32::WHITE,
+                )
+                .with_texture(
+                    texture.id(),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                ),
+            );
+        } else {
+            painter.image(
+                texture.id(),
+                image_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
     }
 
     // 裁剪层。
@@ -1336,6 +1508,9 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         view_transform,
         &view.editor.annotations(),
         draft.as_ref(),
+        view.editor
+            .selected_index()
+            .map(|index| (index, ui.visuals().selection.bg_fill)),
         view_transform.scale,
     );
     if view.ocr.open {
@@ -1480,6 +1655,25 @@ fn interaction(
         return;
     }
 
+    // 双击文字/气泡原位再编辑；双击其它位置保留适应窗口切换。
+    if response.double_clicked() {
+        let target = pointer.interact_pos().and_then(|position| {
+            let (x, y) = view_transform.to_frame(position);
+            view.editor.hit(x, y)
+        });
+        if let Some(index) = target {
+            view.editor.cancel_text();
+            if view.editor.begin_text_target(index) {
+                view.dirty = true;
+                return;
+            }
+        }
+        if view.editor.text.is_none() {
+            view.toggle_fit(rect);
+        }
+        return;
+    }
+
     // 文字输入激活时，画布点击先提交文字。
     if view.editor.text.is_some() {
         if response.clicked() {
@@ -1541,10 +1735,6 @@ fn interaction(
             }
         }
     }
-    if response.double_clicked() {
-        view.toggle_fit(rect);
-    }
-
     // 缩放档位按钮快捷键（Ctrl +/-）。
     if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Plus))
         || ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Equals))
@@ -1569,15 +1759,39 @@ fn text_editor(ui: &mut Ui, view: &mut PreviewView, view_transform: FrameView, c
     let mut rect = Rect::from_min_size(view_transform.to_screen(x, y), size);
     rect = rect.translate(Vec2::new(0.0, 0.0));
     rect = clamp_rect(rect, canvas, size);
+    let id = ui.make_persistent_id("preview-text-editor");
     let focus_requested = view.editor.take_text_focus_request();
+    let was_focused = view.editor.text_focus;
+    // 任一 IME 事件（预编辑/提交/删除周边）都说明这一帧的 Enter 属于输入法，
+    // 不能当作确认提交。
+    let composing = ui.input(|input| {
+        input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Ime(_)))
+    });
+    // 输入法组合期间不抢 Enter/Esc：候选确认键必须先交给 IME。
+    let focused_before = ui.memory(|memory| memory.has_focus(id));
+    let mut commit = false;
+    let mut cancel = false;
+    if focused_before && !composing {
+        // Enter 提交、Shift+Enter 换行；consume_key 会忽略额外 Shift，
+        // 所以先用当前修饰键区分，避免把 Shift+Enter 当成提交。
+        let shift = ui.input(|input| input.modifiers.shift);
+        if !shift && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
+            commit = true;
+        }
+        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            cancel = true;
+        }
+    }
     let Some(draft) = view.editor.text.as_mut() else {
         return;
     };
-    let mut commit = false;
-    let mut cancel = false;
     let response = ui.put(
         rect,
         egui::TextEdit::multiline(&mut draft.text)
+            .id(id)
             .font(egui::FontId::proportional(
                 (draft.size as f32 * scale).clamp(10.0, 64.0),
             ))
@@ -1586,14 +1800,6 @@ fn text_editor(ui: &mut Ui, view: &mut PreviewView, view_transform: FrameView, c
     );
     if focus_requested {
         response.request_focus();
-    }
-    if response.has_focus() && ui.input(|input| input.key_pressed(Key::Escape)) {
-        cancel = true;
-    }
-    if response.has_focus()
-        && ui.input(|input| input.key_pressed(Key::Enter) && input.modifiers.command)
-    {
-        commit = true;
     }
     let buttons = Rect::from_min_size(
         Pos2::new(rect.left(), rect.bottom() + 2.0),
@@ -1609,11 +1815,17 @@ fn text_editor(ui: &mut Ui, view: &mut PreviewView, view_transform: FrameView, c
             }
         });
     });
+    let focused_now = response.has_focus();
+    view.editor.text_focus = focused_now || focus_requested;
     if commit {
         view.editor.commit_text();
         view.dirty = true;
     } else if cancel {
         view.editor.cancel_text();
+        view.dirty = true;
+    } else if was_focused && !focused_now && !composing {
+        // 与旧版失焦提交一致：点击画布/其他控件离开输入框时保留已输入文字。
+        view.editor.commit_text();
         view.dirty = true;
     }
 }
