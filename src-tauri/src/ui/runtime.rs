@@ -23,6 +23,7 @@ use crate::system::menu::{self, MenuCommand, MenuMonitor, MenuState};
 use crate::tray;
 
 use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand, UiDispatcher};
+use super::history::HistoryCommand;
 use super::manager::{CloseAction, OpenAction, WindowManager};
 use super::settings::SettingsCommand;
 use super::theme::{Theme, ThemeMode};
@@ -531,6 +532,15 @@ impl NativeApp {
             window.request_redraw();
             self.manager.created(key);
             self.sync_activation_policy();
+            if key == WindowKey::History {
+                if let Some(view) = self
+                    .views
+                    .get_mut(&WindowKey::History)
+                    .and_then(WindowView::history)
+                {
+                    view.request_reload();
+                }
+            }
             return;
         }
         // 记录还在但渲染器已丢失（例如创建中途失败）：重建一次。
@@ -624,6 +634,9 @@ impl NativeApp {
                         self.handle_settings_command(event_loop, command);
                     }
                 }
+                ViewRequest::History(commands) => {
+                    self.handle_history_commands(commands);
+                }
             }
         }
 
@@ -708,6 +721,169 @@ impl NativeApp {
                 }
             }
             SettingsCommand::Quit => event_loop.exit(),
+        }
+    }
+
+    /// 历史窗口动作：磁盘索引由核心模块保证一致，视图只接收最新快照。
+    /// 复制/保存等在 UI 线程同步执行；文件很小，且保存对话框本身是模态的。
+    fn handle_history_commands(&mut self, commands: Vec<HistoryCommand>) {
+        let Some(context) = crate::context::get() else {
+            log::warn!("history command skipped: app context is not installed");
+            return;
+        };
+        let dir = context.paths.history_dir();
+        for command in commands {
+            match command {
+                HistoryCommand::Copy { id } => match crate::history::read_entry(&dir, &id) {
+                    Ok((_, png)) => match crate::capture::buffer::decode_png(&png) {
+                        Ok(frame) => match crate::clipboard::copy_frame_with_png(&frame, &png) {
+                            Ok(()) => self.set_history_status("history.copied"),
+                            Err(error) => self.set_history_error(error.user_message()),
+                        },
+                        Err(error) => self.set_history_error(error.user_message()),
+                    },
+                    Err(error) => self.set_history_error(error),
+                },
+                HistoryCommand::Save { id } => match crate::history::read_entry(&dir, &id) {
+                    Ok((_, png)) => match crate::capture::buffer::decode_png(&png) {
+                        Ok(frame) => self.save_history_frame(&frame),
+                        Err(error) => self.set_history_error(error.user_message()),
+                    },
+                    Err(error) => self.set_history_error(error),
+                },
+                HistoryCommand::Pin { id } => {
+                    // native 贴图窗由 pin 任务提供宿主入口；在此之前保持可读错误，
+                    // 不把历史条目误报成已贴图。
+                    log::warn!("history pin pending native pin window: {id}");
+                    self.set_history_error(i18n::t("error.pin.window_create"));
+                }
+                HistoryCommand::Reedit { id } => {
+                    match crate::history::load_entry_frame(&dir, &id) {
+                        Ok(frame) => {
+                            if let Err(error) = crate::capture::session::adopt_history_frame(
+                                &crate::capture::CaptureHost,
+                                frame.clone(),
+                            ) {
+                                self.set_history_error(error.user_message());
+                            } else if let Err(error) = crate::host::open_preview_window(&frame) {
+                                self.set_history_error(error.user_message());
+                            }
+                        }
+                        Err(error) => self.set_history_error(error),
+                    }
+                }
+                HistoryCommand::SetFavorite { id, favorite } => {
+                    match crate::history::set_favorite(&dir, &id, favorite) {
+                        Ok(()) => {
+                            self.refresh_history(&dir);
+                            self.set_history_status(if favorite {
+                                "history.favorited"
+                            } else {
+                                "history.unfavorited"
+                            });
+                        }
+                        Err(error) => self.set_history_error(error),
+                    }
+                }
+                HistoryCommand::SetNote { id, note } => {
+                    match crate::history::set_note(&dir, &id, &note) {
+                        Ok(()) => {
+                            self.refresh_history(&dir);
+                            self.set_history_status("history.note_saved");
+                        }
+                        Err(error) => self.set_history_error(error),
+                    }
+                }
+                HistoryCommand::Delete { id } => match crate::history::delete_entry(&dir, &id) {
+                    Ok(()) => self.refresh_history(&dir),
+                    Err(error) => self.set_history_error(error),
+                },
+                HistoryCommand::Clear => match crate::history::clear_entries(&dir) {
+                    Ok(()) => self.refresh_history(&dir),
+                    Err(error) => self.set_history_error(error),
+                },
+                HistoryCommand::Undo => match crate::history::undo_pending_delete(&dir) {
+                    Ok(_) => self.refresh_history(&dir),
+                    Err(error) => self.set_history_error(error),
+                },
+            }
+        }
+        self.request_redraw(WindowKey::History);
+    }
+
+    fn refresh_history(&mut self, dir: &std::path::Path) {
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::History)
+            .and_then(WindowView::history)
+        {
+            view.apply_payload(crate::history::list_payload(dir));
+        }
+    }
+
+    fn set_history_status(&mut self, key: &str) {
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::History)
+            .and_then(WindowView::history)
+        {
+            view.set_status_key(key);
+        }
+    }
+
+    fn set_history_error(&mut self, message: String) {
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::History)
+            .and_then(WindowView::history)
+        {
+            view.set_error(message);
+        }
+    }
+
+    /// 历史「保存」：同步保存对话框 + PNG 编码写盘，成功后保留窗口与列表。
+    fn save_history_frame(&mut self, frame: &crate::capture::buffer::Frame) {
+        let name = crate::export::default_capture_file_name("png");
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(i18n::t("dialog.images_filter"), &["png"])
+            .set_file_name(name)
+            .set_title(i18n::t("dialog.save_capture_title"))
+            .save_file()
+        else {
+            return;
+        };
+        let bytes = match crate::capture::buffer::encode_png(frame) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.set_history_error(error.user_message());
+                return;
+            }
+        };
+        match std::fs::write(&path, bytes) {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| i18n::t("dialog.save_capture_title"));
+                self.set_history_status_text(i18n::tp("toast.saved", &[("name", &name)]));
+            }
+            Err(error) => self.set_history_error(i18n::tp(
+                "error.capture.save_to_path",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("error", &error.to_string()),
+                ],
+            )),
+        }
+    }
+
+    fn set_history_status_text(&mut self, text: String) {
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::History)
+            .and_then(WindowView::history)
+        {
+            view.set_status_text(text, false);
         }
     }
 
@@ -1062,6 +1238,16 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
 
         match event {
             WindowEvent::CloseRequested => self.close_window(event_loop, key),
+            WindowEvent::Focused(true) if key == WindowKey::History => {
+                if let Some(view) = self
+                    .views
+                    .get_mut(&WindowKey::History)
+                    .and_then(WindowView::history)
+                {
+                    view.request_reload();
+                }
+                self.request_redraw(WindowKey::History);
+            }
             WindowEvent::RedrawRequested => self.redraw(event_loop, key),
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = self.gpu.as_ref() {

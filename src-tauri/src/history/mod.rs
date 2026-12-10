@@ -520,6 +520,28 @@ pub fn list_views(dir: &Path) -> (Vec<HistoryEntryView>, Option<String>) {
     (views, index_notice(state))
 }
 
+/// 一条列表快照:条目、索引降级说明与当前可撤销批。旧 Tauri 命令与 native
+/// 历史窗口共用同一份语义,避免两边各自拼装出不同的撤销窗口判断。
+pub(crate) fn list_payload(dir: &Path) -> HistoryListPayload {
+    let (entries, notice) = list_views(dir);
+    let pending_undo = {
+        let _guard = lock_store();
+        load_pending(dir)
+            .filter(|pending| now_millis() < pending.deadline)
+            .map(|pending| PendingUndoPayload {
+                kind: pending.kind,
+                count: pending.entries.len(),
+                expires_at: pending.deadline,
+            })
+    };
+    HistoryListPayload {
+        entries,
+        notice,
+        tools_enabled: true,
+        pending_undo,
+    }
+}
+
 fn find_entry(dir: &Path, id: &str) -> Result<HistoryEntry, String> {
     let (entries, _) = load_index(dir);
     entries
@@ -605,11 +627,11 @@ fn update_entry(
     write_index(dir, &entries)
 }
 
-fn set_favorite(dir: &Path, id: &str, favorite: bool) -> Result<(), String> {
+pub(crate) fn set_favorite(dir: &Path, id: &str, favorite: bool) -> Result<(), String> {
     update_entry(dir, id, |entry| entry.favorite = favorite)
 }
 
-fn set_note(dir: &Path, id: &str, note: &str) -> Result<(), String> {
+pub(crate) fn set_note(dir: &Path, id: &str, note: &str) -> Result<(), String> {
     let note = sanitize_note(note);
     update_entry(dir, id, move |entry| entry.note = note)
 }

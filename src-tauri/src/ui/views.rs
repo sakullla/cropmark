@@ -15,6 +15,7 @@ use crate::settings::StoredSettings;
 use super::delay::{self, DelayOutcome, DelayView};
 use super::error::{ErrorOutcome, ErrorView};
 use super::guide::{self, GuideOutcome, GuideView};
+use super::history::{self, HistoryCommand, HistoryOutcome, HistoryView};
 use super::icons::{Icon, IconCache};
 use super::settings::{self, SettingsCommand, SettingsOutcome, SettingsView};
 use super::theme::{Accent, Theme, ThemeMode};
@@ -28,6 +29,7 @@ pub enum ViewRequest {
     Quit,
     ApplyAppearance { mode: ThemeMode, accent: Accent },
     Settings(Vec<SettingsCommand>),
+    History(Vec<HistoryCommand>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +183,7 @@ impl ShellView {
 pub enum WindowView {
     Shell(ShellView),
     Settings(SettingsView),
+    History(HistoryView),
     Guide(GuideView),
     Toast(ToastView),
     Delay(DelayView),
@@ -194,6 +197,7 @@ impl WindowView {
                 settings.clone(),
                 crate::autostart::current_state(),
             )),
+            WindowKey::History => Self::History(HistoryView::new(settings)),
             WindowKey::Guide => Self::Guide(GuideView::new(settings.clone())),
             WindowKey::Toast => Self::Toast(ToastView::new()),
             WindowKey::CaptureDelay => Self::Delay(DelayView::new()),
@@ -213,6 +217,7 @@ impl WindowView {
                 }
             }
             Self::Settings(view) => view.sync(settings),
+            Self::History(view) => view.sync(settings),
             Self::Guide(view) => view.sync(settings),
             // 提示窗口的文案每帧从 i18n 解析，不需要快照；主题由 egui 上下文提供。
             Self::Toast(_) | Self::Delay(_) | Self::Error(_) => {}
@@ -223,6 +228,7 @@ impl WindowView {
         match self {
             Self::Shell(view) => std::mem::take(&mut view.dirty),
             Self::Settings(view) => std::mem::take(&mut view.dirty),
+            Self::History(view) => view.take_dirty(),
             Self::Guide(view) => std::mem::take(&mut view.dirty),
             Self::Toast(view) => view.take_dirty(),
             Self::Delay(view) => view.take_dirty(),
@@ -233,6 +239,13 @@ impl WindowView {
     pub fn settings(&mut self) -> Option<&mut SettingsView> {
         match self {
             Self::Settings(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn history(&mut self) -> Option<&mut HistoryView> {
+        match self {
+            Self::History(view) => Some(view),
             _ => None,
         }
     }
@@ -277,6 +290,11 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
             SettingsOutcome::None => None,
             SettingsOutcome::Commands(commands) => Some(ViewRequest::Settings(commands)),
             SettingsOutcome::Close => Some(ViewRequest::Close(WindowKey::Settings)),
+        },
+        WindowView::History(history) => match history::history_ui(root, history) {
+            HistoryOutcome::None => None,
+            HistoryOutcome::Commands(commands) => Some(ViewRequest::History(commands)),
+            HistoryOutcome::Close => Some(ViewRequest::Close(WindowKey::History)),
         },
         WindowView::Guide(guide) => match guide::guide_ui(root, guide) {
             GuideOutcome::None => None,
