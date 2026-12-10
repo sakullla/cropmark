@@ -122,6 +122,7 @@ pub struct NativeUi {
 
 impl NativeUi {
     pub fn new(dispatch: Arc<dyn UiDispatcher>) -> Self {
+        crate::host::install_native_dispatch(dispatch.clone());
         Self { dispatch }
     }
 

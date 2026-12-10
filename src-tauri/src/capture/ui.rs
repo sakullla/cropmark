@@ -1,12 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
-    Position, Size, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-};
 
 use super::buffer::{fit_display, Frame};
 use super::error::CaptureError;
@@ -25,15 +20,15 @@ pub const HISTORY: &str = "history";
 pub const GUIDE: &str = "guide";
 pub const TOAST: &str = "toast";
 
-const TOAST_WIDTH: f64 = 320.0;
+pub(crate) const TOAST_WIDTH: f64 = 320.0;
 // 三行结果句。两行会把长截图失败提示的后半句操作说明裁掉。
-const TOAST_HEIGHT: f64 = 62.0;
-const TOAST_MARGIN: f64 = 32.0;
+pub(crate) const TOAST_HEIGHT: f64 = 62.0;
+pub(crate) const TOAST_MARGIN: f64 = 32.0;
 pub(crate) const TOAST_DURATION: Duration = Duration::from_millis(1800);
 
 /// 预览窗最小尺寸:保证工具条与画布基本可用(ADR-6)。
-const PREVIEW_MIN_WIDTH: f64 = 480.0;
-const PREVIEW_MIN_HEIGHT: f64 = 360.0;
+pub(crate) const PREVIEW_MIN_WIDTH: f64 = 480.0;
+pub(crate) const PREVIEW_MIN_HEIGHT: f64 = 360.0;
 
 /// 覆盖层载荷 JPEG 的长边上限(等比缩放,只决定传输分辨率)。
 const OVERLAY_PAYLOAD_MAX_EDGE: u32 = 1280;
@@ -65,7 +60,6 @@ impl ToastSource {
 }
 
 static LAST_TOAST: Mutex<Option<ToastSource>> = Mutex::new(None);
-static TOAST_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -211,46 +205,24 @@ pub fn session_window_labels() -> [&'static str; 3] {
     [OVERLAY, DELAY, ERROR]
 }
 
-pub fn hide_window(app: &AppHandle, label: &str) {
-    if let Some(window) = app.get_webview_window(label) {
-        if label == OVERLAY {
-            dismiss_session_overlay_window(&window);
-        } else {
-            let _ = window.set_always_on_top(false);
-            let _ = window.hide();
-        }
-    }
-    crate::front::demote_if_idle(app);
+pub fn hide_window(_host: &impl super::HostArg, label: &str) {
+    crate::host::hide_capture_window(label);
 }
 
-pub fn show_window(app: &AppHandle, label: &str) {
-    if let Some(window) = app.get_webview_window(label) {
-        if label == PREVIEW {
-            present_preview_window(&window, app);
-        } else if label == SETTINGS || label == HISTORY || label == ERROR || label == GUIDE {
-            crate::front::reveal(app, &window);
-        } else {
-            let _ = window.set_ignore_cursor_events(false);
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-    }
+pub fn show_window(_host: &impl super::HostArg, label: &str) {
+    crate::host::show_capture_window(label);
 }
 
-pub fn close_window(app: &AppHandle, label: &str) {
-    if let Some(window) = app.get_webview_window(label) {
-        let _ = window.close();
-    }
+pub fn close_window(_host: &impl super::HostArg, label: &str) {
+    crate::host::close_capture_window(label);
 }
 
-pub fn is_visible(app: &AppHandle, label: &str) -> bool {
-    app.get_webview_window(label)
-        .and_then(|window| window.is_visible().ok())
-        .unwrap_or(false)
+pub fn is_visible(_host: &impl super::HostArg, label: &str) -> bool {
+    crate::host::capture_window_visible(label)
 }
 
-pub fn any_visible(app: &AppHandle, labels: &[&str]) -> bool {
-    labels.iter().any(|label| is_visible(app, label))
+pub fn any_visible(host: &impl super::HostArg, labels: &[&str]) -> bool {
+    labels.iter().any(|label| is_visible(host, label))
 }
 
 pub fn overlay_payload(
@@ -331,96 +303,27 @@ pub fn preview_payload(
     PreviewPayload { bytes }
 }
 
-pub fn precreate(app: &AppHandle) {
-    let _ = ensure_window(app, OVERLAY, "overlay", 320.0, 240.0, false, true);
-    // 预创建的 overlay 默认 always-on-top;立刻停放到屏外,避免隐藏态仍命中点击。
-    dismiss_session_overlay(app);
-    let _ = ensure_window(app, PREVIEW, "preview", 520.0, 360.0, false, false);
-    if let Some(window) = app.get_webview_window(PREVIEW) {
-        let _ = window.set_always_on_top(false);
-        let _ = window.set_ignore_cursor_events(false);
-    }
-    // toast/error 预创建复用:这两个窗每次 close+create 重建时,新 webview
-    // 偶发导航失败显示"无法访问此页面"(协议宿主竞态);预创建后仅 show/hide。
-    let _ = ensure_window(app, TOAST, "toast", TOAST_WIDTH, TOAST_HEIGHT, false, true);
-    let _ = ensure_window(app, ERROR, "error", 420.0, 268.0, true, true);
+pub fn precreate(_host: &impl super::HostArg) {
+    crate::host::precreate_capture_windows();
 }
 
-pub fn open_overlay(app: &AppHandle, monitor: &MonitorGeom) -> Result<WebviewWindow, CaptureError> {
-    let window = ensure_window(app, OVERLAY, "overlay", 320.0, 240.0, false, true)?;
-    // 铺满显示器的无边框窗不能带阴影。Windows 会为它加 1px 边和圆角,并在
-    // 非客户区计算里按阴影内边距收缩客户区;鼠标一动,DWM 就在翻转合成之间
-    // 来回切,整屏冻结画面跟着抖。
-    let _ = window.set_shadow(false);
-    place_overlay_on_monitor(&window, monitor);
-    let _ = window.set_ignore_cursor_events(false);
-    let _ = window.set_always_on_top(true);
-    let _ = window.show();
-    let _ = window.set_focus();
-    #[cfg(windows)]
-    {
-        suppress_borderless_cover_jitter(&window);
-        // 关掉圆角可能改一帧非客户区,再钉回显示器物理矩形。
-        place_overlay_on_monitor(&window, monitor);
-    }
-    let _ = window.emit("overlay-reload", ());
-    Ok(window)
+pub fn open_overlay(
+    _host: &impl super::HostArg,
+    monitor: &MonitorGeom,
+) -> Result<(), CaptureError> {
+    crate::host::open_capture_overlay(monitor)
 }
 
-/// 浮层精确覆盖显示器物理像素:尺寸按物理值下发,不再依赖"逻辑尺寸×
-/// dpr 恰好等于物理尺寸"的换算(多屏拼接的虚拟显示器 scale=1.0 在缩放
-/// 显示器上曾让画布与帧相差 dpr 倍)。前端按实际窗口几何计算显示框,
-/// 任何平台换算差异都只影响窗口大小,不再影响帧→画布坐标映射。
-fn place_overlay_on_monitor(window: &WebviewWindow, monitor: &MonitorGeom) {
-    let _ = window.set_position(Position::Physical(PhysicalPosition {
-        x: monitor.physical_x,
-        y: monitor.physical_y,
-    }));
-    let _ = window.set_size(Size::Physical(PhysicalSize {
-        width: monitor.physical_width.max(1),
-        height: monitor.physical_height.max(1),
-    }));
+pub fn open_preview(_host: &impl super::HostArg, frame: &Frame) -> Result<(), CaptureError> {
+    crate::host::open_preview_window(frame)
 }
 
-pub fn open_preview(app: &AppHandle, frame: &Frame) -> Result<WebviewWindow, CaptureError> {
-    let area = target_work_area(app);
-    let (work_w, work_h) = area.map(|(.., w, h)| (w, h)).unwrap_or((1920.0, 1080.0));
-    let (width, height) = preview_size(frame, work_w, work_h);
-    let window = ensure_window(app, PREVIEW, "preview", width, height, false, false)?;
-    let _ = window.set_size(Size::Logical(LogicalSize { width, height }));
-    if let Some((x, y, ..)) = area {
-        let _ = window.set_position(Position::Logical(LogicalPosition {
-            x: centered_offset(x, work_w, width),
-            y: centered_offset(y, work_h, height),
-        }));
-    } else {
-        let _ = window.center();
-    }
-    let _ = window.set_skip_taskbar(false);
-    present_preview_window(&window, app);
-    let _ = window.emit("preview-reload", ());
-    Ok(window)
+pub fn open_delay(delay_ms: u64, mode: CaptureMode) -> Result<(), CaptureError> {
+    crate::host::open_capture_delay(delay_ms, mode)
 }
 
-pub fn open_delay(app: &AppHandle) -> Result<WebviewWindow, CaptureError> {
-    close_window(app, DELAY);
-    builder(app, DELAY, "delay", true, true)?
-        .inner_size(280.0, 88.0)
-        .always_on_top(true)
-        .focused(false)
-        .visible(true)
-        .center()
-        .build()
-        .map_err(|error| CaptureError::api_detail("error.capture.window_build", &error.to_string()))
-}
-
-pub fn open_error(app: &AppHandle, error: &CaptureError) -> Result<(), CaptureError> {
-    // 复用预创建的 error 窗,避免重建 webview 的偶发导航失败。
-    let window = ensure_window(app, ERROR, "error", 420.0, 268.0, true, true)?;
-    let _ = window.center();
-    crate::front::reveal(app, &window);
-    let _ = window.emit("capture-error", error.clone());
-    Ok(())
+pub fn open_error(_host: &impl super::HostArg, error: &CaptureError) -> Result<(), CaptureError> {
+    crate::host::open_capture_error(error)
 }
 
 /// Latest toast text, so a freshly created toast view can catch up even if it
@@ -436,42 +339,30 @@ pub fn toast_message() -> Option<String> {
 
 /// Transient result feedback: one borderless topmost window, replaced on every
 /// call, auto-closed after ~2s. Never steals focus.
-pub fn show_toast(app: &AppHandle, message: &str) {
-    show_toast_source(
-        app,
-        ToastSource::Text(message.to_string()),
-        Some(TOAST_DURATION),
-    );
+pub fn show_toast(_host: &impl super::HostArg, message: &str) {
+    show_toast_source(ToastSource::Text(message.to_string()));
 }
 
 /// 词条键形式的结果反馈:语言切换后重拉 toast 时按新语言解析。
-pub fn show_toast_key(app: &AppHandle, key: &str) {
-    show_toast_source(
-        app,
-        ToastSource::Key {
-            key: key.into(),
-            params: Vec::new(),
-        },
-        Some(TOAST_DURATION),
-    );
+pub fn show_toast_key(_host: &impl super::HostArg, key: &str) {
+    show_toast_source(ToastSource::Key {
+        key: key.into(),
+        params: Vec::new(),
+    });
 }
 
 /// 带 `{name}` 占位符参数的词条 toast。
-pub fn show_toast_key_params(app: &AppHandle, key: &str, params: &[(&str, &str)]) {
-    show_toast_source(
-        app,
-        ToastSource::Key {
-            key: key.into(),
-            params: params
-                .iter()
-                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
-                .collect(),
-        },
-        Some(TOAST_DURATION),
-    );
+pub fn show_toast_key_params(_host: &impl super::HostArg, key: &str, params: &[(&str, &str)]) {
+    show_toast_source(ToastSource::Key {
+        key: key.into(),
+        params: params
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect(),
+    });
 }
 
-fn show_toast_source(app: &AppHandle, source: ToastSource, auto_hide: Option<Duration>) {
+fn show_toast_source(source: ToastSource) {
     let message = source.resolve().trim().to_string();
     if message.is_empty() {
         return;
@@ -479,29 +370,14 @@ fn show_toast_source(app: &AppHandle, source: ToastSource, auto_hide: Option<Dur
     *LAST_TOAST
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(source);
-    // Only the newest toast may hide the window; older timers become no-ops.
-    let generation = TOAST_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    // 复用预创建的 toast 窗:仅重定位+显示+发消息,不重建 webview。
-    let window = ensure_window(app, TOAST, "toast", TOAST_WIDTH, TOAST_HEIGHT, false, true);
-    if let Ok(window) = window {
-        let (x, y) = toast_origin(target_work_area(app), TOAST_WIDTH, TOAST_HEIGHT);
-        let _ = window.set_position(Position::Logical(LogicalPosition { x, y }));
-        let _ = window.show();
-        let _ = window.emit("capture-toast", ToastPayload { message });
-    }
-    let Some(duration) = auto_hide else {
-        return;
-    };
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(duration)).await;
-        if TOAST_GENERATION.load(Ordering::SeqCst) == generation {
-            hide_window(&handle, TOAST);
-        }
-    });
+    crate::host::show_capture_toast(&message);
 }
 
-fn toast_origin(area: Option<(f64, f64, f64, f64)>, width: f64, height: f64) -> (f64, f64) {
+pub(crate) fn toast_origin(
+    area: Option<(f64, f64, f64, f64)>,
+    width: f64,
+    height: f64,
+) -> (f64, f64) {
     match area {
         Some((origin_x, origin_y, area_w, area_h)) => (
             (origin_x + area_w - width - TOAST_MARGIN).max(origin_x + TOAST_MARGIN),
@@ -542,249 +418,29 @@ pub fn workspace_save_dialog_restore() -> WorkspaceSaveDialogWindows {
     }
 }
 
-pub fn yield_overlay_for_save_dialog(app: &AppHandle) {
-    apply_workspace_save_dialog_windows(app, workspace_save_dialog_yield());
+pub fn yield_overlay_for_save_dialog() {
+    crate::host::yield_overlay_for_save_dialog();
 }
 
-pub fn restore_overlay_after_save_dialog(app: &AppHandle) {
-    apply_workspace_save_dialog_windows(app, workspace_save_dialog_restore());
-}
-
-fn apply_workspace_save_dialog_windows(app: &AppHandle, plan: WorkspaceSaveDialogWindows) {
-    let overlay = app.get_webview_window(OVERLAY);
-    let preview = app.get_webview_window(PREVIEW);
-    if let Some(window) = overlay.as_ref() {
-        let _ = window.set_always_on_top(plan.overlay_always_on_top);
-        let _ = window.set_ignore_cursor_events(false);
-        if plan.overlay_visible {
-            let _ = window.show();
-        } else {
-            // 只 hide,不挪到屏外:取消后 show 仍盖住原来的显示器。
-            let _ = window.hide();
-        }
-    }
-    if let Some(window) = preview.as_ref() {
-        if plan.preview_visible {
-            let _ = window.set_always_on_top(false);
-            let _ = window.show();
-        } else {
-            let _ = window.set_always_on_top(false);
-            let _ = window.hide();
-        }
-    }
-    match plan.focus {
-        "preview" => {
-            if let Some(window) = preview.as_ref() {
-                let _ = window.set_focus();
-                #[cfg(windows)]
-                force_foreground(window);
-            }
-        }
-        "overlay" => {
-            if let Some(window) = overlay.as_ref() {
-                let _ = window.set_focus();
-                #[cfg(windows)]
-                force_foreground(window);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// 预览先置顶抬到前台拿到焦点,再取消 always-on-top。
-/// 这样用户能看见结果,也能切到其它应用;覆盖层在焦点到手后再停放,
-/// 避免 hide overlay 把前台让给资源管理器后预览点不了按钮。
-fn present_preview_window(window: &WebviewWindow, app: &AppHandle) {
-    let _ = window.set_ignore_cursor_events(false);
-    let _ = window.set_always_on_top(true);
-    crate::front::reveal(app, window);
-    dismiss_session_overlay(app);
-    // overlay hide 可能再次把前台让出去;停放后再抢一次,再摘置顶。
-    // 预览在任务栏,摘置顶后可切到其它应用;贴图窗才保持置顶。
-    crate::front::reveal(app, window);
-    let _ = window.set_always_on_top(false);
-}
-
-fn dismiss_session_overlay(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(OVERLAY) {
-        dismiss_session_overlay_window(&window);
-    }
-}
-
-fn dismiss_session_overlay_window(window: &WebviewWindow) {
-    #[cfg(not(target_os = "linux"))]
-    let _ = window.set_ignore_cursor_events(true);
-    let _ = window.set_always_on_top(false);
-    let _ = window.hide();
-    let (pos, size) = overlay_park_placement();
-    let _ = window.set_size(Size::Logical(size));
-    let _ = window.set_position(Position::Logical(pos));
+pub fn restore_overlay_after_save_dialog() {
+    crate::host::restore_overlay_after_save_dialog();
 }
 
 /// 隐藏失败时也不要盖住桌面:1×1 停在屏外。
-fn overlay_park_placement() -> (LogicalPosition<f64>, LogicalSize<f64>) {
-    (
-        LogicalPosition {
-            x: -32000.0,
-            y: -32000.0,
-        },
-        LogicalSize {
-            width: 1.0,
-            height: 1.0,
-        },
-    )
+pub(crate) fn overlay_park_placement() -> ((f64, f64), (f64, f64)) {
+    ((-32000.0, -32000.0), (1.0, 1.0))
 }
 
 /// 覆盖层会铺满整块显示器,不能要无边框阴影。其余不透明窗保留阴影。
-fn window_uses_shadow(label: &str, transparent: bool) -> bool {
+pub(crate) fn window_uses_shadow(label: &str, transparent: bool) -> bool {
     !transparent && label != OVERLAY
 }
 
-/// 关掉 Windows 11 对无边框窗的圆角裁剪。圆角和阴影内边距会在鼠标移动时
-/// 被 DWM 重算,铺满显示器的冻结画面就整屏抖。
-#[cfg(windows)]
-fn suppress_borderless_cover_jitter(window: &WebviewWindow) {
-    let Ok(hwnd) = window.hwnd() else {
-        return;
-    };
-    unsafe { suppress_borderless_cover_jitter_hwnd(hwnd) };
-}
-
-/// # Safety
-/// `hwnd` 必须是仍有效的覆盖层窗口。
-#[cfg(windows)]
-unsafe fn suppress_borderless_cover_jitter_hwnd(hwnd: windows::Win32::Foundation::HWND) {
-    use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    };
-
-    let corners = DWMWCP_DONOTROUND;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_WINDOW_CORNER_PREFERENCE,
-        std::ptr::from_ref(&corners).cast(),
-        std::mem::size_of_val(&corners) as u32,
-    );
-}
-
-/// Windows 前台锁:热键/覆盖层 hide 之后 SetForegroundWindow 常被拒绝,
-/// 预览会变成“看得见但点不到”的置顶窗。把前台线程输入队列临时挂过来。
-#[cfg(windows)]
-fn force_foreground(window: &WebviewWindow) {
-    let Ok(hwnd) = window.hwnd() else {
-        return;
-    };
-    unsafe { force_foreground_hwnd(hwnd) };
-}
-
-/// # Safety
-/// `hwnd` 必须是仍有效的预览窗句柄。
-#[cfg(windows)]
-unsafe fn force_foreground_hwnd(hwnd: windows::Win32::Foundation::HWND) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
-        ShowWindow, SW_RESTORE,
-    };
-
-    let _ = ShowWindow(hwnd, SW_RESTORE);
-    if SetForegroundWindow(hwnd).as_bool() {
-        return;
-    }
-    let fg = GetForegroundWindow();
-    if fg == hwnd || fg == HWND::default() {
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-        return;
-    }
-    let fg_thread = GetWindowThreadProcessId(fg, None);
-    let this_thread = GetCurrentThreadId();
-    if fg_thread != 0 && fg_thread != this_thread {
-        let _ = AttachThreadInput(fg_thread, this_thread, true);
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = AttachThreadInput(fg_thread, this_thread, false);
-    } else {
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-    }
-}
-
-fn ensure_window(
-    app: &AppHandle,
-    label: &str,
-    view: &str,
-    width: f64,
-    height: f64,
-    transparent: bool,
-    skip_taskbar: bool,
-) -> Result<WebviewWindow, CaptureError> {
-    if let Some(window) = app.get_webview_window(label) {
-        return Ok(window);
-    }
-    let mut builder = builder(app, label, view, transparent, skip_taskbar)?
-        .inner_size(width, height)
-        .visible(false)
-        .always_on_top(true)
-        .visible_on_all_workspaces(label == OVERLAY);
-    // 只有预览窗可缩放:限制最小尺寸,保证工具条不被缩到不可用。
-    if label == PREVIEW {
-        builder = builder.min_inner_size(PREVIEW_MIN_WIDTH, PREVIEW_MIN_HEIGHT);
-    }
-    builder
-        .build()
-        .map_err(|error| CaptureError::api_detail("error.capture.window_build", &error.to_string()))
-}
-
-fn builder<'a>(
-    app: &'a AppHandle,
-    label: &str,
-    view: &str,
-    transparent: bool,
-    skip_taskbar: bool,
-) -> Result<WebviewWindowBuilder<'a, tauri::Wry, AppHandle>, CaptureError> {
-    Ok(WebviewWindowBuilder::new(
-        app,
-        label,
-        WebviewUrl::App(format!("index.html?view={view}").into()),
-    )
-    .title("Cropmark")
-    .decorations(false)
-    .transparent(transparent)
-    .shadow(window_uses_shadow(label, transparent))
-    .skip_taskbar(skip_taskbar)
-    .resizable(label == PREVIEW)
-    .maximizable(false)
-    .minimizable(false)
-    .closable(true))
-}
-
-fn target_work_area(app: &AppHandle) -> Option<(f64, f64, f64, f64)> {
-    let monitor = app
-        .cursor_position()
-        .ok()
-        .and_then(|position| {
-            app.monitor_from_point(position.x, position.y)
-                .ok()
-                .flatten()
-        })
-        .or_else(|| app.primary_monitor().ok().flatten())?;
-    let area = monitor.work_area();
-    let scale = monitor.scale_factor().max(f64::EPSILON);
-    Some((
-        area.position.x as f64 / scale,
-        area.position.y as f64 / scale,
-        area.size.width as f64 / scale,
-        area.size.height as f64 / scale,
-    ))
-}
-
-fn centered_offset(origin: f64, area: f64, window: f64) -> f64 {
+pub(crate) fn centered_offset(origin: f64, area: f64, window: f64) -> f64 {
     origin + (area - window).max(0.0) / 2.0
 }
 
-fn preview_size(frame: &Frame, work_w: f64, work_h: f64) -> (f64, f64) {
+pub(crate) fn preview_size(frame: &Frame, work_w: f64, work_h: f64) -> (f64, f64) {
     let max_w = (work_w * 0.9).max(1.0);
     let max_h = (work_h * 0.9).max(1.0);
     let chrome = 108.0;
@@ -1008,10 +664,10 @@ mod tests {
     #[test]
     fn overlay_park_is_off_screen_and_tiny() {
         let (pos, size) = overlay_park_placement();
-        assert!(pos.x <= -10000.0);
-        assert!(pos.y <= -10000.0);
-        assert_eq!(size.width, 1.0);
-        assert_eq!(size.height, 1.0);
+        assert!(pos.0 <= -10000.0);
+        assert!(pos.1 <= -10000.0);
+        assert_eq!(size.0, 1.0);
+        assert_eq!(size.1, 1.0);
     }
 
     fn solid_frame(width: u32, height: u32) -> Frame {

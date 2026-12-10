@@ -493,7 +493,7 @@ impl VisualLayout {
     }
 }
 
-/// 引擎 + 合成/呈现缓冲。独立成结构使呈现路径可脱离 AppHandle 测量。
+/// 引擎 + 合成/呈现缓冲。独立成结构使呈现路径可脱离旧壳窗口句柄测量。
 struct Canvas {
     engine: SelectionEngine,
     composer: Composer,

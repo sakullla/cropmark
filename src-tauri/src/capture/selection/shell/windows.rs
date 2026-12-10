@@ -105,7 +105,7 @@ const VK_S: u32 = 0x53;
 const VK_T: u32 = 0x54;
 const VK_X: u32 = 0x58;
 
-/// 引擎 + 合成/呈现缓冲。独立成结构使呈现路径可脱离 AppHandle 测量。
+/// 引擎 + 合成/呈现缓冲。独立成结构使呈现路径可脱离旧壳窗口句柄测量。
 struct Canvas {
     engine: SelectionEngine,
     composer: Composer,

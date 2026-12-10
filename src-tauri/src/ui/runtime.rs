@@ -230,12 +230,21 @@ impl NativeApp {
     fn menu_state(&mut self, event_loop: &ActiveEventLoop) -> MenuState {
         let previous = menu::state();
         let mut state = MenuState::from_settings(&self.settings);
+        let mut monitor_geoms = Vec::new();
         state.monitors = event_loop
             .available_monitors()
             .map(|monitor| {
                 let position = monitor.position();
                 let size = monitor.size();
                 let name = monitor.name().unwrap_or_else(|| "display".to_string());
+                monitor_geoms.push(crate::capture::geometry::MonitorGeom::from_physical(
+                    name.clone(),
+                    position.x,
+                    position.y,
+                    size.width,
+                    size.height,
+                    monitor.scale_factor(),
+                ));
                 MenuMonitor {
                     key: format!(
                         "{}|{}|{}|{}|{}",
@@ -246,6 +255,7 @@ impl NativeApp {
                 }
             })
             .collect();
+        crate::host::set_native_monitors(monitor_geoms);
         // 录屏/贴图穿透/更新状态在对应任务接入前保持最近一次记录。
         state.recording_active = previous.recording_active;
         state.click_through = previous.click_through;
@@ -412,6 +422,7 @@ impl NativeApp {
             center_on_current_monitor(&window);
         }
         window.set_visible(true);
+        crate::host::set_native_window_visible(key, true);
         if spec.focus_on_create {
             window.focus_window();
         }
@@ -426,6 +437,7 @@ impl NativeApp {
             let window = renderer.window();
             window.set_minimized(false);
             window.set_visible(true);
+            crate::host::set_native_window_visible(key, true);
             if key.spec().focus_on_create {
                 window.focus_window();
             }
@@ -447,11 +459,13 @@ impl NativeApp {
                 if let Some(renderer) = self.renderers.get(&key) {
                     renderer.window().set_visible(false);
                 }
+                crate::host::set_native_window_visible(key, false);
                 self.manager.hidden(key);
                 self.sync_activation_policy();
                 log::info!("native window hidden: {}", key.label());
             }
             CloseAction::Destroy(_) => {
+                crate::host::set_native_window_visible(key, false);
                 self.renderers.remove(&key);
                 self.views.remove(&key);
                 self.window_keys.retain(|_, value| *value != key);
@@ -724,16 +738,50 @@ impl NativeApp {
                 }
             }
             MenuCommand::Quit => event_loop.exit(),
-            MenuCommand::Capture { .. } | MenuCommand::LastRegion => {
-                // 抓取会话在 capture-host 任务接入；先保证事件不会丢失。
-                if let Some(context) = crate::context::get() {
-                    context.events.emit(AppEvent::CaptureRequested);
-                }
+            MenuCommand::Capture { mode, delay } => {
+                let delay_ms = match delay {
+                    crate::system::menu::DelayChoice::Configured => {
+                        self.settings.capture.delay_ms()
+                    }
+                    crate::system::menu::DelayChoice::Once(delay_ms) => delay_ms,
+                };
+                crate::capture::dispatch_mode(
+                    mode,
+                    delay_ms,
+                    crate::capture::session::FullscreenTarget::Pointer,
+                );
             }
-            MenuCommand::Fullscreen(_)
-            | MenuCommand::RecordingStart
-            | MenuCommand::RecordingStop
-            | MenuCommand::ClipboardPin
+            MenuCommand::LastRegion => {
+                crate::capture::begin_last_region_core(
+                    crate::capture::CaptureHost,
+                    self.settings.capture.delay_ms(),
+                );
+            }
+            MenuCommand::Fullscreen(choice) => {
+                let target = match choice {
+                    crate::system::menu::FullscreenMenuChoice::Pointer => {
+                        crate::capture::session::FullscreenTarget::Pointer
+                    }
+                    crate::system::menu::FullscreenMenuChoice::All => {
+                        crate::capture::session::FullscreenTarget::All
+                    }
+                    crate::system::menu::FullscreenMenuChoice::Monitor(key) => {
+                        crate::capture::session::FullscreenTarget::Monitor(key)
+                    }
+                };
+                crate::capture::dispatch_mode(
+                    crate::hotkeys::CaptureMode::Fullscreen,
+                    self.settings.capture.delay_ms(),
+                    target,
+                );
+            }
+            MenuCommand::RecordingStart => {
+                crate::capture::dispatch_recording_core(crate::capture::CaptureHost);
+            }
+            MenuCommand::RecordingStop => {
+                crate::capture::stop_recording_core(crate::capture::CaptureHost);
+            }
+            MenuCommand::ClipboardPin
             | MenuCommand::CheckUpdates
             | MenuCommand::DownloadUpdate
             | MenuCommand::ExitClickThrough => {}
@@ -943,6 +991,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
             }
             WindowEvent::Destroyed => {
+                crate::host::set_native_window_visible(key, false);
                 self.renderers.remove(&key);
                 self.views.remove(&key);
                 self.window_keys.retain(|_, value| *value != key);

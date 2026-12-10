@@ -1,9 +1,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::{CaptureHost, HostArg};
+use crate::host;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
 
 use super::buffer::{crop_rgba, encode_png, rotate_frame_ccw, rotate_frame_cw, Frame};
 use super::error::CaptureError;
@@ -49,6 +50,14 @@ pub struct CaptureRuntime {
     /// R3:活动录制会话。选区入口启动;托盘(停止/保存)与后续录制 HUD 消费,
     /// 同一时间最多一个。
     recording: Mutex<Option<crate::record::RecordingSession>>,
+}
+
+static CAPTURE_RUNTIME: OnceLock<CaptureRuntime> = OnceLock::new();
+
+/// 进程级抓取运行时。旧 `app.manage(CaptureRuntime)` 迁移到这里，native 与
+/// legacy 共用同一份槽位。
+pub(crate) fn capture_runtime() -> &'static CaptureRuntime {
+    CAPTURE_RUNTIME.get_or_init(CaptureRuntime::default)
 }
 
 impl Default for CaptureRuntime {
@@ -249,9 +258,9 @@ pub enum QuietAction {
 /// Retention window for the frame kept after a quiet finish.
 pub const DEFAULT_FRAME_TTL: Duration = Duration::from_secs(30);
 
-pub fn begin(app: &AppHandle, mode: CaptureMode, delay_ms: u64, target: FullscreenTarget) {
+pub fn begin(app: &CaptureHost, mode: CaptureMode, delay_ms: u64, target: FullscreenTarget) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    host::spawn(async move {
         if let Err(error) = run(app.clone(), mode, delay_ms, target).await {
             if !error.is_cancelled() {
                 let _ = finish_error(&app, error);
@@ -263,9 +272,9 @@ pub fn begin(app: &AppHandle, mode: CaptureMode, delay_ms: u64, target: Fullscre
 /// 托盘"上次区域"直取(R6):先按当前显示环境校验并钳制记录,再走与常规
 /// 截取一致的隐藏前置与延时链路;无效记录给 toast 并让菜单回到禁用态,
 /// 不打开交互选区。
-pub fn begin_last_region(app: &AppHandle, delay_ms: u64) {
+pub fn begin_last_region(app: &CaptureHost, delay_ms: u64) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    host::spawn(async move {
         if let Err(error) = run_last_region(app.clone(), delay_ms).await {
             if !error.is_cancelled() {
                 let _ = finish_error(&app, error);
@@ -281,7 +290,7 @@ fn capture_timing_enabled() -> bool {
 }
 
 async fn run(
-    app: AppHandle,
+    app: CaptureHost,
     mode: CaptureMode,
     delay_ms: u64,
     target: FullscreenTarget,
@@ -303,14 +312,14 @@ async fn run(
 }
 
 async fn run_capture(
-    app: &AppHandle,
+    app: &CaptureHost,
     mode: CaptureMode,
     delay_ms: u64,
     generation: u64,
 ) -> Result<(), CaptureError> {
     // R1:长截图需要平台连续抓取能力;Wayland/portal 在隐藏产品界面之前
     // 明确失败并给出文案,不产生剪贴板/历史/磁盘输出。
-    if mode == CaptureMode::LongCapture && !crate::settings::current_capture(app).long_capture {
+    if mode == CaptureMode::LongCapture && !super::capture_settings().long_capture {
         return Err(CaptureError::unavailable("error.capture.scroll_disabled"));
     }
     if mode == CaptureMode::LongCapture && !platform::scroll_capture_supported() {
@@ -342,7 +351,7 @@ async fn run_capture(
 /// 隐藏前置完成后按延时计划展示并等待倒计时(可取消,代际不符即中止);
 /// 0 秒立即返回。
 async fn wait_delay_before_capture(
-    app: &AppHandle,
+    app: &CaptureHost,
     delay_ms: u64,
     mode: CaptureMode,
     generation: u64,
@@ -362,13 +371,13 @@ async fn wait_delay_before_capture(
     Ok(())
 }
 
-async fn run_last_region(app: AppHandle, delay_ms: u64) -> Result<(), CaptureError> {
+async fn run_last_region(app: CaptureHost, delay_ms: u64) -> Result<(), CaptureError> {
     let plan = match plan_last_region(&app).await {
         Ok(plan) => plan,
         Err(reason) => {
             // 记录缺失或与当前显示环境无交集:清除记录并提示,菜单变为
             // "暂无记录"禁用态;不隐藏任何产品界面。
-            crate::settings::forget_last_region(&app);
+            host::forget_last_region();
             ui::show_toast_key(&app, reason.key());
             return Ok(());
         }
@@ -418,11 +427,10 @@ struct FixedRegionPlan {
 
 /// 读取记录并按当前显示器列表校验/钳制;记录不存在或与所有显示器都无
 /// 交集时返回错误,调用方提示且不进入抓取。读取与显示器枚举都在阻塞线程。
-async fn plan_last_region(app: &AppHandle) -> Result<FixedRegionPlan, LastRegionPlanError> {
+async fn plan_last_region(app: &CaptureHost) -> Result<FixedRegionPlan, LastRegionPlanError> {
     let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let region =
-            crate::settings::current_last_region(&handle).ok_or(LastRegionPlanError::Missing)?;
+    host::spawn_blocking(move || {
+        let region = super::last_region().ok_or(LastRegionPlanError::Missing)?;
         let monitors = tauri_monitors(&handle);
         let rects: Vec<crate::settings::LastRegion> = monitors
             .iter()
@@ -447,12 +455,12 @@ async fn plan_last_region(app: &AppHandle) -> Result<FixedRegionPlan, LastRegion
 
 /// 抓取目标显示器并按钳制后的区域裁剪,把已定画面送进编辑页。
 async fn capture_last_region(
-    app: &AppHandle,
+    app: &CaptureHost,
     plan: FixedRegionPlan,
     generation: u64,
 ) -> Result<(), CaptureError> {
     let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    host::spawn_blocking(move || {
         require_capture_ready(&handle)?;
         let cursor = cursor_mode(&handle);
         let (frame, outcome) = platform::capture_monitor_with_cursor(&plan.monitor, cursor)?;
@@ -526,7 +534,7 @@ fn place_session(
 }
 
 fn begin_capture(
-    app: &AppHandle,
+    app: &CaptureHost,
     mode: CaptureMode,
     delay_ms: u64,
     target: FullscreenTarget,
@@ -568,6 +576,8 @@ fn begin_capture(
             // A lingering toast must not leak into the next capture (hide-before-capture);
             // 仅隐藏——toast 窗是预创建复用的 webview,关闭会破坏复用。
             ui::hide_window(app, ui::TOAST);
+            // 上一轮延时窗的取消不得跨会话误取消本次抓取。
+            let _ = crate::ui::delay::take_cancel();
             set_last_error(app, None);
             BeginStep::Begun(generation)
         }
@@ -600,7 +610,7 @@ fn current_generation(slot: &Option<ActiveSession>) -> u64 {
 
 /// 看门狗重置:关闭旧会话记录的原生壳、隐藏会话窗、恢复旧会话隐藏前的
 /// 产品表面并广播取消,保证被替换的会话不残留窗口、旧壳结果不落到新会话。
-fn reset_stale_session(app: &AppHandle, stale: &ActiveSession) {
+fn reset_stale_session(app: &CaptureHost, stale: &ActiveSession) {
     close_active_native_shell();
     for label in ui::session_window_labels() {
         ui::hide_window(app, label);
@@ -608,8 +618,8 @@ fn reset_stale_session(app: &AppHandle, stale: &ActiveSession) {
     for surface in stale.hide.restore_on_cancel() {
         ui::show_window(app, &surface.label);
     }
-    let _ = app.emit("capture-cancelled", ());
-    crate::pin::restore_after_capture(app);
+    host::notify_capture_cancelled();
+    host::restore_pins();
 }
 
 /// 关闭当前原生选区壳(若有):stale 重置时让旧壳退出,其随后返回的结果
@@ -632,7 +642,7 @@ fn native_shell_active() -> bool {
     false
 }
 
-fn overlay_still_open(app: &AppHandle) -> bool {
+fn overlay_still_open(app: &CaptureHost) -> bool {
     if native_shell_active() {
         return true;
     }
@@ -646,7 +656,7 @@ fn overlay_still_open(app: &AppHandle) -> bool {
 
 /// 占用会话槽位或短时等待取消清理完成;超时 toast 提示"正在取消"(ADR-16)。
 async fn try_begin_with_delay(
-    app: &AppHandle,
+    app: &CaptureHost,
     mode: CaptureMode,
     delay_ms: u64,
     target: FullscreenTarget,
@@ -661,7 +671,7 @@ async fn try_begin_with_delay(
                     ui::show_toast_key(app, "toast.cancel_in_progress");
                     return None;
                 }
-                let _ = tauri::async_runtime::spawn_blocking(|| {
+                let _ = host::spawn_blocking(|| {
                     std::thread::sleep(CANCEL_CLEARANCE_POLL);
                 })
                 .await;
@@ -670,7 +680,7 @@ async fn try_begin_with_delay(
     }
 }
 
-fn hide_product_surfaces(app: &AppHandle, generation: u64) -> Result<(), CaptureError> {
+fn hide_product_surfaces(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
     let mut recorded = Vec::new();
     for label in ui::product_window_labels() {
         let visible = ui::is_visible(app, label);
@@ -694,7 +704,7 @@ fn hide_product_surfaces(app: &AppHandle, generation: u64) -> Result<(), Capture
         });
     }
     platform::dismiss_tray_popup();
-    crate::pin::lower_for_capture(app);
+    host::lower_pins();
     for label in ui::session_window_labels() {
         if label != ui::DELAY && ui::is_visible(app, label) {
             ui::hide_window(app, label);
@@ -742,7 +752,7 @@ fn hide_product_surfaces(app: &AppHandle, generation: u64) -> Result<(), Capture
     })
 }
 
-fn hide_session_surface(app: &AppHandle, label: &str) -> Result<(), CaptureError> {
+fn hide_session_surface(app: &CaptureHost, label: &str) -> Result<(), CaptureError> {
     ui::hide_window(app, label);
     let hidden = wait_until_hidden(|| ui::is_visible(app, label), Duration::from_millis(400));
     if !hidden {
@@ -752,15 +762,21 @@ fn hide_session_surface(app: &AppHandle, label: &str) -> Result<(), CaptureError
     Ok(())
 }
 
-fn show_delay(app: &AppHandle, delay_ms: u64, mode: CaptureMode) -> Result<(), CaptureError> {
-    ui::open_delay(app)?;
-    let _ = app.emit("capture-delay", DelayPayload { delay_ms, mode });
-    Ok(())
+fn show_delay(_app: &CaptureHost, delay_ms: u64, mode: CaptureMode) -> Result<(), CaptureError> {
+    ui::open_delay(delay_ms, mode)
 }
 
-async fn wait_delay(app: &AppHandle, delay_ms: u64, generation: u64) -> Result<bool, CaptureError> {
+async fn wait_delay(
+    app: &CaptureHost,
+    delay_ms: u64,
+    generation: u64,
+) -> Result<bool, CaptureError> {
     let steps = (delay_ms / 100).max(1);
     for _ in 0..steps {
+        if crate::ui::delay::take_cancel() {
+            cancel_internal(app, Some(generation))?;
+            return Err(CaptureError::cancelled());
+        }
         if is_cancelled(app) {
             cancel_internal(app, Some(generation))?;
             return Err(CaptureError::cancelled());
@@ -769,44 +785,12 @@ async fn wait_delay(app: &AppHandle, delay_ms: u64, generation: u64) -> Result<b
         if !session_matches_generation(app, generation) {
             return Err(CaptureError::cancelled());
         }
-        let _ = tauri::async_runtime::spawn_blocking(|| {
+        let _ = host::spawn_blocking(|| {
             std::thread::sleep(Duration::from_millis(100));
         })
         .await;
     }
     Ok(true)
-}
-
-// macOS 把壳派到主线程，说明回调不在设置 AppHandle 的阻塞线程上。
-// 用跨线程槽，Windows / X11 仍在原线程读到同一份句柄。
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-static SHELL_APP: std::sync::Mutex<Option<AppHandle>> = std::sync::Mutex::new(None);
-
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-fn shell_app_lock() -> std::sync::MutexGuard<'static, Option<AppHandle>> {
-    SHELL_APP
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-fn set_shell_app(app: Option<AppHandle>) {
-    *shell_app_lock() = app;
-}
-
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-struct ClearShellApp;
-
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-impl Drop for ClearShellApp {
-    fn drop(&mut self) {
-        set_shell_app(None);
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-fn with_shell_app(f: impl FnOnce(Option<&AppHandle>)) {
-    f(shell_app_lock().as_ref());
 }
 
 /// C 键取色回调:复制 HEX+RGB 文本并 toast 反馈;剪贴板失败提示失败。
@@ -815,37 +799,27 @@ fn copy_color_feedback(text: &str, hex: &str) {
     if capture_timing_enabled() {
         eprintln!("Cropmark color copy: hook ran, hex={hex}");
     }
-    let toast_key = |key: &str, params: &[(&str, &str)]| {
-        with_shell_app(|app| {
-            if let Some(app) = app {
-                ui::show_toast_key_params(app, key, params);
-            } else if capture_timing_enabled() {
-                eprintln!("Cropmark color copy: no app in shell slot");
-            }
-        });
+    let toast = |key: &str, params: &[(&str, &str)]| {
+        ui::show_toast_key_params(&CaptureHost, key, params);
     };
     match clipboard::copy_text(text) {
-        Ok(()) => toast_key("toast.color_copied", &[("hex", hex)]),
-        Err(_) => toast_key("toast.color_copy_failed", &[]),
+        Ok(()) => toast("toast.color_copied", &[("hex", hex)]),
+        Err(_) => toast("toast.color_copy_failed", &[]),
     }
 }
 
 /// 选区壳还开着时的说明(录屏区域放不进格式)。不取消会话。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn shell_notice(message: &str) {
-    with_shell_app(|app| {
-        if let Some(app) = app {
-            ui::show_toast(app, message);
-        }
-    });
+    ui::show_toast(&CaptureHost, message);
 }
 
 /// R21:选区即时标注的样式与文本输入能力。样式沿用 `AnnotationDefaults`
 /// (R8 记忆);三平台原生壳都具备文本输入通道(Windows WM_CHAR/IME、
 /// macOS NSTextInputClient、Linux X11 XIM+直输回退),工具条含文字工具。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-fn annotation_options_from(app: &AppHandle) -> super::selection::AnnotationOptions {
-    let defaults = crate::settings::current_annotation_defaults(app);
+fn annotation_options_from(_app: &CaptureHost) -> super::selection::AnnotationOptions {
+    let defaults = super::annotation_defaults();
     super::selection::AnnotationOptions {
         color: defaults.color,
         stroke_width: defaults.width,
@@ -855,17 +829,70 @@ fn annotation_options_from(app: &AppHandle) -> super::selection::AnnotationOptio
     }
 }
 
-/// 原生壳区域路径(Windows/macOS/Linux X11):冻结指针所在屏像素并交给
+/// 原生覆盖层的一次会话形态。区域/录屏/长截图共用区域框选；窗口模式在
+/// 冻结帧上按平台窗口列表高亮；全屏模式把整帧直接作为固定工作区。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone)]
+enum NativeWorkspaceMode {
+    Region,
+    Recording,
+    Window(Vec<ListedWindow>),
+    Fullscreen,
+}
+
+/// 把会话形态换算成一次工作区请求。窗口模式把平台窗口矩形裁进冻结帧；
+/// 全屏模式固定整帧；录屏与区域共用可框选的区域工作区。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn workspace_request_for(
+    kind: &NativeWorkspaceMode,
+    monitor: &MonitorGeom,
+    frame: &Frame,
+) -> super::selection::WorkspaceRequest {
+    match kind {
+        NativeWorkspaceMode::Region => super::selection::WorkspaceRequest::region(),
+        NativeWorkspaceMode::Recording => super::selection::WorkspaceRequest::recording(),
+        NativeWorkspaceMode::Fullscreen => super::selection::WorkspaceRequest::fullscreen(),
+        NativeWorkspaceMode::Window(windows) => super::selection::WorkspaceRequest::from_listed(
+            super::selection::WorkspaceMode::Window,
+            windows,
+            (monitor.physical_x, monitor.physical_y),
+            (frame.width, frame.height),
+        ),
+    }
+}
+
+/// 原生壳路径(Windows/macOS/Linux X11 与 layer-shell):冻结像素并交给
 /// 平台壳,按壳结果走 Preview/Quiet/取消分发(三平台同构,ADR-008)。
 /// 结果分发前校验会话代际:被 stale 重置替换后,旧壳结果直接丢弃(ADR-16)。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-async fn capture_region_native(app: &AppHandle, generation: u64) -> Result<(), CaptureError> {
-    use super::native_overlay::RegionOutcome;
+async fn capture_region_native(
+    app: &CaptureHost,
+    generation: u64,
+    kind: NativeWorkspaceMode,
+    fullscreen_target: Option<FullscreenTarget>,
+) -> Result<(), CaptureError> {
+    use super::native_overlay::{RegionOutcome, WorkspaceOutcome};
 
     let handle = app.clone();
-    let (picked, defer_window_only_notice) = tauri::async_runtime::spawn_blocking(move || {
-        let (frame, monitor) = grab_pointer_screen(&handle)?;
-        store_pixels(&handle, frame.clone(), monitor.clone(), generation)?;
+    let (picked, defer_window_only_notice) = host::spawn_blocking(move || {
+        // 延时窗取消可能恰好在进入原生壳前到达:先取像素前再消费一次。
+        if crate::ui::delay::take_cancel() {
+            return Err(CaptureError::cancelled());
+        }
+        let (frame, monitor) = match fullscreen_target {
+            Some(target) => match target {
+                FullscreenTarget::Pointer => grab_pointer_screen(&handle)?,
+                FullscreenTarget::Monitor(key) => capture_keyed_monitor(&handle, &key)?,
+                FullscreenTarget::All => capture_all_monitors(&handle)?,
+            },
+            None => grab_pointer_screen(&handle)?,
+        };
+        let windows = match &kind {
+            NativeWorkspaceMode::Window(windows) => windows.clone(),
+            _ => Vec::new(),
+        };
+        store_freeze(&handle, frame.clone(), monitor.clone(), windows, generation)?;
+        let request = workspace_request_for(&kind, &monitor, &frame);
         // R19:旧入口开关(取字/贴图/复制/保存/放大镜/光标提示/即时标注)已按
         // 常开语义移除;R9:长截图与全部标注工具去门控常开,普通区域选区固定
         // 传入全开的能力集;R3:录屏动作由设置开关门控,录屏模式只保留「录屏」
@@ -876,10 +903,10 @@ async fn capture_region_native(app: &AppHandle, generation: u64) -> Result<(), C
         .unwrap_or(CaptureMode::Region);
         let mut flags = recording_selection_flags(
             mode,
-            crate::settings::current_recording(&handle).enabled,
-            crate::settings::current_capture(&handle).long_capture,
+            super::recording_settings().enabled,
+            super::capture_settings().long_capture,
         );
-        let region_tools = crate::settings::current_region_tools(&handle);
+        let region_tools = super::region_tools();
         flags.tools = region_tools_from_settings(region_tools);
         flags.ocr_entry = region_tools.ocr;
         flags.qr_entry = region_tools.qr;
@@ -889,10 +916,10 @@ async fn capture_region_native(app: &AppHandle, generation: u64) -> Result<(), C
         }
         flags.mode_line = flags.tools.arrow;
         flags.mode_blur = flags.tools.mosaic;
-        let recording_format = crate::settings::current_recording(&handle).format;
+        let recording_format = super::recording_settings().format;
         if mode == CaptureMode::Recording {
             flags.record_even = recording_format == crate::record::RecordFormat::Mp4;
-            flags.confirm_delay_ms = crate::settings::current_capture(&handle).delay_ms();
+            flags.confirm_delay_ms = super::capture_settings().delay_ms();
             flags.recording_entry = true;
         }
         if flags.recording || mode == CaptureMode::Recording {
@@ -914,11 +941,10 @@ async fn capture_region_native(app: &AppHandle, generation: u64) -> Result<(), C
             ui::show_toast_key(&handle, key);
         }
         let annotation_options = annotation_options_from(&handle);
-        set_shell_app(Some(handle.clone()));
-        let _clear_shell_app = ClearShellApp;
-        let picked = super::native_overlay::pick_region(
+        let picked = super::native_overlay::pick_workspace(
             &frame,
             &monitor,
+            request,
             flags,
             annotation_options,
             super::native_overlay::ShellHooks {
@@ -957,7 +983,15 @@ async fn capture_region_native(app: &AppHandle, generation: u64) -> Result<(), C
     let mut quiet_result = false;
     let dispatched = match picked {
         Err(error) => Err(error),
-        Ok(outcome) => match outcome {
+        Ok(WorkspaceOutcome::Window(window_id)) => {
+            // 窗口选择只返回 id;按既有 `confirm_window` 契约重新抓取该窗口,
+            // 避免把冻结帧上的遮挡物当成窗口内容。
+            let handle = app.clone();
+            host::spawn_blocking(move || confirm_window(&handle, window_id))
+                .await
+                .map_err(|_| CaptureError::api("error.capture.thread_failed"))?
+        }
+        Ok(WorkspaceOutcome::Region(outcome)) => match outcome {
             RegionOutcome::Recording(rect, annotations) => {
                 start_recording_from_shell(app, rect, annotations, generation)
             }
@@ -1040,7 +1074,7 @@ async fn capture_region_native(app: &AppHandle, generation: u64) -> Result<(), C
 /// 为 true 时覆盖层打开后自动进入取字/二维码识别;不写剪贴板、不打开预览。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 async fn commit_region_to_workspace(
-    app: &AppHandle,
+    app: &CaptureHost,
     rect: super::geometry::PhysicalRect,
     annotations: Vec<Annotation>,
     pending_ocr: bool,
@@ -1048,7 +1082,7 @@ async fn commit_region_to_workspace(
     generation: u64,
 ) -> Result<(), CaptureError> {
     let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    host::spawn_blocking(move || {
         commit_shell_region(
             &handle,
             RegionSelection {
@@ -1071,7 +1105,7 @@ async fn commit_region_to_workspace(
 /// R1:选区确认后交给滚动会话(固定区域周期抓取 + 按轴拼接 + 控制窗)。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn start_scroll_session(
-    app: &AppHandle,
+    app: &CaptureHost,
     rect: super::geometry::PhysicalRect,
     annotations: Vec<Annotation>,
     axis: super::scroll::CaptureAxis,
@@ -1093,12 +1127,12 @@ fn start_scroll_session(
 
 /// R1 长截图模式:与区域截取共用原生选区壳;壳确认后进入滚动会话。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-async fn capture_long_capture(app: &AppHandle, generation: u64) -> Result<(), CaptureError> {
-    capture_region_native(app, generation).await
+async fn capture_long_capture(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
+    capture_region_native(app, generation, NativeWorkspaceMode::Region, None).await
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-async fn capture_long_capture(_app: &AppHandle, _generation: u64) -> Result<(), CaptureError> {
+async fn capture_long_capture(_app: &CaptureHost, _generation: u64) -> Result<(), CaptureError> {
     Err(CaptureError::unavailable(
         "error.capture.scroll_unsupported",
     ))
@@ -1107,7 +1141,7 @@ async fn capture_long_capture(_app: &AppHandle, _generation: u64) -> Result<(), 
 /// R3:原生选区壳确认(「录屏」动作或 Enter/「标注」)→ 会话层启动录制。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn start_recording_from_shell(
-    app: &AppHandle,
+    app: &CaptureHost,
     rect: super::geometry::PhysicalRect,
     annotations: Vec<Annotation>,
     generation: u64,
@@ -1128,12 +1162,12 @@ fn start_recording_from_shell(
 /// R3:录屏入口的选区确认 → 启动录制会话。开关关闭、已有录制或启动失败时
 /// 不产生录制行为,并按取消收尾(恢复产品表面并释放选区槽位)。
 fn start_recording_from_selection(
-    app: &AppHandle,
+    app: &CaptureHost,
     selection: RegionSelection,
     annotations: Vec<Annotation>,
     expected: Option<u64>,
 ) -> Result<(), CaptureError> {
-    let recording_settings = crate::settings::current_recording(app);
+    let recording_settings = super::recording_settings();
     if !recording_settings.enabled {
         return cancel_recording_entry(app, expected);
     }
@@ -1182,13 +1216,13 @@ fn start_recording_from_selection(
     // 就绪态显示的是将要录制的区域,不是内部让位后的裁剪。
     let display_region = recording.confirmed_region();
     {
-        let runtime = app.state::<CaptureRuntime>();
+        let runtime = capture_runtime();
         *lock(&runtime.recording) = Some(recording);
     }
     // 选区会话正常结束(不是取消):隐藏会话窗、恢复产品表面并释放槽位,
     // 录制会话进入就绪态由 HUD 接管;不广播 capture-cancelled。
     release_capture_for_recording(app, expected);
-    crate::record::hud::open(app, display_region, monitor);
+    host::open_recording_hud(display_region, monitor);
     refresh_tray_menu(app);
     Ok(())
 }
@@ -1217,7 +1251,7 @@ fn prepare_recording_region(
 
 /// 不进入录制时的收尾(开关关闭/已有录制/启动失败):按取消语义释放选区
 /// 会话并恢复产品表面。格式放不下不走这里。
-fn cancel_recording_entry(app: &AppHandle, expected: Option<u64>) -> Result<(), CaptureError> {
+fn cancel_recording_entry(app: &CaptureHost, expected: Option<u64>) -> Result<(), CaptureError> {
     if let Some((generation, restore)) = accept_cancel(app, expected) {
         finish_cancel(app, generation, restore, false);
     }
@@ -1226,7 +1260,7 @@ fn cancel_recording_entry(app: &AppHandle, expected: Option<u64>) -> Result<(), 
 
 /// 录制已启动:选区会话正常结束,隐藏会话窗并恢复此前隐藏的产品表面,
 /// 释放槽位等待后续截图。代际不符(旧壳)时不触碰新会话。
-fn release_capture_for_recording(app: &AppHandle, expected: Option<u64>) {
+fn release_capture_for_recording(app: &CaptureHost, expected: Option<u64>) {
     let restore = with_session(app, |session| {
         session
             .as_ref()
@@ -1240,7 +1274,7 @@ fn release_capture_for_recording(app: &AppHandle, expected: Option<u64>) {
     for surface in restore {
         ui::show_window(app, &surface.label);
     }
-    crate::pin::restore_after_capture(app);
+    host::restore_pins();
     with_session_mut(app, |session| {
         if session
             .as_ref()
@@ -1252,13 +1286,18 @@ fn release_capture_for_recording(app: &AppHandle, expected: Option<u64>) {
 }
 
 /// R3:是否存在活动录制会话(托盘在「录屏」与「停止录屏并保存」之间切换)。
-pub fn recording_active(app: &AppHandle) -> bool {
-    with_recording(app, |_| ()).is_some()
+pub fn recording_active(host: &impl HostArg) -> bool {
+    recording_active_core(&host.capture_host())
+}
+
+fn recording_active_core(app: &CaptureHost) -> bool {
+    with_recording_core(app, |_| ()).is_some()
 }
 
 /// 只读:截图或长截图会话是否仍占着运行时槽位。不改会话、录屏或贴图。
-pub(crate) fn capture_session_present(app: &AppHandle) -> bool {
-    app.state::<CaptureRuntime>().has_capture_session()
+pub(crate) fn capture_session_present(host: &impl HostArg) -> bool {
+    let _ = host.capture_host();
+    capture_runtime().has_capture_session()
 }
 
 impl CaptureRuntime {
@@ -1269,19 +1308,27 @@ impl CaptureRuntime {
 
 /// R3:取出活动录制会话(停止/保存路径消费);同一时间最多一个。
 /// 会话一离开运行时即复位 HUD 绘制交互,避免标注层继续挡鼠标。
-pub fn take_recording_session(app: &AppHandle) -> Option<crate::record::RecordingSession> {
-    let runtime = app.state::<CaptureRuntime>();
+pub fn take_recording_session(host: &impl HostArg) -> Option<crate::record::RecordingSession> {
+    take_recording_session_core(&host.capture_host())
+}
+
+fn take_recording_session_core(_app: &CaptureHost) -> Option<crate::record::RecordingSession> {
+    let runtime = capture_runtime();
     let taken = lock(&runtime.recording).take();
     if taken.is_some() {
-        crate::record::hud::reset_after_session_end(app);
+        host::reset_recording_hud();
     }
     taken
 }
 
 /// R3 recording-hud:把 HUD 在无活动会话时新启动的录制装入运行时。
 /// 已有会话时不覆盖,返回 false(新会话由调用方丢弃,其 Drop 会停止线程)。
-pub fn install_recording(app: &AppHandle, recording: crate::record::RecordingSession) -> bool {
-    let runtime = app.state::<CaptureRuntime>();
+pub fn install_recording(host: &impl HostArg, recording: crate::record::RecordingSession) -> bool {
+    install_recording_core(&host.capture_host(), recording)
+}
+
+fn install_recording_core(_app: &CaptureHost, recording: crate::record::RecordingSession) -> bool {
+    let runtime = capture_runtime();
     let mut slot = lock(&runtime.recording);
     if slot.is_some() {
         return false;
@@ -1293,49 +1340,101 @@ pub fn install_recording(app: &AppHandle, recording: crate::record::RecordingSes
 /// R3:录制会话的 HUD 面(后续 recording-hud 消费):状态查询、暂停/继续与
 /// 实时标注同步都经这里拿到会话引用;入口任务先定义,避免跨 scope 修改本文件。
 pub fn with_recording<R>(
-    app: &AppHandle,
+    host: &impl HostArg,
     f: impl FnOnce(&crate::record::RecordingSession) -> R,
 ) -> Option<R> {
-    let runtime = app.state::<CaptureRuntime>();
+    with_recording_core(&host.capture_host(), f)
+}
+
+fn with_recording_core<R>(
+    _app: &CaptureHost,
+    f: impl FnOnce(&crate::record::RecordingSession) -> R,
+) -> Option<R> {
+    let runtime = capture_runtime();
     let guard = lock(&runtime.recording);
     guard.as_ref().map(f)
 }
 
 /// 录制开始/结束后托盘入口需要切换(菜单 API 需在主线程执行)。
-pub(crate) fn refresh_tray_menu(app: &AppHandle) {
-    let handle = app.clone();
-    let task = app.clone();
-    let _ = handle.run_on_main_thread(move || crate::tray::refresh_menu(&task));
+pub fn refresh_tray_menu(host: &impl HostArg) {
+    let _ = host.capture_host();
+    host::refresh_tray();
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-async fn capture_region(app: &AppHandle, generation: u64) -> Result<(), CaptureError> {
-    capture_region_native(app, generation).await
+async fn capture_region(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
+    capture_region_native(app, generation, native_region_mode(app), None).await
+}
+
+/// 录屏模式复用区域框选,但请求类型保持 Recording,壳按录制入口校验格式。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn native_region_mode(app: &CaptureHost) -> NativeWorkspaceMode {
+    let recording = with_session(app, |session| {
+        session
+            .as_ref()
+            .is_some_and(|current| current.mode == CaptureMode::Recording)
+    });
+    if recording {
+        NativeWorkspaceMode::Recording
+    } else {
+        NativeWorkspaceMode::Region
+    }
 }
 
 /// Linux 区域路径按会话类型分派:判定复用 `platform::linux_capture_backend`
 /// (WAYLAND_DISPLAY 非空 → portal/Wayland),并额外要求 `$DISPLAY` 可用
 /// (含 XWayland);其余情况与既有行为一致走 Web 覆盖层(portal 抓屏不变)。
 #[cfg(target_os = "linux")]
-async fn capture_region(app: &AppHandle, generation: u64) -> Result<(), CaptureError> {
-    if linux_uses_native_selection() {
-        return capture_region_native(app, generation).await;
+async fn capture_region(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
+    match super::native_overlay::linux_workspace_shell() {
+        super::native_overlay::LinuxWorkspaceShell::X11
+        | super::native_overlay::LinuxWorkspaceShell::LayerShell => {
+            capture_region_native(app, generation, native_region_mode(app), None).await
+        }
+        super::native_overlay::LinuxWorkspaceShell::Portal => {
+            capture_portal_preview(app, generation).await
+        }
     }
-    let monitor = freeze_screen(app, Vec::new(), generation).await?;
-    ui::open_overlay(app, &monitor)?;
+}
+
+/// GNOME 等无 layer-shell 的 Wayland 会话:portal 交互截图拿到帧后直接进入
+/// Cropmark 预览,不再打开 WebView 覆盖层。
+#[cfg(target_os = "linux")]
+async fn capture_portal_preview(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
+    let handle = app.clone();
+    host::spawn_blocking(move || {
+        let frame = super::native_overlay::portal_interactive_screenshot()?;
+        if !session_matches_generation(&handle, generation) {
+            return Ok(());
+        }
+        let monitor = MonitorGeom::from_physical("portal", 0, 0, frame.width, frame.height, 1.0);
+        with_session_mut(&handle, |session| {
+            if let Some(current) = session.as_mut() {
+                current.freeze = Some(frame.clone());
+                current.monitor = Some(monitor);
+            }
+        });
+        open_workspace_preview(&handle, frame, Vec::new(), Some(generation))
+    })
+    .await
+    .map_err(|_| CaptureError::api("error.capture.thread_failed"))??;
     Ok(())
 }
 
-/// 与 `platform/linux.rs` 的 backend 判定保持同源:Wayland 会话一律走
-/// Web 覆盖层,非 Wayland 且 `$DISPLAY` 可用才启用 X11 原生壳。
-#[cfg(target_os = "linux")]
+/// 原生选区壳能力:Windows/macOS 恒有;Linux X11/layer-shell 有,portal 回退
+/// 没有自绘选区能力但仍能进入预览。
 fn linux_uses_native_selection() -> bool {
-    let wayland = std::env::var("WAYLAND_DISPLAY")
-        .ok()
-        .filter(|value| !value.is_empty());
-    let display = std::env::var("DISPLAY").unwrap_or_default();
-    !display.is_empty()
-        && platform::linux_capture_backend(wayland.as_deref()) == platform::LinuxCaptureBackend::X11
+    #[cfg(target_os = "linux")]
+    {
+        !matches!(
+            super::native_overlay::linux_workspace_shell(),
+            super::native_overlay::LinuxWorkspaceShell::Portal
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// 区域截取是否有原生选区壳(操作条/放大镜/取色/微调):Windows/macOS 恒有,
@@ -1438,9 +1537,9 @@ fn window_only_toast_visible(shell_active: bool, overlay_visible: bool) -> bool 
 
 /// 等结果 toast 自己隐掉再显示 WindowOnly 说明,避免两条共用同一个 toast 窗时互相替换。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-fn present_window_only_notice_after_result(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let _ = tauri::async_runtime::spawn_blocking(|| {
+fn present_window_only_notice_after_result(app: CaptureHost) {
+    host::spawn(async move {
+        let _ = host::spawn_blocking(|| {
             std::thread::sleep(ui::TOAST_DURATION);
         })
         .await;
@@ -1453,7 +1552,7 @@ fn present_window_only_notice_after_result(app: AppHandle) {
     });
 }
 
-fn clear_workspace_snap_notice(app: &AppHandle, expected: Option<u64>) {
+fn clear_workspace_snap_notice(app: &CaptureHost, expected: Option<u64>) {
     with_session_mut(app, |session| {
         let Some(current) = session.as_mut() else {
             return;
@@ -1526,7 +1625,7 @@ fn recording_selection_flags(
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-async fn capture_region(app: &AppHandle, generation: u64) -> Result<(), CaptureError> {
+async fn capture_region(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
     let monitor = freeze_screen(app, Vec::new(), generation).await?;
     ui::open_overlay(app, &monitor)?;
     Ok(())
@@ -1546,52 +1645,77 @@ fn windows_for_window_mode(
     Ok(windows)
 }
 
-async fn capture_window_mode(app: &AppHandle, generation: u64) -> Result<(), CaptureError> {
-    let windows =
-        tauri::async_runtime::spawn_blocking(move || platform::list_windows(platform::self_pid()))
-            .await
-            .map_err(|_| CaptureError::api("error.capture.window_list"))?;
+async fn capture_window_mode(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
+    let windows = host::spawn_blocking(move || {
+        platform::list_windows(platform::self_pid())
+            .map(|windows| super::windows_list::selectable_windows(&windows, platform::self_pid()))
+    })
+    .await
+    .map_err(|_| CaptureError::api("error.capture.window_list"))?;
     let windows = windows_for_window_mode(windows)?;
-    let monitor = freeze_screen(app, windows, generation).await?;
-    ui::open_overlay(app, &monitor)?;
-    Ok(())
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        capture_region_native(app, generation, NativeWorkspaceMode::Window(windows), None).await
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let monitor = freeze_screen(app, windows, generation).await?;
+        ui::open_overlay(app, &monitor)?;
+        Ok(())
+    }
 }
 
-async fn capture_fullscreen(app: &AppHandle, generation: u64) -> Result<(), CaptureError> {
+async fn capture_fullscreen(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
     let requested = with_session(app, |session| {
         session
             .as_ref()
             .map(|current| current.fullscreen_target.clone())
             .unwrap_or(FullscreenTarget::Pointer)
     });
-    let target = effective_fullscreen_target(
-        crate::settings::current_capture(app).multi_monitor,
-        requested,
-    );
-    let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        // R2:全屏结果同样停在冻结帧工作区覆盖层;带上落点显示器几何供浮层定位。
-        let (frame, monitor) = match target {
-            FullscreenTarget::Pointer => grab_pointer_screen(&handle)?,
-            FullscreenTarget::Monitor(key) => capture_keyed_monitor(&handle, &key)?,
-            FullscreenTarget::All => capture_all_monitors(&handle)?,
-        };
-        if !session_matches_generation(&handle, generation) {
-            return Ok(());
-        }
-        deliver_fixed_frame(&handle, frame, Vec::new(), Some(monitor), Some(generation))
-    })
-    .await
-    .map_err(|_| CaptureError::api("error.capture.thread_failed"))?
+    let target = effective_fullscreen_target(super::capture_settings().multi_monitor, requested);
+    #[cfg(target_os = "linux")]
+    if matches!(
+        super::native_overlay::linux_workspace_shell(),
+        super::native_overlay::LinuxWorkspaceShell::Portal
+    ) {
+        return capture_portal_preview(app, generation).await;
+    }
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        capture_region_native(
+            app,
+            generation,
+            NativeWorkspaceMode::Fullscreen,
+            Some(target),
+        )
+        .await
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let handle = app.clone();
+        host::spawn_blocking(move || {
+            let (frame, monitor) = match target {
+                FullscreenTarget::Pointer => grab_pointer_screen(&handle)?,
+                FullscreenTarget::Monitor(key) => capture_keyed_monitor(&handle, &key)?,
+                FullscreenTarget::All => capture_all_monitors(&handle)?,
+            };
+            if !session_matches_generation(&handle, generation) {
+                return Ok(());
+            }
+            deliver_fixed_frame(&handle, frame, Vec::new(), Some(monitor), Some(generation))
+        })
+        .await
+        .map_err(|_| CaptureError::api("error.capture.thread_failed"))?
+    }
 }
 
 async fn freeze_screen(
-    app: &AppHandle,
+    app: &CaptureHost,
     windows: Vec<ListedWindow>,
     generation: u64,
 ) -> Result<MonitorGeom, CaptureError> {
     let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    host::spawn_blocking(move || {
         let (frame, monitor) = grab_pointer_screen(&handle)?;
         store_freeze(&handle, frame, monitor.clone(), windows, generation)?;
         Ok(monitor)
@@ -1600,8 +1724,12 @@ async fn freeze_screen(
     .map_err(|_| CaptureError::api("error.capture.thread_failed"))?
 }
 
-fn grab_pointer_screen(app: &AppHandle) -> Result<(Frame, MonitorGeom), CaptureError> {
+fn grab_pointer_screen(app: &CaptureHost) -> Result<(Frame, MonitorGeom), CaptureError> {
     require_capture_ready(app)?;
+    // 延时窗取消与抓屏之间可能只差一帧:在真正取像素前再消费一次。
+    if crate::ui::delay::take_cancel() {
+        return Err(CaptureError::cancelled());
+    }
     announce_screen_permission_wait(app);
     if capture_timing_enabled() {
         eprintln!("Cropmark capture: grab start");
@@ -1626,8 +1754,8 @@ fn grab_pointer_screen(app: &AppHandle) -> Result<(Frame, MonitorGeom), CaptureE
     Ok((frame, monitor))
 }
 
-fn cursor_mode(app: &AppHandle) -> platform::CursorMode {
-    if !crate::settings::current_capture(app).capture_cursor {
+fn cursor_mode(app: &CaptureHost) -> platform::CursorMode {
+    if !super::capture_settings().capture_cursor {
         return platform::CursorMode::Off;
     }
     let long = with_session(app, |session| {
@@ -1642,7 +1770,7 @@ fn cursor_mode(app: &AppHandle) -> platform::CursorMode {
     }
 }
 
-fn note_cursor(app: &AppHandle, outcome: platform::CursorOutcome) {
+fn note_cursor(app: &CaptureHost, outcome: platform::CursorOutcome) {
     let unavailable = outcome == platform::CursorOutcome::Unavailable;
     with_session_mut(app, |session| {
         if let Some(current) = session.as_mut() {
@@ -1654,7 +1782,7 @@ fn note_cursor(app: &AppHandle, outcome: platform::CursorOutcome) {
     }
 }
 
-fn take_cursor_unavailable(app: &AppHandle) -> bool {
+fn take_cursor_unavailable(app: &CaptureHost) -> bool {
     with_session_mut(app, |session| {
         session.as_mut().is_some_and(|current| {
             let unavailable = current.cursor_unavailable;
@@ -1664,7 +1792,10 @@ fn take_cursor_unavailable(app: &AppHandle) -> bool {
     })
 }
 
-fn capture_keyed_monitor(app: &AppHandle, key: &str) -> Result<(Frame, MonitorGeom), CaptureError> {
+fn capture_keyed_monitor(
+    app: &CaptureHost,
+    key: &str,
+) -> Result<(Frame, MonitorGeom), CaptureError> {
     let monitors = tauri_monitors(app);
     let monitor = monitors
         .iter()
@@ -1676,7 +1807,7 @@ fn capture_keyed_monitor(app: &AppHandle, key: &str) -> Result<(Frame, MonitorGe
     Ok((frame, monitor))
 }
 
-fn capture_all_monitors(app: &AppHandle) -> Result<(Frame, MonitorGeom), CaptureError> {
+fn capture_all_monitors(app: &CaptureHost) -> Result<(Frame, MonitorGeom), CaptureError> {
     let monitors = tauri_monitors(app);
     if monitors.is_empty() {
         return Err(CaptureError::unavailable(
@@ -1710,7 +1841,7 @@ fn virtual_monitor(canvas: &VirtualCanvas) -> MonitorGeom {
 }
 
 fn capture_all_per_display(
-    app: &AppHandle,
+    app: &CaptureHost,
     monitors: &[MonitorGeom],
 ) -> Result<(Frame, MonitorGeom), CaptureError> {
     let canvas = virtual_canvas(monitors).map_err(canvas_error)?;
@@ -1755,7 +1886,7 @@ fn capture_all_per_display(
 
 #[cfg(target_os = "linux")]
 fn capture_all_from_portal(
-    app: &AppHandle,
+    app: &CaptureHost,
     monitors: &[MonitorGeom],
 ) -> Result<(Frame, MonitorGeom), CaptureError> {
     let canvas = virtual_canvas(monitors).map_err(canvas_error)?;
@@ -1833,7 +1964,7 @@ fn canvas_error(fault: CanvasFault) -> CaptureError {
 /// R23:macOS 首次触发且尚未授权时,在系统授权弹窗出现前后给出过渡反馈,
 /// 避免"毫无反应";已授权或已请求过不打扰(错误窗/正常流程自会反馈)。
 #[cfg(target_os = "macos")]
-fn announce_screen_permission_wait(app: &AppHandle) {
+fn announce_screen_permission_wait(app: &CaptureHost) {
     use super::platform::{screen_permission_state, ScreenPermissionState};
     if screen_permission_state() == ScreenPermissionState::NotRequested {
         if capture_timing_enabled() {
@@ -1844,9 +1975,9 @@ fn announce_screen_permission_wait(app: &AppHandle) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn announce_screen_permission_wait(_app: &AppHandle) {}
+fn announce_screen_permission_wait(_app: &CaptureHost) {}
 
-fn require_capture_ready(app: &AppHandle) -> Result<(), CaptureError> {
+fn require_capture_ready(app: &CaptureHost) -> Result<(), CaptureError> {
     with_session(app, |session| {
         let wait = session
             .as_ref()
@@ -1857,61 +1988,18 @@ fn require_capture_ready(app: &AppHandle) -> Result<(), CaptureError> {
 }
 
 /// 当前所有显示器(物理几何与缩放),供指针命中、"上次区域"钳制与长截图
-/// 控制窗放置共用。
-pub(crate) fn tauri_monitors(app: &AppHandle) -> Vec<MonitorGeom> {
-    let Ok(monitors) = app.available_monitors() else {
-        return Vec::new();
-    };
-    monitors
-        .iter()
-        .enumerate()
-        .map(|(index, monitor)| {
-            let size = monitor.size();
-            let origin = monitor.position();
-            MonitorGeom::from_physical(
-                monitor
-                    .name()
-                    .cloned()
-                    .unwrap_or_else(|| format!("monitor-{index}")),
-                origin.x,
-                origin.y,
-                size.width,
-                size.height,
-                monitor.scale_factor(),
-            )
-        })
-        .collect()
+/// 控制窗放置共用。旧壳与 native 都经宿主适配器枚举。
+pub(crate) fn tauri_monitors(host: &impl HostArg) -> Vec<MonitorGeom> {
+    let _ = host.capture_host();
+    host::monitors()
 }
 
-fn tauri_pointer_monitor(app: &AppHandle) -> Option<MonitorGeom> {
-    let position = app.cursor_position().ok()?;
-    let geoms = tauri_monitors(app);
-    monitor_at_physical(&geoms, position.x as i32, position.y as i32)
-        .cloned()
-        .or_else(|| geoms.into_iter().next())
-}
-
-fn store_pixels(
-    app: &AppHandle,
-    frame: Frame,
-    monitor: MonitorGeom,
-    generation: u64,
-) -> Result<(), CaptureError> {
-    with_session_mut(app, |session| {
-        let session = session.as_mut().ok_or_else(CaptureError::cancelled)?;
-        if session.cancelled || session.generation != generation {
-            return Err(CaptureError::cancelled());
-        }
-        session.freeze = Some(frame);
-        session.overlay = None;
-        session.monitor = Some(monitor);
-        session.windows.clear();
-        Ok(())
-    })
+fn tauri_pointer_monitor(_app: &CaptureHost) -> Option<MonitorGeom> {
+    host::pointer_monitor()
 }
 
 fn store_freeze(
-    app: &AppHandle,
+    app: &CaptureHost,
     frame: Frame,
     monitor: MonitorGeom,
     windows: Vec<ListedWindow>,
@@ -1936,7 +2024,7 @@ fn store_freeze(
         capabilities,
     )?;
     if mode == CaptureMode::Recording {
-        let recording = crate::settings::current_recording(app);
+        let recording = super::recording_settings();
         overlay.record_even = recording.format == crate::record::RecordFormat::Mp4;
         let spec = crate::record::hud::chrome_spec_for(&monitor, recording.format);
         overlay.record_chrome = Some(ui::RecordChromePreview {
@@ -1961,7 +2049,7 @@ fn store_freeze(
     })
 }
 
-pub fn overlay_frame(app: &AppHandle) -> Result<OverlayPayload, CaptureError> {
+pub fn overlay_frame(app: &CaptureHost) -> Result<OverlayPayload, CaptureError> {
     with_session(app, |session| {
         session
             .as_ref()
@@ -1972,7 +2060,7 @@ pub fn overlay_frame(app: &AppHandle) -> Result<OverlayPayload, CaptureError> {
     })
 }
 
-pub fn preview_frame(app: &AppHandle) -> Result<PreviewPayload, CaptureError> {
+pub fn preview_frame(app: &CaptureHost) -> Result<PreviewPayload, CaptureError> {
     with_session(app, |session| {
         session
             .as_ref()
@@ -1982,7 +2070,11 @@ pub fn preview_frame(app: &AppHandle) -> Result<PreviewPayload, CaptureError> {
 }
 
 /// 当前预览/静默会话的采集模式,供文件名模板 `{mode}` 使用。
-pub fn current_capture_mode(app: &AppHandle) -> Option<CaptureMode> {
+pub fn current_capture_mode(host: &impl HostArg) -> Option<CaptureMode> {
+    current_capture_mode_core(&host.capture_host())
+}
+
+fn current_capture_mode_core(app: &CaptureHost) -> Option<CaptureMode> {
     with_session(app, |session| session.as_ref().map(|current| current.mode))
 }
 
@@ -1995,14 +2087,18 @@ pub struct PreviewContext {
     pub long_capture_enabled: bool,
 }
 
-pub fn preview_context(app: &AppHandle) -> PreviewContext {
+pub fn preview_context(app: &CaptureHost) -> PreviewContext {
     PreviewContext {
         mode: current_capture_mode(app).unwrap_or(CaptureMode::Region),
-        long_capture_enabled: crate::settings::current_capture(app).long_capture,
+        long_capture_enabled: super::capture_settings().long_capture,
     }
 }
 
-pub fn current_preview_frame(app: &AppHandle) -> Result<Frame, CaptureError> {
+pub fn current_preview_frame(host: &impl HostArg) -> Result<Frame, CaptureError> {
+    current_preview_frame_core(&host.capture_host())
+}
+
+fn current_preview_frame_core(app: &CaptureHost) -> Result<Frame, CaptureError> {
     let now = Instant::now();
     with_session_mut(app, |session| {
         let Some(current) = session.as_mut() else {
@@ -2021,7 +2117,11 @@ pub fn current_preview_frame(app: &AppHandle) -> Result<Frame, CaptureError> {
     })
 }
 
-pub fn mark_preview_file_written(app: &AppHandle) {
+pub fn mark_preview_file_written(host: &impl HostArg) {
+    mark_preview_file_written_core(&host.capture_host())
+}
+
+fn mark_preview_file_written_core(app: &CaptureHost) {
     with_session_mut(app, |session| {
         if let Some(current) = session.as_mut() {
             current.file_written = true;
@@ -2033,7 +2133,7 @@ pub fn mark_preview_file_written(app: &AppHandle) {
 /// 预览命令(取帧/复制/保存/OCR)。会话被关闭或新截取覆盖时回写目标随之
 /// 失效,取消不改动贴图源;进行中的截取会话不允许被覆盖。
 pub fn adopt_external_frame(
-    app: &AppHandle,
+    app: &CaptureHost,
     frame: Frame,
     writeback: String,
 ) -> Result<(), CaptureError> {
@@ -2042,12 +2142,16 @@ pub fn adopt_external_frame(
 
 /// 历史再编辑:把该条图像装入预览会话,不记录贴图回写,预览仍可复制、保存和贴图。
 /// 进行中的截取会话不允许被覆盖。
-pub fn adopt_history_frame(app: &AppHandle, frame: Frame) -> Result<(), CaptureError> {
+pub fn adopt_history_frame(host: &impl HostArg, frame: Frame) -> Result<(), CaptureError> {
+    adopt_history_frame_core(&host.capture_host(), frame)
+}
+
+fn adopt_history_frame_core(app: &CaptureHost, frame: Frame) -> Result<(), CaptureError> {
     adopt_frame(app, frame, None, "error.history.reedit_busy")
 }
 
 fn adopt_frame(
-    app: &AppHandle,
+    app: &CaptureHost,
     frame: Frame,
     writeback: Option<String>,
     busy_key: &str,
@@ -2073,7 +2177,11 @@ fn adopt_frame(
 }
 
 /// 当前预览会话的贴图回写目标;非再标注模式返回 None。
-pub fn writeback_target(app: &AppHandle) -> Option<String> {
+pub fn writeback_target(host: &impl HostArg) -> Option<String> {
+    writeback_target_core(&host.capture_host())
+}
+
+fn writeback_target_core(app: &CaptureHost) -> Option<String> {
     with_session(app, |session| {
         session
             .as_ref()
@@ -2104,7 +2212,7 @@ fn snap_recording_selection(
 /// 命令层区域确认:裁剪后把已定画面送进网页浮层,不打开预览、不写剪贴板。
 /// R3:录屏模式下同一确认路径转为启动录制会话(Web 覆盖层路径)。
 pub fn confirm_region(
-    app: &AppHandle,
+    app: &CaptureHost,
     selection: RegionSelection,
     annotations: Vec<Annotation>,
 ) -> Result<(), CaptureError> {
@@ -2114,9 +2222,9 @@ pub fn confirm_region(
             .is_some_and(|current| current.mode == CaptureMode::Recording)
     });
     if recording {
-        let format = crate::settings::current_recording(app).format;
+        let format = super::recording_settings().format;
         let selection = snap_recording_selection(selection, format);
-        let delay_ms = crate::settings::current_capture(app).delay_ms();
+        let delay_ms = super::capture_settings().delay_ms();
         if delay_ms > 0 {
             // Web 覆盖层要等这个命令返回才收起,倒计时期间选区矩形还在。
             let steps = (delay_ms / 100).max(1);
@@ -2136,7 +2244,7 @@ pub fn confirm_region(
 /// `pending_ocr` / `pending_qr` 让浮层打开后自动进入取字/二维码识别;
 /// 提交失败时回滚这些标记。
 fn commit_shell_region(
-    app: &AppHandle,
+    app: &CaptureHost,
     selection: RegionSelection,
     annotations: Vec<Annotation>,
     pending_ocr: bool,
@@ -2164,7 +2272,7 @@ fn commit_shell_region(
 }
 
 /// 预览加载后消费一次「打开即取字」标记。
-pub fn take_pending_preview_ocr(app: &AppHandle) -> bool {
+pub fn take_pending_preview_ocr(app: &CaptureHost) -> bool {
     with_session_mut(app, |session| {
         session.as_mut().is_some_and(|current| {
             let pending = current.pending_ocr;
@@ -2175,7 +2283,7 @@ pub fn take_pending_preview_ocr(app: &AppHandle) -> bool {
 }
 
 /// 预览加载后消费一次「打开即识别二维码」标记。
-pub fn take_pending_preview_qr(app: &AppHandle) -> bool {
+pub fn take_pending_preview_qr(app: &CaptureHost) -> bool {
     with_session_mut(app, |session| {
         session.as_mut().is_some_and(|current| {
             let pending = current.pending_qr;
@@ -2186,7 +2294,7 @@ pub fn take_pending_preview_qr(app: &AppHandle) -> bool {
 }
 
 fn finish_selection(
-    app: &AppHandle,
+    app: &CaptureHost,
     selection: RegionSelection,
     annotations: Vec<Annotation>,
     expected: Option<u64>,
@@ -2245,7 +2353,7 @@ fn global_region(
 
 /// 从活动会话的显示器几何与本次选区得到全局区域并写入设置;
 /// 无活动会话/显示器(理论上不会发生)时跳过记录。
-fn remember_selection_region(app: &AppHandle, selection: &RegionSelection) {
+fn remember_selection_region(app: &CaptureHost, selection: &RegionSelection) {
     let monitor = with_session(app, |session| {
         session.as_ref().and_then(|current| current.monitor.clone())
     });
@@ -2253,11 +2361,11 @@ fn remember_selection_region(app: &AppHandle, selection: &RegionSelection) {
         .as_ref()
         .and_then(|monitor| global_region(monitor, selection))
     {
-        crate::settings::remember_last_region(app, region);
+        host::remember_last_region(region);
     }
 }
 
-pub fn confirm_logical_region(app: &AppHandle, rect: LogicalRect) -> Result<(), CaptureError> {
+pub fn confirm_logical_region(app: &CaptureHost, rect: LogicalRect) -> Result<(), CaptureError> {
     let physical = with_session(app, |session| {
         let session = session.as_ref().ok_or_else(CaptureError::cancelled)?;
         let frame = session
@@ -2283,7 +2391,7 @@ pub fn confirm_logical_region(app: &AppHandle, rect: LogicalRect) -> Result<(), 
     )
 }
 
-pub fn confirm_window(app: &AppHandle, window_id: String) -> Result<(), CaptureError> {
+pub fn confirm_window(app: &CaptureHost, window_id: String) -> Result<(), CaptureError> {
     ui::hide_window(app, ui::OVERLAY);
     require_capture_ready(app)?;
     if is_cancelled(app) {
@@ -2299,7 +2407,7 @@ pub fn confirm_window(app: &AppHandle, window_id: String) -> Result<(), CaptureE
 }
 
 /// 当前会话已列举窗口 `window_id` 所在显示器(窗口模式冻结时记录过窗口矩形)。
-fn window_monitor(app: &AppHandle, window_id: &str) -> Option<MonitorGeom> {
+fn window_monitor(app: &CaptureHost, window_id: &str) -> Option<MonitorGeom> {
     let listed = with_session(app, |session| {
         session.as_ref().and_then(|current| {
             current
@@ -2335,7 +2443,7 @@ fn allows_quiet_finish(session: &ActiveSession) -> bool {
     session.busy && !session.cancelled && session.freeze.is_some()
 }
 
-fn quiet_finish_allowed(app: &AppHandle) -> bool {
+fn quiet_finish_allowed(app: &CaptureHost) -> bool {
     with_session(app, |session| {
         session.as_ref().is_some_and(allows_quiet_finish)
     })
@@ -2347,7 +2455,7 @@ fn generation_mismatch(session: &ActiveSession, expected: Option<u64>) -> bool {
 }
 
 /// 当前会话仍是 `generation` 且未被取消:原生壳结果分发前的守卫。
-fn session_matches_generation(app: &AppHandle, generation: u64) -> bool {
+fn session_matches_generation(app: &CaptureHost, generation: u64) -> bool {
     with_session(app, |session| {
         session
             .as_ref()
@@ -2356,14 +2464,14 @@ fn session_matches_generation(app: &AppHandle, generation: u64) -> bool {
 }
 
 /// 完成路径的代际校验:`expected` 为 None(命令层)恒为 false。
-fn finish_generation_stale(app: &AppHandle, expected: Option<u64>) -> bool {
+fn finish_generation_stale(app: &CaptureHost, expected: Option<u64>) -> bool {
     expected.is_some_and(|generation| !session_matches_generation(app, generation))
 }
 
 /// R1:滚动会话启动所需的冻结帧与显示器几何(仅同一代际的活动会话);
 /// 会话已被取消/替换时返回取消错误,滚动会话不开始。
 pub(crate) fn scroll_source(
-    app: &AppHandle,
+    app: &CaptureHost,
     generation: u64,
 ) -> Result<(Frame, MonitorGeom), CaptureError> {
     with_session(app, |session| {
@@ -2384,7 +2492,7 @@ pub(crate) fn scroll_source(
 }
 
 /// R1:滚动会话是否仍属于当前代际(被替换/取消后立即停止抓取且不产出)。
-pub(crate) fn scroll_session_alive(app: &AppHandle, generation: u64) -> bool {
+pub(crate) fn scroll_session_alive(app: &CaptureHost, generation: u64) -> bool {
     session_matches_generation(app, generation)
 }
 
@@ -2403,7 +2511,7 @@ fn mark_scroll_capture_mode(session: &mut Option<ActiveSession>, generation: u64
 /// R1:滚动结果走现有预览完成路径(预览、历史与「上次区域」规则);选区
 /// 标注先平移到拼接结果坐标系。代际不符时返回取消错误且不产生输出。
 pub(crate) fn finish_scroll_frame(
-    app: &AppHandle,
+    app: &CaptureHost,
     frame: Frame,
     annotations: Vec<Annotation>,
     selection: &RegionSelection,
@@ -2422,7 +2530,7 @@ pub(crate) fn finish_scroll_frame(
 
 /// R1:滚动会话取消/内容未变化等不产出路径的统一收尾:释放槽位、恢复
 /// 产品表面并广播取消;不写剪贴板、历史或磁盘。重复调用是 no-op。
-pub(crate) fn cancel_scroll_session(app: &AppHandle, expected: u64) {
+pub(crate) fn cancel_scroll_session(app: &CaptureHost, expected: u64) {
     let _ = cancel_internal(app, Some(expected));
 }
 
@@ -2430,14 +2538,14 @@ pub(crate) fn cancel_scroll_session(app: &AppHandle, expected: u64) {
 /// 菜单动作共用;`expected` 为壳启动时的会话代际(命令层为 None)。
 /// 完成后按动作给出反馈;复制在剪贴板写入失败时提示失败而非「已复制」。
 pub async fn finish_region_with(
-    app: &AppHandle,
+    app: &CaptureHost,
     selection: RegionSelection,
     annotations: Vec<Annotation>,
     action: QuietAction,
     expected: Option<u64>,
 ) -> Result<(), CaptureError> {
     let handle = app.clone();
-    let finish = tauri::async_runtime::spawn_blocking(move || {
+    let finish = host::spawn_blocking(move || {
         if !quiet_finish_allowed(&handle) {
             return Err(CaptureError::api("error.capture.region_missing"));
         }
@@ -2454,7 +2562,7 @@ pub async fn finish_region_with(
             }
         }
         // 保存/取字/贴图沿用命令层的统一动作分发(保存对话框、离线 OCR、toast)。
-        other => super::run_quiet_action(app, other).await,
+        other => host::run_quiet_action(other).await,
     }
     Ok(())
 }
@@ -2463,7 +2571,7 @@ pub async fn finish_region_with(
 /// clipboard, no preview opens, and the session goes idle-with-frame for the
 /// configured TTL so save/ocr/copy/pin can reuse the retained frame.
 pub fn finish_region_quiet(
-    app: &AppHandle,
+    app: &CaptureHost,
     selection: RegionSelection,
     annotations: Vec<Annotation>,
     ttl: Duration,
@@ -2497,7 +2605,7 @@ pub fn finish_region_quiet(
     Ok(summary)
 }
 
-pub fn cancel(app: &AppHandle) -> Result<CancelOutcome, CaptureError> {
+pub fn cancel(app: &CaptureHost) -> Result<CancelOutcome, CaptureError> {
     cancel_internal(app, None)
 }
 
@@ -2531,7 +2639,7 @@ fn release_cancelled(session: &mut Option<ActiveSession>, generation: u64) -> bo
 }
 
 /// 取消受理(进入 Cancelling 阶段)的会话层入口。
-fn accept_cancel(app: &AppHandle, expected: Option<u64>) -> Option<(u64, Vec<RecordedSurface>)> {
+fn accept_cancel(app: &CaptureHost, expected: Option<u64>) -> Option<(u64, Vec<RecordedSurface>)> {
     with_session_mut(app, |session| take_cancel_request(session, expected))
 }
 
@@ -2539,7 +2647,7 @@ fn accept_cancel(app: &AppHandle, expected: Option<u64>) -> Option<(u64, Vec<Rec
 /// `close_shell` 仅在壳可能仍在泵消息时为 true(托盘取消/看门狗);
 /// 壳已经返回 Cancelled 后再关会误伤下一次热键新建的选区窗。
 fn finish_cancel(
-    app: &AppHandle,
+    app: &CaptureHost,
     generation: u64,
     restore: Vec<RecordedSurface>,
     close_shell: bool,
@@ -2554,26 +2662,26 @@ fn finish_cancel(
     for surface in restore {
         ui::show_window(app, &surface.label);
     }
-    let _ = app.emit("capture-cancelled", ());
+    host::notify_capture_cancelled();
     let newer_capture = with_session(app, |session| {
         session
             .as_ref()
             .is_some_and(|current| current.generation != generation && current.busy)
     });
     if !newer_capture {
-        crate::pin::restore_after_capture(app);
+        host::restore_pins();
     }
     release_cancelled_session(app, generation);
 }
 
 /// 仅在槽位仍是同一 Cancelling 会话时释放它;新会话绝不被旧清理任务删除。
-fn release_cancelled_session(app: &AppHandle, generation: u64) -> bool {
+fn release_cancelled_session(app: &CaptureHost, generation: u64) -> bool {
     with_session_mut(app, |session| release_cancelled(session, generation))
 }
 
 /// 壳还在泵消息时再次热键会把本代际标成 Cancelling;壳返回后必须收尾,
 /// 否则槽位一直占着,新截取只能等到 30s 看门狗。
-fn cleanup_cancelled_generation(app: &AppHandle, generation: u64) {
+fn cleanup_cancelled_generation(app: &CaptureHost, generation: u64) {
     let restore = with_session_mut(app, |session| {
         session.as_ref().and_then(|current| {
             if current.generation == generation && current.cancelled {
@@ -2588,7 +2696,10 @@ fn cleanup_cancelled_generation(app: &AppHandle, generation: u64) {
     }
 }
 
-fn cancel_internal(app: &AppHandle, expected: Option<u64>) -> Result<CancelOutcome, CaptureError> {
+fn cancel_internal(
+    app: &CaptureHost,
+    expected: Option<u64>,
+) -> Result<CancelOutcome, CaptureError> {
     if let Some((generation, restore)) = accept_cancel(app, expected) {
         finish_cancel(app, generation, restore, true);
     }
@@ -2625,7 +2736,7 @@ pub fn workspace_route(hosted: bool) -> WorkspaceRoute {
 /// 画面已经定下来:默认停在冻结帧工作区覆盖层,不再直接打开编辑页;不写
 /// 剪贴板。覆盖层挂不上工作区动作(或没有落点显示器)时说明缺失并退回预览。
 fn deliver_fixed_frame(
-    app: &AppHandle,
+    app: &CaptureHost,
     frame: Frame,
     annotations: Vec<Annotation>,
     monitor: Option<MonitorGeom>,
@@ -2649,6 +2760,11 @@ fn deliver_fixed_frame(
     let monitor = monitor.or(session_monitor);
     // 取字和二维码不进全屏冻结层。标记留在会话里,预览打开后消费并开始识别。
     if recognition_surface(pending_ocr, pending_qr) == WorkspaceRoute::Preview {
+        return open_workspace_preview(app, frame, annotations, expected);
+    }
+    // native 宿主还没有 Web 覆盖层窗口:工作区动作直接进入原生预览。迁移期
+    // 旧 Tauri 壳仍保留冻结帧 Web 工作区。
+    if !host::is_legacy() {
         return open_workspace_preview(app, frame, annotations, expected);
     }
     // R19:旧入口开关移除后工作区动作固定全开;分支保留给确实挂不上的宿主。
@@ -2711,7 +2827,7 @@ fn deliver_fixed_frame(
 }
 
 /// 工作区覆盖层已装载的标注;打开失败退回预览时不能丢掉已画内容。
-fn annotations_from_overlay(app: &AppHandle) -> Vec<Annotation> {
+fn annotations_from_overlay(app: &CaptureHost) -> Vec<Annotation> {
     with_session(app, |session| {
         session
             .as_ref()
@@ -2723,7 +2839,7 @@ fn annotations_from_overlay(app: &AppHandle) -> Vec<Annotation> {
 
 /// 进一步编辑,或已定画面进入编辑页:打开含当前标注的预览,不写剪贴板。
 fn open_workspace_preview(
-    app: &AppHandle,
+    app: &CaptureHost,
     frame: Frame,
     annotations: Vec<Annotation>,
     expected: Option<u64>,
@@ -2747,7 +2863,7 @@ fn open_workspace_preview(
     }
 }
 
-fn workspace_frame(app: &AppHandle) -> Result<Frame, CaptureError> {
+fn workspace_frame(app: &CaptureHost) -> Result<Frame, CaptureError> {
     with_session(app, |session| {
         session
             .as_ref()
@@ -2758,7 +2874,7 @@ fn workspace_frame(app: &AppHandle) -> Result<Frame, CaptureError> {
 
 /// 复制/保存/贴图成功后关闭浮层并提示。失败不得调用本函数。
 pub fn complete_workspace(
-    app: &AppHandle,
+    app: &CaptureHost,
     kind: &str,
     name: Option<&str>,
 ) -> Result<(), CaptureError> {
@@ -2768,8 +2884,8 @@ pub fn complete_workspace(
     ui::hide_window(app, ui::OVERLAY);
     let mode = current_capture_mode(app);
     // 工作区路径无现成编码,record_frame 内回退现场编码。
-    crate::history::record_capture(app, frame, mode, None);
-    crate::pin::restore_after_capture(app);
+    host::record_capture(frame, mode, None);
+    host::restore_pins();
     with_session_mut(app, |session| {
         *session = None;
     });
@@ -2786,7 +2902,7 @@ pub fn complete_workspace(
 
 /// 全屏工作区上的「取字」改去预览:按图片大小打开,并自动开始识别。
 pub fn preview_workspace_ocr(
-    app: &AppHandle,
+    app: &CaptureHost,
     annotations: Vec<Annotation>,
 ) -> Result<(), CaptureError> {
     let frame = workspace_frame(app)?;
@@ -2801,7 +2917,7 @@ pub fn preview_workspace_ocr(
 
 /// 全屏工作区上的「识别二维码」改去预览:按图片大小打开,并自动开始识别。
 pub fn preview_workspace_qr(
-    app: &AppHandle,
+    app: &CaptureHost,
     annotations: Vec<Annotation>,
 ) -> Result<(), CaptureError> {
     let frame = workspace_frame(app)?;
@@ -2817,7 +2933,7 @@ pub fn preview_workspace_qr(
 /// 进一步编辑:关闭浮层,打开含当前标注的预览,不写剪贴板。R2/R4:覆盖层
 /// 打开时已消费壳上的取字/二维码标记,预览不再重复自动识别。
 pub fn edit_workspace_further(
-    app: &AppHandle,
+    app: &CaptureHost,
     annotations: Vec<Annotation>,
 ) -> Result<(), CaptureError> {
     let frame = workspace_frame(app)?;
@@ -2832,7 +2948,7 @@ pub fn edit_workspace_further(
 
 /// 浮层挂不上工作区动作:说明缺失并打开预览,不写剪贴板。
 pub fn fallback_workspace_preview(
-    app: &AppHandle,
+    app: &CaptureHost,
     annotations: Vec<Annotation>,
 ) -> Result<(), CaptureError> {
     ui::show_toast_key(app, "overlay.notice.workspace_unavailable");
@@ -2850,21 +2966,21 @@ fn quiet_clipboard_frame(
 }
 
 fn write_finish_clipboard(
-    app: &AppHandle,
+    _app: &CaptureHost,
     frame: &Frame,
     plain_png: &[u8],
 ) -> Result<(), CaptureError> {
-    if !crate::settings::current_export(app).apply_beautify {
+    if !super::export_settings().apply_beautify {
         return clipboard::copy_frame_with_png(frame, plain_png);
     }
-    let options = crate::settings::current_export(app).beautify;
+    let options = super::export_settings().beautify;
     let output = quiet_clipboard_frame(frame, &options)?;
     let png = encode_png(&output)?;
     clipboard::copy_frame_with_png(&output, &png)
 }
 
 fn finish_with_ttl(
-    app: &AppHandle,
+    app: &CaptureHost,
     frame: Frame,
     annotations: Vec<Annotation>,
     disposition: FinishDisposition,
@@ -2979,8 +3095,8 @@ fn finish_with_ttl(
     let mode = current_capture_mode(app);
     let (width, height, bytes) = (frame.width, frame.height, png.len());
     // 历史落盘复用上面已编码的同一份 PNG,不再对相同像素做第二次编码。
-    crate::history::record_capture(app, frame, mode, Some(png));
-    crate::pin::restore_after_capture(app);
+    host::record_capture(frame, mode, Some(png));
+    host::restore_pins();
     if take_cursor_unavailable(app) {
         ui::show_toast_key(app, "toast.cursor_unavailable");
     }
@@ -3029,10 +3145,10 @@ fn should_release_frame(session: &ActiveSession, deadline: Instant) -> bool {
     !session.busy && session.frame_deadline == Some(deadline)
 }
 
-fn spawn_frame_ttl_cleanup(app: AppHandle, deadline: Instant) {
-    tauri::async_runtime::spawn(async move {
+fn spawn_frame_ttl_cleanup(app: CaptureHost, deadline: Instant) {
+    host::spawn(async move {
         let wait = deadline.saturating_duration_since(Instant::now());
-        let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(wait)).await;
+        let _ = host::spawn_blocking(move || std::thread::sleep(wait)).await;
         with_session_mut(&app, |session| {
             if session
                 .as_ref()
@@ -3044,7 +3160,7 @@ fn spawn_frame_ttl_cleanup(app: AppHandle, deadline: Instant) {
     });
 }
 
-pub fn delay_state(app: &AppHandle) -> DelayPayload {
+pub fn delay_state(app: &CaptureHost) -> DelayPayload {
     with_session(app, |session| match session.as_ref() {
         Some(current) => DelayPayload {
             delay_ms: current.delay_ms,
@@ -3057,14 +3173,18 @@ pub fn delay_state(app: &AppHandle) -> DelayPayload {
     })
 }
 
-pub fn last_error(app: &AppHandle) -> Option<CaptureError> {
-    let runtime = app.state::<CaptureRuntime>();
+pub fn last_error(_app: &CaptureHost) -> Option<CaptureError> {
+    let runtime = capture_runtime();
     let error = lock(&runtime.last_error).clone();
     // 按当前语言重解析(语言切换后已打开的错误窗显示新语言)。
     error.map(|error| error.localized())
 }
 
-fn finish_error(app: &AppHandle, error: CaptureError) -> Result<(), CaptureError> {
+fn finish_error(app: &CaptureHost, error: CaptureError) -> Result<(), CaptureError> {
+    // 取消不是失败:取消路径已经恢复表面并释放槽位,不再弹错误窗。
+    if error.is_cancelled() {
+        return Ok(());
+    }
     let restore = with_session(app, |session| {
         session
             .as_ref()
@@ -3093,7 +3213,7 @@ fn finish_error(app: &AppHandle, error: CaptureError) -> Result<(), CaptureError
     opened
 }
 
-fn is_cancelled(app: &AppHandle) -> bool {
+fn is_cancelled(app: &CaptureHost) -> bool {
     with_session(app, |session| {
         session
             .as_ref()
@@ -3102,16 +3222,20 @@ fn is_cancelled(app: &AppHandle) -> bool {
     })
 }
 
-pub fn close_preview(app: &AppHandle) {
-    ui::hide_window(app, ui::PREVIEW);
-    with_session_mut(app, |session| *session = None);
-    crate::front::demote_if_idle(app);
+pub fn close_preview(host: &impl HostArg) {
+    close_preview_core(&host.capture_host())
 }
 
-pub fn close_error(app: &AppHandle) {
+fn close_preview_core(app: &CaptureHost) {
+    ui::hide_window(app, ui::PREVIEW);
+    with_session_mut(app, |session| *session = None);
+    host::demote_if_idle();
+}
+
+pub fn close_error(app: &CaptureHost) {
     // 仅隐藏:error 窗是预创建复用的 webview。
     ui::hide_window(app, ui::ERROR);
-    crate::front::demote_if_idle(app);
+    host::demote_if_idle();
 }
 
 /// R6:裁剪最小边长(物理像素):更小的选区分不出内容,直接拒绝而不是产出
@@ -3352,12 +3476,12 @@ impl PreviewTransforms {
 /// 变换后的预览载荷与取字结果回写:仅当会话仍是此次变换的代际且未取消时
 /// 才替换预览载荷,避免旧变换污染新会话。
 fn commit_preview_rebase(
-    app: &AppHandle,
+    app: &CaptureHost,
     generation: u64,
     rebase: &PreviewRebase,
 ) -> Result<(), CaptureError> {
     let png = encode_png(&rebase.frame)?;
-    crate::ocr::set_last_document(app, rebase.ocr.clone());
+    host::ocr_set_last_document(rebase.ocr.clone());
     with_session_mut(app, |session| {
         if let Some(current) = session.as_mut() {
             if current.generation == generation && !current.cancelled {
@@ -3376,13 +3500,13 @@ fn commit_preview_rebase(
 /// R6:在当前预览会话上应用一次旋转/裁剪:重基帧、标注与取字结果,并写回
 /// 会话冻结帧与预览载荷。无预览会话时拒绝,不作用于其它窗口。
 fn apply_preview_transform(
-    app: &AppHandle,
+    app: &CaptureHost,
     op: PreviewTransformOp,
     annotations: Vec<Annotation>,
 ) -> Result<PreviewRebase, CaptureError> {
     // 取字结果与帧同源:先取最近一次识别(进行中的识别持锁完成后返回),
     // 变换后写回重映射结果,保证 copy_ocr_* 与图上高亮使用新帧坐标。
-    let ocr = crate::ocr::last_document(app);
+    let ocr = host::ocr_last_document();
     let (rebase, generation) = with_session_mut(app, |session| {
         let current = session
             .as_mut()
@@ -3405,7 +3529,7 @@ fn apply_preview_transform(
 }
 
 /// R6:撤销/重放一次预览变换;无预览会话或历史到头时拒绝。
-fn step_preview_transform(app: &AppHandle, forward: bool) -> Result<PreviewRebase, CaptureError> {
+fn step_preview_transform(app: &CaptureHost, forward: bool) -> Result<PreviewRebase, CaptureError> {
     let (rebase, generation) = with_session_mut(app, |session| {
         let current = session
             .as_mut()
@@ -3428,11 +3552,11 @@ fn step_preview_transform(app: &AppHandle, forward: bool) -> Result<PreviewRebas
 /// 变换命令的公共异步外壳:PNG 编码与等待进行中的取字识别都不允许占用
 /// 主线程(与贴图/识别命令同一约定),统一放到阻塞线程池执行。
 async fn run_preview_transform(
-    app: AppHandle,
+    app: CaptureHost,
     op: PreviewTransformOp,
     annotations: Vec<Annotation>,
 ) -> Result<PreviewTransformOutcome, CaptureError> {
-    tauri::async_runtime::spawn_blocking(move || {
+    host::spawn_blocking(move || {
         apply_preview_transform(&app, op, annotations).map(|rebase| rebase.outcome())
     })
     .await
@@ -3440,10 +3564,10 @@ async fn run_preview_transform(
 }
 
 async fn run_preview_history(
-    app: AppHandle,
+    app: CaptureHost,
     forward: bool,
 ) -> Result<PreviewTransformOutcome, CaptureError> {
-    tauri::async_runtime::spawn_blocking(move || {
+    host::spawn_blocking(move || {
         step_preview_transform(&app, forward).map(|rebase| rebase.outcome())
     })
     .await
@@ -3453,7 +3577,6 @@ async fn run_preview_history(
 /// R6:预览左/右旋转 90°(作用于当前冻结帧与已放置标注)。
 #[tauri::command]
 pub async fn rotate_preview(
-    app: AppHandle,
     direction: RotationDirection,
     annotations: Vec<Annotation>,
 ) -> Result<PreviewTransformOutcome, CaptureError> {
@@ -3461,13 +3584,12 @@ pub async fn rotate_preview(
         RotationDirection::Left => PreviewTransformOp::RotateCcw,
         RotationDirection::Right => PreviewTransformOp::RotateCw,
     };
-    run_preview_transform(app, op, annotations).await
+    run_preview_transform(CaptureHost, op, annotations).await
 }
 
 /// R6:裁剪当前预览帧到拖选区域;小于最小边长或越界拒绝且无副作用。
 #[tauri::command]
 pub async fn crop_preview(
-    app: AppHandle,
     x: u32,
     y: u32,
     width: u32,
@@ -3475,7 +3597,7 @@ pub async fn crop_preview(
     annotations: Vec<Annotation>,
 ) -> Result<PreviewTransformOutcome, CaptureError> {
     run_preview_transform(
-        app,
+        CaptureHost,
         PreviewTransformOp::Crop(PreviewCrop {
             x,
             y,
@@ -3489,37 +3611,37 @@ pub async fn crop_preview(
 
 /// R6:撤销上一次预览旋转/裁剪(前端标注栈为空时由 Ctrl+Z 触发)。
 #[tauri::command]
-pub async fn undo_preview_transform(
-    app: AppHandle,
-) -> Result<PreviewTransformOutcome, CaptureError> {
-    run_preview_history(app, false).await
+pub async fn undo_preview_transform() -> Result<PreviewTransformOutcome, CaptureError> {
+    run_preview_history(CaptureHost, false).await
 }
 
 /// R6:重做上一次被撤销的预览旋转/裁剪。
 #[tauri::command]
-pub async fn redo_preview_transform(
-    app: AppHandle,
-) -> Result<PreviewTransformOutcome, CaptureError> {
-    run_preview_history(app, true).await
+pub async fn redo_preview_transform() -> Result<PreviewTransformOutcome, CaptureError> {
+    run_preview_history(CaptureHost, true).await
 }
 
 /// R7:预览页「再来一次」可见性依据:模式与长截图开关随帧同源,语言切换/
 /// 设置改动后重读不影响已打开帧的归属判断。
 #[tauri::command]
-pub fn get_preview_context(app: AppHandle) -> PreviewContext {
-    preview_context(&app)
+pub fn get_preview_context() -> PreviewContext {
+    preview_context(&CaptureHost)
 }
 
 /// R7:预览页「再来一次」:不记忆选区,按当前配置重新进入长截图选区壳。
 /// 仅当当前预览属于长截图会话且功能仍开启时才受理,其余返回明确的
 /// 用户文案而不产生新会话(代际守卫沿用 `dispatch_capture` 既有链路)。
 #[tauri::command]
-pub fn capture_again_long(app: AppHandle) -> Result<(), String> {
-    let context = preview_context(&app);
+pub fn capture_again_long() -> Result<(), String> {
+    let context = preview_context(&CaptureHost);
     if context.mode != CaptureMode::LongCapture || !context.long_capture_enabled {
         return Err(crate::i18n::t("error.capture.again_unavailable"));
     }
-    crate::dispatch_capture(&app, CaptureMode::LongCapture);
+    super::dispatch_mode(
+        CaptureMode::LongCapture,
+        super::capture_settings().delay_ms(),
+        FullscreenTarget::Pointer,
+    );
     Ok(())
 }
 
@@ -3528,28 +3650,28 @@ pub fn capture_again_long(app: AppHandle) -> Result<(), String> {
 /// 上次的确认矩形。进行中的录制/新会话被会话代际守卫拒绝时回 `busy`
 /// 文案,不抢占;无 HUD 上下文也可直接受理(选区壳是完整入口)。
 #[tauri::command]
-pub fn record_again(app: AppHandle) -> Result<(), String> {
-    if !crate::settings::current_recording(&app).enabled {
+pub fn record_again() -> Result<(), String> {
+    if !super::recording_settings().enabled {
         return Err(crate::i18n::t("error.record.disabled"));
     }
-    super::dispatch_recording(&app);
+    super::dispatch_recording_core(CaptureHost);
     Ok(())
 }
 
-fn with_session<R>(app: &AppHandle, f: impl FnOnce(&Option<ActiveSession>) -> R) -> R {
-    let runtime = app.state::<CaptureRuntime>();
+fn with_session<R>(_app: &CaptureHost, f: impl FnOnce(&Option<ActiveSession>) -> R) -> R {
+    let runtime = capture_runtime();
     let guard = lock(&runtime.inner);
     f(&guard)
 }
 
-fn with_session_mut<R>(app: &AppHandle, f: impl FnOnce(&mut Option<ActiveSession>) -> R) -> R {
-    let runtime = app.state::<CaptureRuntime>();
+fn with_session_mut<R>(_app: &CaptureHost, f: impl FnOnce(&mut Option<ActiveSession>) -> R) -> R {
+    let runtime = capture_runtime();
     let mut guard = lock(&runtime.inner);
     f(&mut guard)
 }
 
-fn set_last_error(app: &AppHandle, error: Option<CaptureError>) {
-    let runtime = app.state::<CaptureRuntime>();
+fn set_last_error(_app: &CaptureHost, error: Option<CaptureError>) {
+    let runtime = capture_runtime();
     *lock(&runtime.last_error) = error;
 }
 
@@ -4909,6 +5031,54 @@ mod tests {
             ),
             (MIN_CROP_EDGE, MIN_CROP_EDGE)
         );
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn workspace_requests_route_region_window_fullscreen_and_recording() {
+        use crate::capture::selection::WorkspaceMode;
+
+        let monitor = MonitorGeom::from_physical("main", 100, 50, 1920, 1080, 1.0);
+        let frame = Frame {
+            width: 1920,
+            height: 1080,
+            rgba: vec![0; 4],
+            scale: 1.0,
+        };
+        assert_eq!(
+            workspace_request_for(&NativeWorkspaceMode::Region, &monitor, &frame).mode,
+            WorkspaceMode::Region
+        );
+        assert_eq!(
+            workspace_request_for(&NativeWorkspaceMode::Recording, &monitor, &frame).mode,
+            WorkspaceMode::Recording
+        );
+        assert_eq!(
+            workspace_request_for(&NativeWorkspaceMode::Fullscreen, &monitor, &frame).mode,
+            WorkspaceMode::Fullscreen
+        );
+        let listed = listed_window("w1");
+        let request = workspace_request_for(
+            &NativeWorkspaceMode::Window(vec![listed.clone()]),
+            &monitor,
+            &frame,
+        );
+        assert_eq!(request.mode, WorkspaceMode::Window);
+        assert_eq!(request.windows.len(), 1);
+        // 平台窗口坐标换算到冻结帧坐标:窗口原点在屏 (100,50),帧内为 (0,0)。
+        assert_eq!(request.windows[0].id, "w1");
+        assert_eq!(
+            (request.windows[0].rect.x, request.windows[0].rect.y),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn cancelled_error_is_not_presented_as_failure() {
+        // 取消已完成清理,不应再打开错误窗或改写 last_error。
+        let error = CaptureError::cancelled();
+        assert!(finish_error(&CaptureHost, error).is_ok());
+        assert!(last_error(&CaptureHost).is_none());
     }
 
     #[test]

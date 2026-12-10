@@ -26,17 +26,15 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Position, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder,
-};
 
 use super::buffer::{crop_rgba, Frame};
 use super::error::CaptureError;
 use super::geometry::MonitorGeom;
 use super::platform;
 use super::session::{self, RegionSelection};
+use super::{CaptureHost, HostArg};
 use crate::annotate::Annotation;
+use crate::host;
 
 #[cfg(windows)]
 #[path = "scroll_highlight.rs"]
@@ -854,7 +852,7 @@ pub(crate) fn scroll_session_started() -> bool {
 /// 把会话推进到已开始:`started` 是方向锁定与自动 nudge 的门。
 /// 三个触发源(开始按钮/框内滚轮/就绪期内容变化兜底)都走这里;
 /// 幂等,重复触发只记第一次。
-pub(crate) fn mark_session_started(app: &AppHandle, axis: CaptureAxis) {
+pub(crate) fn mark_session_started(app: &CaptureHost, axis: CaptureAxis) {
     if SCROLL_SESSION_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -870,11 +868,11 @@ pub(crate) fn mark_session_started(app: &AppHandle, axis: CaptureAxis) {
     }
 }
 
-fn emit_status(app: &AppHandle, status: ScrollStatus) {
+fn emit_status(_app: &CaptureHost, status: ScrollStatus) {
     *LAST_STATUS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status.clone());
-    let _ = app.emit_to(WINDOW, "scroll-status", status);
+    host::emit_scroll_status(&status);
 }
 
 fn clear_status() {
@@ -919,7 +917,7 @@ pub(crate) fn auto_scroll_start_allowed(
 /// 滚动方向(选区壳动作结果,默认纵向;控制窗可在首个内容变化前切换)。
 /// 平台不支持时返回明确失败文案(不进入选区、不产出)。
 pub(crate) fn start(
-    app: &AppHandle,
+    app: &CaptureHost,
     generation: u64,
     region: RegionSelection,
     annotations: Vec<Annotation>,
@@ -1003,75 +1001,21 @@ pub(crate) fn start(
 }
 
 fn open_control_window(
-    app: &AppHandle,
+    _app: &CaptureHost,
     monitors: &[MonitorGeom],
     monitor: &MonitorGeom,
     region: &RegionSelection,
-) -> Result<WebviewWindow, CaptureError> {
+) -> Result<(), CaptureError> {
     let placement = control_placement(monitors, monitor, region, (CONTROL_WIDTH, CONTROL_HEIGHT))
         .ok_or_else(|| CaptureError::unavailable("error.capture.scroll_no_space"))?;
-    let physical = Position::Physical(PhysicalPosition::new(
-        placement.physical_x.round() as i32,
-        placement.physical_y.round() as i32,
-    ));
-    // 复用已存在的控制窗(toast/error 同模式):关闭再同标签重建存在
-    // webview 销毁竞态;隐藏复用只重置显示状态并通知前端补拉最新状态。
-    if let Some(window) = app.get_webview_window(WINDOW) {
-        // R1:控制窗从抓取中排除(Windows WDA_EXCLUDEFROMCAPTURE /
-        // macOS sharingType=none;其他平台不支持时依赖不相交放置)。
-        let _ = window.set_content_protected(true);
-        let _ = window.set_size(LogicalSize::new(placement.width, placement.height));
-        let _ = window.set_position(physical);
-        let _ = window.set_always_on_top(true);
-        let _ = window.set_ignore_cursor_events(false);
-        reveal_scroll_control(&window);
-        let _ = window.emit("scroll-reload", ());
-        return Ok(window);
-    }
-    let window = WebviewWindowBuilder::new(
-        app,
-        WINDOW,
-        WebviewUrl::App("index.html?view=scroll".into()),
-    )
-    .title("Cropmark")
-    .decorations(false)
-    .transparent(true)
-    .shadow(false)
-    .skip_taskbar(true)
-    .resizable(false)
-    .maximizable(false)
-    .minimizable(false)
-    .closable(true)
-    .always_on_top(true)
-    .focused(false)
-    .content_protected(true)
-    .inner_size(placement.width, placement.height)
-    .position(placement.x, placement.y)
-    .build()
-    .map_err(|error| CaptureError::api_detail("error.capture.window_build", &error.to_string()))?;
-    // 物理坐标为准:混合 DPI 下逻辑位置换算可能有零点几像素漂移。
-    let _ = window.set_position(physical);
-    let _ = window.set_ignore_cursor_events(false);
-    reveal_scroll_control(&window);
-    Ok(window)
-}
-
-/// 控制窗只做提示,不能变成前台。前台必须回到被截的那个窗口,滚轮才能滚动它。
-fn reveal_scroll_control(window: &WebviewWindow) {
-    let _ = window.show();
-    #[cfg(windows)]
-    if let Ok(hwnd) = window.hwnd() {
-        crate::capture::native_overlay::show_scroll_control_unfocused(hwnd);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let window = window.clone();
-        let _ = window.clone().run_on_main_thread(move || {
-            if let Ok(ptr) = window.ns_window() {
-                crate::capture::native_overlay::show_scroll_control_unfocused(ptr);
-            }
-        });
-    }
+    host::open_scroll_control(&host::ScrollControlPlacement {
+        physical_x: placement.physical_x,
+        physical_y: placement.physical_y,
+        logical_x: placement.x,
+        logical_y: placement.y,
+        width: placement.width,
+        height: placement.height,
+    })
 }
 
 /// 点击控制窗会把本进程变成前台。macOS 上滚轮跟着前台走,所以把焦点还回去。
@@ -1083,17 +1027,13 @@ fn hand_scroll_focus_back() {
 }
 
 /// 收起控制窗:仅隐藏,保留预创建 webview 供下一次会话复用。
-fn dismiss_control_window_now(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(WINDOW) {
-        let _ = window.set_content_protected(false);
-        let _ = window.set_always_on_top(false);
-        let _ = window.hide();
-    }
+fn dismiss_control_window_now(_app: &CaptureHost) {
+    host::dismiss_scroll_control();
     clear_status();
     #[cfg(target_os = "macos")]
     {
         crate::capture::native_overlay::disarm_scroll_focus_restore();
-        crate::front::demote_if_idle(app);
+        host::demote_if_idle();
     }
 }
 
@@ -1106,40 +1046,41 @@ fn release_state(generation: u64) {
 }
 
 /// 收起本会话的控制窗(代际不再匹配说明已被新会话接管/已由取消路径收起)。
-fn dismiss_control_window(app: &AppHandle, generation: u64) {
+fn dismiss_control_window(app: &CaptureHost, generation: u64) {
     if SCROLL_GENERATION.load(Ordering::SeqCst) == generation {
         dismiss_control_window_now(app);
     }
 }
 
 /// 新截取开始或应用退出:取消进行中的滚动会话(无输出);无会话时为 no-op。
-pub(crate) fn interrupt(app: &AppHandle) {
+pub(crate) fn interrupt(host: &impl HostArg) {
+    let app = host.capture_host();
     let state = SCROLL_STATE.load(Ordering::SeqCst);
     if !matches!(state, STATE_RUNNING | STATE_FINISH | STATE_FINISHING) {
         return;
     }
     SCROLL_STATE.store(STATE_CANCEL, Ordering::SeqCst);
     let generation = SCROLL_GENERATION.load(Ordering::SeqCst);
-    dismiss_control_window_now(app);
-    session::cancel_scroll_session(app, generation);
+    dismiss_control_window_now(&app);
+    session::cancel_scroll_session(&app, generation);
     SCROLL_STATE.store(STATE_IDLE, Ordering::SeqCst);
 }
 
 /// 控制窗被外部销毁(Alt+F4 等):按取消处理,不产出。
-pub(crate) fn handle_window_destroyed(app: &AppHandle) {
+pub(crate) fn handle_window_destroyed(host: &impl HostArg) {
     if SCROLL_STATE.load(Ordering::SeqCst) == STATE_RUNNING {
-        interrupt(app);
+        interrupt(host);
     }
 }
 
 /// 应用退出时清理会话状态与控制窗。
-pub(crate) fn shutdown(app: &AppHandle) {
-    interrupt(app);
-    dismiss_control_window_now(app);
+pub(crate) fn shutdown(host: &impl HostArg) {
+    interrupt(host);
+    dismiss_control_window_now(&host.capture_host());
 }
 
 fn run_session(
-    app: AppHandle,
+    app: CaptureHost,
     monitor: MonitorGeom,
     region: RegionSelection,
     annotations: Vec<Annotation>,
@@ -1204,7 +1145,7 @@ fn run_session(
             // 就绪期框内滚轮(低级钩子观察,不拦截):按滚轮方向推导轴向
             // 并开始;真实滚动由内容窗自己处理,本轮帧稍后兜底/拼接接管。
             if let Some(axis) = highlight::take_wheel_start_request() {
-                mark_session_started(&app, axis);
+                mark_session_started(&CaptureHost, axis);
             }
         }
         let requested = CaptureAxis::from_u8(SCROLL_AXIS_REQUEST.load(Ordering::SeqCst));
@@ -1323,7 +1264,7 @@ fn status_from(stitcher: &Stitcher, state: &str) -> ScrollStatus {
 /// 取消),未产生滚动内容时按「内容未变化」路径提示且不产出;达到上限时
 /// 附加提示(按滚动方向给出高度/宽度文案)。结果走现有预览完成路径。
 fn finish_session(
-    app: &AppHandle,
+    app: &CaptureHost,
     stitcher: Stitcher,
     annotations: &[Annotation],
     region: &RegionSelection,
@@ -1370,19 +1311,19 @@ fn finish_session(
 /// 控制窗前端消息:显式开始。就绪态下置 started(方向随之锁定、拼接与
 /// 自动 nudge 开始生效);已开始后是幂等 no-op。
 #[tauri::command]
-pub fn start_scroll_capture(app: AppHandle) -> Result<(), CaptureError> {
+pub fn start_scroll_capture() -> Result<(), CaptureError> {
     if SCROLL_STATE.load(Ordering::SeqCst) != STATE_RUNNING {
         return Err(CaptureError::api("error.capture.scroll_missing"));
     }
     let axis = CaptureAxis::from_u8(SCROLL_AXIS_REQUEST.load(Ordering::SeqCst));
-    mark_session_started(&app, axis);
+    mark_session_started(&CaptureHost, axis);
     hand_scroll_focus_back();
     Ok(())
 }
 
 /// 控制窗前端消息确认:请求完成(合成期间界面会显示进行中)。
 #[tauri::command]
-pub fn finish_scroll_capture(app: AppHandle) -> Result<(), CaptureError> {
+pub fn finish_scroll_capture() -> Result<(), CaptureError> {
     match SCROLL_STATE.compare_exchange(
         STATE_RUNNING,
         STATE_FINISH,
@@ -1394,7 +1335,7 @@ pub fn finish_scroll_capture(app: AppHandle) -> Result<(), CaptureError> {
                 ScrollStatus::new("running", CaptureAxis::default(), 0, 0, 0, false, 1)
             });
             emit_status(
-                &app,
+                &CaptureHost,
                 ScrollStatus {
                     state: "finishing".into(),
                     ..last
@@ -1458,8 +1399,8 @@ pub fn scroll_control_ready() {
 
 /// 控制窗前端消息:取消滚动会话,不写剪贴板、历史或磁盘。
 #[tauri::command]
-pub fn cancel_scroll_capture(app: AppHandle) {
-    interrupt(&app);
+pub fn cancel_scroll_capture() {
+    interrupt(&CaptureHost);
 }
 
 /// 控制窗晚于事件挂载时补拉当前状态。

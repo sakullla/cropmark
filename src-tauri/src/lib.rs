@@ -328,7 +328,6 @@ pub fn run() {
             app.manage(settings::SessionState::from_stored(stored));
             // R12:托盘安装前先解析界面语言,保证首帧托盘菜单即为当前语言。
             settings::apply_language(app.handle());
-            app.manage(capture::session::CaptureRuntime::default());
             app.manage(ocr::OcrRuntime::default());
             app.manage(qr::QrRuntime::default());
             // 托盘菜单构建会读取已记录的新版本,状态必须先于托盘安装托管。
@@ -523,7 +522,7 @@ pub fn run() {
                 pin::handle_destroyed(window.app_handle(), window.label());
                 // 预览窗销毁时收尾可能存在的贴图再标注会话(恢复来源贴图置顶)。
                 if window.label() == capture::ui::PREVIEW {
-                    capture::close_preview(window.app_handle().clone());
+                    capture::close_preview();
                 }
                 // R1:长截图控制窗被外部关闭(Alt+F4 等)按取消处理,不产出。
                 if window.label() == capture::scroll::WINDOW {
