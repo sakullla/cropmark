@@ -2062,6 +2062,19 @@ impl NativeApp {
                             notes.push(i18n::t("preview.copied_clean"))
                         }
                         crate::capture::ui::PreviewCopyState::Failed => {}
+                        crate::capture::ui::PreviewCopyState::Disabled
+                            if snapshot.mode == crate::hotkeys::CaptureMode::Fullscreen =>
+                        {
+                            let modifier = if cfg!(target_os = "macos") {
+                                "⌘"
+                            } else {
+                                "Ctrl+"
+                            };
+                            notes.push(i18n::tp(
+                                "preview.note.fullscreen_ready",
+                                &[("mod", modifier)],
+                            ));
+                        }
                         crate::capture::ui::PreviewCopyState::Disabled => {
                             notes.push(i18n::t("preview.copied_disabled"))
                         }

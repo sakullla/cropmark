@@ -6,7 +6,9 @@ use super::{CaptureHost, HostArg};
 use crate::host;
 use serde::{Deserialize, Serialize};
 
-use super::buffer::{crop_rgba, encode_png, rotate_frame_ccw, rotate_frame_cw, Frame};
+use super::buffer::{
+    crop_rgba, encode_png, rotate_frame_ccw, rotate_frame_cw, validate_frame, Frame,
+};
 use super::error::CaptureError;
 use super::geometry::{
     crop_from_logical, monitor_at_physical, monitor_dest, monitor_key, stitch_views,
@@ -70,6 +72,32 @@ impl Default for CaptureRuntime {
     }
 }
 
+// 原生预览直接读取 freeze。只在请求二进制载荷时才把画面编码为 PNG。
+#[derive(Clone)]
+struct PreviewMetadata {
+    annotations: Vec<Annotation>,
+    copy: ui::PreviewCopyState,
+}
+
+impl PreviewMetadata {
+    fn clean() -> Self {
+        Self {
+            annotations: Vec::new(),
+            copy: ui::PreviewCopyState::Disabled,
+        }
+    }
+
+    fn payload(&self, frame: &Frame) -> Result<PreviewPayload, CaptureError> {
+        let png = encode_png(frame)?;
+        Ok(ui::preview_payload(
+            frame,
+            &png,
+            self.copy,
+            &self.annotations,
+        ))
+    }
+}
+
 struct ActiveSession {
     mode: CaptureMode,
     busy: bool,
@@ -77,7 +105,7 @@ struct ActiveSession {
     hide: HideWait,
     freeze: Option<Frame>,
     overlay: Option<OverlayPayload>,
-    preview: Option<PreviewPayload>,
+    preview: Option<PreviewMetadata>,
     monitor: Option<MonitorGeom>,
     windows: Vec<ListedWindow>,
     clipboard: ClipboardGuard,
@@ -830,18 +858,17 @@ fn annotation_options_from(_app: &CaptureHost) -> super::selection::AnnotationOp
 }
 
 /// 原生覆盖层的一次会话形态。区域/录屏/长截图共用区域框选；窗口模式在
-/// 冻结帧上按平台窗口列表高亮；全屏模式把整帧直接作为固定工作区。
+/// 冻结帧上按平台窗口列表高亮。全屏截取直接打开预览，不需要选区壳。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[derive(Debug, Clone)]
 enum NativeWorkspaceMode {
     Region,
     Recording,
     Window(Vec<ListedWindow>),
-    Fullscreen,
 }
 
 /// 把会话形态换算成一次工作区请求。窗口模式把平台窗口矩形裁进冻结帧；
-/// 全屏模式固定整帧；录屏与区域共用可框选的区域工作区。
+/// 录屏与区域共用可框选的区域工作区。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn workspace_request_for(
     kind: &NativeWorkspaceMode,
@@ -851,7 +878,6 @@ fn workspace_request_for(
     match kind {
         NativeWorkspaceMode::Region => super::selection::WorkspaceRequest::region(),
         NativeWorkspaceMode::Recording => super::selection::WorkspaceRequest::recording(),
-        NativeWorkspaceMode::Fullscreen => super::selection::WorkspaceRequest::fullscreen(),
         NativeWorkspaceMode::Window(windows) => super::selection::WorkspaceRequest::from_listed(
             super::selection::WorkspaceMode::Window,
             windows,
@@ -869,7 +895,6 @@ async fn capture_region_native(
     app: &CaptureHost,
     generation: u64,
     kind: NativeWorkspaceMode,
-    fullscreen_target: Option<FullscreenTarget>,
 ) -> Result<(), CaptureError> {
     use super::native_overlay::{RegionOutcome, WorkspaceOutcome};
 
@@ -879,14 +904,7 @@ async fn capture_region_native(
         if crate::ui::delay::take_cancel() {
             return Err(CaptureError::cancelled());
         }
-        let (frame, monitor) = match fullscreen_target {
-            Some(target) => match target {
-                FullscreenTarget::Pointer => grab_pointer_screen(&handle)?,
-                FullscreenTarget::Monitor(key) => capture_keyed_monitor(&handle, &key)?,
-                FullscreenTarget::All => capture_all_monitors(&handle)?,
-            },
-            None => grab_pointer_screen(&handle)?,
-        };
+        let (frame, monitor) = grab_pointer_screen(&handle)?;
         let windows = match &kind {
             NativeWorkspaceMode::Window(windows) => windows.clone(),
             _ => Vec::new(),
@@ -1128,7 +1146,7 @@ fn start_scroll_session(
 /// R1 长截图模式:与区域截取共用原生选区壳;壳确认后进入滚动会话。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 async fn capture_long_capture(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
-    capture_region_native(app, generation, NativeWorkspaceMode::Region, None).await
+    capture_region_native(app, generation, NativeWorkspaceMode::Region).await
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -1367,7 +1385,7 @@ pub fn refresh_tray_menu(host: &impl HostArg) {
 
 #[cfg(any(windows, target_os = "macos"))]
 async fn capture_region(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
-    capture_region_native(app, generation, native_region_mode(app), None).await
+    capture_region_native(app, generation, native_region_mode(app)).await
 }
 
 /// 录屏模式复用区域框选,但请求类型保持 Recording,壳按录制入口校验格式。
@@ -1439,7 +1457,7 @@ async fn capture_region(app: &CaptureHost, generation: u64) -> Result<(), Captur
     match super::native_overlay::linux_workspace_shell() {
         super::native_overlay::LinuxWorkspaceShell::X11
         | super::native_overlay::LinuxWorkspaceShell::LayerShell => {
-            capture_region_native(app, generation, native_region_mode(app), None).await
+            capture_region_native(app, generation, native_region_mode(app)).await
         }
         super::native_overlay::LinuxWorkspaceShell::Portal => {
             match plan_portal_region(current_capture_mode_core(app)) {
@@ -1766,7 +1784,7 @@ async fn capture_window_mode(app: &CaptureHost, generation: u64) -> Result<(), C
     let windows = windows_for_window_mode(windows)?;
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
-        capture_region_native(app, generation, NativeWorkspaceMode::Window(windows), None).await
+        capture_region_native(app, generation, NativeWorkspaceMode::Window(windows)).await
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
@@ -1776,13 +1794,25 @@ async fn capture_window_mode(app: &CaptureHost, generation: u64) -> Result<(), C
     }
 }
 
+fn fullscreen_target_for_session(
+    session: Option<&ActiveSession>,
+    generation: u64,
+) -> Result<FullscreenTarget, CaptureError> {
+    session
+        .filter(|current| {
+            current.mode == CaptureMode::Fullscreen
+                && current.generation == generation
+                && !current.cancelled
+        })
+        .map(|current| current.fullscreen_target.clone())
+        .ok_or_else(CaptureError::cancelled)
+}
+
+// 全屏已经确定了取景范围。直接交给预览，避免再用一张铺满桌面的冻结帧等待确认。
 async fn capture_fullscreen(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
     let requested = with_session(app, |session| {
-        session
-            .as_ref()
-            .map(|current| current.fullscreen_target.clone())
-            .unwrap_or(FullscreenTarget::Pointer)
-    });
+        fullscreen_target_for_session(session.as_ref(), generation)
+    })?;
     let target = effective_fullscreen_target(super::capture_settings().multi_monitor, requested);
     #[cfg(target_os = "linux")]
     if matches!(
@@ -1791,33 +1821,21 @@ async fn capture_fullscreen(app: &CaptureHost, generation: u64) -> Result<(), Ca
     ) {
         return capture_portal_fullscreen(app, generation, target).await;
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    {
-        capture_region_native(
-            app,
-            generation,
-            NativeWorkspaceMode::Fullscreen,
-            Some(target),
-        )
-        .await
-    }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    {
-        let handle = app.clone();
-        host::spawn_blocking(move || {
-            let (frame, monitor) = match target {
-                FullscreenTarget::Pointer => grab_pointer_screen(&handle)?,
-                FullscreenTarget::Monitor(key) => capture_keyed_monitor(&handle, &key)?,
-                FullscreenTarget::All => capture_all_monitors(&handle)?,
-            };
-            if !session_matches_generation(&handle, generation) {
-                return Ok(());
-            }
-            deliver_fixed_frame(&handle, frame, Vec::new(), Some(monitor), Some(generation))
-        })
-        .await
-        .map_err(|_| CaptureError::api("error.capture.thread_failed"))?
-    }
+
+    let handle = app.clone();
+    host::spawn_blocking(move || {
+        if crate::ui::delay::take_cancel() || !session_matches_generation(&handle, generation) {
+            return Err(CaptureError::cancelled());
+        }
+        let (frame, _) = match target {
+            FullscreenTarget::Pointer => grab_pointer_screen(&handle)?,
+            FullscreenTarget::Monitor(key) => capture_keyed_monitor(&handle, &key)?,
+            FullscreenTarget::All => capture_all_monitors(&handle)?,
+        };
+        open_workspace_preview(&handle, frame, Vec::new(), Some(generation))
+    })
+    .await
+    .map_err(|_| CaptureError::api("error.capture.thread_failed"))?
 }
 
 async fn freeze_screen(
@@ -2172,12 +2190,12 @@ pub fn overlay_frame(app: &CaptureHost) -> Result<OverlayPayload, CaptureError> 
 }
 
 pub fn preview_frame(app: &CaptureHost) -> Result<PreviewPayload, CaptureError> {
-    with_session(app, |session| {
-        session
-            .as_ref()
-            .and_then(|item| item.preview.clone())
-            .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))
+    let (frame, metadata) = with_session(app, |session| {
+        let current = session.as_ref()?;
+        Some((current.freeze.clone()?, current.preview.clone()?))
     })
+    .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
+    metadata.payload(&frame)
 }
 
 /// 原生预览窗口的只读会话快照：冻结帧、随帧携带的标注、复制状态、贴图
@@ -2229,7 +2247,7 @@ fn preview_snapshot_core(app: &CaptureHost) -> Result<PreviewSnapshot, CaptureEr
             let (annotations, copy) = current
                 .preview
                 .as_ref()
-                .and_then(|payload| preview_carried(&payload.bytes))
+                .map(|metadata| (metadata.annotations.clone(), metadata.copy))
                 .unwrap_or_else(|| (Vec::new(), ui::PreviewCopyState::Disabled));
             Ok((
                 frame,
@@ -2253,6 +2271,7 @@ fn preview_snapshot_core(app: &CaptureHost) -> Result<PreviewSnapshot, CaptureEr
 
 /// 预览载荷头部（宽度/高度/缩放/复制状态/标注长度）之后是标注 JSON 与 PNG。
 /// 头部不完整或越界时返回 `None`，由调用方按无标注处理，不伪造内容。
+#[cfg(test)]
 fn preview_carried(bytes: &[u8]) -> Option<(Vec<Annotation>, ui::PreviewCopyState)> {
     const HEADER: usize = 24;
     if bytes.len() < HEADER {
@@ -2369,8 +2388,8 @@ fn adopt_frame(
     if busy {
         return Err(CaptureError::api(busy_key));
     }
-    let png = encode_png(&frame)?;
-    let preview = ui::preview_payload(&frame, &png, ui::PreviewCopyState::Disabled, &[]);
+    validate_frame(&frame)?;
+    let preview = PreviewMetadata::clean();
     with_session_mut(app, |session| {
         let mut current = ActiveSession::new(CaptureMode::Region, 0, Instant::now());
         current.busy = false;
@@ -3174,7 +3193,9 @@ fn finish_with_ttl(
     } else {
         frame
     };
-    let png = encode_png(&frame)?;
+    // 历史记录在后台编码。只在复制需要 PNG 时提前生成，并交给历史复用。
+    validate_frame(&frame)?;
+    let png = auto_copy.then(|| encode_png(&frame)).transpose()?;
     let encoded_at = started.elapsed();
     if is_cancelled(app) || finish_generation_stale(app, expected) {
         return Err(CaptureError::cancelled());
@@ -3182,11 +3203,9 @@ fn finish_with_ttl(
     // autoCopy 关闭时不写剪贴板;显式复制路径不受此开关影响。
     // 美化只写剪贴板副本。冻结帧、预览载荷、历史、贴图和 OCR 继续用未美化帧,
     // 静默保存因此只在写盘时美化一次。
-    let clipboard_error = if auto_copy {
-        write_finish_clipboard(app, &frame, &png).err()
-    } else {
-        None
-    };
+    let clipboard_error = png
+        .as_deref()
+        .and_then(|bytes| write_finish_clipboard(app, &frame, bytes).err());
     let copied_at = started.elapsed();
     let clipboard_written = auto_copy && clipboard_error.is_none();
     let copy_state = match (auto_copy, clipboard_error.is_none()) {
@@ -3194,58 +3213,40 @@ fn finish_with_ttl(
         (true, true) => ui::PreviewCopyState::Copied,
         (true, false) => ui::PreviewCopyState::Failed,
     };
-    let preview_annotations: &[Annotation] = if disposition == FinishDisposition::Preview {
-        &annotations
-    } else {
-        &[]
-    };
-    let preview = ui::preview_payload(&frame, &png, copy_state, preview_annotations);
+    let preview = (disposition == FinishDisposition::Preview).then_some(PreviewMetadata {
+        annotations,
+        copy: copy_state,
+    });
     // 编码/剪贴板写入期间会话可能已被 stale 重置替换:替换后不再提交状态、
     // 不打开预览,旧帧不得污染新会话(ADR-16)。
-    if is_cancelled(app) || finish_generation_stale(app, expected) {
-        return Err(CaptureError::cancelled());
-    }
-    with_session_mut(app, |session| {
-        if let Some(current) = session.as_mut() {
-            if clipboard_written {
-                current.clipboard.commit_success();
-            }
-            current.freeze = Some(frame.clone());
-            current.preview = Some(preview);
-            // R6:新预览载荷对应新坐标系,变换历史随之作废。
-            current.preview_transforms.reset();
-            current.file_written = false;
+    let (mode, generation) = with_session_mut(app, |session| {
+        let current = session
+            .as_mut()
+            .filter(|s| !s.cancelled && !generation_mismatch(s, expected))
+            .ok_or_else(CaptureError::cancelled)?;
+        if clipboard_written {
+            current.clipboard.commit_success();
         }
-    });
+        current.freeze = Some(frame.clone());
+        current.preview = preview;
+        current.preview_transforms.reset();
+        current.file_written = false;
+        Ok((current.mode, current.generation))
+    })?;
     ui::hide_window(app, ui::OVERLAY);
     ui::hide_window(app, ui::DELAY);
     ui::hide_window(app, ui::ERROR);
-    let quiet_deadline = match disposition {
-        FinishDisposition::Preview => {
-            ui::open_preview(app, &frame)?;
-            with_session_mut(app, |session| {
-                if let Some(current) = session.as_mut() {
-                    finish_transition(
-                        current,
-                        FinishDisposition::Preview,
-                        Instant::now(),
-                        frame_ttl,
-                    );
-                }
-            });
-            None
-        }
-        FinishDisposition::Quiet => {
-            let mut deadline = None;
-            with_session_mut(app, |session| {
-                if let Some(current) = session.as_mut() {
-                    finish_transition(current, FinishDisposition::Quiet, Instant::now(), frame_ttl);
-                    deadline = current.frame_deadline;
-                }
-            });
-            deadline
-        }
-    };
+    if disposition == FinishDisposition::Preview {
+        ui::open_preview(app, &frame)?;
+    }
+    let quiet_deadline = with_session_mut(app, |session| {
+        let current = session
+            .as_mut()
+            .filter(|s| !s.cancelled && s.generation == generation)
+            .ok_or_else(CaptureError::cancelled)?;
+        finish_transition(current, disposition, Instant::now(), frame_ttl);
+        Ok(current.frame_deadline)
+    })?;
     if let Some(deadline) = quiet_deadline {
         spawn_frame_ttl_cleanup(app.clone(), deadline);
     }
@@ -3264,18 +3265,14 @@ fn finish_with_ttl(
         set_last_error(app, Some(error.clone()));
         let _ = ui::open_error(app, error);
     }
-    // R2:history.enabled 时把最终帧写入本地历史;编码、缩略图与索引写入
-    // 全部在 spawn_blocking 内,不阻塞完成路径。模式随这条记录写入索引(R7)。
-    let mode = current_capture_mode(app);
-    let (width, height, bytes) = (frame.width, frame.height, png.len());
-    // 历史落盘复用上面已编码的同一份 PNG,不再对相同像素做第二次编码。
-    host::record_capture(frame, mode, Some(png));
+    let (width, height) = (frame.width, frame.height);
+    host::record_capture(frame, Some(mode), png);
     host::restore_pins();
     if take_cursor_unavailable(app) {
         ui::show_toast_key(app, "toast.cursor_unavailable");
     }
     log::info!(
-        "capture end size={width}x{height} bytes={bytes} disposition={}",
+        "capture end size={width}x{height} disposition={}",
         match disposition {
             FinishDisposition::Preview => "preview",
             FinishDisposition::Quiet => "quiet",
@@ -3647,29 +3644,6 @@ impl PreviewTransforms {
     }
 }
 
-/// 变换后的预览载荷与取字结果回写:仅当会话仍是此次变换的代际且未取消时
-/// 才替换预览载荷,避免旧变换污染新会话。
-fn commit_preview_rebase(
-    app: &CaptureHost,
-    generation: u64,
-    rebase: &PreviewRebase,
-) -> Result<(), CaptureError> {
-    let png = encode_png(&rebase.frame)?;
-    with_session_mut(app, |session| {
-        if let Some(current) = session.as_mut() {
-            if current.generation == generation && !current.cancelled {
-                current.preview = Some(ui::preview_payload(
-                    &rebase.frame,
-                    &png,
-                    ui::PreviewCopyState::Disabled,
-                    &[],
-                ));
-            }
-        }
-    });
-    Ok(())
-}
-
 /// R6:在当前预览会话上应用一次旋转/裁剪:重基帧、标注与取字结果,并写回
 /// 会话冻结帧与预览载荷。无预览会话时拒绝,不作用于其它窗口。
 fn apply_preview_transform(
@@ -3680,7 +3654,7 @@ fn apply_preview_transform(
     // 取字结果与帧同源:先取最近一次识别(进行中的识别持锁完成后返回),
     // 变换后写回重映射结果,保证 copy_ocr_* 与图上高亮使用新帧坐标。
     let ocr: Option<crate::ocr::OcrDocument> = None;
-    let (rebase, generation) = with_session_mut(app, |session| {
+    with_session_mut(app, |session| {
         let current = session
             .as_mut()
             .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
@@ -3695,15 +3669,14 @@ fn apply_preview_transform(
             .preview_transforms
             .push(&frame, op, annotations, ocr)?;
         current.freeze = Some(rebase.frame.clone());
-        Ok((rebase, current.generation))
-    })?;
-    commit_preview_rebase(app, generation, &rebase)?;
-    Ok(rebase)
+        current.preview = Some(PreviewMetadata::clean());
+        Ok(rebase)
+    })
 }
 
 /// R6:撤销/重放一次预览变换;无预览会话或历史到头时拒绝。
 fn step_preview_transform(app: &CaptureHost, forward: bool) -> Result<PreviewRebase, CaptureError> {
-    let (rebase, generation) = with_session_mut(app, |session| {
+    with_session_mut(app, |session| {
         let current = session
             .as_mut()
             .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
@@ -3716,13 +3689,12 @@ fn step_preview_transform(app: &CaptureHost, forward: bool) -> Result<PreviewReb
             current.preview_transforms.undo()?
         };
         current.freeze = Some(rebase.frame.clone());
-        Ok((rebase, current.generation))
-    })?;
-    commit_preview_rebase(app, generation, &rebase)?;
-    Ok(rebase)
+        current.preview = Some(PreviewMetadata::clean());
+        Ok(rebase)
+    })
 }
 
-/// 变换命令的公共异步外壳:PNG 编码与等待进行中的取字识别都不允许占用
+/// 变换命令的公共异步外壳:像素变换与等待进行中的取字识别都不允许占用
 /// 主线程(与贴图/识别命令同一约定),统一放到阻塞线程池执行。
 async fn run_preview_transform(
     app: CaptureHost,
@@ -4026,7 +3998,7 @@ mod tests {
                     }
                     CaptureMode::Fullscreen => {
                         assert!(!steps.contains(&SessionStep::ShowOverlayOnFreeze));
-                        assert_eq!(workspace_route(true), WorkspaceRoute::Overlay);
+                        assert_eq!(steps.last(), Some(&SessionStep::OpenPreview));
                     }
                     // R1:长截图无热键,不进入 `CaptureMode::ALL`。
                     CaptureMode::LongCapture => unreachable!("LongCapture is not a hotkey mode"),
@@ -4132,11 +4104,24 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_delivers_workspace_overlay() {
-        let steps = session_steps(false, 0);
-        assert!(!steps.contains(&SessionStep::ShowOverlayOnFreeze));
-        assert_eq!(workspace_route(true), WorkspaceRoute::Overlay);
-        assert_ne!(workspace_route(true), WorkspaceRoute::Preview);
+    fn fullscreen_preview_uses_only_the_requested_live_session() {
+        let mut session = ActiveSession::new(CaptureMode::Fullscreen, 0, Instant::now());
+        let id = session.generation;
+        for target in [
+            FullscreenTarget::Pointer,
+            FullscreenTarget::Monitor("right".into()),
+            FullscreenTarget::All,
+        ] {
+            session.fullscreen_target = target.clone();
+            assert_eq!(
+                fullscreen_target_for_session(Some(&session), id).unwrap(),
+                target
+            );
+        }
+        assert!(fullscreen_target_for_session(None, id).is_err());
+        assert!(fullscreen_target_for_session(Some(&session), id + 1).is_err());
+        session.cancelled = true;
+        assert!(fullscreen_target_for_session(Some(&session), id).is_err());
     }
 
     #[test]
@@ -5288,7 +5273,7 @@ mod tests {
 
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[test]
-    fn workspace_requests_route_region_window_fullscreen_and_recording() {
+    fn workspace_requests_route_region_window_and_recording() {
         use crate::capture::selection::WorkspaceMode;
 
         let monitor = MonitorGeom::from_physical("main", 100, 50, 1920, 1080, 1.0);
@@ -5305,10 +5290,6 @@ mod tests {
         assert_eq!(
             workspace_request_for(&NativeWorkspaceMode::Recording, &monitor, &frame).mode,
             WorkspaceMode::Recording
-        );
-        assert_eq!(
-            workspace_request_for(&NativeWorkspaceMode::Fullscreen, &monitor, &frame).mode,
-            WorkspaceMode::Fullscreen
         );
         let listed = listed_window("w1");
         let request = workspace_request_for(
@@ -5350,12 +5331,14 @@ mod tests {
             color: crate::annotate::DEFAULT_COLOR.into(),
             stroke_width: None,
         }];
-        let payload = ui::preview_payload(
-            &frame,
-            b"PNG",
-            ui::PreviewCopyState::Copied,
-            &annotations,
-        );
+        let metadata = PreviewMetadata {
+            annotations: annotations.clone(),
+            copy: ui::PreviewCopyState::Copied,
+        };
+        let payload = metadata.payload(&frame).unwrap();
+        let json_len = u32::from_le_bytes(payload.bytes[20..24].try_into().unwrap()) as usize;
+        let decoded = super::super::buffer::decode_png(&payload.bytes[24 + json_len..]).unwrap();
+        assert_eq!(decoded.rgba, frame.rgba);
         let (carried, copy) = preview_carried(&payload.bytes).expect("header parses");
         assert_eq!(carried, annotations);
         assert_eq!(copy, ui::PreviewCopyState::Copied);

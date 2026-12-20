@@ -2275,6 +2275,10 @@
     "zh-CN": "自动复制失败，可点击复制重试。",
     "en": "Automatic copy failed; click Copy to try again."
   },
+  "preview.note.fullscreen_ready": {
+    "zh-CN": "已截取全屏 · {mod}C 复制 · {mod}S 保存",
+    "en": "Fullscreen captured · {mod}C to copy · {mod}S to save"
+  },
   "preview.copied_disabled": {
     "zh-CN": "未自动复制，可点击复制。",
     "en": "Not copied automatically; click Copy."
