@@ -283,7 +283,7 @@ mod tests {
     /// 不得因非整数缩放退化为二值锯齿或偏心椭圆。
     #[test]
     fn fractional_dpi_icons_preserve_antialiasing_and_symmetry() {
-        for size in [30u32, 36, 42] {
+        for size in [30u32, 36, 42, 88] {
             for name in [
                 IconName::Arrow,
                 IconName::Ellipse,
@@ -318,6 +318,21 @@ mod tests {
                     assert_eq!(a, my, "ellipse@{size} y-asymmetry at ({x},{y})");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn draw_stays_sharp_across_one_to_four_x_dpi() {
+        for size in [20i32, 33, 44, 66, 88] {
+            let canvas = (size + 16) as u32;
+            let center = canvas as i32 / 2;
+            let mut buf = vec![0u8; (canvas * canvas * 4) as usize];
+            draw(&mut buf, canvas, canvas, SelectionAction::Copy, center, center, size, INK);
+            let solid = buf.chunks_exact(4).filter(|px| px[3] >= 240).count();
+            assert!(
+                solid >= size as usize,
+                "size {size} should keep solid stroke cores, got {solid}"
+            );
         }
     }
 }

@@ -19,7 +19,7 @@ pub use snap_worker::SnapWorker;
 use crate::annotate::{Annotation, Point, DEFAULT_COLOR};
 use crate::capture::geometry::PhysicalRect;
 use crate::capture::snap::{
-    SnapCapability, SnapContext, SnapRequest, SnapResult, SnapStack, SnapStep,
+    SnapCapability, SnapContext, SnapKind, SnapRequest, SnapResult, SnapStack, SnapStep,
 };
 use crate::capture::windows_list::ListedWindow;
 use composer::{ChromeMetrics, IntRect};
@@ -706,6 +706,8 @@ pub struct Scene {
     /// R7:当前悬停吸附高亮(冻结帧物理像素);仅尚无选区、悬停在窗口/控件
     /// 边界上时存在。尺寸徽标随它更新,点击采纳为选区。
     pub snap_highlight: Option<PhysicalRect>,
+    /// R7:当前悬停吸附目标的语义类型(窗口/控件);用于高亮视觉区分与徽标前缀。
+    pub snap_kind: Option<SnapKind>,
     /// 菜单/「更多」列表内部滚动。绘制与命中共用。
     pub menu_scroll: i32,
 }
@@ -1106,6 +1108,21 @@ impl SelectionEngine {
         self.snap_stack.frame_rect(self.snap_index)
     }
 
+    /// R7:当前悬停吸附目标的层级类型(窗口/控件);无高亮时为 None。
+    pub fn snap_kind(&self) -> Option<SnapKind> {
+        if self.workspace_mode == WorkspaceMode::Window {
+            return self
+                .workspace_hovered
+                .and_then(|index| self.workspace_windows.get(index))
+                .map(|_| SnapKind::Window);
+        }
+        if self.state != EngineState::Idle || !self.snap_enabled {
+            return None;
+        }
+        self.snap_stack.frame_rect(self.snap_index)?;
+        self.snap_stack.get(self.snap_index).map(|hit| hit.kind)
+    }
+
     /// 已确认图元(相对冻结帧物理像素)。
     pub fn annotations(&self) -> &[Annotation] {
         &self.annotations
@@ -1304,6 +1321,7 @@ impl SelectionEngine {
             menu_anchor: self.menu_anchor,
             more_open: self.more_open,
             snap_highlight: self.snap_highlight(),
+            snap_kind: self.snap_kind(),
             menu_scroll: self.menu_scroll,
         }
     }
@@ -6214,4 +6232,54 @@ mod tests {
         assert_eq!(evdev_text(1, false), None);
     }
 
+    #[test]
+    fn scene_exposes_snap_kind_for_control_window_and_window_workspace() {
+        #[derive(Debug)]
+        struct StubProvider;
+        impl SnapProvider for StubProvider {
+            fn capability(&self) -> SnapCapability {
+                SnapCapability::Full
+            }
+            fn hit(&self, _context: SnapContext, _x: i32, _y: i32) -> SnapStack {
+                SnapStack::empty()
+            }
+        }
+        static PROVIDER: StubProvider = StubProvider;
+
+        let mut engine = SelectionEngine::new(400, 300, FeatureFlags::default()).with_snap(
+            &PROVIDER,
+            SnapContext::new((0, 0), (0, 0), 1.0),
+        );
+        engine.handle_event(InputEvent::PointerMove { x: 100, y: 100 });
+        let req = engine.take_snap_request().expect("snap request");
+        let stack = SnapStack::new(vec![
+            crate::capture::snap::SnapHit {
+                kind: SnapKind::Control,
+                rect: crate::capture::snap::SnapRect::new(80, 80, 60, 40),
+                label: Some("Button".into()),
+            },
+            crate::capture::snap::SnapHit {
+                kind: SnapKind::Window,
+                rect: crate::capture::snap::SnapRect::new(20, 20, 300, 200),
+                label: Some("Window".into()),
+            },
+        ]);
+        assert!(engine.apply_snap_result(SnapResult {
+            generation: req.generation,
+            cursor: req.cursor,
+            stack,
+        }));
+        assert_eq!(engine.scene().snap_kind, Some(SnapKind::Control));
+        engine.handle_event(InputEvent::Wheel { delta: 1 });
+        assert_eq!(engine.scene().snap_kind, Some(SnapKind::Window));
+
+        // Window workspace mode reports SnapKind::Window while hovering a listed window.
+        let listed = vec![listed_window("top", "Top", 20, 20, 120, 80)];
+        let request =
+            WorkspaceRequest::from_listed(WorkspaceMode::Window, &listed, (0, 0), (320, 200));
+        let mut ws = SelectionEngine::new(320, 200, FeatureFlags::default()).with_workspace(request);
+        assert_eq!(ws.scene().snap_kind, None);
+        ws.handle_event(InputEvent::PointerMove { x: 40, y: 40 });
+        assert_eq!(ws.scene().snap_kind, Some(SnapKind::Window));
+    }
 }
