@@ -806,7 +806,14 @@ where
                     return Err(DownloadError::Stalled(stall_timeout));
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(DownloadError::Cancelled);
+                }
+                return Err(DownloadError::Failed(
+                    "update download stream disconnected unexpectedly".into(),
+                ));
+            }
         }
     }
     if cancel.load(Ordering::Relaxed) {
@@ -1567,5 +1574,56 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
             dir_path
         };
         assert!(!temp_path.exists());
+    }
+
+    struct PanickingTestReader {
+        first_chunk: Option<Vec<u8>>,
+    }
+
+    impl Read for PanickingTestReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(chunk) = self.first_chunk.take() {
+                let len = chunk.len().min(buf.len());
+                buf[..len].copy_from_slice(&chunk[..len]);
+                return Ok(len);
+            }
+            panic!("simulated reader thread abort");
+        }
+    }
+
+    #[test]
+    fn stream_download_fails_on_unexpected_reader_disconnect_and_cleans_temp_dir() {
+        let temp_path = {
+            let temp = tempfile::Builder::new()
+                .prefix(DOWNLOAD_DIR_PREFIX)
+                .tempdir()
+                .unwrap();
+            let dir_path = temp.path().to_path_buf();
+            let path = dir_path.join("pkg.exe");
+            let mut file = File::create(&path).unwrap();
+            let cancel = AtomicBool::new(false);
+            let reader = PanickingTestReader {
+                first_chunk: Some(b"partial".to_vec()),
+            };
+            let result = stream_reader_to_file(
+                reader,
+                &mut file,
+                Some(64),
+                1024,
+                Duration::from_secs(2),
+                &cancel,
+                &mut |_| {},
+            );
+            assert!(
+                matches!(result, Err(DownloadError::Failed(ref msg)) if msg.contains("disconnected")),
+                "expected unexpected disconnect failure, got {result:?}"
+            );
+            drop(file);
+            dir_path
+        };
+        assert!(
+            !temp_path.exists(),
+            "disconnected download must remove temp dir"
+        );
     }
 }

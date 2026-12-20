@@ -197,6 +197,7 @@ impl UpdateCoordinator {
                 };
             }
             Err(error) => {
+                publish_known(None);
                 self.phase = UpdatePhase::Failed {
                     kind: FailureKind::Check,
                     message: i18n::tp("updates.check_failed", &[("error", &error)]),
@@ -209,13 +210,13 @@ impl UpdateCoordinator {
 
     /// 启动静默检查发现新版本：仅在空闲态写入，不打断用户已触发的检查或安装。
     pub(crate) fn apply_startup_available(&mut self, release: ReleaseInfo) -> bool {
+        if !matches!(self.phase, UpdatePhase::Idle) {
+            return false;
+        }
         publish_known(Some(KnownUpdate {
             version: release.latest.clone(),
             url: release.url.clone(),
         }));
-        if !matches!(self.phase, UpdatePhase::Idle) {
-            return false;
-        }
         self.generation = self.generation.wrapping_add(1);
         self.phase = UpdatePhase::Available(release);
         true
@@ -480,8 +481,9 @@ pub fn start_startup_check() {
             match fetch_release_info(current_install_form()) {
                 Ok(Some(release)) => {
                     log::info!("update available latest={}", release.latest);
-                    let _ = lock(&COORDINATOR).apply_startup_available(release);
-                    notify_listeners();
+                    if lock(&COORDINATOR).apply_startup_available(release) {
+                        notify_listeners();
+                    }
                 }
                 Ok(None) => log::info!("update check up to date"),
                 Err(error) => log::warn!("update check failed: {error}"),
@@ -896,6 +898,9 @@ mod tests {
 
     const PAGE: &str = "https://github.com/sakullla/cropmark/releases/tag/v9.9.9";
 
+    /// 串行化读写进程级 `KNOWN_UPDATE` 的单元测试，避免并行测试互相污染。
+    static KNOWN_TEST_GUARD: Mutex<()> = Mutex::new(());
+
     fn sample_release(form: InstallForm) -> ReleaseInfo {
         ReleaseInfo {
             current: "0.4.2".into(),
@@ -930,6 +935,8 @@ mod tests {
 
     #[test]
     fn known_update_is_cleared_when_already_current() {
+        let _guard = lock(&KNOWN_TEST_GUARD);
+        publish_known(None);
         publish_known_from_status(&UpdateStatus::Available {
             current: "0.3.36".into(),
             latest: "0.4.0".into(),
@@ -956,6 +963,7 @@ mod tests {
 
     #[test]
     fn coordinator_prevents_reentrant_checks_and_installs() {
+        let _guard = lock(&KNOWN_TEST_GUARD);
         let mut coord = UpdateCoordinator::default();
         let gen1 = coord.begin_check().expect("initial check allowed");
         assert_eq!(coord.begin_check(), None, "duplicate check must be rejected");
@@ -991,6 +999,7 @@ mod tests {
 
     #[test]
     fn coordinator_cancel_sets_flag_advances_generation_and_isolates_stale_events() {
+        let _guard = lock(&KNOWN_TEST_GUARD);
         let mut coord = UpdateCoordinator::default();
         let check_gen = coord.begin_check().unwrap();
         let release = sample_release(InstallForm::WindowsNsis);
@@ -1018,6 +1027,7 @@ mod tests {
 
     #[test]
     fn coordinator_preserves_release_on_failure_and_allows_retry() {
+        let _guard = lock(&KNOWN_TEST_GUARD);
         let mut coord = UpdateCoordinator::default();
         let check_gen = coord.begin_check().unwrap();
         let release = sample_release(InstallForm::MacOsApp);
@@ -1043,6 +1053,7 @@ mod tests {
 
     #[test]
     fn coordinator_unrecognized_install_form_cannot_begin_in_app_install() {
+        let _guard = lock(&KNOWN_TEST_GUARD);
         let mut coord = UpdateCoordinator::default();
         let check_gen = coord.begin_check().unwrap();
         let release = sample_release(InstallForm::Unrecognized);
@@ -1053,10 +1064,54 @@ mod tests {
 
     #[test]
     fn coordinator_startup_update_does_not_override_active_check() {
+        let _guard = lock(&KNOWN_TEST_GUARD);
+        publish_known(None);
         let mut coord = UpdateCoordinator::default();
-        let _active = coord.begin_check().unwrap();
+        let active = coord.begin_check().unwrap();
         assert!(!coord.apply_startup_available(sample_release(InstallForm::WindowsNsis)));
         assert_eq!(coord.snapshot().phase, UpdatePhase::Checking);
+        assert_eq!(
+            known_update_snapshot(),
+            None,
+            "rejected startup update must not pollute known_update_snapshot"
+        );
+
+        // 手动检查失败后，启动检查同样不得覆盖或污染托盘已知更新。
+        assert!(coord.finish_check(active, Err("network offline".into())));
+        assert!(!coord.apply_startup_available(sample_release(InstallForm::WindowsNsis)));
+        assert!(matches!(
+            coord.snapshot().phase,
+            UpdatePhase::Failed {
+                kind: FailureKind::Check,
+                release: None,
+                ..
+            }
+        ));
+        assert_eq!(known_update_snapshot(), None);
+    }
+
+    #[test]
+    fn coordinator_failed_recheck_clears_stale_known_update() {
+        let _guard = lock(&KNOWN_TEST_GUARD);
+        publish_known(None);
+        let mut coord = UpdateCoordinator::default();
+        let release = sample_release(InstallForm::WindowsNsis);
+        assert!(coord.apply_startup_available(release.clone()));
+        assert_eq!(
+            known_update_snapshot(),
+            Some(KnownUpdate {
+                version: release.latest.clone(),
+                url: release.url.clone(),
+            })
+        );
+
+        let recheck = coord.begin_check().unwrap();
+        assert!(coord.finish_check(recheck, Err("timeout".into())));
+        assert_eq!(
+            known_update_snapshot(),
+            None,
+            "failed manual check must clear stale known_update so tray matches About card"
+        );
     }
 
     #[test]

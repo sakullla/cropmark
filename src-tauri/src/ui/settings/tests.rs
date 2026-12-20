@@ -924,3 +924,24 @@ fn clicking_filename_template_token_chip_persists_template_immediately() {
     let saved = last_save(harness.state()).expect("token chip click must emit SettingsCommand::Save");
     assert_eq!(saved.export.filename_template, after);
 }
+
+#[test]
+fn about_card_visibility_requires_empty_search_query() {
+    let mut view = SettingsView::new(StoredSettings::default(), autostart());
+    assert!(!view.is_about_card_visible());
+
+    view.section = Section::About;
+    assert!(view.is_about_card_visible());
+
+    view.search = "   ".into();
+    assert!(view.is_about_card_visible());
+
+    view.search = "hotkey".into();
+    assert!(
+        !view.is_about_card_visible(),
+        "active search query can filter out About update card"
+    );
+
+    view.search.clear();
+    assert!(view.is_about_card_visible());
+}

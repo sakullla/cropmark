@@ -786,8 +786,7 @@ impl NativeApp {
             .is_some_and(|renderer| renderer.window().is_visible().unwrap_or(false))
         {
             if let Some(WindowView::Hub(hub)) = self.views.get(&WindowKey::Hub) {
-                return hub.active_tab == HubTab::Settings
-                    && hub.settings.section == super::settings::Section::About;
+                return hub.active_tab == HubTab::Settings && hub.settings.is_about_card_visible();
             }
         }
         if self
@@ -796,7 +795,7 @@ impl NativeApp {
             .is_some_and(|renderer| renderer.window().is_visible().unwrap_or(false))
         {
             if let Some(WindowView::Settings(settings)) = self.views.get(&WindowKey::Settings) {
-                return settings.section == super::settings::Section::About;
+                return settings.is_about_card_visible();
             }
         }
         false

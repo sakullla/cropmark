@@ -286,6 +286,11 @@ impl SettingsView {
         }
     }
 
+    /// 关于页更新卡片当前是否处于无搜索遮挡的直显状态（供运行时判定是否压制后台失败 Toast）。
+    pub fn is_about_card_visible(&self) -> bool {
+        self.section == Section::About && self.search.trim().is_empty()
+    }
+
     pub fn set_autostart(&mut self, state: AutostartState) {
         self.autostart_rejection = state.rejection.clone();
         self.autostart = state;
