@@ -206,6 +206,40 @@ enum SystemFontCache {
     Unavailable,
 }
 
+impl SystemFontCache {
+    fn release(&mut self) -> bool {
+        if matches!(*self, Self::Loaded(_)) {
+            *self = Self::Unloaded;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn is_loaded(&self) -> bool {
+        matches!(*self, Self::Loaded(_))
+    }
+
+    #[cfg(test)]
+    fn load_with(&mut self, loader: impl FnOnce() -> Option<LoadedFont>) -> Option<LoadedFont> {
+        match self {
+            Self::Loaded(font) => return Some(font.clone()),
+            Self::Unavailable => return None,
+            Self::Unloaded => {}
+        }
+        match loader() {
+            Some(font) => {
+                *self = Self::Loaded(font.clone());
+                Some(font)
+            }
+            None => {
+                *self = Self::Unavailable;
+                None
+            }
+        }
+    }
+}
+
 static SYSTEM_FONT: Mutex<SystemFontCache> = Mutex::new(SystemFontCache::Unloaded);
 
 fn fallback_raster_candidates() -> Vec<PathBuf> {
@@ -317,19 +351,7 @@ pub fn release_system_cjk() -> bool {
     let mut cache = SYSTEM_FONT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if matches!(*cache, SystemFontCache::Loaded(_)) {
-        *cache = SystemFontCache::Unloaded;
-        return true;
-    }
-    false
-}
-
-#[cfg(test)]
-pub(crate) fn system_cjk_cached() -> bool {
-    let cache = SYSTEM_FONT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    matches!(*cache, SystemFontCache::Loaded(_))
+    cache.release()
 }
 
 #[cfg(test)]
@@ -450,12 +472,44 @@ mod tests {
         };
         let second = system_cjk_font().expect("cached font");
         assert!(Arc::ptr_eq(&first, &second), "must share one backing Arc");
-        assert!(system_cjk_cached());
-        drop(first);
-        drop(second);
-        assert!(release_system_cjk());
-        assert!(!system_cjk_cached());
-        // 下次需要时透明重载。
-        assert!(system_cjk_font().is_some());
+
+        // 使用独立局部缓存实例验证共享、释放与重载，避免并行测试共享全局静态缓存竞态。
+        let mut cache = SystemFontCache::Unloaded;
+        let mut loads = 0usize;
+        let make_font = || {
+            loads += 1;
+            Some(LoadedFont {
+                path: PathBuf::from("test-system-cjk.ttf"),
+                font: Arc::new(SharedFontVec(
+                    ab_glyph::FontVec::try_from_vec(BUNDLED_CJK.to_vec()).expect("bundled cjk"),
+                )),
+                face_index: 0,
+            })
+        };
+        let a = cache.load_with(make_font).expect("first load");
+        let b = cache.load_with(|| panic!("must hit cache")).expect("cached");
+        assert!(Arc::ptr_eq(&a.font, &b.font));
+        assert_eq!(loads, 1);
+        assert!(cache.is_loaded());
+        drop(a);
+        drop(b);
+        assert!(cache.release());
+        assert!(!cache.is_loaded());
+        assert!(!cache.release());
+        let reloaded = cache
+            .load_with(|| {
+                loads += 1;
+                Some(LoadedFont {
+                    path: PathBuf::from("test-system-cjk.ttf"),
+                    font: Arc::new(SharedFontVec(
+                        ab_glyph::FontVec::try_from_vec(BUNDLED_CJK.to_vec()).expect("bundled cjk"),
+                    )),
+                    face_index: 0,
+                })
+            })
+            .expect("reload after release");
+        assert_eq!(loads, 2);
+        assert!(cache.is_loaded());
+        drop(reloaded);
     }
 }
