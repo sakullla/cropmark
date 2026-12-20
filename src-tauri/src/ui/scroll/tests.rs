@@ -227,3 +227,84 @@ fn scroll_window_never_steals_keyboard_focus_and_passes_accessibility() {
         .query_by_label(&i18n::t("scroll.axis.locked"))
         .is_some());
 }
+
+#[test]
+fn english_scroll_hud_fits_within_320x232_without_horizontal_overflow() {
+    use crate::i18n::Language;
+
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 232.0));
+    for (state_name, axis, appended) in [
+        ("ready", CaptureAxis::Vertical, 0),
+        ("running", CaptureAxis::Vertical, 1280),
+        ("running", CaptureAxis::Horizontal, 1280),
+        ("unchanged", CaptureAxis::Vertical, 640),
+        ("no_match", CaptureAxis::Vertical, 640),
+    ] {
+        let mut view = ScrollView::new();
+        view.set_test_language(Language::En);
+        view.apply_status(Some(status(
+            state_name,
+            axis,
+            880,
+            2160,
+            appended,
+            appended > 0,
+        )));
+        let mut harness = harness(view);
+        harness.run();
+
+        let finish_rect = harness
+            .get_by_label(&i18n::tr(Language::En, "scroll.finish"))
+            .rect();
+        let cancel_rect = harness
+            .get_by_label(&i18n::tr(Language::En, "scroll.cancel"))
+            .rect();
+        assert!(
+            bounds.contains_rect(finish_rect),
+            "English {state_name} ({axis:?}): Finish button {finish_rect:?} overflowed {bounds:?}"
+        );
+        assert!(
+            bounds.contains_rect(cancel_rect),
+            "English {state_name} ({axis:?}): Cancel button {cancel_rect:?} overflowed {bounds:?}"
+        );
+
+        let status_key = match (state_name, axis) {
+            ("ready", _) => "scroll.status.ready",
+            ("running", CaptureAxis::Horizontal) => "scroll.status.running.horizontal",
+            ("running", CaptureAxis::Vertical) => "scroll.status.running",
+            ("unchanged", CaptureAxis::Horizontal) => "scroll.status.unchanged.horizontal",
+            ("unchanged", CaptureAxis::Vertical) => "scroll.status.unchanged",
+            ("no_match", _) => "scroll.status.no_match",
+            _ => unreachable!(),
+        };
+        let status_rect = harness
+            .get_by_label(&i18n::tr(Language::En, status_key))
+            .rect();
+        assert!(
+            status_rect.max.x <= bounds.max.x + 0.5,
+            "English {state_name} ({axis:?}): status label {status_rect:?} overflowed width 320"
+        );
+
+        if appended > 0 {
+            let pct = format!(
+                "{}%",
+                (harness.state().0.progress().expect("progress") * 100.0).round() as u32
+            );
+            let pct_rect = harness.get_by_label(&pct).rect();
+            assert!(
+                pct_rect.max.x <= bounds.max.x + 0.5,
+                "English {state_name}: progress percentage {pct} ({pct_rect:?}) clipped horizontally"
+            );
+        }
+
+        if state_name == "running" && axis == CaptureAxis::Vertical {
+            let hint_rect = harness
+                .get_by_label(&i18n::tr(Language::En, "scroll.hint"))
+                .rect();
+            assert!(
+                hint_rect.max.y < finish_rect.min.y,
+                "English running hint {hint_rect:?} should stay completely visible above footer {finish_rect:?}"
+            );
+        }
+    }
+}

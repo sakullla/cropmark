@@ -763,7 +763,7 @@ fn toolbar_ui(
 
 fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> Rect {
     let screen = ui.ctx().content_rect();
-    let columns = screen.height() < 340.0 && screen.width() >= 300.0;
+    let columns = screen.height() < 420.0 && screen.width() >= 300.0;
     let width = (screen.width() - EDGE_MARGIN * 2.0 - 14.0)
         .clamp(70.0, if columns { 430.0 } else { 228.0 });
     let position = view.menu_pos.unwrap_or_else(|| {

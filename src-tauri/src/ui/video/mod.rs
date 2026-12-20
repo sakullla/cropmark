@@ -722,11 +722,12 @@ impl ClipMeta {
 }
 
 struct WorkerState {
-    pending_index: Option<usize>,
+    pending: Option<(u64, usize)>,
     shutdown: bool,
 }
 
 struct DecodedFrame {
+    request_id: u64,
     index: usize,
     result: Result<Frame, VideoError>,
     #[cfg(test)]
@@ -745,7 +746,7 @@ impl AsyncVideoDecoder {
     fn spawn(mut clip: VideoClip) -> Self {
         let shared = Arc::new((
             Mutex::new(WorkerState {
-                pending_index: None,
+                pending: None,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -755,11 +756,11 @@ impl AsyncVideoDecoder {
         let runner = move || {
             let (lock, cvar) = &*worker_shared;
             loop {
-                let index = {
+                let (request_id, index) = {
                     let mut state = lock
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    while !state.shutdown && state.pending_index.is_none() {
+                    while !state.shutdown && state.pending.is_none() {
                         state = cvar
                             .wait(state)
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -767,10 +768,11 @@ impl AsyncVideoDecoder {
                     if state.shutdown {
                         break;
                     }
-                    state.pending_index.take().expect("pending index checked")
+                    state.pending.take().expect("pending request checked")
                 };
                 let result = clip.frame(index);
                 let message = DecodedFrame {
+                    request_id,
                     index,
                     result,
                     #[cfg(test)]
@@ -792,13 +794,21 @@ impl AsyncVideoDecoder {
         }
     }
 
-    fn request(&self, index: usize) {
+    fn request(&self, request_id: u64, index: usize) {
         let (lock, cvar) = &*self.shared;
         let mut state = lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.pending_index = Some(index);
+        state.pending = Some((request_id, index));
         cvar.notify_one();
+    }
+
+    fn cancel_pending(&self) {
+        let (lock, _) = &*self.shared;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pending = None;
     }
 
     fn poll_latest(&self) -> Option<DecodedFrame> {
@@ -818,7 +828,7 @@ impl Drop for AsyncVideoDecoder {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.shutdown = true;
-            state.pending_index = None;
+            state.pending = None;
             cvar.notify_one();
         }
         if let Some(handle) = self.handle.take() {
@@ -840,6 +850,7 @@ pub struct VideoPlayback {
     playing: bool,
     frame_index: Option<usize>,
     requested_index: Option<usize>,
+    request_id: u64,
     frame: Option<Frame>,
     error: Option<String>,
     last_update: Instant,
@@ -855,13 +866,15 @@ impl VideoPlayback {
         let mut clip = VideoClip::open(path)?;
         let meta = clip.meta();
         let first = clip.take_first_frame();
+        let has_first = first.is_some();
         let mut playback = Self {
             meta,
             backend: DecoderBackend::Sync(Box::new(clip)),
             position_ms: 0,
             playing: true,
-            frame_index: first.as_ref().map(|_| 0),
-            requested_index: Some(0),
+            frame_index: has_first.then_some(0),
+            requested_index: has_first.then_some(0),
+            request_id: 0,
             frame: first,
             error: None,
             last_update: Instant::now(),
@@ -869,7 +882,7 @@ impl VideoPlayback {
             #[cfg(test)]
             last_decode_thread: None,
         };
-        if playback.frame.is_none() {
+        if !has_first {
             playback.request_frame(0);
         }
         Ok(playback)
@@ -893,7 +906,8 @@ impl VideoPlayback {
             position_ms: 0,
             playing: true,
             frame_index: has_first.then_some(0),
-            requested_index: Some(0),
+            requested_index: has_first.then_some(0),
+            request_id: 0,
             frame: first,
             error: None,
             last_update: Instant::now(),
@@ -964,7 +978,7 @@ impl VideoPlayback {
         self.meta.format
     }
 
-    /// 收取后台解码线程已完成的最新帧；非阻塞。
+    /// 收取后台解码线程已完成的最新帧；非阻塞，并按代次丢弃过期结果。
     pub fn poll_decoded(&mut self) -> bool {
         let decoded = match &self.backend {
             DecoderBackend::Sync(_) => None,
@@ -973,6 +987,9 @@ impl VideoPlayback {
         let Some(decoded) = decoded else {
             return false;
         };
+        if decoded.request_id != self.request_id {
+            return false;
+        }
         #[cfg(test)]
         {
             self.last_decode_thread = Some(decoded.thread_id);
@@ -1027,9 +1044,18 @@ impl VideoPlayback {
 
     fn request_frame(&mut self, index: usize) {
         if self.frame_index == Some(index) && self.frame.is_some() {
+            // 命中当前帧缓存时推进代次并清空待解码槽，防止在途旧请求回来覆盖当前帧并卡死 is_decoding()。
+            self.request_id = self.request_id.wrapping_add(1);
+            if let DecoderBackend::Async(worker) = &self.backend {
+                worker.cancel_pending();
+            }
             self.requested_index = Some(index);
             return;
         }
+        if self.requested_index == Some(index) && self.error.is_none() {
+            return;
+        }
+        self.request_id = self.request_id.wrapping_add(1);
         self.requested_index = Some(index);
         match &mut self.backend {
             DecoderBackend::Sync(clip) => match clip.frame(index) {
@@ -1044,7 +1070,7 @@ impl VideoPlayback {
                 }
             },
             DecoderBackend::Async(worker) => {
-                worker.request(index);
+                worker.request(self.request_id, index);
             }
         }
     }
@@ -1087,7 +1113,7 @@ impl VideoView {
         }
         let palette = Palette::from_ui(ui);
         let size = ui.available_size();
-        let controls = 72.0;
+        let controls = 82.0;
         let image_height = (size.y - controls).clamp(96.0, 176.0);
         let mut toggle = false;
 

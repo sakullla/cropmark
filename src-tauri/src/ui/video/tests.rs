@@ -217,3 +217,55 @@ fn video_view_card_renders_controls_and_stops_repaint_when_paused() {
     drop(harness);
     cleanup(&path);
 }
+
+#[test]
+fn async_seek_and_return_ignores_stale_decode_and_stops_decoding_state() {
+    let path = encode_clip(RecordFormat::Gif);
+    {
+        let mut playback = VideoPlayback::open_async(&path).expect("async playback");
+        playback.set_playing(false);
+        let [red0, green0, blue0] = center(playback.frame().expect("frame 0"));
+        assert!(red0 > green0 + 60 && red0 > blue0 + 60, "frame 0 is red");
+
+        // 跳到第 2 帧（蓝色），让后台解码完成并把旧帧投递进通道，但不消费。
+        playback.seek(0.95);
+        assert!(playback.is_decoding());
+        std::thread::sleep(Duration::from_millis(60));
+
+        // 立即跳回已缓存的第 0 帧（红色）：必须撤销旧请求、退出解码态，且不被通道里的第 2 帧覆盖。
+        playback.seek(0.0);
+        assert!(
+            !playback.is_decoding(),
+            "returning to cached frame 0 must immediately stop decoding state"
+        );
+        assert!(
+            !playback.poll_decoded(),
+            "stale frame 2 decoded for superseded request must be ignored"
+        );
+        assert!(
+            !playback.is_decoding(),
+            "ignoring stale decode must not re-enter decoding loop"
+        );
+        let [red, green, blue] = center(playback.frame().expect("frame remains 0"));
+        assert!(
+            red > green + 60 && red > blue + 60,
+            "current frame must stay red frame 0, got ({red},{green},{blue})"
+        );
+
+        // 后续再跳到第 1 帧（绿色）仍能正常解码送达。
+        playback.seek(0.45);
+        assert!(playback.is_decoding());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while playback.is_decoding() && Instant::now() < deadline {
+            playback.poll_decoded();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!playback.is_decoding());
+        let [red1, green1, _] = center(playback.frame().expect("frame 1"));
+        assert!(
+            green1 > red1 + 40,
+            "subsequent seek to frame 1 should still decode green, got ({red1},{green1})"
+        );
+    }
+    cleanup(&path);
+}

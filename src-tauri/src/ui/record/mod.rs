@@ -548,7 +548,7 @@ impl RecordView {
             height += 22.0 + self.pending.len() as f32 * 32.0;
         }
         if self.preview.is_some() {
-            height += 210.0;
+            height += 222.0;
         }
         if self.notice_line().is_some() {
             height += 36.0;

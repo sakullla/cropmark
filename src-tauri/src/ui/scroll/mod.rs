@@ -76,6 +76,8 @@ pub struct ScrollView {
     ready_signal: bool,
     focused: Option<Id>,
     dirty: bool,
+    #[cfg(test)]
+    test_lang: Option<i18n::Language>,
 }
 
 impl Default for ScrollView {
@@ -87,6 +89,8 @@ impl Default for ScrollView {
             ready_signal: false,
             focused: None,
             dirty: true,
+            #[cfg(test)]
+            test_lang: None,
         }
     }
 }
@@ -94,6 +98,27 @@ impl Default for ScrollView {
 impl ScrollView {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_language(&mut self, lang: i18n::Language) {
+        self.test_lang = Some(lang);
+    }
+
+    fn t(&self, key: &str) -> String {
+        #[cfg(test)]
+        if let Some(lang) = self.test_lang {
+            return i18n::catalog::lookup(lang, key);
+        }
+        i18n::t(key)
+    }
+
+    fn tp(&self, key: &str, params: &[(&str, &str)]) -> String {
+        #[cfg(test)]
+        if let Some(lang) = self.test_lang {
+            return i18n::catalog::substitute(&i18n::catalog::lookup(lang, key), params);
+        }
+        i18n::tp(key, params)
     }
 
     /// 核心状态快照（运行时每帧灌入；测试可显式设置）。
@@ -161,27 +186,27 @@ impl ScrollView {
             return (String::new(), false);
         };
         let text = match status.state.as_str() {
-            "ready" => i18n::t("scroll.status.ready"),
+            "ready" => self.t("scroll.status.ready"),
             "running" if status.axis == CaptureAxis::Horizontal => {
-                i18n::t("scroll.status.running.horizontal")
+                self.t("scroll.status.running.horizontal")
             }
-            "running" => i18n::t("scroll.status.running"),
+            "running" => self.t("scroll.status.running"),
             "unchanged" if status.axis == CaptureAxis::Horizontal => {
-                i18n::t("scroll.status.unchanged.horizontal")
+                self.t("scroll.status.unchanged.horizontal")
             }
-            "unchanged" => i18n::t("scroll.status.unchanged"),
-            "fast" => i18n::t("scroll.status.fast"),
-            "no_match" => i18n::t("scroll.status.no_match"),
+            "unchanged" => self.t("scroll.status.unchanged"),
+            "fast" => self.t("scroll.status.fast"),
+            "no_match" => self.t("scroll.status.no_match"),
             "limit" if status.axis == CaptureAxis::Horizontal => {
-                i18n::t("scroll.status.limit.horizontal")
+                self.t("scroll.status.limit.horizontal")
             }
-            "limit" => i18n::t("scroll.status.limit"),
-            "finishing" => i18n::tp(
+            "limit" => self.t("scroll.status.limit"),
+            "finishing" => self.tp(
                 "scroll.status.finishing_segments",
                 &[("count", &status.segment_count.to_string())],
             ),
-            "failed" => i18n::t("scroll.status.failed"),
-            _ => i18n::t("scroll.status.running"),
+            "failed" => self.t("scroll.status.failed"),
+            _ => self.t("scroll.status.running"),
         };
         let attention = matches!(
             status.state.as_str(),
@@ -221,9 +246,9 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
         .is_some_and(|status| status.state == "ready");
     let can_undo = view.status.as_ref().is_some_and(|status| status.can_undo);
 
-    ui.spacing_mut().item_spacing.y = 8.0;
+    ui.spacing_mut().item_spacing.y = 6.0;
     ui.horizontal(|ui| {
-        design::panel_title(ui, "long", i18n::t("scroll.title"));
+        design::panel_title(ui, "long", view.t("scroll.title"));
         if let Some(status) = &view.status {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if status.appended > 0 {
@@ -234,7 +259,7 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                     };
                     design::status_badge(
                         ui,
-                        &i18n::tp(key, &[("count", &status.appended.to_string())]),
+                        &view.tp(key, &[("count", &status.appended.to_string())]),
                         BadgeTone::Accent,
                     );
                 } else {
@@ -248,21 +273,21 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
         }
     });
 
-    let height = (ui.available_height() - 42.0).max(40.0);
+    let height = (ui.available_height() - 36.0).max(40.0);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .max_height(height)
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 7.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 for (axis, key) in [
                     (CaptureAxis::Vertical, "scroll.axis.vertical"),
                     (CaptureAxis::Horizontal, "scroll.axis.horizontal"),
                 ] {
                     let response = ui
                         .add_enabled_ui(!locked && !finishing, |ui| {
-                            design::pill_filter(ui, &i18n::t(key), axis == view.axis, None)
+                            design::pill_filter(ui, &view.t(key), axis == view.axis, None)
                         })
                         .inner;
                     if response.clicked() && axis != view.axis {
@@ -272,7 +297,7 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                     }
                 }
                 if locked {
-                    design::status_badge(ui, &i18n::t("scroll.axis.locked"), BadgeTone::Neutral);
+                    design::status_badge(ui, &view.t("scroll.axis.locked"), BadgeTone::Neutral);
                 }
             });
 
@@ -305,10 +330,10 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                 .fill(palette.panel)
                 .stroke(Stroke::new(1.0, card_border))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(10, 8))
+                .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     if !status_text.is_empty() {
                         let color = if state_name == "failed" {
                             palette.danger
@@ -317,17 +342,22 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                         } else {
                             palette.ink
                         };
-                        ui.horizontal(|ui| {
+                        ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let (dot, _) =
-                                ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                                ui.allocate_exact_size(Vec2::new(10.0, 15.0), egui::Sense::hover());
                             ui.painter().circle_filled(
                                 dot.center(),
                                 5.0,
                                 dot_color.gamma_multiply(0.22),
                             );
                             ui.painter().circle_filled(dot.center(), 3.0, dot_color);
-                            ui.label(RichText::new(status_text).color(color));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(status_text).size(13.0).color(color),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
                         });
                     }
 
@@ -389,7 +419,10 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                         } else {
                             palette.muted
                         };
-                        ui.label(RichText::new(&notice.text).small().color(color));
+                        ui.add(
+                            egui::Label::new(RichText::new(&notice.text).small().color(color))
+                                .wrap(),
+                        );
                     } else if let Some(status) = &view.status {
                         if !attention && !finishing {
                             let hint = if view.axis == CaptureAxis::Horizontal {
@@ -397,14 +430,19 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                             } else {
                                 "scroll.hint"
                             };
-                            ui.label(RichText::new(i18n::t(hint)).small().color(palette.muted))
-                                .on_hover_text(i18n::tp(
-                                    "scroll.watching",
-                                    &[
-                                        ("width", &status.width.to_string()),
-                                        ("height", &status.height.to_string()),
-                                    ],
-                                ));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(view.t(hint)).small().color(palette.muted),
+                                )
+                                .wrap(),
+                            )
+                            .on_hover_text(view.tp(
+                                "scroll.watching",
+                                &[
+                                    ("width", &status.width.to_string()),
+                                    ("height", &status.height.to_string()),
+                                ],
+                            ));
                         }
                     }
                 });
@@ -419,22 +457,22 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
         ui.spacing_mut().item_spacing.x = 6.0;
         let undo = ui
             .add_enabled_ui(can_undo && !finishing, |ui| {
-                design::icon_button(ui, "undo", &i18n::t("scroll.undo"))
+                design::icon_button(ui, "undo", &view.t("scroll.undo"))
             })
             .inner;
         if undo
-            .on_disabled_hover_text(i18n::t("scroll.undo.empty"))
+            .on_disabled_hover_text(view.t("scroll.undo.empty"))
             .clicked()
         {
             commands.push(ScrollCommand::Undo);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ready && design::action(ui, "play", &i18n::t("scroll.start"), true).clicked() {
+            if ready && design::action(ui, "play", &view.t("scroll.start"), true).clicked() {
                 commands.push(ScrollCommand::Start);
             }
             let finish = ui
                 .add_enabled_ui(view.status.is_some() && !finishing, |ui| {
-                    design::action(ui, "check", &i18n::t("scroll.finish"), !ready)
+                    design::action(ui, "check", &view.t("scroll.finish"), !ready)
                 })
                 .inner;
             if finish.clicked() {
@@ -442,14 +480,14 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
             }
             let cancel = ui.add_enabled(
                 !finishing,
-                egui::Button::new(RichText::new(i18n::t("scroll.cancel")).color(palette.ink))
+                egui::Button::new(RichText::new(view.t("scroll.cancel")).color(palette.ink))
                     .fill(palette.panel)
                     .stroke(Stroke::new(1.0, palette.line))
                     .corner_radius(CornerRadius::same(9))
                     .min_size(Vec2::new(56.0, 30.0)),
             );
             if cancel
-                .on_hover_text(i18n::t("scroll.cancel_title"))
+                .on_hover_text(view.t("scroll.cancel_title"))
                 .clicked()
             {
                 commands.push(ScrollCommand::Cancel);

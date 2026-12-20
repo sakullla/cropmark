@@ -443,3 +443,26 @@ fn text_pins_keep_the_original_text_copy_target() {
         .query_by_label(&i18n::t("pin.toolbar.copy"))
         .is_some());
 }
+
+#[test]
+fn pin_menu_at_640x360_exposes_close_pin_without_scrolling() {
+    let mut pin = state();
+    pin.logical_width = 640.0;
+    pin.logical_height = 360.0;
+    pin.window_width = 640.0;
+    pin.window_height = 360.0;
+    let mut harness = harness_with_size(pin, options(), Vec2::new(640.0, 360.0));
+    harness.state_mut().0.open_menu();
+    harness.run_steps(2);
+
+    let close_label = i18n::t("pin.menu.close");
+    let close_node = harness.get_by_label(&close_label);
+    let close_rect = close_node.rect();
+    assert!(
+        close_rect.max.y <= 360.0 && close_rect.max.x <= 640.0,
+        "Close pin item {close_rect:?} should stay visible without scrolling at 640x360"
+    );
+    close_node.click();
+    harness.run();
+    assert_eq!(commands(&harness).last(), Some(&PinCommand::Close));
+}

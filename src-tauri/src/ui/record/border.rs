@@ -183,17 +183,29 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
     );
 
     if view.interactive {
-        let bar_w = (rect.width() - BORDER_THICKNESS * 2.0 - 8.0).clamp(180.0, 320.0);
-        let bar_h = (view.toolbar_height() - 4.0).max(28.0);
+        let top_band = BORDER_THICKNESS
+            + crate::record::native_chrome::TOOLBAR_GAP_LOGICAL as f32
+            + view.toolbar_height();
+        let top_band_rect = Rect::from_min_max(
+            Pos2::new(rect.min.x + BORDER_THICKNESS, rect.min.y + BORDER_THICKNESS),
+            Pos2::new(rect.max.x - BORDER_THICKNESS, rect.min.y + top_band),
+        );
+        let max_bar_w = (top_band_rect.width() - 8.0).max(1.0);
+        let bar_w = max_bar_w.min(320.0);
+        let bar_h = (view.toolbar_height() - 2.0).max(28.0);
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(Rect::from_min_size(
                 Pos2::new(rect.center().x - bar_w * 0.5, rect.min.y + BORDER_THICKNESS + 2.0),
                 Vec2::new(bar_w, bar_h),
             )),
             |ui| {
+                // RecordOverlay 不具备 capture_protection，工具条必须关闭外阴影并裁剪在
+                // native_chrome::plan 预留的 top_band 内，绝不侵入捕获矩形。
+                ui.set_clip_rect(top_band_rect.intersect(ui.clip_rect()));
                 design::floating_island(ui)
+                    .shadow(egui::Shadow::NONE)
                     .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(8, 3))
+                    .inner_margin(Margin::symmetric(8, 2))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -326,18 +338,19 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
         }
     }
     if view.interactive {
-        // 底部胶囊提示严格落在保留的 HINT_HEIGHT_LOGICAL 带内，不侵入捕获矩形。
+        // 底部胶囊提示严格落在保留的 HINT_HEIGHT_LOGICAL 带内，单行截断并裁剪到胶囊内，不侵入捕获矩形。
         let hint_text = crate::i18n::t("record.overlay.hint");
-        let max_hint_w = (rect.width() - BORDER_THICKNESS * 2.0 - 16.0).max(80.0);
-        let galley = ui.painter().layout(
+        let max_hint_w = (rect.width() - BORDER_THICKNESS * 2.0 - 8.0).max(24.0);
+        let mut job = egui::text::LayoutJob::simple_singleline(
             hint_text,
             FontId::proportional(12.0),
             palette.ink,
-            (max_hint_w - 24.0).max(40.0),
         );
+        job.wrap = egui::text::TextWrapping::truncate_at_width((max_hint_w - 20.0).max(16.0));
+        let galley = ui.painter().layout_job(job);
         let pill_size = Vec2::new(
-            (galley.size().x + 24.0).min(max_hint_w),
-            (galley.size().y + 10.0).min((hint_height - 4.0).max(20.0)),
+            (galley.size().x + 20.0).min(max_hint_w),
+            (galley.size().y + 8.0).min((hint_height - 4.0).max(20.0)),
         );
         let pill_center = Pos2::new(
             rect.center().x,
@@ -351,7 +364,8 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
             Stroke::new(1.0, palette.line_strong),
             StrokeKind::Inside,
         );
-        ui.painter().galley(
+        let text_clip = pill_rect.shrink2(Vec2::new(6.0, 1.0));
+        ui.painter().with_clip_rect(text_clip).galley(
             pill_rect.center() - galley.size() * 0.5,
             galley,
             palette.ink,

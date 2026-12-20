@@ -45,11 +45,37 @@ pub struct DelayView {
     cancelled: bool,
     announced: Option<String>,
     dirty: bool,
+    #[cfg(test)]
+    test_lang: Option<crate::i18n::Language>,
 }
 
 impl DelayView {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_language(&mut self, lang: crate::i18n::Language) {
+        self.test_lang = Some(lang);
+    }
+
+    fn t(&self, key: &str) -> String {
+        #[cfg(test)]
+        if let Some(lang) = self.test_lang {
+            return crate::i18n::catalog::lookup(lang, key);
+        }
+        crate::i18n::t(key)
+    }
+
+    fn tp(&self, key: &str, params: &[(&str, &str)]) -> String {
+        #[cfg(test)]
+        if let Some(lang) = self.test_lang {
+            return crate::i18n::catalog::substitute(
+                &crate::i18n::catalog::lookup(lang, key),
+                params,
+            );
+        }
+        crate::i18n::tp(key, params)
     }
 
     /// 开始倒计时；`delay_ms` 小于 1s 时按旧行为提升到 1s。
@@ -108,15 +134,15 @@ impl DelayView {
 
     pub fn visual_text(&self, now: Instant) -> String {
         if self.cancelled {
-            return crate::i18n::t("delay.cancel");
+            return self.t("delay.cancel");
         }
         if self.is_active() {
-            crate::i18n::tp(
+            self.tp(
                 "delay.countdown",
                 &[("seconds", &self.seconds(now).to_string())],
             )
         } else {
-            crate::i18n::t("delay.preparing")
+            self.t("delay.preparing")
         }
     }
 
@@ -150,6 +176,8 @@ impl DelayView {
         let mut outcome = self.outcome(now);
         let visual = self.visual_text(now);
         let status = self.status_text(now);
+        let hint_text = self.t("delay.hint");
+        let cancel_text = self.t("delay.cancel");
         let progress = self.progress(now);
         let active = self.is_active();
 
@@ -159,39 +187,55 @@ impl DelayView {
                     .fill(palette.elevated)
                     .stroke(Stroke::new(1.0, palette.line_strong))
                     .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(14, 12)),
+                    .inner_margin(Margin::symmetric(12, 8)),
             )
             .show(root, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    progress_ring(ui, palette, if active { progress } else { 0.0 });
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        paint_heading(ui, palette, &visual);
-                        ui.label(
-                            RichText::new(crate::i18n::t("delay.hint"))
-                                .size(11.5)
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let cancel_galley = ui.painter().layout_no_wrap(
+                        cancel_text.clone(),
+                        egui::FontId::proportional(11.5),
+                        palette.ink,
+                    );
+                    let cancel_width = (cancel_galley.size().x + 18.0).max(52.0);
+                    let row_width = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(row_width, 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            progress_ring(ui, palette, if active { progress } else { 0.0 });
+                            let heading_max_w =
+                                (ui.available_width() - cancel_width - 6.0).max(40.0);
+                            paint_heading(ui, palette, &visual, heading_max_w);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(&cancel_text)
+                                                .size(11.5)
+                                                .color(palette.ink),
+                                        )
+                                        .fill(palette.panel)
+                                        .stroke(Stroke::new(1.0, palette.line))
+                                        .corner_radius(CornerRadius::same(11))
+                                        .min_size(Vec2::new(48.0, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    outcome = DelayOutcome::Cancel;
+                                }
+                            });
+                        },
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(hint_text)
+                                .size(11.0)
                                 .color(palette.muted),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(crate::i18n::t("delay.cancel"))
-                                        .size(12.0)
-                                        .color(palette.ink),
-                                )
-                                .fill(palette.panel)
-                                .stroke(Stroke::new(1.0, palette.line))
-                                .corner_radius(CornerRadius::same(12))
-                                .min_size(Vec2::new(52.0, 28.0)),
-                            )
-                            .clicked()
-                        {
-                            outcome = DelayOutcome::Cancel;
-                        }
-                    });
+                        )
+                        .wrap(),
+                    );
                 });
                 status_node(ui, &status);
             });
@@ -223,23 +267,26 @@ fn ui_escape(ui: &Ui) -> bool {
 }
 
 /// 视觉倒计时只绘制文本，不进 AccessKit 树；读屏只读一次性的 Status 节点。
-fn paint_heading(ui: &mut Ui, palette: Palette, text: &str) {
-    let font = egui::FontId::proportional(17.5);
-    let galley = ui
-        .painter()
-        .layout(text.to_owned(), font, palette.ink, f32::INFINITY);
+fn paint_heading(ui: &mut Ui, palette: Palette, text: &str, max_width: f32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        egui::FontId::proportional(15.5),
+        palette.ink,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0));
+    let galley = ui.painter().layout_job(job);
     let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
     ui.painter().galley(rect.min, galley, palette.ink);
 }
 
 fn progress_ring(ui: &mut Ui, palette: Palette, progress: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
     let center = rect.center();
-    let radius = 16.0;
+    let radius = 12.5;
     ui.painter()
         .circle_filled(center, radius, palette.accent_soft.gamma_multiply(0.45));
     ui.painter()
-        .circle_stroke(center, radius, Stroke::new(3.0, palette.line));
+        .circle_stroke(center, radius, Stroke::new(2.5, palette.line));
     let clamped = progress.clamp(0.0, 1.0);
     if clamped > 0.0 {
         let start = -std::f32::consts::FRAC_PI_2;
@@ -252,9 +299,9 @@ fn progress_ring(ui: &mut Ui, palette: Palette, progress: f32) {
             })
             .collect();
         ui.painter()
-            .add(Shape::line(points, Stroke::new(3.0, palette.accent)));
+            .add(Shape::line(points, Stroke::new(2.5, palette.accent)));
     }
-    design::paint(ui, "timer", center, Vec2::splat(17.0), palette.accent);
+    design::paint(ui, "timer", center, Vec2::splat(14.0), palette.accent);
 }
 
 /// 仅暴露给读屏的状态节点：视觉上不重复绘制，AccessKit 里是 polite live status。
@@ -486,6 +533,60 @@ mod tests {
                 harness.ctx.memory(|memory| memory.focused().is_none()),
                 "delay countdown must not steal keyboard focus"
             );
+        }
+    }
+
+    #[test]
+    fn delay_layout_has_no_overlap_or_clipping_in_zh_and_en() {
+        use crate::i18n::Language;
+        use crate::ui::theme::{Accent, Theme, ThemeMode};
+
+        let start = Instant::now();
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(DELAY_WIDTH, DELAY_HEIGHT));
+        for lang in [Language::ZhCn, Language::En] {
+            for delay_ms in [3000u64, 10000u64] {
+                let mut view = DelayView::new();
+                view.set_test_language(lang);
+                view.begin(delay_ms, start);
+                let mut harness = Harness::builder()
+                    .with_size(Vec2::new(DELAY_WIDTH, DELAY_HEIGHT))
+                    .with_context_setup(|context| context.set_fonts(test_fonts()))
+                    .build_ui_state(
+                        move |ui, state: &mut State| {
+                            Theme::with(ThemeMode::Light, Accent::Cobalt).apply(ui.ctx(), false);
+                            let outcome = state.view.ui(ui, state.now);
+                            if outcome != DelayOutcome::None {
+                                state.outcomes.push(outcome);
+                            }
+                        },
+                        State {
+                            view,
+                            now: start,
+                            outcomes: Vec::new(),
+                        },
+                    );
+                harness.run();
+                let cancel_label = crate::i18n::tr(lang, "delay.cancel");
+                let hint_label = crate::i18n::tr(lang, "delay.hint");
+                let cancel_rect = harness.get_by_label(&cancel_label).rect();
+                let hint_rect = harness.get_by_label(&hint_label).rect();
+                assert!(
+                    !cancel_rect.intersects(hint_rect),
+                    "{lang:?} ({delay_ms}ms): cancel button {cancel_rect:?} must not overlap hint {hint_rect:?}"
+                );
+                assert!(
+                    cancel_rect.max.y <= hint_rect.min.y + 0.5,
+                    "{lang:?} ({delay_ms}ms): cancel button {cancel_rect:?} should stay above hint {hint_rect:?}"
+                );
+                assert!(
+                    bounds.contains_rect(cancel_rect),
+                    "{lang:?} ({delay_ms}ms): cancel button {cancel_rect:?} overflowed {bounds:?}"
+                );
+                assert!(
+                    bounds.contains_rect(hint_rect),
+                    "{lang:?} ({delay_ms}ms): hint label {hint_rect:?} overflowed {bounds:?}"
+                );
+            }
         }
     }
 }

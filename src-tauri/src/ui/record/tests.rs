@@ -626,3 +626,81 @@ fn auto_stopped_preview_offers_discard_and_reports_reason() {
         Some(&RecordCommand::DiscardPreview)
     );
 }
+
+#[test]
+fn border_interactive_chrome_stays_outside_capture_rect() {
+    use crate::record::native_chrome::{
+        BORDER_LOGICAL, HINT_HEIGHT_LOGICAL, TOOLBAR_GAP_LOGICAL, TOOLBAR_HEIGHT_LOGICAL,
+    };
+
+    let top_band = (BORDER_LOGICAL + TOOLBAR_GAP_LOGICAL + TOOLBAR_HEIGHT_LOGICAL) as f32;
+    let hint_band = (BORDER_LOGICAL + HINT_HEIGHT_LOGICAL) as f32;
+    let border = BORDER_LOGICAL as f32;
+
+    for (width, height) in [(360.0f32, 240.0f32), (200.0f32, 180.0f32)] {
+        let mut view = BorderView::new();
+        view.set_context(Some(crate::record::hud::HudRegion {
+            x: 0,
+            y: 0,
+            width: width as u32,
+            height: height as u32,
+            scale: 1.0,
+        }));
+        view.set_phase(Some(RecordingPhase::Recording));
+        view.set_interactive(true);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let _ = border_ui(ui, &mut view);
+                });
+        });
+        output.textures_delta.clear();
+
+        let capture_interior = egui::Rect::from_min_max(
+            egui::Pos2::new(border, top_band),
+            egui::Pos2::new(width - border, height - hint_band),
+        );
+        let primitives = ctx.tessellate(output.shapes, 1.0);
+        for clipped in primitives {
+            let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+                continue;
+            };
+            for tri in mesh.indices.chunks_exact(3) {
+                let verts = [
+                    mesh.vertices[tri[0] as usize],
+                    mesh.vertices[tri[1] as usize],
+                    mesh.vertices[tri[2] as usize],
+                ];
+                let opaque: Vec<egui::Pos2> = verts
+                    .iter()
+                    .filter(|v| v.color.a() > 0)
+                    .map(|v| v.pos)
+                    .collect();
+                if opaque.is_empty() {
+                    continue;
+                }
+                let tri_bounds = egui::Rect::from_points(&opaque);
+                let painted = tri_bounds.intersect(clipped.clip_rect);
+                if !painted.is_positive() {
+                    continue;
+                }
+                let overlap = painted.intersect(capture_interior);
+                assert!(
+                    !overlap.is_positive(),
+                    "border chrome leaked into capture interior {capture_interior:?} on {width}x{height}: painted={painted:?}, overlap={overlap:?}"
+                );
+            }
+        }
+    }
+}
