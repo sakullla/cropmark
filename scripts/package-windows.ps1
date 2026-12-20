@@ -24,7 +24,7 @@ $xtaskArgs = @(
 if ($Debug) { $xtaskArgs += "--debug" }
 
 $installer = & cargo @xtaskArgs | Select-Object -Last 1
-if (-not (Test-Path $installer)) {
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $installer -PathType Leaf)) {
     throw "Cropmark NSIS installer missing: $installer"
 }
 

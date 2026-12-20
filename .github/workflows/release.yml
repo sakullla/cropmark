@@ -170,7 +170,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = (cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- bundle --format nsis --target $env:TARGET | Select-Object -Last 1).Trim()
-          if (-not (Test-Path $installer)) { throw "NSIS installer missing: $installer" }
+          # Cargo can return a verbatim Windows path. The question mark is literal.
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw "NSIS installer missing: $installer" }
           # 发布前验证安装内容：DirectML.dll 必须与 exe 同目录，且进程能启动。
           $install = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "NSIS install exited $($install.ExitCode)" }
@@ -184,6 +185,8 @@ jobs:
           $smoke = Start-Process -FilePath $exe.FullName -ArgumentList '--help' -Wait -PassThru
           if ($smoke.ExitCode -ne 0) { throw "installed binary failed startup smoke: $($smoke.ExitCode)" }
           Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait
+          # gh expands wildcard arguments. Use the runner's regular drive path for upload.
+          if ($installer.StartsWith('\\?\') -and $installer[5] -eq ':') { $installer = $installer.Substring(4) }
           gh release upload $env:RELEASE_TAG $installer --clobber
       - name: Build and upload (Linux)
         if: runner.os == 'Linux'

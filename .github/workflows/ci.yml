@@ -128,7 +128,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = (cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- bundle --format nsis --debug | Select-Object -Last 1).Trim()
-          if (-not (Test-Path $installer)) { throw "NSIS installer missing: $installer" }
+          # Cargo can return a verbatim Windows path. The question mark is literal.
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw "NSIS installer missing: $installer" }
           # DirectML.dll 是 ort 的加载期导入，必须由安装器放到 exe 同目录；
           # 静默安装后检查文件并运行 --help（进程能启动即证明 DLL 可解析）。
           $install = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
