@@ -12,9 +12,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -44,6 +46,11 @@ const DOWNLOAD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 512MB 上限的响应体预算；50MB 包在 300KB/s 的慢链路也只需约 3 分钟。
 const DOWNLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// 单次网络读取断流保护：连续超过该时长无新字节到达即中止下载并清理临时目录，
+/// 避免僵死连接静默卡住整个 20 分钟总预算。
+pub const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+const DOWNLOAD_POLL_STEP: Duration = Duration::from_millis(50);
 const MANIFEST_LIMIT_BYTES: u64 = 512 * 1024;
 /// 更新包上限。安装包远小于此值；异常超大响应在中途失败，避免写满磁盘。
 const PACKAGE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
@@ -98,8 +105,43 @@ pub struct UpdateOffer {
     pub version: String,
     /// 发布页地址；`package` 为空时回退到这里。
     pub release_url: String,
+    /// 可选发布日期（来自清单 `pub_date`）。
+    pub pub_date: Option<String>,
+    /// 可选更新说明（来自清单 `notes`）。
+    pub notes: Option<String>,
     /// 平台更新包；不支持应用内安装时为空。
     pub package: Option<PlatformEntry>,
+}
+
+/// 流式下载与验签阶段回调事件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStage {
+    Downloading {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying,
+}
+
+/// 流式下载与验签的结构化错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadError {
+    Cancelled,
+    Stalled(Duration),
+    VerifyFailed(String),
+    Failed(String),
+}
+
+impl DownloadError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => "update download cancelled".into(),
+            Self::Stalled(timeout) => {
+                format!("update download stalled after {}s", timeout.as_secs())
+            }
+            Self::VerifyFailed(error) | Self::Failed(error) => error,
+        }
+    }
 }
 
 /// 抓取占用。任一为真就拒绝下载和安装。
@@ -322,9 +364,23 @@ pub fn evaluate_manifest(
         ));
     }
     let package = platform_entry(form, manifest)?;
+    let pub_date = manifest
+        .pub_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let notes = manifest
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     Ok(Some(UpdateOffer {
         version: latest.to_string(),
         release_url,
+        pub_date,
+        notes,
         package,
     }))
 }
@@ -605,32 +661,160 @@ pub fn verify_bytes(
 /// 下载更新包到临时目录并验签。返回对象在 drop 时清理临时目录；安装时通过
 /// [`DownloadedPackage::into_path`] 保留文件给安装助手。
 pub fn download_and_verify(entry: &PlatformEntry) -> Result<DownloadedPackage, String> {
-    validate_platform_entry(entry)?;
+    let never_cancel = AtomicBool::new(false);
+    download_and_verify_with_progress(entry, &never_cancel, |_| {})
+        .map_err(DownloadError::into_message)
+}
+
+/// 支持流式进度回调、逐块即时取消（自动清理临时目录）与单次读取断流超时的
+/// 下载并验签入口。保留 URL 白名单、大小上限与 `minisign` 离线验签安全边界。
+pub fn download_and_verify_with_progress<F>(
+    entry: &PlatformEntry,
+    cancel: &AtomicBool,
+    mut on_stage: F,
+) -> Result<DownloadedPackage, DownloadError>
+where
+    F: FnMut(DownloadStage),
+{
+    validate_platform_entry(entry).map_err(DownloadError::Failed)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
     let temp = tempfile::Builder::new()
         .prefix(DOWNLOAD_DIR_PREFIX)
         .tempdir()
-        .map_err(|error| format!("create update temp dir: {error}"))?;
+        .map_err(|error| DownloadError::Failed(format!("create update temp dir: {error}")))?;
     let path = download_path(temp.path(), &entry.url, current_host_os());
-    let mut file = File::create(&path).map_err(|error| format!("create update file: {error}"))?;
-    let mut response = download_agent()
+    let mut file = File::create(&path)
+        .map_err(|error| DownloadError::Failed(format!("create update file: {error}")))?;
+    let response = download_agent()
         .get(&entry.url)
         .header("User-Agent", &user_agent())
         .call()
-        .map_err(|error| format!("download update: {error}"))?;
-    let copied = {
-        let mut reader = response
-            .body_mut()
-            .with_config()
-            .limit(PACKAGE_LIMIT_BYTES)
-            .reader();
-        std::io::copy(&mut reader, &mut file)
-    };
-    if let Err(error) = copied {
-        return Err(format!("download update body: {error}"));
+        .map_err(|error| DownloadError::Failed(format!("download update: {error}")))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
     }
+    let body = response.into_body();
+    let total = body.content_length().filter(|size| *size > 0);
+    on_stage(DownloadStage::Downloading {
+        downloaded: 0,
+        total,
+    });
+    let reader = body.into_with_config().limit(PACKAGE_LIMIT_BYTES).reader();
+    stream_reader_to_file(
+        reader,
+        &mut file,
+        total,
+        PACKAGE_LIMIT_BYTES,
+        DOWNLOAD_STALL_TIMEOUT,
+        cancel,
+        &mut on_stage,
+    )?;
     drop(file);
-    verify_file(&path, &entry.signature)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
+    on_stage(DownloadStage::Verifying);
+    verify_file(&path, &entry.signature).map_err(DownloadError::VerifyFailed)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
     Ok(DownloadedPackage::new(temp, path))
+}
+
+fn stream_reader_to_file<R, F>(
+    mut reader: R,
+    file: &mut File,
+    total: Option<u64>,
+    limit: u64,
+    stall_timeout: Duration,
+    cancel: &AtomicBool,
+    on_stage: &mut F,
+) -> Result<u64, DownloadError>
+where
+    R: Read + Send + 'static,
+    F: FnMut(DownloadStage),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(4);
+    std::thread::Builder::new()
+        .name("cropmark-update-reader".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(Vec::new()));
+                        break;
+                    }
+                    Ok(read) => {
+                        if tx.send(Ok(buf[..read].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        let _ = tx.send(Err(error));
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|error| DownloadError::Failed(format!("spawn update reader: {error}")))?;
+
+    let poll_step = DOWNLOAD_POLL_STEP.min(stall_timeout.max(Duration::from_millis(1)));
+    let mut downloaded = 0u64;
+    let mut last_progress = Instant::now();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DownloadError::Cancelled);
+        }
+        match rx.recv_timeout(poll_step) {
+            Ok(Ok(chunk)) => {
+                if chunk.is_empty() {
+                    break;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(DownloadError::Cancelled);
+                }
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > limit {
+                    return Err(DownloadError::Failed(format!(
+                        "download update exceeded limit of {limit} bytes"
+                    )));
+                }
+                file.write_all(&chunk).map_err(|error| {
+                    DownloadError::Failed(format!("write update file: {error}"))
+                })?;
+                last_progress = Instant::now();
+                on_stage(DownloadStage::Downloading { downloaded, total });
+            }
+            Ok(Err(error)) => {
+                return Err(DownloadError::Failed(format!(
+                    "download update body: {error}"
+                )));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(DownloadError::Cancelled);
+                }
+                if last_progress.elapsed() >= stall_timeout {
+                    return Err(DownloadError::Stalled(stall_timeout));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
+    file.flush()
+        .map_err(|error| DownloadError::Failed(format!("flush update file: {error}")))?;
+    Ok(downloaded)
 }
 
 #[cfg(test)]
@@ -1140,5 +1324,248 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
         let error = verify_file_with_key(&file, signature, &key)
             .expect_err("tampered download is rejected");
         assert!(error.contains("verification failed"), "{error}");
+    }
+
+    #[test]
+    fn evaluate_manifest_propagates_trimmed_pub_date_and_notes() {
+        let current = semver::Version::new(1, 2, 3);
+        let offer = evaluate_manifest(&manifest("1.2.4"), &current, InstallForm::WindowsNsis)
+            .unwrap()
+            .expect("newer release");
+        assert_eq!(offer.pub_date.as_deref(), Some("2026-12-09T00:00:00Z"));
+        assert_eq!(offer.notes.as_deref(), Some("notes"));
+
+        let mut blank = manifest("1.2.4");
+        blank.pub_date = Some("   ".into());
+        blank.notes = Some("\n\t ".into());
+        let offer = evaluate_manifest(&blank, &current, InstallForm::WindowsNsis)
+            .unwrap()
+            .expect("newer release");
+        assert_eq!(offer.pub_date, None);
+        assert_eq!(offer.notes, None);
+    }
+
+    struct ChunkedTestReader {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl Read for ChunkedTestReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(chunk) = self.chunks.pop_front() else {
+                return Ok(0);
+            };
+            let len = chunk.len().min(buf.len());
+            buf[..len].copy_from_slice(&chunk[..len]);
+            if len < chunk.len() {
+                self.chunks.push_front(chunk[len..].to_vec());
+            }
+            Ok(len)
+        }
+    }
+
+    struct BlockingTestReader {
+        release: mpsc::Receiver<()>,
+    }
+
+    impl Read for BlockingTestReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.release.recv();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn stream_download_reports_chunk_progress_and_writes_payload() {
+        let temp = tempfile::Builder::new()
+            .prefix(DOWNLOAD_DIR_PREFIX)
+            .tempdir()
+            .unwrap();
+        let path = temp.path().join("pkg.exe");
+        let mut file = File::create(&path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let reader = ChunkedTestReader {
+            chunks: [b"hello ".to_vec(), b"cropmark ".to_vec(), b"update".to_vec()]
+                .into_iter()
+                .collect(),
+        };
+        let mut stages = Vec::new();
+        let written = stream_reader_to_file(
+            reader,
+            &mut file,
+            Some(21),
+            1024,
+            Duration::from_secs(2),
+            &cancel,
+            &mut |stage| stages.push(stage),
+        )
+        .unwrap();
+        drop(file);
+        assert_eq!(written, 21);
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello cropmark update");
+        assert_eq!(
+            stages,
+            vec![
+                DownloadStage::Downloading {
+                    downloaded: 6,
+                    total: Some(21),
+                },
+                DownloadStage::Downloading {
+                    downloaded: 15,
+                    total: Some(21),
+                },
+                DownloadStage::Downloading {
+                    downloaded: 21,
+                    total: Some(21),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_download_cancels_mid_transfer_and_cleans_temp_dir() {
+        let temp_path = {
+            let temp = tempfile::Builder::new()
+                .prefix(DOWNLOAD_DIR_PREFIX)
+                .tempdir()
+                .unwrap();
+            let dir_path = temp.path().to_path_buf();
+            let path = dir_path.join("pkg.exe");
+            let mut file = File::create(&path).unwrap();
+            let cancel = AtomicBool::new(false);
+            let reader = ChunkedTestReader {
+                chunks: [b"part1".to_vec(), b"part2".to_vec(), b"part3".to_vec()]
+                    .into_iter()
+                    .collect(),
+            };
+            let result = stream_reader_to_file(
+                reader,
+                &mut file,
+                Some(15),
+                1024,
+                Duration::from_secs(2),
+                &cancel,
+                &mut |_| {
+                    cancel.store(true, Ordering::SeqCst);
+                },
+            );
+            assert_eq!(result, Err(DownloadError::Cancelled));
+            drop(file);
+            dir_path
+        };
+        assert!(
+            !temp_path.exists(),
+            "cancelled download must remove temp dir"
+        );
+    }
+
+    #[test]
+    fn stream_download_cancels_promptly_while_reader_is_blocked() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let temp_path = {
+            let temp = tempfile::Builder::new()
+                .prefix(DOWNLOAD_DIR_PREFIX)
+                .tempdir()
+                .unwrap();
+            let dir_path = temp.path().to_path_buf();
+            let path = dir_path.join("pkg.exe");
+            let mut file = File::create(&path).unwrap();
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let cancel_trigger = std::sync::Arc::clone(&cancel);
+            let trigger = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                cancel_trigger.store(true, Ordering::SeqCst);
+            });
+            let started = Instant::now();
+            let result = stream_reader_to_file(
+                BlockingTestReader {
+                    release: release_rx,
+                },
+                &mut file,
+                None,
+                1024,
+                Duration::from_secs(10),
+                &cancel,
+                &mut |_| {},
+            );
+            let elapsed = started.elapsed();
+            trigger.join().unwrap();
+            assert_eq!(result, Err(DownloadError::Cancelled));
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "cancel should abort blocked reader promptly, took {elapsed:?}"
+            );
+            drop(file);
+            dir_path
+        };
+        let _ = release_tx.send(());
+        assert!(!temp_path.exists());
+    }
+
+    #[test]
+    fn stream_download_times_out_on_stalled_reader_and_cleans_temp_dir() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let temp_path = {
+            let temp = tempfile::Builder::new()
+                .prefix(DOWNLOAD_DIR_PREFIX)
+                .tempdir()
+                .unwrap();
+            let dir_path = temp.path().to_path_buf();
+            let path = dir_path.join("pkg.exe");
+            let mut file = File::create(&path).unwrap();
+            let cancel = AtomicBool::new(false);
+            let stall = Duration::from_millis(80);
+            let result = stream_reader_to_file(
+                BlockingTestReader {
+                    release: release_rx,
+                },
+                &mut file,
+                None,
+                1024,
+                stall,
+                &cancel,
+                &mut |_| {},
+            );
+            assert_eq!(result, Err(DownloadError::Stalled(stall)));
+            drop(file);
+            dir_path
+        };
+        let _ = release_tx.send(());
+        assert!(
+            !temp_path.exists(),
+            "stalled download must remove temp dir"
+        );
+    }
+
+    #[test]
+    fn stream_download_enforces_size_limit_and_cleans_temp_dir() {
+        let temp_path = {
+            let temp = tempfile::Builder::new()
+                .prefix(DOWNLOAD_DIR_PREFIX)
+                .tempdir()
+                .unwrap();
+            let dir_path = temp.path().to_path_buf();
+            let path = dir_path.join("pkg.exe");
+            let mut file = File::create(&path).unwrap();
+            let cancel = AtomicBool::new(false);
+            let reader = ChunkedTestReader {
+                chunks: [vec![1u8; 16], vec![2u8; 16]].into_iter().collect(),
+            };
+            let result = stream_reader_to_file(
+                reader,
+                &mut file,
+                Some(32),
+                20,
+                Duration::from_secs(2),
+                &cancel,
+                &mut |_| {},
+            );
+            assert!(
+                matches!(result, Err(DownloadError::Failed(ref msg)) if msg.contains("limit")),
+                "expected limit error, got {result:?}"
+            );
+            drop(file);
+            dir_path
+        };
+        assert!(!temp_path.exists());
     }
 }

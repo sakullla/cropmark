@@ -396,24 +396,262 @@ fn tray_unavailable_is_visible_in_settings_with_the_exit_path() {
 }
 
 #[test]
-fn known_update_seeds_the_about_install_entry() {
+fn update_snapshot_drives_about_card_without_polling() {
+    use crate::updater::InstallForm;
+    use crate::updates::{ReleaseInfo, UpdatePhase, UpdateSnapshot};
+
     let mut view = SettingsView::new(StoredSettings::default(), autostart());
-    let url = "https://github.com/sakullla/cropmark/releases/tag/v9.9.9".to_string();
-    assert!(view.seed_known_update(Some(("9.9.9".into(), url.clone()))));
-    match view.update.result.as_ref().unwrap() {
-        Ok(crate::updates::UpdateStatus::Available {
-            latest, url: page, ..
-        }) => {
-            assert_eq!(latest, "9.9.9");
-            assert_eq!(page, &url);
-        }
-        other => panic!("expected a seeded available update, got {other:?}"),
+    let release = ReleaseInfo {
+        current: "0.4.2".into(),
+        latest: "9.9.9".into(),
+        url: "https://github.com/sakullla/cropmark/releases/tag/v9.9.9".into(),
+        pub_date: Some("2026-12-20T00:00:00Z".into()),
+        notes: Some("Release summary".into()),
+        install_form: InstallForm::WindowsNsis,
+    };
+    let available = UpdateSnapshot {
+        generation: 1,
+        phase: UpdatePhase::Available(release.clone()),
+        relaunch_notice: None,
+    };
+    assert!(view.set_update_snapshot(available.clone()));
+    assert!(!view.set_update_snapshot(available));
+    view.arm_update_install_confirm();
+    assert!(view.confirming_update_install);
+
+    // 切离 Available 状态时自动收起内联确认栏。
+    assert!(view.set_update_snapshot(UpdateSnapshot {
+        generation: 2,
+        phase: UpdatePhase::UpToDate {
+            current: "9.9.9".into(),
+        },
+        relaunch_notice: None,
+    }));
+    assert!(!view.confirming_update_install);
+}
+
+fn all_commands(state: &TestState) -> Vec<SettingsCommand> {
+    state
+        .outcomes
+        .iter()
+        .flat_map(|outcome| match outcome {
+            SettingsOutcome::Commands(commands) => commands.clone(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn sample_release_info(form: crate::updater::InstallForm) -> crate::updates::ReleaseInfo {
+    crate::updates::ReleaseInfo {
+        current: "0.4.2".into(),
+        latest: "0.5.0".into(),
+        url: "https://github.com/sakullla/cropmark/releases/tag/v0.5.0".into(),
+        pub_date: Some("2026-12-20T08:00:00Z".into()),
+        notes: Some("- Non-blocking update workflow\n- Streaming progress & cancel".into()),
+        install_form: form,
     }
-    // 同版本重复灌入不改界面。
-    assert!(!view.seed_known_update(Some(("9.9.9".into(), url))));
-    // 检查结果显示已是最新后，已知更新被清除，安装入口随之消失。
-    view.seed_known_update(None);
-    assert!(view.update.result.is_none());
+}
+
+#[test]
+fn about_update_card_idle_emits_check_updates_command() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::About;
+    harness
+        .state_mut()
+        .view
+        .set_update_snapshot(crate::updates::UpdateSnapshot::default());
+    harness.run();
+
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            &i18n::t("settings.update.button"),
+        )
+        .click();
+    harness.run();
+    assert!(all_commands(harness.state()).contains(&SettingsCommand::CheckUpdates));
+    harness.check_accessibility();
+}
+
+#[test]
+fn about_update_card_available_uses_inline_confirmation_without_blocking() {
+    use crate::updater::InstallForm;
+    use crate::updates::{UpdatePhase, UpdateSnapshot};
+
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::About;
+    harness.state_mut().view.set_update_snapshot(UpdateSnapshot {
+        generation: 1,
+        phase: UpdatePhase::Available(sample_release_info(InstallForm::WindowsNsis)),
+        relaunch_notice: None,
+    });
+    harness.run();
+
+    assert!(harness.query_by_label_contains("v0.5.0").is_some());
+    assert!(harness.query_by_label_contains("2026-12-20").is_some());
+    assert!(harness
+        .query_by_label_contains("Non-blocking update workflow")
+        .is_some());
+    harness.check_accessibility();
+
+    // 首次点击「下载并安装」只展开内联确认栏，不立即触发安装。
+    harness
+        .get_by_label(&i18n::t("settings.update.open_button"))
+        .click();
+    harness.run();
+    assert!(harness.state().view.confirming_update_install);
+    assert!(all_commands(harness.state()).is_empty());
+    assert!(harness
+        .query_by_label(&i18n::t("settings.update.confirm_button"))
+        .is_some());
+    harness.check_accessibility();
+
+    // 点击「取消」收起内联确认栏。
+    harness
+        .get_by_label(&i18n::t("settings.update.cancel"))
+        .click();
+    harness.run();
+    assert!(!harness.state().view.confirming_update_install);
+    assert!(all_commands(harness.state()).is_empty());
+
+    // 再次展开并确认后才发出 InstallUpdate 命令。
+    harness
+        .get_by_label(&i18n::t("settings.update.open_button"))
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("settings.update.confirm_button"))
+        .click();
+    harness.run();
+    assert!(all_commands(harness.state()).contains(&SettingsCommand::InstallUpdate {
+        version: "0.5.0".into(),
+    }));
+}
+
+#[test]
+fn about_update_card_unrecognized_form_opens_release_page() {
+    use crate::updater::InstallForm;
+    use crate::updates::{UpdatePhase, UpdateSnapshot};
+
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::About;
+    let release = sample_release_info(InstallForm::Unrecognized);
+    let url = release.url.clone();
+    harness.state_mut().view.set_update_snapshot(UpdateSnapshot {
+        generation: 1,
+        phase: UpdatePhase::Available(release),
+        relaunch_notice: None,
+    });
+    harness.run();
+
+    assert!(harness
+        .query_by_label(&i18n::t("settings.update.open_button"))
+        .is_none());
+    harness
+        .get_by_label(&i18n::t("settings.update.open_release"))
+        .click();
+    harness.run();
+    assert!(all_commands(harness.state()).contains(&SettingsCommand::OpenReleasePage { url }));
+    harness.check_accessibility();
+}
+
+#[test]
+fn about_update_card_downloading_shows_progress_and_emits_cancel() {
+    use crate::updater::InstallForm;
+    use crate::updates::{UpdatePhase, UpdateSnapshot};
+
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::About;
+    harness.state_mut().view.set_update_snapshot(UpdateSnapshot {
+        generation: 2,
+        phase: UpdatePhase::Downloading {
+            release: sample_release_info(InstallForm::WindowsNsis),
+            downloaded: 12 * 1024 * 1024,
+            total: Some(24 * 1024 * 1024),
+        },
+        relaunch_notice: None,
+    });
+    harness.run();
+
+    assert!(harness.query_by_label_contains("50%").is_some());
+    assert!(harness.query_by_label_contains("12.0 MB").is_some());
+    harness
+        .get_by_label(&i18n::t("settings.update.cancel"))
+        .click();
+    harness.run();
+    assert!(all_commands(harness.state()).contains(&SettingsCommand::CancelUpdate));
+    harness.check_accessibility();
+}
+
+#[test]
+fn about_update_card_verifying_installing_failed_and_relaunch_notice_render_accessibly() {
+    use crate::updater::InstallForm;
+    use crate::updates::{FailureKind, UpdatePhase, UpdateSnapshot};
+
+    let release = sample_release_info(InstallForm::WindowsNsis);
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::About;
+
+    // 1. Verifying (spinner keeps repainting, so step explicitly)
+    harness.state_mut().view.set_update_snapshot(UpdateSnapshot {
+        generation: 3,
+        phase: UpdatePhase::Verifying {
+            release: release.clone(),
+        },
+        relaunch_notice: None,
+    });
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label(&i18n::t("settings.update.verifying"))
+        .is_some());
+    harness.check_accessibility();
+
+    // 2. Installing (spinner keeps repainting, so step explicitly)
+    harness.state_mut().view.set_update_snapshot(UpdateSnapshot {
+        generation: 4,
+        phase: UpdatePhase::Installing {
+            release: release.clone(),
+        },
+        relaunch_notice: None,
+    });
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label(&i18n::t("settings.update.installing"))
+        .is_some());
+    harness.check_accessibility();
+
+    // 3. Failed (download) + relaunch notice banner
+    harness.state_mut().view.set_update_snapshot(UpdateSnapshot {
+        generation: 5,
+        phase: UpdatePhase::Failed {
+            kind: FailureKind::Download,
+            message: "download stalled".into(),
+            release: Some(release.clone()),
+        },
+        relaunch_notice: Some(i18n::t("updates.relaunch_failed")),
+    });
+    harness.run();
+    assert!(harness.query_by_label_contains("download stalled").is_some());
+    harness
+        .get_by_label(&i18n::t("settings.update.dismiss"))
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("settings.update.retry"))
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("settings.update.open_release"))
+        .click();
+    harness.run();
+
+    let cmds = all_commands(harness.state());
+    assert!(cmds.contains(&SettingsCommand::DismissRelaunchNotice));
+    assert!(cmds.contains(&SettingsCommand::InstallUpdate {
+        version: release.latest,
+    }));
+    assert!(cmds.contains(&SettingsCommand::OpenReleasePage { url: release.url }));
+    harness.check_accessibility();
 }
 
 #[test]

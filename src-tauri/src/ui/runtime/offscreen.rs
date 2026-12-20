@@ -377,12 +377,16 @@ fn sample(
         WindowKey::Hub => {
             use crate::ui::hub::{HubTab, HubView};
             let tab = match label {
-                "hub-settings" => HubTab::Settings,
+                "hub-settings"
+                | "hub-update-available"
+                | "hub-update-confirm"
+                | "hub-update-downloading"
+                | "hub-update-failed" => HubTab::Settings,
                 "hub-guide" => HubTab::Guide,
                 _ => HubTab::History,
             };
             let history = sample_history_view(ctx, settings);
-            WindowView::Hub(HubView::with_history(
+            let mut hub = HubView::with_history(
                 tab,
                 settings.clone(),
                 crate::autostart::AutostartState {
@@ -392,7 +396,69 @@ fn sample(
                 },
                 history,
                 true,
-            ))
+            );
+            if label.starts_with("hub-update-") {
+                let release = crate::updates::ReleaseInfo {
+                    current: crate::updates::current_version().to_owned(),
+                    latest: "0.5.0".into(),
+                    url: "https://github.com/sakullla/cropmark/releases/tag/v0.5.0".into(),
+                    pub_date: Some("2026-12-20T08:00:00Z".into()),
+                    notes: Some(
+                        "- 全量 UI/UX 现代化重做\n- 零阻塞异步检查更新与下载进度条\n- 全生命周期内存回收与待机 0% CPU"
+                            .into(),
+                    ),
+                    install_form: crate::updater::InstallForm::WindowsNsis,
+                };
+                hub.open_settings_section(crate::ui::settings::Section::About);
+                match label {
+                    "hub-update-available" => {
+                        hub.settings
+                            .set_update_snapshot(crate::updates::UpdateSnapshot {
+                                generation: 1,
+                                phase: crate::updates::UpdatePhase::Available(release),
+                                relaunch_notice: None,
+                            });
+                    }
+                    "hub-update-confirm" => {
+                        hub.settings
+                            .set_update_snapshot(crate::updates::UpdateSnapshot {
+                                generation: 1,
+                                phase: crate::updates::UpdatePhase::Available(release),
+                                relaunch_notice: None,
+                            });
+                        hub.settings.arm_update_install_confirm();
+                    }
+                    "hub-update-downloading" => {
+                        hub.settings
+                            .set_update_snapshot(crate::updates::UpdateSnapshot {
+                                generation: 2,
+                                phase: crate::updates::UpdatePhase::Downloading {
+                                    release,
+                                    downloaded: 18 * 1024 * 1024 + 400 * 1024,
+                                    total: Some(42 * 1024 * 1024),
+                                },
+                                relaunch_notice: None,
+                            });
+                    }
+                    "hub-update-failed" => {
+                        hub.settings
+                            .set_update_snapshot(crate::updates::UpdateSnapshot {
+                                generation: 3,
+                                phase: crate::updates::UpdatePhase::Failed {
+                                    kind: crate::updates::FailureKind::Download,
+                                    message: crate::i18n::tp(
+                                        "updates.download_stalled",
+                                        &[("seconds", "30")],
+                                    ),
+                                    release: Some(release),
+                                },
+                                relaunch_notice: Some(crate::i18n::t("updates.relaunch_failed")),
+                            });
+                    }
+                    _ => {}
+                }
+            }
+            WindowView::Hub(hub)
         }
         WindowKey::Settings => WindowView::Settings(crate::ui::settings::SettingsView::new(
             settings.clone(),
@@ -557,7 +623,14 @@ fn resolve_render_key(label: &str) -> Option<(WindowKey, bool)> {
         "region" | "region-pick" | "region-drag" | "region-style" | "region-menu"
     );
     let key = match label {
-        "hub" | "hub-history" | "hub-settings" | "hub-guide" => WindowKey::Hub,
+        "hub"
+        | "hub-history"
+        | "hub-settings"
+        | "hub-guide"
+        | "hub-update-available"
+        | "hub-update-confirm"
+        | "hub-update-downloading"
+        | "hub-update-failed" => WindowKey::Hub,
         "pin" | "pin-hover" | "pin-menu" => WindowKey::Pin(0),
         "preview-beautify" | "ocr" | "qr" => WindowKey::Preview,
         "record-preview" => WindowKey::RecordControl,
@@ -590,7 +663,11 @@ pub fn render_ui(args: &[String]) -> Result<(), NativeError> {
         language: "zh-CN".into(),
         ..Default::default()
     };
-    let mut section = crate::ui::settings::Section::Capture;
+    let mut section = if label.starts_with("hub-update-") {
+        crate::ui::settings::Section::About
+    } else {
+        crate::ui::settings::Section::Capture
+    };
     for pair in options.chunks(2) {
         let [name, value] = pair else {
             return Err(usage());
@@ -727,6 +804,17 @@ mod tests {
             resolve_render_key("hub-guide"),
             Some((WindowKey::Hub, false))
         );
+        for update_label in [
+            "hub-update-available",
+            "hub-update-confirm",
+            "hub-update-downloading",
+            "hub-update-failed",
+        ] {
+            assert_eq!(
+                resolve_render_key(update_label),
+                Some((WindowKey::Hub, false))
+            );
+        }
         assert_eq!(
             resolve_render_key("preview-beautify"),
             Some((WindowKey::Preview, false))

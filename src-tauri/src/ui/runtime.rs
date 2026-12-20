@@ -26,8 +26,6 @@ use crate::hotkeys::{self, HotkeyTarget};
 use crate::i18n;
 use crate::system::menu::{self, MenuCommand, MenuMonitor, MenuState};
 use crate::tray;
-use crate::updater::InstallForm;
-use crate::updates::UpdateStatus;
 
 use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand, UiDispatcher};
 use super::history::{HistoryCommand, HistoryView};
@@ -483,6 +481,8 @@ struct NativeApp {
     last_history_payload_seq: u64,
     /// HistoryView IoService 精准唤醒标记：置位后只重绘主中心/历史窗。
     history_wake_pending: Arc<AtomicBool>,
+    /// 更新状态机事件推送唤醒标记：合并高频进度通知，零轮询刷新关于页与托盘。
+    update_wake_pending: Arc<AtomicBool>,
     /// 最近一次指针交互的逻辑坐标（跨窗口），贴图沿光标位置创建时使用。
     last_cursor: Option<(f64, f64)>,
     gpu: Option<GpuShared>,
@@ -519,6 +519,14 @@ impl NativeApp {
         startup_started: Instant,
     ) -> Self {
         let hotkey_proxy = proxy.clone();
+        let update_wake_pending = Arc::new(AtomicBool::new(false));
+        let update_proxy = proxy.clone();
+        let update_flag = Arc::clone(&update_wake_pending);
+        crate::updates::set_notifier(Arc::new(move || {
+            if !update_flag.swap(true, Ordering::AcqRel) {
+                wake_event_loop(&update_proxy);
+            }
+        }));
         Self {
             hotkeys: hotkeys::NativeHotkeys::new(move |id| {
                 let _ = hotkey_proxy.send_event(NativeEvent::Hotkey(id));
@@ -535,6 +543,7 @@ impl NativeApp {
             history_writes: Arc::new(Mutex::new(HistoryWriteQueue::default())),
             last_history_payload_seq: 0,
             history_wake_pending: Arc::new(AtomicBool::new(false)),
+            update_wake_pending,
             last_cursor: None,
             gpu: None,
             gpu_release_deadline: None,
@@ -770,88 +779,102 @@ impl NativeApp {
         self.redraw_settings_host();
     }
 
-    /// 把后台检查写入的进程级已知更新同步到托盘/设置页。只在版本变化时重建。
-    fn sync_known_update(&mut self) {
-        let next = crate::updates::known_update_snapshot().map(|known| known.version);
-        if next == self.known_update {
-            return;
+    fn is_about_card_visible(&self) -> bool {
+        if self
+            .renderers
+            .get(&WindowKey::Hub)
+            .is_some_and(|renderer| renderer.window().is_visible().unwrap_or(false))
+        {
+            if let Some(WindowView::Hub(hub)) = self.views.get(&WindowKey::Hub) {
+                return hub.active_tab == HubTab::Settings
+                    && hub.settings.section == super::settings::Section::About;
+            }
         }
-        self.known_update = next;
-        self.refresh_tray_from_settings();
-        self.seed_settings_known_update();
-        self.redraw_settings_host();
+        if self
+            .renderers
+            .get(&WindowKey::Settings)
+            .is_some_and(|renderer| renderer.window().is_visible().unwrap_or(false))
+        {
+            if let Some(WindowView::Settings(settings)) = self.views.get(&WindowKey::Settings) {
+                return settings.section == super::settings::Section::About;
+            }
+        }
+        false
     }
 
-    /// 启动静默检查/托盘检查写入的已知更新要落到设置页的「下载并安装」入口；
-    /// 窗口晚于检查创建时由本节重新灌入。
-    fn seed_settings_known_update(&mut self) {
-        let known = crate::updates::known_update_snapshot().map(|known| (known.version, known.url));
+    /// 同步进程级更新状态机到托盘、关于页更新卡片、后台非阻塞 Toast 及安装退出请求。
+    fn sync_update_state(&mut self, event_loop: &ActiveEventLoop) {
+        self.update_wake_pending.store(false, Ordering::Release);
+        if crate::updates::take_quit_requested() {
+            event_loop.exit();
+            return;
+        }
+        if let Some(toast) = crate::updates::take_pending_toast() {
+            if !self.is_about_card_visible() {
+                self.handle_app_event(event_loop, AppEvent::Toast(toast));
+            }
+        }
+        let next_known = crate::updates::known_update_snapshot().map(|known| known.version);
+        if next_known != self.known_update {
+            self.known_update = next_known;
+            self.refresh_tray_from_settings();
+        }
+        let snapshot = crate::updates::snapshot();
         let changed = self
             .settings_view_mut()
-            .is_some_and(|view| view.seed_known_update(known));
+            .is_some_and(|view| view.set_update_snapshot(snapshot));
         if changed {
             self.redraw_settings_host();
         }
     }
 
-    /// 启动静默检查：设置开关在 4 秒延迟后重新读取，期间关闭则不联网。
+    /// 主中心/设置窗口初次创建时灌入当前更新状态快照。
+    fn seed_settings_update_state(&mut self) {
+        let snapshot = crate::updates::snapshot();
+        if self
+            .settings_view_mut()
+            .is_some_and(|view| view.set_update_snapshot(snapshot))
+        {
+            self.redraw_settings_host();
+        }
+    }
+
+    /// 启动静默检查：由统一状态机在 4 秒延迟后执行，不打断用户手动检查或安装。
     fn spawn_startup_update_check(&self) {
         if !self.settings.update.check_on_startup {
             return;
         }
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(4));
-            if let Some(context) = crate::context::get() {
-                if !context.settings().update.check_on_startup {
-                    return;
-                }
-            }
-            match crate::updates::check_update_status() {
-                Ok(UpdateStatus::Available { latest, .. }) => {
-                    log::info!("update available latest={latest}");
-                    let _ =
-                        proxy.send_event(NativeEvent::Command(UiCommand::Task(Box::new(|| {}))));
-                }
-                Ok(UpdateStatus::UpToDate { .. }) => log::info!("update check up to date"),
-                Err(error) => log::warn!("update check failed: {error}"),
-            }
-        });
+        crate::updates::start_startup_check();
     }
 
-    /// 托盘「检查更新」：后台联网，结果回主线程提示；发现新版本走显式确认。
-    fn start_update_check(&mut self) {
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            let outcome = crate::updates::check_update_status();
-            let task_proxy = proxy.clone();
-            let _ =
-                proxy.send_event(NativeEvent::Command(UiCommand::Task(Box::new(
-                    move || match outcome {
-                        Ok(UpdateStatus::Available { latest, .. }) => {
-                            confirm_and_install_update(&task_proxy, &latest);
-                        }
-                        Ok(UpdateStatus::UpToDate { current }) => show_update_dialog(
-                            &task_proxy,
-                            i18n::tp("updates.uptodate", &[("version", &current)]),
-                            rfd::MessageLevel::Info,
-                        ),
-                        Err(error) => show_update_dialog(
-                            &task_proxy,
-                            i18n::tp("updates.check_failed", &[("error", &error)]),
-                            rfd::MessageLevel::Warning,
-                        ),
-                    },
-                ))));
-        });
-    }
-
-    /// 托盘下载项：已知版本在主线程再次确认，拒绝时不做任何副作用。
-    fn start_update_action(&mut self) {
-        let Some(known) = crate::updates::known_update_snapshot() else {
+    /// 打开 Cropmark Hub → 设置 → 关于页，并同步当前更新卡片状态（零模态阻塞）。
+    fn open_hub_about(&mut self, event_loop: &ActiveEventLoop, arm_confirm: bool) {
+        if let Err(error) = self.open_hub(event_loop, HubTab::Settings) {
+            log::error!("open hub about failed: {error}");
             return;
-        };
-        confirm_and_install_update(&self.proxy, &known.version);
+        }
+        let snapshot = crate::updates::snapshot();
+        if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub) {
+            hub.open_settings_section(super::settings::Section::About);
+            hub.settings.set_update_snapshot(snapshot);
+            if arm_confirm {
+                hub.settings.arm_update_install_confirm();
+            }
+        }
+        self.request_redraw(WindowKey::Hub);
+    }
+
+    /// 托盘「检查更新」：直达主中心设置→关于页并触发非阻塞状态机检查。
+    fn start_update_check(&mut self, event_loop: &ActiveEventLoop) {
+        self.open_hub_about(event_loop, false);
+        crate::updates::start_check();
+        self.sync_update_state(event_loop);
+    }
+
+    /// 托盘「下载新版本」：直达主中心设置→关于页并展开内联二次确认栏。
+    fn start_update_action(&mut self, event_loop: &ActiveEventLoop) {
+        self.open_hub_about(event_loop, true);
+        self.sync_update_state(event_loop);
     }
 
     fn product_ui_visible(&self) -> bool {
@@ -1031,7 +1054,7 @@ impl NativeApp {
                 WindowView::Hub(hub)
             });
             self.seed_settings_feedback();
-            self.seed_settings_known_update();
+            self.seed_settings_update_state();
         } else {
             self.views
                 .entry(key)
@@ -1039,7 +1062,7 @@ impl NativeApp {
         }
         if key == WindowKey::Settings {
             self.seed_settings_feedback();
-            self.seed_settings_known_update();
+            self.seed_settings_update_state();
         }
         if key == WindowKey::History {
             let waker = self.make_history_waker();
@@ -2175,7 +2198,7 @@ impl NativeApp {
             }
         }
         if matches!(key, WindowKey::Hub | WindowKey::Settings) {
-            self.sync_known_update();
+            self.sync_update_state(event_loop);
         }
     }
 
@@ -2204,8 +2227,27 @@ impl NativeApp {
                     log::error!("open {} failed: {error}", target.label());
                 }
             }
+            SettingsCommand::CheckUpdates => {
+                crate::updates::start_check();
+                self.sync_update_state(event_loop);
+            }
             SettingsCommand::InstallUpdate { version } => {
-                confirm_and_install_update(&self.proxy, &version);
+                crate::updates::start_install(version);
+                self.sync_update_state(event_loop);
+            }
+            SettingsCommand::CancelUpdate => {
+                crate::updates::cancel_download();
+                self.sync_update_state(event_loop);
+            }
+            SettingsCommand::OpenReleasePage { url } => {
+                if let Err(error) = crate::updates::open_release_page(Some(&url)) {
+                    self.handle_app_event(event_loop, AppEvent::Toast(error));
+                }
+                self.sync_update_state(event_loop);
+            }
+            SettingsCommand::DismissRelaunchNotice => {
+                crate::updates::dismiss_relaunch_notice();
+                self.sync_update_state(event_loop);
             }
             SettingsCommand::Quit => event_loop.exit(),
         }
@@ -3724,8 +3766,8 @@ impl NativeApp {
                 crate::capture::dispatch_recording_core(crate::capture::CaptureHost);
             }
             MenuCommand::RecordingStop => self.record_stop(event_loop),
-            MenuCommand::CheckUpdates => self.start_update_check(),
-            MenuCommand::DownloadUpdate => self.start_update_action(),
+            MenuCommand::CheckUpdates => self.start_update_check(event_loop),
+            MenuCommand::DownloadUpdate => self.start_update_action(event_loop),
             MenuCommand::ExitClickThrough => {
                 let changed = crate::pin::native_exit_click_through();
                 for label in &changed {
@@ -3768,7 +3810,7 @@ impl NativeApp {
                 self.poll_preview_jobs(event_loop);
                 self.poll_history_jobs(event_loop);
                 self.pump_feedback_requests(event_loop);
-                self.sync_known_update();
+                self.sync_update_state(event_loop);
             }
             UiCommand::Event(event) => self.handle_app_event(event_loop, event),
             UiCommand::PinRetained => self.pin_retained(event_loop),
@@ -3936,113 +3978,6 @@ fn save_path_error(path: &std::path::Path, error: &std::io::Error) -> String {
     )
 }
 
-/// 更新确认：主线程模态框；不可自更新形态确认后打开发布页，否则启动后台安装。
-fn confirm_and_install_update(proxy: &EventLoopProxy<NativeEvent>, version: &str) {
-    let form = crate::updater::current_install_form();
-    let prompt = crate::updates::confirm_prompt(form, version);
-    let accepted = rfd::MessageDialog::new()
-        .set_title("Cropmark")
-        .set_level(rfd::MessageLevel::Info)
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .set_description(prompt)
-        .show()
-        == rfd::MessageDialogResult::Yes;
-    if !accepted {
-        return;
-    }
-    if form == InstallForm::Unrecognized {
-        let url = crate::updates::known_update_snapshot()
-            .map(|known| known.url)
-            .unwrap_or_else(|| crate::updater::RELEASES_PAGE.to_string());
-        if let Err(error) = crate::system::opener::open_url(&url) {
-            show_update_dialog(
-                proxy,
-                i18n::tp("updates.check_failed", &[("error", &error)]),
-                rfd::MessageLevel::Warning,
-            );
-        }
-        return;
-    }
-    start_native_install(proxy.clone(), version.to_owned());
-}
-
-enum NativeInstallError {
-    Busy,
-    Unavailable,
-    Failed(String),
-}
-
-impl NativeInstallError {
-    fn message(&self) -> String {
-        match self {
-            Self::Busy => i18n::t("updates.busy"),
-            Self::Unavailable => i18n::t("updates.install_unavailable"),
-            Self::Failed(error) => i18n::tp("updates.install_failed", &[("error", error)]),
-        }
-    }
-}
-
-fn start_native_install(proxy: EventLoopProxy<NativeEvent>, expected_version: String) {
-    std::thread::spawn(move || match run_native_install(&expected_version) {
-        Ok(()) => {
-            // 安装器/替换助手要求当前进程退出；事件循环退出后由助手完成安装。
-            let _ = proxy.send_event(NativeEvent::Command(UiCommand::Quit));
-        }
-        Err(error) => {
-            let level = if matches!(error, NativeInstallError::Busy) {
-                rfd::MessageLevel::Info
-            } else {
-                rfd::MessageLevel::Warning
-            };
-            show_update_dialog(&proxy, error.message(), level);
-        }
-    });
-}
-
-fn run_native_install(expected_version: &str) -> Result<(), NativeInstallError> {
-    let form = crate::updater::current_install_form();
-    if form == InstallForm::Unrecognized {
-        return Err(NativeInstallError::Unavailable);
-    }
-    if crate::updater::update_install_blocked(crate::updates::native_update_blockers()) {
-        return Err(NativeInstallError::Busy);
-    }
-    let offer = crate::updates::offer_for_expected_version(expected_version, form)
-        .map_err(NativeInstallError::Failed)?
-        .ok_or(NativeInstallError::Unavailable)?;
-    let entry = offer.package.ok_or(NativeInstallError::Unavailable)?;
-    if crate::updater::update_install_blocked(crate::updates::native_update_blockers()) {
-        return Err(NativeInstallError::Busy);
-    }
-    let package =
-        crate::updater::download_and_verify(&entry).map_err(NativeInstallError::Failed)?;
-    if crate::updater::update_install_blocked(crate::updates::native_update_blockers()) {
-        return Err(NativeInstallError::Busy);
-    }
-    let executable =
-        std::env::current_exe().map_err(|error| NativeInstallError::Failed(error.to_string()))?;
-    crate::updater::install_package(
-        form,
-        package,
-        &executable,
-        std::env::var_os("APPIMAGE").as_deref(),
-    )
-    .map_err(NativeInstallError::Failed)?;
-    Ok(())
-}
-
-fn show_update_dialog(proxy: &EventLoopProxy<NativeEvent>, text: String, level: rfd::MessageLevel) {
-    let proxy = proxy.clone();
-    let _ = proxy.send_event(NativeEvent::Command(UiCommand::Task(Box::new(move || {
-        rfd::MessageDialog::new()
-            .set_title("Cropmark")
-            .set_level(level)
-            .set_buttons(rfd::MessageButtons::Ok)
-            .set_description(text)
-            .show();
-    }))));
-}
-
 impl ApplicationHandler<NativeEvent> for NativeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.resumed {
@@ -4058,11 +3993,8 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         self.install_tray(event_loop);
         self.apply_hotkeys();
         if crate::updates::take_relaunch_failure() {
-            show_update_dialog(
-                &self.proxy,
-                crate::updates::relaunch_failure_message(),
-                rfd::MessageLevel::Warning,
-            );
+            let message = crate::updates::record_relaunch_failure();
+            self.handle_app_event(event_loop, AppEvent::Toast(message));
         }
         self.spawn_startup_update_check();
         crate::front::native_demote();
@@ -4348,6 +4280,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         self.poll_preview_jobs(event_loop);
         self.poll_history_jobs(event_loop);
         self.pump_feedback_requests(event_loop);
+        self.sync_update_state(event_loop);
         let now = Instant::now();
         if let Some(deadline) = self.gpu_release_deadline {
             if now >= deadline {

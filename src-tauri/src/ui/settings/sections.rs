@@ -1716,73 +1716,42 @@ impl SettingsView {
         }
 
         if filter.row("settings.update.check_label", "settings.update.check_hint") {
-            design::sheet(ui).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 6.0;
-                ui.label(
-                    RichText::new(i18n::t("settings.update.check_label"))
-                        .size(15.0)
-                        .strong()
-                        .variation("wght", 625.0)
-                        .color(palette.ink),
-                );
-                ui.label(RichText::new(i18n::t("settings.update.check_hint")).color(palette.muted));
-                ui.add_space(4.0);
-                let install_version = match &self.update.result {
-                    Some(Ok(crate::updates::UpdateStatus::Available { latest, .. })) => {
-                        Some(latest.clone())
-                    }
-                    _ => None,
-                };
-                ui.horizontal_wrapped(|ui| {
-                    let checking = self.update.checking;
-                    if ui
-                        .add_enabled(
-                            !checking,
-                            design::primary(ui, i18n::t("settings.update.button")),
-                        )
-                        .clicked()
-                    {
-                        self.start_update_check();
-                        ui.ctx().request_repaint();
-                    }
-                    if let Some(version) = install_version {
-                        if ui.button(i18n::t("settings.update.open_button")).clicked() {
-                            self.commands
-                                .push(SettingsCommand::InstallUpdate { version });
-                        }
-                    }
-                });
-                if self.update.checking {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(15.0));
-                        ui.label(i18n::t("settings.update.checking"));
+            if let Some(notice) = self.update.relaunch_notice.clone() {
+                Frame::new()
+                    .fill(palette.warning_soft)
+                    .stroke(Stroke::new(1.0, palette.warning.gamma_multiply(0.45)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(
+                            RichText::new(notice)
+                                .size(13.0)
+                                .color(palette.warning),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(i18n::t("settings.update.dismiss"))
+                                            .size(12.5)
+                                            .color(palette.ink),
+                                    )
+                                    .fill(palette.card)
+                                    .stroke(Stroke::new(1.0, palette.line_strong))
+                                    .corner_radius(7),
+                                )
+                                .clicked()
+                            {
+                                self.commands.push(SettingsCommand::DismissRelaunchNotice);
+                            }
+                        });
                     });
-                } else if let Some(result) = &self.update.result {
-                    match result {
-                        Ok(crate::updates::UpdateStatus::Available { latest, .. }) => {
-                            design::status_badge(
-                                ui,
-                                &i18n::tp("updates.available", &[("version", latest)]),
-                                BadgeTone::Accent,
-                            );
-                        }
-                        Ok(crate::updates::UpdateStatus::UpToDate { current }) => {
-                            design::status_badge(
-                                ui,
-                                &i18n::tp("updates.uptodate", &[("version", current)]),
-                                BadgeTone::Success,
-                            );
-                        }
-                        Err(error) => {
-                            error_label(
-                                ui,
-                                &i18n::tp("updates.check_failed", &[("error", error)]),
-                            );
-                        }
-                    }
-                }
-            });
+                ui.add_space(10.0);
+            }
+
+            self.update_card(ui, palette);
             ui.add_space(12.0);
         }
 
@@ -1881,6 +1850,425 @@ impl SettingsView {
             });
         }
     }
+
+    fn update_card(&mut self, ui: &mut Ui, palette: Palette) {
+        use crate::updates::{format_bytes, FailureKind, UpdatePhase};
+
+        let phase = self.update.phase.clone();
+        design::sheet(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            ui.label(
+                RichText::new(i18n::t("settings.update.check_label"))
+                    .size(15.0)
+                    .strong()
+                    .variation("wght", 625.0)
+                    .color(palette.ink),
+            );
+            ui.label(RichText::new(i18n::t("settings.update.check_hint")).color(palette.muted));
+
+            match phase {
+                UpdatePhase::Idle => {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(design::primary(ui, i18n::t("settings.update.button")))
+                            .clicked()
+                        {
+                            self.commands.push(SettingsCommand::CheckUpdates);
+                        }
+                    });
+                }
+                UpdatePhase::Checking => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled(
+                            false,
+                            design::primary(ui, i18n::t("settings.update.button")),
+                        );
+                        ui.add(egui::Spinner::new().size(15.0));
+                        ui.label(
+                            RichText::new(i18n::t("settings.update.checking"))
+                                .color(palette.muted),
+                        );
+                    });
+                }
+                UpdatePhase::UpToDate { current } => {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(design::primary(ui, i18n::t("settings.update.button")))
+                            .clicked()
+                        {
+                            self.commands.push(SettingsCommand::CheckUpdates);
+                        }
+                        design::status_badge(
+                            ui,
+                            &i18n::tp("updates.uptodate", &[("version", &current)]),
+                            BadgeTone::Success,
+                        );
+                    });
+                }
+                UpdatePhase::Available(release) => {
+                    render_release_summary(ui, palette, &release, true);
+
+                    if !release.can_install_in_app() {
+                        ui.label(
+                            RichText::new(i18n::t("settings.update.manual_install_hint"))
+                                .size(13.0)
+                                .color(palette.muted),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(design::primary(
+                                    ui,
+                                    i18n::t("settings.update.open_release"),
+                                ))
+                                .clicked()
+                            {
+                                self.commands.push(SettingsCommand::OpenReleasePage {
+                                    url: release.url.clone(),
+                                });
+                            }
+                            if secondary_button(ui, palette, &i18n::t("settings.update.button"))
+                                .clicked()
+                            {
+                                self.commands.push(SettingsCommand::CheckUpdates);
+                            }
+                        });
+                    } else if self.confirming_update_install {
+                        Frame::new()
+                            .fill(palette.accent_soft)
+                            .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.45)))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                ui.label(
+                                    RichText::new(crate::updates::confirm_prompt(
+                                        release.install_form,
+                                        &release.latest,
+                                    ))
+                                    .size(13.0)
+                                    .color(palette.ink),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add(design::primary(
+                                            ui,
+                                            i18n::t("settings.update.confirm_button"),
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.confirming_update_install = false;
+                                        self.dirty = true;
+                                        self.commands.push(SettingsCommand::InstallUpdate {
+                                            version: release.latest.clone(),
+                                        });
+                                    }
+                                    if secondary_button(
+                                        ui,
+                                        palette,
+                                        &i18n::t("settings.update.cancel"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.confirming_update_install = false;
+                                        self.dirty = true;
+                                    }
+                                });
+                            });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(design::primary(
+                                    ui,
+                                    i18n::t("settings.update.open_button"),
+                                ))
+                                .clicked()
+                            {
+                                self.confirming_update_install = true;
+                                self.dirty = true;
+                            }
+                            if secondary_button(
+                                ui,
+                                palette,
+                                &i18n::t("settings.update.open_release"),
+                            )
+                            .clicked()
+                            {
+                                self.commands.push(SettingsCommand::OpenReleasePage {
+                                    url: release.url.clone(),
+                                });
+                            }
+                            if secondary_button(ui, palette, &i18n::t("settings.update.button"))
+                                .clicked()
+                            {
+                                self.commands.push(SettingsCommand::CheckUpdates);
+                            }
+                        });
+                    }
+                }
+                UpdatePhase::Downloading {
+                    release,
+                    downloaded,
+                    total,
+                } => {
+                    render_release_summary(ui, palette, &release, false);
+                    match total.filter(|size| *size > 0) {
+                        Some(total_bytes) => {
+                            let fraction =
+                                (downloaded as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32;
+                            let percent = ((downloaded.saturating_mul(100)) / total_bytes).min(100);
+                            ui.label(
+                                RichText::new(i18n::tp(
+                                    "settings.update.downloading",
+                                    &[
+                                        ("downloaded", &format_bytes(downloaded)),
+                                        ("total", &format_bytes(total_bytes)),
+                                        ("percent", &percent.to_string()),
+                                    ],
+                                ))
+                                .size(13.0)
+                                .color(palette.ink),
+                            );
+                            ui.add(
+                                egui::ProgressBar::new(fraction)
+                                    .desired_height(8.0)
+                                    .fill(palette.accent)
+                                    .corner_radius(CornerRadius::same(4)),
+                            );
+                        }
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(15.0));
+                                ui.label(
+                                    RichText::new(i18n::tp(
+                                        "settings.update.downloading_unknown",
+                                        &[("downloaded", &format_bytes(downloaded))],
+                                    ))
+                                    .size(13.0)
+                                    .color(palette.ink),
+                                );
+                            });
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(i18n::t("settings.update.cancel"))
+                                        .color(palette.danger)
+                                        .strong(),
+                                )
+                                .fill(palette.danger_soft)
+                                .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.4)))
+                                .corner_radius(8),
+                            )
+                            .clicked()
+                        {
+                            self.commands.push(SettingsCommand::CancelUpdate);
+                        }
+                    });
+                }
+                UpdatePhase::Verifying { release } => {
+                    render_release_summary(ui, palette, &release, false);
+                    ui.add(
+                        egui::ProgressBar::new(1.0)
+                            .desired_height(8.0)
+                            .fill(palette.accent)
+                            .corner_radius(CornerRadius::same(4)),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(15.0));
+                        ui.label(
+                            RichText::new(i18n::t("settings.update.verifying"))
+                                .size(13.0)
+                                .color(palette.ink),
+                        );
+                    });
+                }
+                UpdatePhase::Installing { release } => {
+                    render_release_summary(ui, palette, &release, false);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(15.0));
+                        ui.label(
+                            RichText::new(i18n::t("settings.update.installing"))
+                                .size(13.0)
+                                .color(palette.ink),
+                        );
+                    });
+                }
+                UpdatePhase::Failed {
+                    kind,
+                    message,
+                    release,
+                } => {
+                    if let Some(release) = release.as_ref() {
+                        render_release_summary(ui, palette, release, false);
+                    }
+                    error_label(ui, &message);
+                    let fallback_url = release
+                        .as_ref()
+                        .map(|item| item.url.clone())
+                        .unwrap_or_else(|| crate::updater::RELEASES_PAGE.to_owned());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(design::primary(ui, i18n::t("settings.update.retry")))
+                            .clicked()
+                        {
+                            match (kind, release.as_ref()) {
+                                (
+                                    FailureKind::Busy
+                                    | FailureKind::Download
+                                    | FailureKind::Verify
+                                    | FailureKind::Install,
+                                    Some(info),
+                                ) if info.can_install_in_app() => {
+                                    self.commands.push(SettingsCommand::InstallUpdate {
+                                        version: info.latest.clone(),
+                                    });
+                                }
+                                (FailureKind::OpenPage, _) => {
+                                    self.commands.push(SettingsCommand::OpenReleasePage {
+                                        url: fallback_url.clone(),
+                                    });
+                                }
+                                _ => {
+                                    self.commands.push(SettingsCommand::CheckUpdates);
+                                }
+                            }
+                        }
+                        if secondary_button(
+                            ui,
+                            palette,
+                            &i18n::t("settings.update.open_release"),
+                        )
+                        .clicked()
+                        {
+                            self.commands.push(SettingsCommand::OpenReleasePage {
+                                url: fallback_url,
+                            });
+                        }
+                    });
+                }
+            }
+        });
+    }
+}
+
+fn secondary_button(ui: &mut Ui, palette: Palette, label: &str) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(label).color(palette.ink))
+            .fill(palette.panel)
+            .stroke(Stroke::new(1.0, palette.line_strong))
+            .corner_radius(8),
+    )
+}
+
+fn render_release_summary(
+    ui: &mut Ui,
+    palette: Palette,
+    release: &crate::updates::ReleaseInfo,
+    show_notes: bool,
+) {
+    Frame::new()
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0, palette.line))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal_wrapped(|ui| {
+                design::status_badge(
+                    ui,
+                    &i18n::tp("updates.available", &[("version", &release.latest)]),
+                    BadgeTone::Accent,
+                );
+                ui.label(
+                    RichText::new(format!("v{}", release.current))
+                        .monospace()
+                        .size(12.5)
+                        .color(palette.muted),
+                );
+                ui.label(RichText::new("→").size(12.5).color(palette.muted));
+                ui.label(
+                    RichText::new(format!("v{}", release.latest))
+                        .monospace()
+                        .strong()
+                        .size(12.5)
+                        .color(palette.accent),
+                );
+                if let Some(date) = release.pub_date.as_deref() {
+                    let formatted = crate::updates::format_pub_date(date);
+                    if !formatted.is_empty() {
+                        ui.label(
+                            RichText::new(i18n::tp(
+                                "settings.update.release_date",
+                                &[("date", &formatted)],
+                            ))
+                            .size(12.0)
+                            .color(palette.muted),
+                        );
+                    }
+                }
+            });
+            if show_notes {
+                if let Some(notes) = release.notes.as_deref() {
+                    let summary = truncate_release_notes(notes, 320, 6);
+                    if !summary.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(i18n::t("settings.update.notes_title"))
+                                .size(12.5)
+                                .strong()
+                                .color(palette.ink),
+                        );
+                        ui.label(
+                            RichText::new(summary)
+                                .size(12.5)
+                                .color(palette.muted)
+                                .line_height(Some(17.5)),
+                        );
+                    }
+                }
+            }
+        });
+}
+
+fn truncate_release_notes(notes: &str, max_chars: usize, max_lines: usize) -> String {
+    let mut lines = Vec::new();
+    let mut char_count = 0usize;
+    let mut truncated = false;
+    for raw_line in notes.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if lines.len() >= max_lines {
+            truncated = true;
+            break;
+        }
+        let remaining = max_chars.saturating_sub(char_count);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let line_len = line.chars().count();
+        if line_len > remaining {
+            let clipped: String = line.chars().take(remaining).collect();
+            lines.push(clipped);
+            truncated = true;
+            break;
+        }
+        char_count += line_len;
+        lines.push(line.to_owned());
+    }
+    let mut out = lines.join("\n");
+    if truncated && !out.is_empty() {
+        out.push('…');
+    }
+    out
 }
 
 /// 实时明暗主题 + 5 强调色预览卡，随用户切换即时反馈表面层级与强调色对比度。

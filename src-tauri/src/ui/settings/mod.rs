@@ -8,7 +8,6 @@
 mod logs;
 mod sections;
 
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Align, Id, Key, Layout, RichText, Ui};
@@ -26,7 +25,6 @@ pub(crate) use sections::row_keys;
 
 const SAVED_NOTICE: Duration = Duration::from_secs(2);
 const QUIT_ARMED: Duration = Duration::from_secs(3);
-const UPDATE_POLL: Duration = Duration::from_millis(200);
 pub const TEMPLATE_MAX: usize = 180;
 
 /// 设置分类。顺序与 0.3.48 的左侧导航一致。
@@ -149,10 +147,20 @@ pub enum SettingsCommand {
     Autostart(bool),
     PruneHistory(u32),
     Open(crate::ui::window::WindowKey),
-    /// 关于页确认下载并安装指定版本；运行时重新读取清单、验签并启动平台安装。
+    /// 触发统一状态机检查更新。
+    CheckUpdates,
+    /// 关于页内联二次确认后下载、验签并安装指定版本。
     InstallUpdate {
         version: String,
     },
+    /// 取消进行中的更新下载。
+    CancelUpdate,
+    /// 使用系统浏览器打开本仓库发布页。
+    OpenReleasePage {
+        url: String,
+    },
+    /// 关闭上次更新重启失败提示条。
+    DismissRelaunchNotice,
     Quit,
 }
 
@@ -166,25 +174,6 @@ pub enum SettingsOutcome {
 impl SettingsOutcome {
     pub fn is_empty(&self) -> bool {
         matches!(self, Self::None)
-    }
-}
-
-struct UpdateState {
-    checking: bool,
-    slot: Arc<Mutex<Option<Result<crate::updates::UpdateStatus, String>>>>,
-    result: Option<Result<crate::updates::UpdateStatus, String>>,
-    /// 当前结果是否来自进程级已知更新（而不是本窗口手动检查）。
-    seeded: bool,
-}
-
-impl Default for UpdateState {
-    fn default() -> Self {
-        Self {
-            checking: false,
-            slot: Arc::new(Mutex::new(None)),
-            result: None,
-            seeded: false,
-        }
     }
 }
 
@@ -214,7 +203,8 @@ pub struct SettingsView {
     error: Option<String>,
     saved_until: Option<Instant>,
     quit_armed_at: Option<Instant>,
-    update: UpdateState,
+    pub(crate) update: crate::updates::UpdateSnapshot,
+    pub(crate) confirming_update_install: bool,
     commands: Vec<SettingsCommand>,
     close_requested: bool,
     focus_search: bool,
@@ -250,7 +240,8 @@ impl SettingsView {
             error: None,
             saved_until: None,
             quit_armed_at: None,
-            update: UpdateState::default(),
+            update: crate::updates::snapshot(),
+            confirming_update_install: false,
             commands: Vec::new(),
             close_requested: false,
             focus_search: false,
@@ -270,33 +261,28 @@ impl SettingsView {
         self.dirty = true;
     }
 
-    /// 把进程级已知更新（启动静默检查或托盘检查）反填为「下载并安装」入口。
-    /// 与 legacy 壳打开设置时读取 `known_available_update` 等价；手动检查结果
-    /// 优先，只有已清除种子时才会清空界面。返回是否改变了显示状态。
-    pub fn seed_known_update(&mut self, known: Option<(String, String)>) -> bool {
-        match known {
-            Some((version, url)) if !self.update.checking => {
-                let next = crate::updates::UpdateStatus::Available {
-                    current: crate::updates::current_version().to_string(),
-                    latest: version,
-                    url,
-                };
-                let changed =
-                    !matches!(&self.update.result, Some(Ok(existing)) if *existing == next);
-                self.update.result = Some(Ok(next));
-                self.update.seeded = true;
-                if changed {
-                    self.dirty = true;
-                }
-                changed
-            }
-            None if self.update.seeded => {
-                self.update.result = None;
-                self.update.seeded = false;
-                self.dirty = true;
-                true
-            }
-            _ => false,
+    /// 同步进程级更新状态快照到关于页更新卡片（零轮询事件推送）。
+    /// 返回是否改变了视图展示状态。
+    pub fn set_update_snapshot(&mut self, snapshot: crate::updates::UpdateSnapshot) -> bool {
+        if self.update == snapshot {
+            return false;
+        }
+        if !matches!(snapshot.phase, crate::updates::UpdatePhase::Available(_)) {
+            self.confirming_update_install = false;
+        }
+        self.update = snapshot;
+        self.dirty = true;
+        true
+    }
+
+    /// 展开应用内联更新二次确认栏（例如从托盘「下载新版本」直达关于页时）。
+    pub fn arm_update_install_confirm(&mut self) {
+        if matches!(
+            &self.update.phase,
+            crate::updates::UpdatePhase::Available(release) if release.can_install_in_app()
+        ) {
+            self.confirming_update_install = true;
+            self.dirty = true;
         }
     }
 
@@ -372,43 +358,6 @@ impl SettingsView {
         self.save_needed = true;
     }
 
-    fn poll_update(&mut self, ui: &Ui) {
-        if !self.update.checking {
-            return;
-        }
-        let result = self
-            .update
-            .slot
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
-        match result {
-            Some(result) => {
-                self.update.result = Some(result);
-                self.update.checking = false;
-                self.update.seeded = false;
-                self.dirty = true;
-            }
-            None => ui.ctx().request_repaint_after(UPDATE_POLL),
-        }
-    }
-
-    fn start_update_check(&mut self) {
-        if self.update.checking {
-            return;
-        }
-        self.update.checking = true;
-        self.update.result = None;
-        let slot = self.update.slot.clone();
-        // 网络检查放在后台线程，事件循环用延迟重绘轮询结果。
-        std::thread::spawn(move || {
-            let result = crate::updates::check_update_status();
-            if let Ok(mut slot) = slot.lock() {
-                *slot = Some(result);
-            }
-        });
-    }
-
     fn handle_keys(&mut self, ui: &mut Ui, embedded: bool) {
         self.expire_timers(ui);
         if self.recording.is_some() {
@@ -422,6 +371,12 @@ impl SettingsView {
             self.focus_search = true;
         }
         if !ui.input(|input| input.key_pressed(Key::Escape)) {
+            return;
+        }
+        if self.confirming_update_install {
+            let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+            self.confirming_update_install = false;
+            self.dirty = true;
             return;
         }
         if self.quit_armed_at.take().is_some() {
@@ -538,7 +493,6 @@ impl SettingsView {
 /// 顶层入口：独立设置窗口（左侧导航 / 紧凑顶栏 + 右侧独立滚动面板）。
 pub fn settings_ui(ui: &mut Ui, view: &mut SettingsView) -> SettingsOutcome {
     let palette = Palette::from_ui(ui);
-    view.poll_update(ui);
     view.handle_keys(ui, false);
 
     // 热键错误按当前语言重新解析（计划错误 + 最近一次 OS 注册失败）。
@@ -602,7 +556,6 @@ pub fn settings_content_ui(
     view: &mut SettingsView,
     embedded: bool,
 ) -> SettingsOutcome {
-    view.poll_update(ui);
     view.handle_keys(ui, embedded);
     view.refresh_hotkey_errors();
 

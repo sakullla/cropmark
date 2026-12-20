@@ -162,6 +162,14 @@ impl HubView {
         self.dirty = true;
     }
 
+    /// 切到主中心的「设置」页签并直达指定子分组（例如托盘「检查更新」直达「关于」）。
+    pub fn open_settings_section(&mut self, section: crate::ui::settings::Section) {
+        self.select_tab(HubTab::Settings);
+        self.settings.section = section;
+        self.settings.search.clear();
+        self.dirty = true;
+    }
+
     /// 当前是否曾在本窗口展示过首次引导页，供销毁窗口时判定是否写 `onboarding_done`。
     pub fn should_finish_onboarding(&self) -> bool {
         self.guide_shown
@@ -800,6 +808,59 @@ mod tests {
 
         // 第二次 Esc 关闭主中心。
         let _ = harness.state_mut().0.take_dirty();
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.state().1.contains(&HubOutcome::Close));
+    }
+
+    #[test]
+    fn open_settings_about_and_escape_cancels_update_confirm_before_closing_hub() {
+        let mut hub = test_hub(HubTab::History, true);
+        hub.settings.search = "old-query".into();
+        hub.open_settings_section(crate::ui::settings::Section::About);
+        assert_eq!(hub.active_tab, HubTab::Settings);
+        assert_eq!(hub.settings.section, crate::ui::settings::Section::About);
+        assert!(hub.settings.search.is_empty());
+
+        hub.settings
+            .set_update_snapshot(crate::updates::UpdateSnapshot {
+                generation: 1,
+                phase: crate::updates::UpdatePhase::Available(crate::updates::ReleaseInfo {
+                    current: "0.4.2".into(),
+                    latest: "0.5.0".into(),
+                    url: "https://github.com/sakullla/cropmark/releases/tag/v0.5.0".into(),
+                    pub_date: Some("2026-12-20T00:00:00Z".into()),
+                    notes: Some("Inline confirmation test".into()),
+                    install_form: crate::updater::InstallForm::WindowsNsis,
+                }),
+                relaunch_notice: None,
+            });
+        hub.settings.arm_update_install_confirm();
+
+        let mut harness = build_harness(hub, [1080.0, 700.0]);
+        harness.run();
+        assert!(
+            harness
+                .query_by_label(&i18n::t("settings.update.confirm_button"))
+                .is_some(),
+            "inline update confirmation should be visible"
+        );
+
+        // 第一次 Esc 仅收起更新内联确认栏，不关闭主中心。
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(
+            !harness.state().1.contains(&HubOutcome::Close),
+            "Esc canceling inline update confirm must not close Hub"
+        );
+        assert!(
+            harness
+                .query_by_label(&i18n::t("settings.update.confirm_button"))
+                .is_none(),
+            "inline update confirmation should close on Esc"
+        );
+
+        // 第二次 Esc 关闭主中心。
         harness.key_press(Key::Escape);
         harness.run();
         assert!(harness.state().1.contains(&HubOutcome::Close));

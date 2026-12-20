@@ -1271,6 +1271,10 @@
     "zh-CN": "检查更新失败：{error}",
     "en": "Update check failed: {error}"
   },
+  "updates.download_stalled": {
+    "zh-CN": "下载连接已中断（超过 {seconds} 秒无数据），请重试或打开发布页。",
+    "en": "Download stalled (no data for {seconds}s). Retry or open the release page."
+  },
   "language.system": {
     "zh-CN": "跟随系统",
     "en": "Follow system"
@@ -1730,6 +1734,54 @@
   "settings.update.open_button": {
     "zh-CN": "下载并安装",
     "en": "Download and install"
+  },
+  "settings.update.confirm_button": {
+    "zh-CN": "确认下载并安装",
+    "en": "Confirm download & install"
+  },
+  "settings.update.cancel": {
+    "zh-CN": "取消",
+    "en": "Cancel"
+  },
+  "settings.update.open_release": {
+    "zh-CN": "打开发布页",
+    "en": "Open release page"
+  },
+  "settings.update.retry": {
+    "zh-CN": "重试",
+    "en": "Retry"
+  },
+  "settings.update.downloading": {
+    "zh-CN": "正在下载 {downloaded} / {total}（{percent}%）",
+    "en": "Downloading {downloaded} / {total} ({percent}%)"
+  },
+  "settings.update.downloading_unknown": {
+    "zh-CN": "正在下载 {downloaded}…",
+    "en": "Downloading {downloaded}…"
+  },
+  "settings.update.verifying": {
+    "zh-CN": "正在检查签名…",
+    "en": "Verifying signature…"
+  },
+  "settings.update.installing": {
+    "zh-CN": "正在启动安装，应用即将退出…",
+    "en": "Starting installer, app will exit…"
+  },
+  "settings.update.release_date": {
+    "zh-CN": "发布日期：{date}",
+    "en": "Released: {date}"
+  },
+  "settings.update.notes_title": {
+    "zh-CN": "更新说明",
+    "en": "Release notes"
+  },
+  "settings.update.manual_install_hint": {
+    "zh-CN": "当前安装不支持应用内替换，请前往发布页下载更新。",
+    "en": "This installation cannot be replaced in-app. Open the release page to download."
+  },
+  "settings.update.dismiss": {
+    "zh-CN": "关闭提示",
+    "en": "Dismiss"
   },
   "settings.update.startup_label": {
     "zh-CN": "启动时检查更新",
