@@ -33,7 +33,7 @@ xtask — Cropmark 构建与发布任务（无 Node/Tauri CLI）
 子命令:
   check [--tag vX.Y.Z]
       校验版本一致性（以 src-tauri/Cargo.toml 为源）、发布标签、OCR 模型与打包资产。
-  notes <tag> [--output <file>]
+  notes <tag> [--since <published-tag>] [--output <file>]
       从 git 提交生成发布说明；`<tag>` 必须存在且以 v 开头。
   verify <release.json> <tag>
       校验 GitHub 草稿发布的安装包、updater 资产与 latest.json 唯一且非空。
@@ -264,11 +264,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "notes" => {
-            let flags = Flags::parse(tokens, &["output"])?;
-            flags.reject_unknown(&["output"], &[])?;
+            let flags = Flags::parse(tokens, &["output", "since"])?;
+            flags.reject_unknown(&["output", "since"], &[])?;
             let tag = flags.require_positional(0, "发布标签")?;
             let repo = Repo::discover(root)?;
-            let notes = notes::generate(&repo.root, tag)?;
+            let notes = notes::generate(&repo.root, tag, flags.value("since"))?;
             match flags.value("output") {
                 Some(path) => {
                     std::fs::write(path, &notes)

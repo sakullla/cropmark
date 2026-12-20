@@ -95,22 +95,28 @@ pub fn format_notes(subjects: &[String], previous: Option<&str>) -> String {
 }
 
 /// 读取 git 历史并生成说明。
-pub fn generate(root: &Path, tag: &str) -> Result<String, String> {
+pub fn generate(root: &Path, tag: &str, since: Option<&str>) -> Result<String, String> {
     if !tag.starts_with('v') || tag.len() < 2 {
         return Err(format!("发布标签必须形如 v0.1.0，实际是 {tag}"));
     }
-    let previous = git(
-        root,
-        &[
-            "describe",
-            "--tags",
-            "--abbrev=0",
-            "--match",
-            "v[0-9]*",
-            &format!("{tag}^"),
-        ],
-        true,
-    )?;
+    let previous = if let Some(previous) = since {
+        let version = previous.strip_prefix('v').ok_or("无效的起始标签")?;
+        super::version::validate(version)?;
+        previous.to_string()
+    } else {
+        git(
+            root,
+            &[
+                "describe",
+                "--tags",
+                "--abbrev=0",
+                "--match",
+                "v[0-9]*",
+                &format!("{tag}^"),
+            ],
+            true,
+        )?
+    };
     let previous = previous.trim();
     let range = if previous.is_empty() {
         tag.to_string()
@@ -196,7 +202,8 @@ mod tests {
     #[test]
     fn rejects_invalid_tags() {
         let dir = tempfile::tempdir().expect("temp dir");
-        assert!(generate(dir.path(), "0.3.48").is_err());
-        assert!(generate(dir.path(), "v").is_err());
+        assert!(generate(dir.path(), "0.3.48", None).is_err());
+        assert!(generate(dir.path(), "v", None).is_err());
+        assert!(generate(dir.path(), "v0.4.1", Some("v0.4.0..HEAD")).is_err());
     }
 }

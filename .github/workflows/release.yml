@@ -38,11 +38,16 @@ jobs:
       # package 完成，也不安装 WebKitGTK 开发包。
       - name: Validate tag and generate changelog
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- check --tag "$RELEASE_TAG"
-          cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- notes "$RELEASE_TAG" --output release-notes.md
+          # A failed release leaves a tag but was never distributed to users.
+          previous=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+          args=()
+          if [[ -n "$previous" ]]; then args=(--since "$previous"); fi
+          cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- notes "$RELEASE_TAG" "${args[@]}" --output release-notes.md
       - name: Create or resume draft
         id: draft
         env:
@@ -240,7 +245,7 @@ jobs:
           mkdir -p "$workspace/artifacts"
           gh release download "$RELEASE_TAG" --pattern 'Cropmark_*' --dir "$workspace/artifacts" --clobber
           ls -l "$workspace/artifacts"
-          cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- notes "$RELEASE_TAG" --output "$workspace/release-notes.md"
+          gh release view "$RELEASE_TAG" --json body --jq '.body' > "$workspace/release-notes.md"
           cargo run --locked --manifest-path src-tauri/Cargo.toml -p xtask -- sign \
             --artifacts "$workspace/artifacts" \
             --tag "$RELEASE_TAG" \
