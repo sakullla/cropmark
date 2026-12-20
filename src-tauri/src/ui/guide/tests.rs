@@ -141,3 +141,49 @@ fn embedded_guide_hides_standalone_close_and_keeps_done_entry() {
     assert_eq!(harness.state().outcomes, vec![GuideOutcome::Close]);
     harness.check_accessibility();
 }
+
+#[test]
+fn embedded_guide_wash_stays_within_allocated_region_below_parent_header() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(test_fonts());
+    let mut view = GuideView::new(StoredSettings::default());
+    let mut header_bottom = 0.0_f32;
+    let mut embedded_top = 0.0_f32;
+
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(820.0, 640.0),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(raw, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let (header_rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), egui::Sense::hover());
+            header_bottom = header_rect.bottom();
+            ui.add_space(8.0);
+            embedded_top = ui.cursor().top();
+            guide_content_ui(ui, &mut view, true);
+        });
+    });
+
+    assert!(embedded_top >= header_bottom);
+    let mut mesh_count = 0usize;
+    for clipped in &output.shapes {
+        if let egui::epaint::Shape::Mesh(mesh) = &clipped.shape {
+            mesh_count += 1;
+            for vertex in &mesh.vertices {
+                assert!(
+                    vertex.pos.y >= embedded_top - 0.5,
+                    "embedded guide wash vertex y={} painted above embedded_top={} (header_bottom={})",
+                    vertex.pos.y,
+                    embedded_top,
+                    header_bottom
+                );
+            }
+        }
+    }
+    output.textures_delta.clear();
+    assert!(mesh_count > 0, "expected guide wash mesh to be painted");
+}

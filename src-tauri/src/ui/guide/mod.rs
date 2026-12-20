@@ -166,11 +166,22 @@ fn guide_body(ui: &mut Ui, view: &mut GuideView, embedded: bool) -> bool {
     let mut close = false;
 
     // 柔和顶部光晕，完全派生自当前明暗表面与强调色，不含硬编码色块。
+    // 嵌入模式下严格裁剪至当前分配区域，避免覆盖宿主顶部导航或横幅。
     let wash_top_left = palette.bg.lerp_to_gamma(palette.accent_soft, 0.72);
     let wash_top_right = palette.bg.lerp_to_gamma(palette.panel, 0.85);
-    let mut wash = ui.clip_rect();
+    let mut wash = if embedded {
+        ui.max_rect().intersect(ui.clip_rect())
+    } else {
+        ui.clip_rect()
+    };
     wash.max.y = (wash.top() + 220.0).min(wash.bottom());
-    design::wash(ui, wash, [wash_top_left, wash_top_right, palette.bg, palette.bg]);
+    if wash.is_positive() {
+        design::wash(
+            ui,
+            wash,
+            [wash_top_left, wash_top_right, palette.bg, palette.bg],
+        );
+    }
 
     if !embedded {
         let corner = ui.max_rect().right_top() - vec2(30.0, 0.0);

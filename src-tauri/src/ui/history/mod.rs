@@ -620,6 +620,9 @@ impl HistoryView {
             match response {
                 IoResponse::Loaded(payload) => self.apply_payload(*payload),
                 IoResponse::Thumb { id, frame } => {
+                    if !self.entries.iter().any(|entry| entry.id == id) {
+                        continue;
+                    }
                     let pinned = self.selected.as_deref().map(str::to_owned);
                     match frame {
                         Ok(frame) => {
@@ -892,7 +895,7 @@ pub fn history_content_ui(ui: &mut Ui, view: &mut HistoryView, embedded: bool) -
 
     let mut commands = Vec::new();
     view.ensure_filtered_cache(now);
-    let mut close = handle_keys(ui, view, embedded, &mut commands);
+    let mut close = handle_keys(ui, view, now, embedded, &mut commands);
 
     content(ui, view, now, embedded, &mut commands, &mut close);
 
@@ -923,16 +926,30 @@ pub fn history_content_ui(ui: &mut Ui, view: &mut HistoryView, embedded: bool) -
 fn handle_keys(
     ui: &mut Ui,
     view: &mut HistoryView,
+    now: u64,
     embedded: bool,
     commands: &mut Vec<HistoryCommand>,
 ) -> bool {
     let mut close = false;
+    let selected_visible_idx = view.selected.as_deref().and_then(|selected_id| {
+        view.filtered_cache
+            .indices
+            .iter()
+            .copied()
+            .find(|&idx| view.entries[idx].id == selected_id)
+    });
+    if view.selected.is_some() && selected_visible_idx.is_none() {
+        view.selected = None;
+    }
+
     if ui.ctx().text_edit_focused() {
         return false;
     }
 
     if ui.input(|input| input.key_pressed(Key::Escape)) {
-        if view.confirm.take().is_some() || view.selected.take().is_some() {
+        if view.confirm.take().is_some()
+            || (selected_visible_idx.is_some() && view.selected.take().is_some())
+        {
             view.dirty = true;
         } else if !embedded {
             close = true;
@@ -948,15 +965,20 @@ fn handle_keys(
         return close;
     }
 
-    // 选中条目时支持 Ctrl/Cmd + C 快速复制。
+    // 选中条目且当前可见时支持 Ctrl/Cmd + C 快速复制。
     if ui.input(|input| input.modifiers.command && input.key_pressed(Key::C)) {
-        if let Some(selected_id) = view.selected.as_deref() {
-            if let Some(entry) = view.entries.iter().find(|entry| entry.id == selected_id) {
-                if !entry.image_missing {
-                    commands.push(HistoryCommand::Copy {
-                        id: entry.id.clone(),
-                    });
-                }
+        if let Some(idx) = view.selected.as_deref().and_then(|selected_id| {
+            view.filtered_cache
+                .indices
+                .iter()
+                .copied()
+                .find(|&idx| view.entries[idx].id == selected_id)
+        }) {
+            let entry = &view.entries[idx];
+            if !entry.image_missing {
+                commands.push(HistoryCommand::Copy {
+                    id: entry.id.clone(),
+                });
             }
         }
     }
@@ -967,37 +989,98 @@ fn handle_keys(
         return close;
     }
 
-    let cols = view.last_columns.max(1) as i64;
-    let step: i64 = ui.input(|input| {
+    enum NavDir {
+        Left,
+        Right,
+        Up,
+        Down,
+    }
+    let dir = ui.input(|input| {
         if input.key_pressed(Key::ArrowRight) {
-            1
+            Some(NavDir::Right)
         } else if input.key_pressed(Key::ArrowLeft) {
-            -1
+            Some(NavDir::Left)
         } else if input.key_pressed(Key::ArrowDown) {
-            cols
+            Some(NavDir::Down)
         } else if input.key_pressed(Key::ArrowUp) {
-            -cols
+            Some(NavDir::Up)
         } else {
-            0
+            None
         }
     });
-    if step != 0 {
+    if let Some(dir) = dir {
         let current = view.selected.as_deref().and_then(|id| {
             indices
                 .iter()
                 .position(|&idx| view.entries[idx].id.as_str() == id)
         });
-        let next = match current {
-            Some(index) => (index as i64 + step).clamp(0, indices.len() as i64 - 1) as usize,
-            None if step > 0 => 0,
-            None => indices.len() - 1,
+        let next_entry_idx = match (current, dir) {
+            (None, NavDir::Right | NavDir::Down) => indices[0],
+            (None, NavDir::Left | NavDir::Up) => *indices.last().unwrap(),
+            (Some(pos), NavDir::Right) => indices[(pos + 1).min(indices.len() - 1)],
+            (Some(pos), NavDir::Left) => indices[pos.saturating_sub(1)],
+            (Some(pos), NavDir::Down) => step_visual_vertical(
+                &view.entries,
+                indices,
+                indices[pos],
+                true,
+                now,
+                view.tools_enabled,
+                view.last_columns.max(1),
+            ),
+            (Some(pos), NavDir::Up) => step_visual_vertical(
+                &view.entries,
+                indices,
+                indices[pos],
+                false,
+                now,
+                view.tools_enabled,
+                view.last_columns.max(1),
+            ),
         };
-        let id = view.entries[indices[next]].id.clone();
+        let id = view.entries[next_entry_idx].id.clone();
         view.selected = Some(id);
         view.scroll_to_selected = true;
         view.dirty = true;
     }
     close
+}
+
+fn step_visual_vertical(
+    entries: &[HistoryEntryView],
+    indices: &[usize],
+    current_entry_idx: usize,
+    down: bool,
+    now: u64,
+    tools_enabled: bool,
+    columns: usize,
+) -> usize {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut last_group: Option<&'static str> = None;
+    for &idx in indices {
+        let entry = &entries[idx];
+        let key = time::group_key(entry.created_at, now, entry.favorite, tools_enabled);
+        let start_new_row = last_group != Some(key)
+            || rows.last().is_none_or(|row| row.len() >= columns);
+        if start_new_row {
+            rows.push(vec![idx]);
+            last_group = Some(key);
+        } else {
+            rows.last_mut().unwrap().push(idx);
+        }
+    }
+    for (row_idx, row) in rows.iter().enumerate() {
+        if let Some(col_idx) = row.iter().position(|&idx| idx == current_entry_idx) {
+            let target_row = if down {
+                (row_idx + 1).min(rows.len() - 1)
+            } else {
+                row_idx.saturating_sub(1)
+            };
+            let target = &rows[target_row];
+            return target[col_idx.min(target.len() - 1)];
+        }
+    }
+    current_entry_idx
 }
 
 fn content(

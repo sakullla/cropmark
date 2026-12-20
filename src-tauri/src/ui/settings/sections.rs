@@ -573,20 +573,48 @@ impl SettingsView {
                     });
                 }
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                let show_reset = !region_tools_at_defaults(&tools);
+                if show_reset {
+                    let avail_w = ui.available_width();
+                    let reset_reserve = 148.0;
+                    if avail_w >= 420.0 {
+                        let left_w = (avail_w - reset_reserve - 16.0).max(200.0);
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(left_w, 24.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(i18n::t("settings.region_tools.hint"))
+                                            .size(12.5)
+                                            .color(palette.muted),
+                                    );
+                                },
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button(i18n::t("settings.region_tools.reset")).clicked() {
+                                    tools = RegionTools::default();
+                                }
+                            });
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(i18n::t("settings.region_tools.hint"))
+                                .size(12.5)
+                                .color(palette.muted),
+                        );
+                        ui.add_space(4.0);
+                        if ui.button(i18n::t("settings.region_tools.reset")).clicked() {
+                            tools = RegionTools::default();
+                        }
+                    }
+                } else {
                     ui.label(
                         RichText::new(i18n::t("settings.region_tools.hint"))
                             .size(12.5)
                             .color(palette.muted),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !region_tools_at_defaults(&tools)
-                            && ui.button(i18n::t("settings.region_tools.reset")).clicked()
-                        {
-                            tools = RegionTools::default();
-                        }
-                    });
-                });
+                }
             });
         if tools != self.settings.region_tools {
             self.settings.region_tools = tools;
@@ -1017,9 +1045,8 @@ impl SettingsView {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 8.0;
 
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                if !export.apply_beautify && ui.available_width() >= 380.0 {
+                    ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(i18n::t("settings.export.beautify_title"))
                                 .size(16.0)
@@ -1027,22 +1054,35 @@ impl SettingsView {
                                 .variation("wght", 625.0)
                                 .color(palette.ink),
                         );
-                        ui.label(
-                            RichText::new(i18n::t("settings.export.beautify_hint"))
-                                .size(13.0)
-                                .color(palette.muted),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !export.apply_beautify {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             design::status_badge(
                                 ui,
                                 &i18n::t("settings.export.beautify_disabled"),
                                 BadgeTone::Neutral,
                             );
-                        }
+                        });
                     });
-                });
+                } else {
+                    ui.label(
+                        RichText::new(i18n::t("settings.export.beautify_title"))
+                            .size(16.0)
+                            .strong()
+                            .variation("wght", 625.0)
+                            .color(palette.ink),
+                    );
+                    if !export.apply_beautify {
+                        design::status_badge(
+                            ui,
+                            &i18n::t("settings.export.beautify_disabled"),
+                            BadgeTone::Neutral,
+                        );
+                    }
+                }
+                ui.label(
+                    RichText::new(i18n::t("settings.export.beautify_hint"))
+                        .size(13.0)
+                        .color(palette.muted),
+                );
 
                 // 默认美化实时缩略预览：随预设、内边距、圆角与阴影即时变化。
                 ui.add_space(4.0);
@@ -1275,6 +1315,12 @@ impl SettingsView {
                                         &mut self.template_draft,
                                         token,
                                     );
+                                    let sanitized = crate::filename_template::sanitize_template(
+                                        &self.template_draft,
+                                    );
+                                    if export.filename_template != sanitized {
+                                        export.filename_template = sanitized;
+                                    }
                                     self.dirty = true;
                                 }
                             }
@@ -1743,57 +1789,95 @@ impl SettingsView {
         if filter.row("settings.about.quit_label", "settings.about.quit_hint") {
             design::sheet(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(
-                            RichText::new(i18n::t("settings.about.quit_label"))
-                                .size(15.0)
-                                .strong()
-                                .variation("wght", 625.0)
-                                .color(palette.ink),
+                let armed = self.quit_armed_at.is_some();
+                let quit_text = if armed {
+                    i18n::t("settings.about.quit_confirm")
+                } else {
+                    i18n::t("settings.about.quit_button")
+                };
+                let (fill, fg) = if armed {
+                    (
+                        palette.danger,
+                        Palette::on_accent_for(palette.danger, palette.is_dark),
+                    )
+                } else {
+                    (palette.danger_soft, palette.danger)
+                };
+                let mut clicked = false;
+                let avail_w = ui.available_width();
+                let button_reserve = 148.0;
+                if avail_w >= 420.0 {
+                    let left_w = (avail_w - button_reserve - 16.0).max(200.0);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(left_w, 40.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    RichText::new(i18n::t("settings.about.quit_label"))
+                                        .size(15.0)
+                                        .strong()
+                                        .variation("wght", 625.0)
+                                        .color(palette.ink),
+                                );
+                                ui.label(
+                                    RichText::new(i18n::t("settings.about.quit_hint"))
+                                        .color(palette.muted),
+                                );
+                            },
                         );
-                        ui.label(
-                            RichText::new(i18n::t("settings.about.quit_hint")).color(palette.muted),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let armed = self.quit_armed_at.is_some();
-                        let text = if armed {
-                            i18n::t("settings.about.quit_confirm")
-                        } else {
-                            i18n::t("settings.about.quit_button")
-                        };
-                        let (fill, fg) = if armed {
-                            (
-                                palette.danger,
-                                Palette::on_accent_for(palette.danger, palette.is_dark),
-                            )
-                        } else {
-                            (palette.danger_soft, palette.danger)
-                        };
-                        if ui
-                            .add(
-                                Button::new(RichText::new(text).color(fg).strong())
-                                    .fill(fill)
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        palette.danger.gamma_multiply(0.4),
-                                    ))
-                                    .corner_radius(8),
-                            )
-                            .clicked()
-                        {
-                            if armed {
-                                self.quit_armed_at = None;
-                                self.commands.push(SettingsCommand::Quit);
-                            } else {
-                                self.quit_armed_at = Some(std::time::Instant::now());
-                                self.dirty = true;
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    Button::new(RichText::new(&quit_text).color(fg).strong())
+                                        .fill(fill)
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            palette.danger.gamma_multiply(0.4),
+                                        ))
+                                        .corner_radius(8),
+                                )
+                                .clicked()
+                            {
+                                clicked = true;
                             }
-                        }
+                        });
                     });
-                });
+                } else {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(
+                        RichText::new(i18n::t("settings.about.quit_label"))
+                            .size(15.0)
+                            .strong()
+                            .variation("wght", 625.0)
+                            .color(palette.ink),
+                    );
+                    ui.label(
+                        RichText::new(i18n::t("settings.about.quit_hint")).color(palette.muted),
+                    );
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            Button::new(RichText::new(&quit_text).color(fg).strong())
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.4)))
+                                .corner_radius(8),
+                        )
+                        .clicked()
+                    {
+                        clicked = true;
+                    }
+                }
+                if clicked {
+                    if armed {
+                        self.quit_armed_at = None;
+                        self.commands.push(SettingsCommand::Quit);
+                    } else {
+                        self.quit_armed_at = Some(std::time::Instant::now());
+                        self.dirty = true;
+                    }
+                }
             });
         }
     }

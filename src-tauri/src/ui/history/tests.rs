@@ -660,3 +660,119 @@ fn embedded_mode_hides_standalone_close_and_keeps_escape_local() {
     );
     harness.check_accessibility();
 }
+
+#[test]
+fn filtered_out_selection_does_not_copy_or_swallow_escape() {
+    let now = now();
+    let mut harness = harness(payload(vec![
+        entry("a", now, Some("region"), false, "alpha"),
+        entry("b", now - 1_000, Some("window"), false, "beta"),
+    ]));
+    harness.state_mut().view.selected = Some("a".into());
+    harness.run();
+    assert_eq!(harness.state().view.selected.as_deref(), Some("a"));
+
+    // 切换筛选条件隐藏条目 "a"，仅保留 "b" 可见。
+    harness.state_mut().view.mode_filter = ModeFilter::Window;
+    harness.run();
+    assert!(
+        harness.state().view.selected.is_none(),
+        "selection filtered out of visible set must be cleared"
+    );
+
+    // Ctrl/Cmd + C 不得复制已被筛选隐藏的条目 "a"。
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::C);
+    harness.run();
+    assert!(
+        !commands(harness.state()).contains(&HistoryCommand::Copy { id: "a".into() }),
+        "Ctrl+C must not copy a filtered-out entry"
+    );
+
+    // 独立模式下按 Escape 应直接关闭窗口，而不是静默消费。
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(
+        harness.state().outcomes.contains(&HistoryOutcome::Close),
+        "Escape must close standalone window when no visible selection remains"
+    );
+}
+
+#[test]
+fn poll_io_ignores_late_thumbnail_for_deleted_entry() {
+    let ctx = egui::Context::default();
+    let now = now();
+    let mut view = HistoryView::from_payload(
+        payload(vec![entry("alive", now, Some("region"), false, "")]),
+        20,
+    );
+    let (req_tx, _req_rx) = std::sync::mpsc::channel();
+    let (resp_tx, resp_rx) = std::sync::mpsc::channel();
+    view.io = Some(IoService {
+        requests: req_tx,
+        responses: resp_rx,
+        loading: false,
+        requested_thumbs: std::collections::HashSet::new(),
+    });
+
+    let frame = crate::capture::buffer::Frame {
+        width: 4,
+        height: 4,
+        rgba: [10u8, 20, 30, 255].repeat(16),
+        scale: 1.0,
+    };
+    resp_tx
+        .send(IoResponse::Thumb {
+            id: "deleted-item".into(),
+            frame: Ok(frame.clone()),
+        })
+        .unwrap();
+    resp_tx
+        .send(IoResponse::Thumb {
+            id: "alive".into(),
+            frame: Ok(frame),
+        })
+        .unwrap();
+
+    view.poll_io(&ctx);
+    assert!(
+        !view.thumbs.has_ready("deleted-item"),
+        "late thumbnail for deleted item must not be cached"
+    );
+    assert!(
+        view.thumbs.has_ready("alive"),
+        "thumbnail for existing item must still be cached"
+    );
+    assert_eq!(view.thumbs.ready_len(), 1);
+}
+
+#[test]
+fn vertical_arrow_navigation_respects_group_row_boundaries() {
+    let now = now();
+    // 1 条收藏（独自占满「收藏」分组第 1 行），其下「今天」分组有 3 条（第 2 行）。
+    let mut harness = harness(payload(vec![
+        entry("fav-0", now - 5_000, Some("region"), true, "fav"),
+        entry("day-0", now, Some("region"), false, "d0"),
+        entry("day-1", now - 1_000, Some("region"), false, "d1"),
+        entry("day-2", now - 2_000, Some("region"), false, "d2"),
+    ]));
+    harness.state_mut().view.selected = Some("fav-0".into());
+    harness.run();
+    assert!(
+        harness.state().view.last_columns >= 2,
+        "test requires multi-column grid layout"
+    );
+
+    // 从单条收藏行按 ArrowDown 应落到下一组第 1 列（day-0），而非跳过 day-0/day-1。
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    assert_eq!(harness.state().view.selected.as_deref(), Some("day-0"));
+
+    // 向右移到 day-1 后按 ArrowUp 应回到上一组末列（fav-0）。
+    harness.key_press(Key::ArrowRight);
+    harness.run();
+    assert_eq!(harness.state().view.selected.as_deref(), Some("day-1"));
+
+    harness.key_press(Key::ArrowUp);
+    harness.run();
+    assert_eq!(harness.state().view.selected.as_deref(), Some("fav-0"));
+}

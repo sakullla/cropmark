@@ -526,3 +526,163 @@ fn embedded_settings_hides_standalone_close_and_navigates_sections_via_pills() {
     );
     harness.check_accessibility();
 }
+
+#[test]
+fn export_beautify_hint_does_not_overlap_disabled_badge_across_sizes() {
+    for size in [egui::vec2(960.0, 640.0), egui::vec2(720.0, 520.0)] {
+        let mut harness = Harness::builder()
+            .with_size(size)
+            .with_context_setup(|context| context.set_fonts(test_fonts()))
+            .build_ui_state(
+                |ui, state: &mut TestState| {
+                    let outcome = settings_ui(ui, &mut state.view);
+                    if !outcome.is_empty() {
+                        state.outcomes.push(outcome);
+                    }
+                },
+                TestState {
+                    view: SettingsView::new(StoredSettings::default(), autostart()),
+                    outcomes: Vec::new(),
+                },
+            );
+        harness.state_mut().view.section = Section::Export;
+        harness.state_mut().view.settings.export.apply_beautify = false;
+        harness.run();
+
+        let title_rect = harness
+            .get_by_label(&i18n::t("settings.export.beautify_title"))
+            .rect();
+        let badge_rect = harness
+            .get_by_label(&i18n::t("settings.export.beautify_disabled"))
+            .rect();
+        let hint_rect = harness
+            .get_by_label(&i18n::t("settings.export.beautify_hint"))
+            .rect();
+
+        assert!(
+            !hint_rect.intersects(badge_rect),
+            "beautify hint {hint_rect:?} must not overlap disabled badge {badge_rect:?} at {size:?}"
+        );
+        assert!(
+            !title_rect.intersects(badge_rect),
+            "beautify title {title_rect:?} must not overlap disabled badge {badge_rect:?} at {size:?}"
+        );
+        harness.check_accessibility();
+    }
+}
+
+#[test]
+fn about_quit_and_region_tools_hint_do_not_overlap_right_buttons_when_narrow() {
+    // 1. About quit row in narrow embedded width with armed confirm button.
+    let mut about_harness = Harness::builder()
+        .with_size(egui::vec2(540.0, 520.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let outcome = settings_content_ui(ui, &mut state.view, true);
+                    if !outcome.is_empty() {
+                        state.outcomes.push(outcome);
+                    }
+                });
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        );
+    about_harness.state_mut().view.section = Section::About;
+    about_harness.run();
+    about_harness
+        .get_by_label(&i18n::t("settings.about.quit_button"))
+        .click();
+    about_harness.run();
+
+    let quit_hint_rect = about_harness
+        .get_by_label(&i18n::t("settings.about.quit_hint"))
+        .rect();
+    let quit_confirm_rect = about_harness
+        .get_by_label(&i18n::t("settings.about.quit_confirm"))
+        .rect();
+    assert!(
+        !quit_hint_rect.intersects(quit_confirm_rect),
+        "quit hint {quit_hint_rect:?} must not overlap confirm button {quit_confirm_rect:?}"
+    );
+
+    // 2. Capture region_tools footer in narrow width with reset button visible.
+    let mut capture_harness = Harness::builder()
+        .with_size(egui::vec2(540.0, 620.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let outcome = settings_content_ui(ui, &mut state.view, true);
+                    if !outcome.is_empty() {
+                        state.outcomes.push(outcome);
+                    }
+                });
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        );
+    capture_harness.state_mut().view.section = Section::Capture;
+    capture_harness.state_mut().view.settings.region_tools.arrow = false;
+    capture_harness.run();
+
+    let tools_hint_rect = capture_harness
+        .get_by_label(&i18n::t("settings.region_tools.hint"))
+        .rect();
+    let reset_rect = capture_harness
+        .get_by_label(&i18n::t("settings.region_tools.reset"))
+        .rect();
+    assert!(
+        !tools_hint_rect.intersects(reset_rect),
+        "region tools hint {tools_hint_rect:?} must not overlap reset button {reset_rect:?}"
+    );
+}
+
+#[test]
+fn clicking_filename_template_token_chip_persists_template_immediately() {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(960.0, 1200.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = settings_ui(ui, &mut state.view);
+                if !outcome.is_empty() {
+                    state.outcomes.push(outcome);
+                }
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        );
+    harness.state_mut().view.section = Section::Export;
+    harness.state_mut().view.settings.export.use_filename_template = true;
+    harness.run();
+
+    let before = harness
+        .state()
+        .view
+        .settings
+        .export
+        .filename_template
+        .clone();
+    harness.get_by_label("{mode}").click();
+    harness.run();
+
+    let after = harness
+        .state()
+        .view
+        .settings
+        .export
+        .filename_template
+        .clone();
+    assert_ne!(before, after, "clicking token chip should update template");
+    assert!(after.contains("{mode}"));
+    let saved = last_save(harness.state()).expect("token chip click must emit SettingsCommand::Save");
+    assert_eq!(saved.export.filename_template, after);
+}
