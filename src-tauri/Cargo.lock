@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "cropmark"
-version = "0.3.48"
+version = "0.4.0"
 dependencies = [
  "ab_glyph",
  "arboard",
