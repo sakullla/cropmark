@@ -481,7 +481,7 @@ pub fn inspector_tabs(ui: &mut Ui, tabs: &[(&str, &str)], active: usize) -> Opti
     let mut clicked = None;
     let total_width = ui.available_width().max(tabs.len() as f32 * 48.0);
     let height = 34.0;
-    let (outer, _) = ui.allocate_exact_size(vec2(total_width, height), Sense::hover());
+    let (outer, outer_response) = ui.allocate_exact_size(vec2(total_width, height), Sense::hover());
     ui.painter().rect(
         outer,
         CornerRadius::same(10),
@@ -497,7 +497,7 @@ pub fn inspector_tabs(ui: &mut Ui, tabs: &[(&str, &str)], active: usize) -> Opti
             egui::pos2(inner.left() + seg_w * index as f32, inner.top()),
             vec2(seg_w, inner.height()),
         );
-        let id = ui.scope_id().with(("inspector-tab", index, *label));
+        let id = outer_response.id.with(("inspector-tab", index));
         let response = ui.interact(seg_rect, id, Sense::click());
         let is_active = index == active;
         response.widget_info(|| {
@@ -583,6 +583,262 @@ pub fn inspector_tabs(ui: &mut Ui, tabs: &[(&str, &str)], active: usize) -> Opti
     clicked
 }
 
+const BEAUTIFY_PREVIEW_OUTER_RADIUS: f32 = 10.0;
+
+struct BeautifyPreviewShadow {
+    rect: Rect,
+    corner: f32,
+    blur: f32,
+}
+
+struct BeautifyPreviewGeometry {
+    outer_radius: f32,
+    bg_rect: Rect,
+    bg_radius: f32,
+    card_rect: Rect,
+    card_corner_u8: u8,
+    shadow: Option<BeautifyPreviewShadow>,
+    dots: [Option<(Pos2, f32)>; 3],
+    accent_bar: Option<Rect>,
+    body_lines: Vec<Rect>,
+}
+
+/// 构造圆角凸多边形渐变 `Mesh`，各顶点按 `(tx + ty) * 0.5` 与 `beautify::gradient_t` 一致插值。
+fn rounded_gradient_mesh(rect: Rect, radius: f32, start: Color32, end: Color32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return mesh;
+    }
+    let radius = radius.clamp(0.0, (rect.width() * 0.5).min(rect.height() * 0.5));
+    let color_at = |point: Pos2| -> Color32 {
+        let tx = ((point.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let ty = ((point.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        start.lerp_to_gamma(end, (tx + ty) * 0.5)
+    };
+    if radius <= 0.0 {
+        for point in [
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ] {
+            mesh.colored_vertex(point, color_at(point));
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        return mesh;
+    }
+
+    const ARC_STEPS: usize = 8;
+    let center = rect.center();
+    mesh.colored_vertex(center, color_at(center));
+
+    let corners = [
+        (
+            egui::pos2(rect.left() + radius, rect.top() + radius),
+            std::f32::consts::PI,
+            1.5 * std::f32::consts::PI,
+        ),
+        (
+            egui::pos2(rect.right() - radius, rect.top() + radius),
+            -0.5 * std::f32::consts::PI,
+            0.0,
+        ),
+        (
+            egui::pos2(rect.right() - radius, rect.bottom() - radius),
+            0.0,
+            0.5 * std::f32::consts::PI,
+        ),
+        (
+            egui::pos2(rect.left() + radius, rect.bottom() - radius),
+            0.5 * std::f32::consts::PI,
+            std::f32::consts::PI,
+        ),
+    ];
+
+    let mut perimeter: Vec<Pos2> = Vec::with_capacity(4 * (ARC_STEPS + 1));
+    for (arc_center, start_angle, end_angle) in corners {
+        for step in 0..=ARC_STEPS {
+            let frac = step as f32 / ARC_STEPS as f32;
+            let angle = start_angle + (end_angle - start_angle) * frac;
+            let point = egui::pos2(
+                (arc_center.x + radius * angle.cos()).clamp(rect.left(), rect.right()),
+                (arc_center.y + radius * angle.sin()).clamp(rect.top(), rect.bottom()),
+            );
+            if perimeter
+                .last()
+                .is_none_or(|prev| prev.distance(point) > 1e-4)
+            {
+                perimeter.push(point);
+            }
+        }
+    }
+    if perimeter.len() > 1 && perimeter.first().unwrap().distance(*perimeter.last().unwrap()) <= 1e-4
+    {
+        perimeter.pop();
+    }
+
+    for &point in &perimeter {
+        mesh.colored_vertex(point, color_at(point));
+    }
+    let count = perimeter.len();
+    for i in 0..count {
+        let a = 1 + i as u32;
+        let b = 1 + ((i + 1) % count) as u32;
+        mesh.add_triangle(0, a, b);
+    }
+    mesh
+}
+
+fn beautify_preview_geometry(
+    rect: Rect,
+    sanitized: &crate::beautify::BeautifyOptions,
+) -> BeautifyPreviewGeometry {
+    let outer_radius = BEAUTIFY_PREVIEW_OUTER_RADIUS
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
+    // 渐变背景内缩 0.5px 对齐 1px Inside 描边中线，避免尖角或未抗锯齿边缘外溢。
+    let (bg_rect, bg_radius) = if rect.width() > 1.0 && rect.height() > 1.0 {
+        (rect.shrink(0.5), (outer_radius - 0.5).max(0.0))
+    } else {
+        (rect, outer_radius)
+    };
+
+    // 以虚拟 320×200 截图按 beautify::layout 等比映射到预览卡片内
+    const MOCK_W: u32 = 320;
+    const MOCK_H: u32 = 200;
+    let geom = crate::beautify::layout(MOCK_W, MOCK_H, sanitized);
+    let out_w = geom.output_width.max(1) as f32;
+    let out_h = geom.output_height.max(1) as f32;
+    let scale = (rect.width() / out_w).min(rect.height() / out_h).max(0.0);
+    let stage_size = vec2(out_w * scale, out_h * scale);
+    let stage_origin = rect.center() - stage_size * 0.5;
+    let card_rect = Rect::from_min_size(
+        stage_origin + vec2(geom.origin_x as f32 * scale, geom.origin_y as f32 * scale),
+        vec2(MOCK_W as f32 * scale, MOCK_H as f32 * scale),
+    );
+    let max_card_corner = (card_rect.width() * 0.5).min(card_rect.height() * 0.5);
+    let card_margin_x = (card_rect.left() - rect.left())
+        .min(rect.right() - card_rect.right())
+        .max(0.0);
+    let card_margin_y = (card_rect.top() - rect.top())
+        .min(rect.bottom() - card_rect.bottom())
+        .max(0.0);
+    let min_card_corner = (outer_radius - card_margin_x)
+        .min(outer_radius - card_margin_y)
+        .max(0.0);
+    let card_corner = (geom.radius as f32 * scale)
+        .max(min_card_corner.ceil())
+        .min(max_card_corner);
+    let card_corner_u8 = card_corner.round().clamp(0.0, 255.0) as u8;
+    let effective_card_corner = f32::from(card_corner_u8).min(max_card_corner);
+
+    let shadow = if sanitized.shadow && geom.shadow_margin > 0 {
+        let avail_x = (card_rect.left() - rect.left())
+            .min(rect.right() - card_rect.right())
+            .max(0.0);
+        let avail_top = (card_rect.top() - rect.top()).max(0.0);
+        let avail_bottom = (rect.bottom() - card_rect.bottom()).max(0.0);
+        let shadow_space = (geom.shadow_margin as f32 * scale).min(avail_bottom);
+        let dy = (shadow_space * 0.22).min(avail_bottom * 0.4);
+        let max_half_blur = avail_x
+            .min(avail_top + dy)
+            .min((avail_bottom - dy).max(0.0));
+        let blur = (geom.shadow_margin as f32 * scale * 0.75)
+            .min(max_half_blur * 2.0)
+            .clamp(0.0, 24.0);
+        let shadow_rect = card_rect.translate(vec2(0.0, dy));
+        let half_blur = blur * 0.5;
+        let s_mx = (shadow_rect.left() - half_blur - rect.left())
+            .min(rect.right() - (shadow_rect.right() + half_blur))
+            .max(0.0);
+        let s_my = (shadow_rect.top() - half_blur - rect.top())
+            .min(rect.bottom() - (shadow_rect.bottom() + half_blur))
+            .max(0.0);
+        let min_shadow_corner = (outer_radius - s_mx).min(outer_radius - s_my).max(0.0);
+        let shadow_corner = effective_card_corner
+            .max(min_shadow_corner.ceil())
+            .min(shadow_rect.width() * 0.5)
+            .min(shadow_rect.height() * 0.5);
+        (blur > 0.0).then_some(BeautifyPreviewShadow {
+            rect: shadow_rect,
+            corner: shadow_corner,
+            blur,
+        })
+    } else {
+        None
+    };
+
+    // 圆角安全内边距：1 - 1/sqrt(2) ≈ 0.293，取 0.35 * corner + 2.0 保证内接矩形严格落于圆角内描边以内。
+    let corner_safe = effective_card_corner * 0.35 + 2.0;
+    let inset_x = (card_rect.width() * 0.08).max(8.0).max(corner_safe);
+    let inset_y = (card_rect.height() * 0.08).max(5.0).max(corner_safe);
+
+    let mut dots = [None; 3];
+    let mut accent_bar = None;
+    let mut body_lines = Vec::new();
+    if card_rect.width() > inset_x * 2.0 + 4.0 && card_rect.height() > inset_y * 2.0 + 4.0 {
+        let safe_rect = Rect::from_min_max(
+            egui::pos2(card_rect.left() + inset_x, card_rect.top() + inset_y),
+            egui::pos2(card_rect.right() - inset_x, card_rect.bottom() - inset_y),
+        );
+        let bar_h = (safe_rect.height() * 0.22)
+            .clamp(5.0, 18.0)
+            .min(safe_rect.height());
+        let dot_r = (bar_h * 0.18)
+            .clamp(1.2, 2.8)
+            .min(safe_rect.height() * 0.25);
+        let dot_y = safe_rect.top() + dot_r.max(bar_h * 0.45);
+        let dot_x0 = safe_rect.left() + dot_r;
+        for (idx, slot) in dots.iter_mut().enumerate() {
+            let cx = dot_x0 + idx as f32 * (dot_r * 3.1);
+            if cx + dot_r <= safe_rect.right()
+                && dot_y - dot_r >= safe_rect.top()
+                && dot_y + dot_r <= safe_rect.bottom()
+            {
+                *slot = Some((egui::pos2(cx, dot_y), dot_r));
+            }
+        }
+
+        let accent_top = (dot_y + dot_r + (safe_rect.height() * 0.08).clamp(2.0, 5.0))
+            .max(safe_rect.top() + bar_h);
+        let accent_h = (safe_rect.height() * 0.14).clamp(3.0, 9.0);
+        if accent_top + accent_h <= safe_rect.bottom() && safe_rect.width() >= 6.0 {
+            let bar = Rect::from_min_size(
+                egui::pos2(safe_rect.left(), accent_top),
+                vec2(safe_rect.width() * 0.42, accent_h),
+            );
+            accent_bar = Some(bar);
+
+            let line_h = (safe_rect.height() * 0.095).clamp(2.5, 6.0);
+            let line_gap = (safe_rect.height() * 0.08).clamp(2.5, 5.0);
+            for (idx, ratio) in [0.86f32, 0.68, 0.52].into_iter().enumerate() {
+                let y = bar.bottom() + line_gap + idx as f32 * (line_h + line_gap);
+                if y + line_h > safe_rect.bottom() {
+                    break;
+                }
+                body_lines.push(Rect::from_min_size(
+                    egui::pos2(safe_rect.left(), y),
+                    vec2(safe_rect.width() * ratio, line_h),
+                ));
+            }
+        }
+    }
+
+    BeautifyPreviewGeometry {
+        outer_radius,
+        bg_rect,
+        bg_radius,
+        card_rect,
+        card_corner_u8,
+        shadow,
+        dots,
+        accent_bar,
+        body_lines,
+    }
+}
+
 /// 美化实时缩略画布（设置导出页与预览美化检视器共享）。
 ///
 /// 几何比例直接调用 `crate::beautify::layout`，渐变端点与 `BEAUTIFY_PRESETS` 保持一致。
@@ -611,101 +867,60 @@ pub fn live_beautify_preview(
         .unwrap_or((BEAUTIFY_PRESETS[0].2, BEAUTIFY_PRESETS[0].3));
     let start = Color32::from_rgb(start_rgb[0], start_rgb[1], start_rgb[2]);
     let end = Color32::from_rgb(end_rgb[0], end_rgb[1], end_rgb[2]);
-    let mid = start.lerp_to_gamma(end, 0.5);
 
-    // 渐变背景（与 `beautify::gradient_t` 一致：左上 start、右上/左下 mid、右下 end）
+    let layout = beautify_preview_geometry(rect, &sanitized);
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    let mut mesh = egui::Mesh::default();
-    for (point, color) in [
-        (rect.left_top(), start),
-        (rect.right_top(), mid),
-        (rect.right_bottom(), end),
-        (rect.left_bottom(), mid),
-    ] {
-        mesh.colored_vertex(point, color);
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(mesh);
+    painter.add(rounded_gradient_mesh(
+        layout.bg_rect,
+        layout.bg_radius,
+        start,
+        end,
+    ));
 
-    // 以虚拟 320×200 截图按 beautify::layout 等比映射到预览卡片内
-    const MOCK_W: u32 = 320;
-    const MOCK_H: u32 = 200;
-    let geom = crate::beautify::layout(MOCK_W, MOCK_H, &sanitized);
-    let out_w = geom.output_width.max(1) as f32;
-    let out_h = geom.output_height.max(1) as f32;
-    let scale = (rect.width() / out_w).min(rect.height() / out_h);
-    let stage_size = vec2(out_w * scale, out_h * scale);
-    let stage_origin = rect.center() - stage_size * 0.5;
-    let card_rect = Rect::from_min_size(
-        stage_origin + vec2(geom.origin_x as f32 * scale, geom.origin_y as f32 * scale),
-        vec2(MOCK_W as f32 * scale, MOCK_H as f32 * scale),
-    );
-    let corner = (geom.radius as f32 * scale)
-        .min(card_rect.width() * 0.5)
-        .min(card_rect.height() * 0.5);
-    let corner_u8 = corner.round().clamp(0.0, 255.0) as u8;
-
-    if sanitized.shadow && geom.shadow_margin > 0 {
-        let dy = (geom.shadow_margin as f32 * scale * 0.22).max(1.5);
-        let blur = (geom.shadow_margin as f32 * scale * 0.75).clamp(4.0, 24.0);
+    if let Some(shadow) = &layout.shadow {
+        let shadow_corner_u8 = shadow.corner.round().clamp(0.0, 255.0) as u8;
         painter.add(
             egui::epaint::RectShape::filled(
-                card_rect.translate(vec2(0.0, dy)),
-                CornerRadius::same(corner_u8),
+                shadow.rect,
+                CornerRadius::same(shadow_corner_u8),
                 Color32::from_black_alpha(if palette.is_dark { 110 } else { 88 }),
             )
-            .with_blur_width(blur),
+            .with_blur_width(shadow.blur),
         );
     }
 
     // 迷你示意窗口内容（完全使用 Palette 表面与语义色）
     let card_painter = ui
         .painter()
-        .with_clip_rect(ui.clip_rect().intersect(card_rect));
+        .with_clip_rect(ui.clip_rect().intersect(layout.card_rect));
     card_painter.rect(
-        card_rect,
-        CornerRadius::same(corner_u8),
+        layout.card_rect,
+        CornerRadius::same(layout.card_corner_u8),
         palette.card,
         Stroke::new(1.0, palette.line),
         StrokeKind::Inside,
     );
-    let bar_h = (card_rect.height() * 0.22).clamp(10.0, 22.0);
-    let dot_r = (bar_h * 0.16).clamp(1.6, 3.0);
-    let dot_y = card_rect.top() + bar_h * 0.5;
-    let dot_x0 = card_rect.left() + (card_rect.width() * 0.08).max(8.0);
-    for (idx, dot_color) in [palette.danger, palette.warning, palette.success]
+    for (dot, dot_color) in layout
+        .dots
         .into_iter()
-        .enumerate()
+        .zip([palette.danger, palette.warning, palette.success])
     {
-        card_painter.circle_filled(
-            egui::pos2(dot_x0 + idx as f32 * (dot_r * 3.1), dot_y),
-            dot_r,
-            dot_color,
-        );
-    }
-    let body_x = card_rect.left() + (card_rect.width() * 0.08).max(8.0);
-    let body_w = (card_rect.width() - (body_x - card_rect.left()) * 2.0).max(8.0);
-    let accent_bar = Rect::from_min_size(
-        egui::pos2(body_x, card_rect.top() + bar_h + 4.0),
-        vec2(body_w * 0.42, (card_rect.height() * 0.11).clamp(4.0, 9.0)),
-    );
-    card_painter.rect_filled(accent_bar, CornerRadius::same(3), palette.accent);
-
-    let line_h = (card_rect.height() * 0.075).clamp(3.0, 6.0);
-    for (idx, ratio) in [0.86f32, 0.68, 0.52].into_iter().enumerate() {
-        let y = accent_bar.bottom() + 6.0 + idx as f32 * (line_h + 5.0);
-        if y + line_h > card_rect.bottom() - 6.0 {
-            break;
+        if let Some((center, dot_r)) = dot {
+            card_painter.circle_filled(center, dot_r, dot_color);
         }
-        let line_rect = Rect::from_min_size(egui::pos2(body_x, y), vec2(body_w * ratio, line_h));
+    }
+    if let Some(accent_bar) = layout.accent_bar {
+        card_painter.rect_filled(accent_bar, CornerRadius::same(3), palette.accent);
+    }
+    for line_rect in layout.body_lines {
         card_painter.rect_filled(line_rect, CornerRadius::same(2), palette.panel);
     }
 
     // 外框细腻描边收尾
+    let outer_radius_u8 = layout.outer_radius.round().clamp(0.0, 255.0) as u8;
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(10),
+        CornerRadius::same(outer_radius_u8),
         Stroke::new(1.0, palette.line),
         StrokeKind::Inside,
     );
@@ -1391,6 +1606,267 @@ mod tests {
         harness.get_by_label("二维码").click();
         harness.run();
         assert_eq!(active.get(), 2);
+    }
+
+    fn point_in_rounded_rect(point: Pos2, rect: Rect, radius: f32, eps: f32) -> bool {
+        if point.x < rect.left() - eps
+            || point.x > rect.right() + eps
+            || point.y < rect.top() - eps
+            || point.y > rect.bottom() + eps
+        {
+            return false;
+        }
+        let r = radius.clamp(0.0, (rect.width() * 0.5).min(rect.height() * 0.5));
+        let cx = point.x.clamp(rect.left() + r, rect.right() - r);
+        let cy = point.y.clamp(rect.top() + r, rect.bottom() - r);
+        point.distance(egui::pos2(cx, cy)) <= r + eps
+    }
+
+    fn collect_meshes(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<egui::Mesh>) {
+        for clipped in shapes {
+            match &clipped.shape {
+                egui::Shape::Mesh(mesh) => out.push((**mesh).clone()),
+                egui::Shape::Vec(nested) => {
+                    for shape in nested {
+                        if let egui::Shape::Mesh(mesh) = shape {
+                            out.push((**mesh).clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn live_beautify_preview_gradient_mesh_stays_inside_rounded_contour() {
+        let ctx = egui::Context::default();
+        Theme::with(ThemeMode::Dark, Accent::Cobalt).apply(&ctx, true);
+
+        for size in [
+            vec2(220.0, 128.0),
+            vec2(160.0, 100.0),
+            vec2(64.0, 40.0),
+            vec2(14.0, 14.0),
+        ] {
+            for (preset, ..) in BEAUTIFY_PRESETS {
+                let options = BeautifyOptions {
+                    preset: preset.into(),
+                    padding: 24,
+                    radius: 16,
+                    shadow: true,
+                };
+                let mut preview_rect = Rect::NOTHING;
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    preview_rect = live_beautify_preview(ui, &options, size).rect;
+                });
+                let outer_radius = BEAUTIFY_PREVIEW_OUTER_RADIUS
+                    .min(preview_rect.width() * 0.5)
+                    .min(preview_rect.height() * 0.5);
+                let mut meshes = Vec::new();
+                collect_meshes(&output.shapes, &mut meshes);
+                output.textures_delta.clear();
+                assert!(
+                    !meshes.is_empty(),
+                    "expected rounded gradient mesh for {preset} at {size:?}"
+                );
+                for mesh in &meshes {
+                    assert!(!mesh.vertices.is_empty());
+                    assert_eq!(mesh.indices.len() % 3, 0);
+                    for vertex in &mesh.vertices {
+                        assert!(
+                            point_in_rounded_rect(vertex.pos, preview_rect, outer_radius, 1e-3),
+                            "vertex {:?} outside rounded rect {:?} (r={outer_radius}) for {preset}",
+                            vertex.pos,
+                            preview_rect
+                        );
+                        if outer_radius >= 2.0 {
+                            for sharp_corner in [
+                                preview_rect.left_top(),
+                                preview_rect.right_top(),
+                                preview_rect.right_bottom(),
+                                preview_rect.left_bottom(),
+                            ] {
+                                assert!(
+                                    vertex.pos.distance(sharp_corner) > 1.0,
+                                    "mesh vertex {:?} touched sharp outer corner {:?}",
+                                    vertex.pos,
+                                    sharp_corner
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_beautify_preview_high_radius_and_edge_options_keep_card_shadow_and_elements_in_bounds()
+    {
+        for size in [vec2(220.0, 128.0), vec2(160.0, 100.0), vec2(96.0, 64.0)] {
+            let rect = Rect::from_min_size(Pos2::ZERO, size);
+            for padding in [0, 32, 120, crate::beautify::MAX_PADDING] {
+                for radius in [0, 16, 80, 120, crate::beautify::MAX_RADIUS] {
+                    for shadow in [false, true] {
+                        let options = BeautifyOptions {
+                            preset: "ocean".into(),
+                            padding,
+                            radius,
+                            shadow,
+                        }
+                        .sanitized();
+                        let layout = beautify_preview_geometry(rect, &options);
+                        let card_r = f32::from(layout.card_corner_u8)
+                            .min(layout.card_rect.width() * 0.5)
+                            .min(layout.card_rect.height() * 0.5);
+
+                        // 验证内层示意卡片四角圆弧顶点均位于外层圆角轮廓内
+                        let card_corners = [
+                            (
+                                egui::pos2(
+                                    layout.card_rect.left() + card_r,
+                                    layout.card_rect.top() + card_r,
+                                ),
+                                std::f32::consts::PI,
+                                1.5 * std::f32::consts::PI,
+                            ),
+                            (
+                                egui::pos2(
+                                    layout.card_rect.right() - card_r,
+                                    layout.card_rect.top() + card_r,
+                                ),
+                                -0.5 * std::f32::consts::PI,
+                                0.0,
+                            ),
+                            (
+                                egui::pos2(
+                                    layout.card_rect.right() - card_r,
+                                    layout.card_rect.bottom() - card_r,
+                                ),
+                                0.0,
+                                0.5 * std::f32::consts::PI,
+                            ),
+                            (
+                                egui::pos2(
+                                    layout.card_rect.left() + card_r,
+                                    layout.card_rect.bottom() - card_r,
+                                ),
+                                0.5 * std::f32::consts::PI,
+                                std::f32::consts::PI,
+                            ),
+                        ];
+                        for (center, a0, a1) in card_corners {
+                            for step in 0..=4 {
+                                let angle = a0 + (a1 - a0) * (step as f32 / 4.0);
+                                let pt = egui::pos2(
+                                    center.x + card_r * angle.cos(),
+                                    center.y + card_r * angle.sin(),
+                                );
+                                assert!(
+                                    point_in_rounded_rect(pt, rect, layout.outer_radius, 0.5),
+                                    "card arc point {pt:?} outside outer rect {rect:?} (size={size:?}, padding={padding}, radius={radius}, shadow={shadow})"
+                                );
+                            }
+                        }
+
+                        // 验证阴影扩散范围不越过外层圆角轮廓
+                        if let Some(s) = &layout.shadow {
+                            let expanded = s.rect.expand(s.blur * 0.5);
+                            let exp_r = (s.corner + s.blur * 0.5)
+                                .min(expanded.width() * 0.5)
+                                .min(expanded.height() * 0.5);
+                            for (cx, cy, a) in [
+                                (expanded.left() + exp_r, expanded.top() + exp_r, 1.25 * std::f32::consts::PI),
+                                (expanded.right() - exp_r, expanded.top() + exp_r, -0.25 * std::f32::consts::PI),
+                                (expanded.right() - exp_r, expanded.bottom() - exp_r, 0.25 * std::f32::consts::PI),
+                                (expanded.left() + exp_r, expanded.bottom() - exp_r, 0.75 * std::f32::consts::PI),
+                            ] {
+                                let pt = egui::pos2(cx + exp_r * a.cos(), cy + exp_r * a.sin());
+                                assert!(
+                                    point_in_rounded_rect(pt, rect, layout.outer_radius, 0.5),
+                                    "shadow corner {pt:?} outside outer rect {rect:?} (size={size:?}, padding={padding}, radius={radius})"
+                                );
+                            }
+                        }
+
+                        // 验证红黄绿圆点（含半径）严格位于内层圆角卡片轮廓内
+                        for (center, dot_r) in layout.dots.into_iter().flatten() {
+                            for step in 0..8 {
+                                let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+                                let pt = egui::pos2(
+                                    center.x + dot_r * angle.cos(),
+                                    center.y + dot_r * angle.sin(),
+                                );
+                                assert!(
+                                    point_in_rounded_rect(pt, layout.card_rect, card_r, 0.0),
+                                    "dot edge {pt:?} escaped rounded card {:?} (card_r={card_r}, size={size:?}, padding={padding}, radius={radius})",
+                                    layout.card_rect
+                                );
+                            }
+                        }
+
+                        // 验证强调条与正文横条四角均严格位于内层圆角卡片轮廓内
+                        for bar in layout
+                            .accent_bar
+                            .into_iter()
+                            .chain(layout.body_lines.iter().copied())
+                        {
+                            for pt in [
+                                bar.left_top(),
+                                bar.right_top(),
+                                bar.right_bottom(),
+                                bar.left_bottom(),
+                            ] {
+                                assert!(
+                                    point_in_rounded_rect(pt, layout.card_rect, card_r, 0.0),
+                                    "bar corner {pt:?} escaped rounded card {:?} (card_r={card_r}, size={size:?}, padding={padding}, radius={radius})",
+                                    layout.card_rect
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inspector_tabs_with_identical_labels_in_same_scope_have_independent_ids() {
+        let active_first = std::cell::Cell::new(0usize);
+        let active_second = std::cell::Cell::new(0usize);
+        let mut fonts_installed = false;
+        let tabs = [("magic", "美化"), ("ocr", "取字"), ("qr", "二维码")];
+        let mut harness = Harness::builder()
+            .with_size(vec2(360.0, 160.0))
+            .build_ui(|ui| {
+                if !fonts_installed {
+                    crate::ui::fonts::install(ui.ctx());
+                    fonts_installed = true;
+                }
+                Theme::with(ThemeMode::Light, Accent::Iris).apply(ui.ctx(), false);
+                if let Some(next) = inspector_tabs(ui, &tabs, active_first.get()) {
+                    active_first.set(next);
+                }
+                ui.add_space(8.0);
+                if let Some(next) = inspector_tabs(ui, &tabs, active_second.get()) {
+                    active_second.set(next);
+                }
+            });
+        harness.run();
+        let ocr_tabs: Vec<_> = harness.query_all_by_label("取字").collect();
+        assert_eq!(ocr_tabs.len(), 2);
+        ocr_tabs[1].click();
+        harness.run();
+        assert_eq!(active_first.get(), 0);
+        assert_eq!(active_second.get(), 1);
+
+        let qr_tabs: Vec<_> = harness.query_all_by_label("二维码").collect();
+        assert_eq!(qr_tabs.len(), 2);
+        qr_tabs[0].click();
+        harness.run();
+        assert_eq!(active_first.get(), 2);
+        assert_eq!(active_second.get(), 1);
     }
 
     #[test]
