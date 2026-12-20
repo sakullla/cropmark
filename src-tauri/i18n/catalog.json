@@ -3762,5 +3762,197 @@
   "preview.shortcuts.pan": {
     "zh-CN": "空格拖移",
     "en": "Space drag"
+  },
+  "hub.title": {
+    "zh-CN": "Cropmark",
+    "en": "Cropmark"
+  },
+  "hub.nav.history": {
+    "zh-CN": "历史记录",
+    "en": "History"
+  },
+  "hub.nav.settings": {
+    "zh-CN": "设置",
+    "en": "Settings"
+  },
+  "hub.nav.guide": {
+    "zh-CN": "使用引导",
+    "en": "Guide"
+  },
+  "hub.tray.ready": {
+    "zh-CN": "托盘运行中",
+    "en": "Running in tray"
+  },
+  "hub.tray.unavailable": {
+    "zh-CN": "当前无托盘",
+    "en": "No tray available"
+  },
+  "hub.quit": {
+    "zh-CN": "退出应用",
+    "en": "Quit Cropmark"
+  },
+  "selection.picker.title": {
+    "zh-CN": "取色",
+    "en": "Color picker"
+  },
+  "selection.picker.copy_hint": {
+    "zh-CN": "按 C 复制色值",
+    "en": "Press C to copy"
+  },
+  "selection.toolbar.more": {
+    "zh-CN": "更多工具",
+    "en": "More tools"
+  },
+  "selection.snap.window": {
+    "zh-CN": "窗口",
+    "en": "Window"
+  },
+  "selection.snap.control": {
+    "zh-CN": "控件",
+    "en": "Control"
+  },
+  "preview.inspector.beautify": {
+    "zh-CN": "美化",
+    "en": "Beautify"
+  },
+  "preview.inspector.ocr": {
+    "zh-CN": "取字",
+    "en": "OCR"
+  },
+  "preview.inspector.qr": {
+    "zh-CN": "二维码",
+    "en": "QR code"
+  },
+  "preview.inspector.close": {
+    "zh-CN": "关闭面板",
+    "en": "Collapse panel"
+  },
+  "preview.beautify.title": {
+    "zh-CN": "画面美化",
+    "en": "Beautify"
+  },
+  "preview.beautify.enable": {
+    "zh-CN": "开启美化",
+    "en": "Enable beautify"
+  },
+  "preview.beautify.preset": {
+    "zh-CN": "背景预设",
+    "en": "Backdrop preset"
+  },
+  "preview.beautify.padding": {
+    "zh-CN": "留白",
+    "en": "Padding"
+  },
+  "preview.beautify.radius": {
+    "zh-CN": "圆角",
+    "en": "Corner radius"
+  },
+  "preview.beautify.shadow": {
+    "zh-CN": "阴影",
+    "en": "Shadow"
+  },
+  "preview.beautify.preview": {
+    "zh-CN": "实时预览",
+    "en": "Live preview"
+  },
+  "preview.style.selected_hint": {
+    "zh-CN": "正在编辑已选标注",
+    "en": "Editing selected annotation"
+  },
+  "preview.zoom.badge": {
+    "zh-CN": "{percent}%",
+    "en": "{percent}%"
+  },
+  "history.detail.title": {
+    "zh-CN": "截图信息",
+    "en": "Capture details"
+  },
+  "history.detail.save": {
+    "zh-CN": "保存",
+    "en": "Save"
+  },
+  "history.detail.resolution": {
+    "zh-CN": "尺寸",
+    "en": "Dimensions"
+  },
+  "history.detail.mode": {
+    "zh-CN": "模式",
+    "en": "Mode"
+  },
+  "history.detail.time": {
+    "zh-CN": "时间",
+    "en": "Time"
+  },
+  "history.detail.close": {
+    "zh-CN": "关闭预览",
+    "en": "Close details"
+  },
+  "history.detail.saved": {
+    "zh-CN": "已保存截图。",
+    "en": "Capture saved."
+  },
+  "history.detail.save_failed": {
+    "zh-CN": "保存失败，请重试。",
+    "en": "Could not save. Try again."
+  },
+  "history.search.clear": {
+    "zh-CN": "清空搜索",
+    "en": "Clear search"
+  },
+  "history.filter.any_time": {
+    "zh-CN": "全部时间",
+    "en": "Any time"
+  },
+  "history.filter.any_mode": {
+    "zh-CN": "全部模式",
+    "en": "All modes"
+  },
+  "settings.export.beautify_preview": {
+    "zh-CN": "美化效果预览",
+    "en": "Beautify preview"
+  },
+  "settings.hotkeys.reset": {
+    "zh-CN": "恢复默认",
+    "en": "Reset defaults"
+  },
+  "guide.start_capture": {
+    "zh-CN": "开始截取",
+    "en": "Capture now"
+  },
+  "pin.badge.zoom": {
+    "zh-CN": "{percent}%",
+    "en": "{percent}%"
+  },
+  "pin.badge.opacity": {
+    "zh-CN": "透明度 {percent}%",
+    "en": "Opacity {percent}%"
+  },
+  "pin.badge.click_through": {
+    "zh-CN": "穿透中",
+    "en": "Click-through"
+  },
+  "pin.badge.grouped": {
+    "zh-CN": "已编组",
+    "en": "Grouped"
+  },
+  "pin.toolbar.more": {
+    "zh-CN": "更多",
+    "en": "More"
+  },
+  "pin.toolbar.click_through": {
+    "zh-CN": "穿透",
+    "en": "Click-through"
+  },
+  "pin.toolbar.click_through_title": {
+    "zh-CN": "开启点击穿透",
+    "en": "Enable click-through"
+  },
+  "record.preview.title": {
+    "zh-CN": "录制预览",
+    "en": "Recording preview"
+  },
+  "record.preview.loading": {
+    "zh-CN": "正在加载预览…",
+    "en": "Loading preview…"
   }
 }

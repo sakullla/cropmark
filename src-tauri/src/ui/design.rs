@@ -1,33 +1,58 @@
-//! 原生面板共用的图标与交互控件。所有纹理按窗口的 egui 上下文缓存。
+//! 原生面板共用的图标与交互控件。所有纹理按窗口的 egui 上下文缓存，
+//! 配色全部经由 [`super::theme::Palette`] 令牌驱动，不含硬编码中性色或旧状态色。
+
 use egui::{
-    vec2, Color32, Frame, Id, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind,
-    TextureHandle, Ui, Vec2,
+    vec2, Color32, CornerRadius, Frame, Id, Pos2, Rect, Response, RichText, Sense, Stroke,
+    StrokeKind, TextureHandle, Ui, Vec2,
 };
 
+use super::theme::{Palette, ThemeMode};
+
+/// 语义徽标色调，映射到 `Palette` 中的语义前景/浅底色对。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeTone {
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Favorite,
+}
+
 pub fn sheet(ui: &Ui) -> Frame {
+    let palette = Palette::from_ui(ui);
     Frame::new()
-        .fill(ui.visuals().window_fill)
-        .stroke(ui.visuals().window_stroke)
+        .fill(palette.card)
+        .stroke(Stroke::new(1.0, palette.line))
         .corner_radius(14)
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 2],
-            blur: 6,
-            spread: 0,
-            color: Color32::from_black_alpha(if ui.visuals().dark_mode { 18 } else { 6 }),
-        })
+        .shadow(palette.card_shadow())
         .inner_margin(egui::Margin::symmetric(20, 15))
 }
 
+/// 现代悬浮工具岛 / 浮层胶囊容器（`elevated` 表面 + 清晰描边 + 悬浮阴影）。
+#[allow(dead_code)]
+pub fn floating_island(ui: &Ui) -> Frame {
+    let palette = Palette::from_ui(ui);
+    Frame::new()
+        .fill(palette.elevated)
+        .stroke(Stroke::new(1.0, palette.line_strong))
+        .corner_radius(14)
+        .shadow(palette.floating_shadow())
+        .inner_margin(egui::Margin::symmetric(10, 7))
+}
+
 pub fn primary(ui: &Ui, text: String) -> egui::Button<'static> {
-    let colors = ui.visuals().selection;
+    let palette = Palette::from_ui(ui);
     egui::Button::new(
         RichText::new(text)
             .strong()
             .variation("wght", 625.0)
-            .color(colors.stroke.color),
+            .color(palette.on_accent),
     )
-    .fill(colors.bg_fill)
+    .fill(palette.accent)
     .stroke(Stroke::NONE)
+    .corner_radius(9)
     .min_size(vec2(86.0, 34.0))
 }
 
@@ -104,23 +129,27 @@ pub fn nav(ui: &mut Ui, icon: &str, label: &str, selected: bool, height: f32) ->
             label,
         )
     });
-    let v = ui.visuals();
-    let accent = v.hyperlink_color;
-    let active = selected || response.hovered();
+    let palette = Palette::from_ui(ui);
+    let hover_t = ui.ctx().animate_bool(response.id.with("hover"), response.hovered());
     let fill = if selected {
-        v.widgets.active.weak_bg_fill
-    } else if response.hovered() {
-        v.widgets.hovered.weak_bg_fill
+        palette.accent_soft
+    } else if hover_t > 0.0 {
+        Color32::TRANSPARENT.lerp_to_gamma(palette.hover, hover_t)
     } else {
         Color32::TRANSPARENT
     };
     let stroke = if response.has_focus() {
-        Stroke::new(1.0, accent)
+        Stroke::new(1.5, palette.accent)
     } else {
         Stroke::NONE
     };
-    ui.painter().rect(r, 8, fill, stroke, StrokeKind::Inside);
-    let text = if selected { accent } else { v.text_color() };
+    ui.painter().rect(r, 9, fill, stroke, StrokeKind::Inside);
+    let text = if selected {
+        palette.accent
+    } else {
+        palette.ink
+    };
+    let active = selected || response.hovered();
     if r.width() < 70.0 && !icon.is_empty() {
         paint(ui, icon, r.center(), Vec2::splat(19.0), text);
         return response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -132,7 +161,7 @@ pub fn nav(ui: &mut Ui, icon: &str, label: &str, selected: bool, height: f32) ->
             icon,
             r.left_center() + vec2(21.0, 0.0),
             Vec2::splat(18.0),
-            if active { text } else { v.weak_text_color() },
+            if active { text } else { palette.muted },
         );
     }
     let mut layout = egui::text::LayoutJob::simple_singleline(
@@ -164,23 +193,21 @@ pub fn toggle(value: &mut bool) -> impl egui::Widget + '_ {
             egui::WidgetInfo::selected(egui::accesskit::Role::CheckBox, ui.is_enabled(), *value, "")
         });
         let t = ui.ctx().animate_bool(response.id, *value);
-        let v = ui.visuals();
-        let off = if v.dark_mode {
-            Color32::from_gray(92)
-        } else {
-            Color32::from_rgb(207, 208, 214)
-        };
-        let fill = off.lerp_to_gamma(v.hyperlink_color, t);
+        let palette = Palette::from_ui(ui);
+        let fill = palette.line_strong.lerp_to_gamma(palette.accent, t);
         ui.painter().rect_filled(r, 10, fill);
         let knob = r.left_center() + vec2(10.0 + 14.0 * t, 0.0);
-        ui.painter()
-            .circle_filled(knob + vec2(0.0, 0.8), 8.7, Color32::from_black_alpha(28));
-        ui.painter().circle_filled(knob, 8.0, Color32::WHITE);
+        ui.painter().circle_filled(
+            knob + vec2(0.0, 0.8),
+            8.7,
+            Color32::from_black_alpha(palette.floating_shadow_alpha.min(36)),
+        );
+        ui.painter().circle_filled(knob, 8.0, palette.knob_fill());
         if response.has_focus() || response.hovered() {
             ui.painter().rect_stroke(
                 r.expand(2.0),
                 14,
-                Stroke::new(1.0, v.hyperlink_color),
+                Stroke::new(1.0, palette.accent),
                 StrokeKind::Outside,
             );
         }
@@ -244,9 +271,12 @@ pub const BEAUTIFY_PRESETS: [(&str, &str, [u8; 3], [u8; 3]); 6] = [
 ];
 
 pub fn choice(ui: &mut Ui, label: &str, selected: bool, swatch: Option<Color32>) -> Response {
-    let v = ui.visuals();
-    let accent = v.hyperlink_color;
-    let color = if selected { accent } else { v.text_color() };
+    let palette = Palette::from_ui(ui);
+    let color = if selected {
+        palette.accent
+    } else {
+        palette.ink
+    };
     let galley =
         ui.painter()
             .layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), color);
@@ -261,26 +291,25 @@ pub fn choice(ui: &mut Ui, label: &str, selected: bool, swatch: Option<Color32>)
             label,
         )
     });
-    let v = ui.visuals();
     let fill = if selected {
-        v.widgets.active.weak_bg_fill
+        palette.accent_soft
     } else if response.hovered() {
-        v.widgets.hovered.weak_bg_fill
+        palette.hover
     } else {
-        v.extreme_bg_color
+        palette.bg
     };
     let stroke = if selected || response.has_focus() {
-        Stroke::new(1.0, accent)
+        Stroke::new(1.0, palette.accent)
     } else {
-        Stroke::NONE
+        Stroke::new(1.0, palette.line)
     };
-    ui.painter().rect(r, 7, fill, stroke, StrokeKind::Inside);
-    if let Some(color) = swatch {
+    ui.painter().rect(r, 8, fill, stroke, StrokeKind::Inside);
+    if let Some(swatch_color) = swatch {
         ui.painter().circle(
             r.left_center() + vec2(15.0, 0.0),
             6.5,
-            color,
-            v.window_stroke,
+            swatch_color,
+            Stroke::new(1.0, palette.line_strong),
         );
     }
     ui.painter().galley(
@@ -289,6 +318,398 @@ pub fn choice(ui: &mut Ui, label: &str, selected: bool, swatch: Option<Color32>)
         color,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 胶囊筛选 / 分段芯片；可选在右侧展示数量微标。
+#[allow(dead_code)]
+pub fn pill_filter(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    count: Option<usize>,
+) -> Response {
+    let palette = Palette::from_ui(ui);
+    let fg = if selected {
+        palette.accent
+    } else {
+        palette.ink
+    };
+    let label_galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), fg);
+    let count_galley = count.map(|value| {
+        let count_color = if selected {
+            palette.accent
+        } else {
+            palette.muted
+        };
+        ui.painter().layout_no_wrap(
+            value.to_string(),
+            egui::FontId::proportional(11.5),
+            count_color,
+        )
+    });
+    let count_width = count_galley
+        .as_ref()
+        .map_or(0.0, |g| g.size().x + 12.0 + 6.0);
+    let width = label_galley.size().x + 24.0 + count_width;
+    let height = 28.0;
+    let (r, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let accessible = match count {
+        Some(value) => format!("{label} ({value})"),
+        None => label.to_owned(),
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::RadioButton,
+            ui.is_enabled(),
+            selected,
+            accessible.clone(),
+        )
+    });
+    let hover_t = ui
+        .ctx()
+        .animate_bool(response.id.with("pill-hover"), response.hovered());
+    let fill = if selected {
+        palette.accent_soft
+    } else {
+        palette.card.lerp_to_gamma(palette.hover, hover_t)
+    };
+    let stroke = if selected || response.has_focus() {
+        Stroke::new(1.0, palette.accent)
+    } else {
+        Stroke::new(1.0, palette.line)
+    };
+    ui.painter().rect(
+        r,
+        CornerRadius::same(14),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+    let label_pos = r.left_center() + vec2(12.0, -0.5 * label_galley.size().y);
+    let after_label_x = label_pos.x + label_galley.size().x;
+    ui.painter().galley(label_pos, label_galley, fg);
+    if let Some(count_galley) = count_galley {
+        let badge_w = count_galley.size().x + 12.0;
+        let badge_rect = Rect::from_min_size(
+            egui::pos2(after_label_x + 6.0, r.center().y - 9.0),
+            vec2(badge_w, 18.0),
+        );
+        ui.painter().rect_filled(
+            badge_rect,
+            CornerRadius::same(9),
+            if selected {
+                palette.card
+            } else {
+                palette.panel
+            },
+        );
+        let text_color = if selected {
+            palette.accent
+        } else {
+            palette.muted
+        };
+        ui.painter().galley(
+            badge_rect.center() - count_galley.size() * 0.5,
+            count_galley,
+            text_color,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 语义圆角状态徽标（用于模式、状态、快捷键冲突、贴图浮标等）。
+#[allow(dead_code)]
+pub fn status_badge(ui: &mut Ui, label: &str, tone: BadgeTone) -> Response {
+    let palette = Palette::from_ui(ui);
+    let (bg, fg, border) = match tone {
+        BadgeTone::Neutral => (palette.panel, palette.muted, palette.line),
+        BadgeTone::Accent => (
+            palette.accent_soft,
+            palette.accent,
+            palette.accent.gamma_multiply(0.35),
+        ),
+        BadgeTone::Success => (
+            palette.success_soft,
+            palette.success,
+            palette.success.gamma_multiply(0.35),
+        ),
+        BadgeTone::Warning => (
+            palette.warning_soft,
+            palette.warning,
+            palette.warning.gamma_multiply(0.35),
+        ),
+        BadgeTone::Danger => (
+            palette.danger_soft,
+            palette.danger,
+            palette.danger.gamma_multiply(0.35),
+        ),
+        BadgeTone::Favorite => (
+            palette.favorite_soft,
+            palette.favorite,
+            palette.favorite.gamma_multiply(0.35),
+        ),
+    };
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.0), fg);
+    let size = vec2(galley.size().x + 16.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Label, ui.is_enabled(), label)
+    });
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(11),
+        bg,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, fg);
+    response
+}
+
+/// 分段检视器 / 页签切换头；每项为 `(icon_slug, label)`，返回用户点击的索引。
+#[allow(dead_code)]
+pub fn inspector_tabs(ui: &mut Ui, tabs: &[(&str, &str)], active: usize) -> Option<usize> {
+    if tabs.is_empty() {
+        return None;
+    }
+    let palette = Palette::from_ui(ui);
+    let mut clicked = None;
+    let total_width = ui.available_width().max(tabs.len() as f32 * 48.0);
+    let height = 34.0;
+    let (outer, _) = ui.allocate_exact_size(vec2(total_width, height), Sense::hover());
+    ui.painter().rect(
+        outer,
+        CornerRadius::same(10),
+        palette.panel,
+        Stroke::new(1.0, palette.line),
+        StrokeKind::Inside,
+    );
+    let pad = 3.0;
+    let inner = outer.shrink(pad);
+    let seg_w = inner.width() / tabs.len() as f32;
+    for (index, (icon, label)) in tabs.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            egui::pos2(inner.left() + seg_w * index as f32, inner.top()),
+            vec2(seg_w, inner.height()),
+        );
+        let id = ui.scope_id().with(("inspector-tab", index, *label));
+        let response = ui.interact(seg_rect, id, Sense::click());
+        let is_active = index == active;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::accesskit::Role::Tab,
+                ui.is_enabled(),
+                is_active,
+                *label,
+            )
+        });
+        let fill = if is_active {
+            if palette.is_dark {
+                palette.elevated
+            } else {
+                palette.card
+            }
+        } else if response.hovered() {
+            palette.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if is_active {
+            ui.painter().add(
+                egui::epaint::RectShape::filled(
+                    seg_rect.translate(vec2(0.0, 1.0)),
+                    7,
+                    Color32::from_black_alpha(palette.shadow_alpha),
+                )
+                .with_blur_width(4.0),
+            );
+        }
+        let stroke = if response.has_focus() {
+            Stroke::new(1.5, palette.accent)
+        } else if is_active {
+            Stroke::new(1.0, palette.line)
+        } else {
+            Stroke::NONE
+        };
+        ui.painter()
+            .rect(seg_rect, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
+
+        let fg = if is_active || response.hovered() {
+            palette.ink
+        } else {
+            palette.muted
+        };
+        let icon_color = if is_active { palette.accent } else { fg };
+        let has_icon = !icon.is_empty();
+        let icon_slot = if has_icon { 18.0 } else { 0.0 };
+        let max_text_w = (seg_rect.width() - 12.0 - icon_slot).max(1.0);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            (*label).to_owned(),
+            egui::FontId::proportional(13.0),
+            fg,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+        let galley = ui.painter().layout_job(job);
+        let content_w = icon_slot + galley.size().x;
+        let start_x = seg_rect.center().x - content_w * 0.5;
+        if has_icon {
+            paint(
+                ui,
+                icon,
+                egui::pos2(start_x + 7.5, seg_rect.center().y),
+                Vec2::splat(15.0),
+                icon_color,
+            );
+        }
+        ui.painter().galley(
+            egui::pos2(start_x + icon_slot, seg_rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+        let response = if response.hovered() {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        };
+        if response.clicked() {
+            clicked = Some(index);
+        }
+    }
+    clicked
+}
+
+/// 美化实时缩略画布（设置导出页与预览美化检视器共享）。
+///
+/// 几何比例直接调用 `crate::beautify::layout`，渐变端点与 `BEAUTIFY_PRESETS` 保持一致。
+#[allow(dead_code)]
+pub fn live_beautify_preview(
+    ui: &mut Ui,
+    options: &crate::beautify::BeautifyOptions,
+    size: Vec2,
+) -> Response {
+    let palette = Palette::from_ui(ui);
+    let sanitized = options.clone().sanitized();
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let accessible = crate::i18n::t("settings.export.beautify_preview");
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Image,
+            ui.is_enabled(),
+            accessible.clone(),
+        )
+    });
+
+    let (start_rgb, end_rgb) = BEAUTIFY_PRESETS
+        .iter()
+        .find(|(id, ..)| *id == sanitized.preset)
+        .map(|(_, _, start, end)| (*start, *end))
+        .unwrap_or((BEAUTIFY_PRESETS[0].2, BEAUTIFY_PRESETS[0].3));
+    let start = Color32::from_rgb(start_rgb[0], start_rgb[1], start_rgb[2]);
+    let end = Color32::from_rgb(end_rgb[0], end_rgb[1], end_rgb[2]);
+    let mid = start.lerp_to_gamma(end, 0.5);
+
+    // 渐变背景（与 `beautify::gradient_t` 一致：左上 start、右上/左下 mid、右下 end）
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+    let mut mesh = egui::Mesh::default();
+    for (point, color) in [
+        (rect.left_top(), start),
+        (rect.right_top(), mid),
+        (rect.right_bottom(), end),
+        (rect.left_bottom(), mid),
+    ] {
+        mesh.colored_vertex(point, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
+
+    // 以虚拟 320×200 截图按 beautify::layout 等比映射到预览卡片内
+    const MOCK_W: u32 = 320;
+    const MOCK_H: u32 = 200;
+    let geom = crate::beautify::layout(MOCK_W, MOCK_H, &sanitized);
+    let out_w = geom.output_width.max(1) as f32;
+    let out_h = geom.output_height.max(1) as f32;
+    let scale = (rect.width() / out_w).min(rect.height() / out_h);
+    let stage_size = vec2(out_w * scale, out_h * scale);
+    let stage_origin = rect.center() - stage_size * 0.5;
+    let card_rect = Rect::from_min_size(
+        stage_origin + vec2(geom.origin_x as f32 * scale, geom.origin_y as f32 * scale),
+        vec2(MOCK_W as f32 * scale, MOCK_H as f32 * scale),
+    );
+    let corner = (geom.radius as f32 * scale)
+        .min(card_rect.width() * 0.5)
+        .min(card_rect.height() * 0.5);
+    let corner_u8 = corner.round().clamp(0.0, 255.0) as u8;
+
+    if sanitized.shadow && geom.shadow_margin > 0 {
+        let dy = (geom.shadow_margin as f32 * scale * 0.22).max(1.5);
+        let blur = (geom.shadow_margin as f32 * scale * 0.75).clamp(4.0, 24.0);
+        painter.add(
+            egui::epaint::RectShape::filled(
+                card_rect.translate(vec2(0.0, dy)),
+                CornerRadius::same(corner_u8),
+                Color32::from_black_alpha(if palette.is_dark { 110 } else { 88 }),
+            )
+            .with_blur_width(blur),
+        );
+    }
+
+    // 迷你示意窗口内容（完全使用 Palette 表面与语义色）
+    let card_painter = ui
+        .painter()
+        .with_clip_rect(ui.clip_rect().intersect(card_rect));
+    card_painter.rect(
+        card_rect,
+        CornerRadius::same(corner_u8),
+        palette.card,
+        Stroke::new(1.0, palette.line),
+        StrokeKind::Inside,
+    );
+    let bar_h = (card_rect.height() * 0.22).clamp(10.0, 22.0);
+    let dot_r = (bar_h * 0.16).clamp(1.6, 3.0);
+    let dot_y = card_rect.top() + bar_h * 0.5;
+    let dot_x0 = card_rect.left() + (card_rect.width() * 0.08).max(8.0);
+    for (idx, dot_color) in [palette.danger, palette.warning, palette.success]
+        .into_iter()
+        .enumerate()
+    {
+        card_painter.circle_filled(
+            egui::pos2(dot_x0 + idx as f32 * (dot_r * 3.1), dot_y),
+            dot_r,
+            dot_color,
+        );
+    }
+    let body_x = card_rect.left() + (card_rect.width() * 0.08).max(8.0);
+    let body_w = (card_rect.width() - (body_x - card_rect.left()) * 2.0).max(8.0);
+    let accent_bar = Rect::from_min_size(
+        egui::pos2(body_x, card_rect.top() + bar_h + 4.0),
+        vec2(body_w * 0.42, (card_rect.height() * 0.11).clamp(4.0, 9.0)),
+    );
+    card_painter.rect_filled(accent_bar, CornerRadius::same(3), palette.accent);
+
+    let line_h = (card_rect.height() * 0.075).clamp(3.0, 6.0);
+    for (idx, ratio) in [0.86f32, 0.68, 0.52].into_iter().enumerate() {
+        let y = accent_bar.bottom() + 6.0 + idx as f32 * (line_h + 5.0);
+        if y + line_h > card_rect.bottom() - 6.0 {
+            break;
+        }
+        let line_rect = Rect::from_min_size(egui::pos2(body_x, y), vec2(body_w * ratio, line_h));
+        card_painter.rect_filled(line_rect, CornerRadius::same(2), palette.panel);
+    }
+
+    // 外框细腻描边收尾
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, palette.line),
+        StrokeKind::Inside,
+    );
+    response
 }
 
 pub fn wash(ui: &Ui, rect: Rect, colors: [Color32; 4]) {
@@ -310,16 +731,8 @@ pub fn wash(ui: &Ui, rect: Rect, colors: [Color32; 4]) {
 }
 
 pub fn sidebar_wash(ui: &Ui) {
-    let colors = if ui.visuals().dark_mode {
-        [0x24282f, 0x252630, 0x24242b, 0x262831]
-    } else {
-        [0xe6f1f6, 0xedeff7, 0xedeef3, 0xe4e8f3]
-    };
-    wash(
-        ui,
-        ui.clip_rect(),
-        colors.map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)),
-    );
+    let palette = Palette::from_ui(ui);
+    wash(ui, ui.clip_rect(), palette.sidebar_wash());
 }
 
 pub fn preference(ui: &mut Ui, icon: &str, label: &str, selected: bool, height: f32) -> Response {
@@ -332,15 +745,18 @@ pub fn preference(ui: &mut Ui, icon: &str, label: &str, selected: bool, height: 
             label,
         )
     });
-    let v = ui.visuals();
+    let palette = Palette::from_ui(ui);
+    let hover_t = ui
+        .ctx()
+        .animate_bool(response.id.with("pref-hover"), response.hovered());
     let fill = if selected {
-        if v.dark_mode {
-            Color32::from_white_alpha(34)
+        if palette.is_dark {
+            palette.elevated
         } else {
-            Color32::from_white_alpha(235)
+            palette.card
         }
-    } else if response.hovered() {
-        Color32::from_white_alpha(if v.dark_mode { 15 } else { 118 })
+    } else if hover_t > 0.0 {
+        Color32::TRANSPARENT.lerp_to_gamma(palette.hover, hover_t)
     } else {
         Color32::TRANSPARENT
     };
@@ -349,17 +765,19 @@ pub fn preference(ui: &mut Ui, icon: &str, label: &str, selected: bool, height: 
             egui::epaint::RectShape::filled(
                 r.translate(vec2(0.0, 1.0)),
                 10,
-                Color32::from_black_alpha(15),
+                Color32::from_black_alpha(palette.shadow_alpha),
             )
             .with_blur_width(5.0),
         );
     }
-    let focus = if response.has_focus() {
-        Stroke::new(1.0, v.hyperlink_color)
+    let border = if response.has_focus() {
+        Stroke::new(1.5, palette.accent)
+    } else if selected {
+        Stroke::new(1.0, palette.line)
     } else {
         Stroke::NONE
     };
-    ui.painter().rect(r, 10, fill, focus, StrokeKind::Inside);
+    ui.painter().rect(r, 10, fill, border, StrokeKind::Inside);
     paint(
         ui,
         &format!("tile-{icon}"),
@@ -372,7 +790,7 @@ pub fn preference(ui: &mut Ui, icon: &str, label: &str, selected: bool, height: 
         egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::proportional(14.0),
-        v.text_color(),
+        palette.ink,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -386,18 +804,30 @@ pub fn icon_button_with_tip(ui: &mut Ui, icon: &str, label: &str, tip: &str) -> 
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), label)
     });
-    let v = ui.visuals();
+    let palette = Palette::from_ui(ui);
     let active = response.hovered() || response.has_focus();
-    if active || icon == "close" {
-        let fill = if active {
-            v.widgets.active.weak_bg_fill
+    let active_t = ui
+        .ctx()
+        .animate_bool(response.id.with("icon-active"), active);
+    if active_t > 0.0 || icon == "close" {
+        let base_fill = if icon == "close" {
+            palette.panel
         } else {
-            v.panel_fill
+            Color32::TRANSPARENT
         };
+        let fill = base_fill.lerp_to_gamma(palette.accent_soft, active_t);
         ui.painter().rect_filled(
             if icon == "close" { r.shrink(3.0) } else { r },
             if icon == "close" { 12 } else { 8 },
             fill,
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            r,
+            if icon == "close" { 12 } else { 8 },
+            Stroke::new(1.5, palette.accent),
+            StrokeKind::Inside,
         );
     }
     paint(
@@ -406,11 +836,11 @@ pub fn icon_button_with_tip(ui: &mut Ui, icon: &str, label: &str, tip: &str) -> 
         r.center(),
         Vec2::splat(if icon == "close" { 15.0 } else { 18.0 }),
         if active {
-            v.hyperlink_color
+            palette.accent
         } else if icon == "close" {
-            v.weak_text_color()
+            palette.muted
         } else {
-            v.text_color()
+            palette.ink
         },
     );
     response
@@ -419,18 +849,15 @@ pub fn icon_button_with_tip(ui: &mut Ui, icon: &str, label: &str, tip: &str) -> 
 }
 
 pub fn search(ui: &mut Ui, id: Id, query: &mut String, hint: String, name: String) -> Response {
+    let palette = Palette::from_ui(ui);
     let focus = ui.memory(|m| m.has_focus(id));
     let frame = Frame::new()
         .corner_radius(9)
-        .fill(if ui.visuals().dark_mode {
-            Color32::from_white_alpha(13)
-        } else {
-            Color32::from_black_alpha(10)
-        })
+        .fill(palette.card)
         .stroke(if focus {
-            Stroke::new(1.0, ui.visuals().hyperlink_color)
+            Stroke::new(1.5, palette.accent)
         } else {
-            Stroke::new(1.0, Color32::TRANSPARENT)
+            Stroke::new(1.0, palette.line)
         })
         .inner_margin(egui::Margin::symmetric(10, 5));
     let mut search = frame
@@ -438,13 +865,7 @@ pub fn search(ui: &mut Ui, id: Id, query: &mut String, hint: String, name: Strin
             ui.spacing_mut().interact_size.y = 20.0;
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                paint(
-                    ui,
-                    "search",
-                    r.center(),
-                    r.size(),
-                    ui.visuals().weak_text_color(),
-                );
+                paint(ui, "search", r.center(), r.size(), palette.muted);
                 ui.add(
                     egui::TextEdit::singleline(query)
                         .id(id)
@@ -483,22 +904,27 @@ pub fn tile(ui: &mut Ui, icon: &str, label: &str, selected: bool, navigation: bo
             label,
         )
     });
-    let v = ui.visuals();
-    let accent = v.hyperlink_color;
+    let palette = Palette::from_ui(ui);
     let color = if selected && !navigation {
-        accent
+        palette.accent
     } else {
-        v.text_color()
+        palette.ink
     };
     let fill = if navigation && selected {
-        v.window_fill
+        if palette.is_dark {
+            palette.elevated
+        } else {
+            palette.card
+        }
     } else if response.hovered() {
-        v.widgets.hovered.weak_bg_fill
+        palette.hover
     } else {
         Color32::TRANSPARENT
     };
     let stroke = if response.has_focus() {
-        Stroke::new(1.0, accent)
+        Stroke::new(1.5, palette.accent)
+    } else if navigation && selected {
+        Stroke::new(1.0, palette.line)
     } else {
         Stroke::NONE
     };
@@ -511,22 +937,16 @@ pub fn tile(ui: &mut Ui, icon: &str, label: &str, selected: bool, navigation: bo
             area,
             10,
             if selected {
-                v.widgets.active.weak_bg_fill
+                palette.accent_soft
             } else {
-                v.extreme_bg_color
+                palette.bg
             },
         );
         if selected {
             let tick = area.right_bottom() - vec2(2.0, 2.0);
             ui.painter()
-                .circle(tick, 7.0, accent, Stroke::new(1.6, v.window_fill));
-            paint(
-                ui,
-                "check",
-                tick,
-                Vec2::splat(11.0),
-                v.selection.stroke.color,
-            );
+                .circle(tick, 7.0, palette.accent, Stroke::new(1.6, palette.card));
+            paint(ui, "check", tick, Vec2::splat(11.0), palette.on_accent);
         }
     }
     paint(
@@ -539,7 +959,7 @@ pub fn tile(ui: &mut Ui, icon: &str, label: &str, selected: bool, navigation: bo
         } else if selected {
             color
         } else {
-            v.weak_text_color()
+            palette.muted
         },
     );
     let mut layout = egui::text::LayoutJob::simple_singleline(
@@ -562,11 +982,11 @@ pub fn tile(ui: &mut Ui, icon: &str, label: &str, selected: bool, navigation: bo
 
 /// Unified actions for the document toolbar and empty-state links.
 pub fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
-    let v = ui.visuals();
+    let palette = Palette::from_ui(ui);
     let fg = if primary {
-        v.selection.stroke.color
+        palette.on_accent
     } else {
-        v.text_color()
+        palette.ink
     };
     let galley =
         ui.painter()
@@ -576,20 +996,25 @@ pub fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), label)
     });
-    let v = ui.visuals();
     let active = response.hovered() || response.has_focus();
     let fill = if primary {
         if active {
-            v.hyperlink_color.gamma_multiply(0.87)
+            palette.accent.gamma_multiply(0.88)
         } else {
-            v.hyperlink_color
+            palette.accent
         }
     } else if active {
-        v.panel_fill
+        palette.hover
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, 9, fill);
+    let stroke = if response.has_focus() {
+        Stroke::new(1.5, palette.accent)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter()
+        .rect(rect, 9, fill, stroke, StrokeKind::Inside);
     let start = rect.left_center() + vec2(if primary { 15.0 } else { 9.0 }, 0.0);
     let (symbol_x, text_x) = if icon == "down" {
         (galley.size().x + 14.0, 0.0)
@@ -604,7 +1029,8 @@ pub fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
 
 /// Keep the complete shortcut accessible even when the individual keys are drawn separately.
 pub fn keycaps(ui: &mut Ui, label: &str, editable: bool) -> Response {
-    let color = ui.visuals().text_color();
+    let palette = Palette::from_ui(ui);
+    let color = palette.ink;
     let keys: Vec<_> = label
         .split('+')
         .map(|key| {
@@ -640,26 +1066,23 @@ pub fn keycaps(ui: &mut Ui, label: &str, editable: bool) -> Response {
             label,
         )
     });
-    let v = ui.visuals();
     let highlight = editable && (response.hovered() || response.has_focus());
     let border = if highlight {
-        Stroke::new(1.0, v.hyperlink_color)
+        Stroke::new(1.0, palette.accent)
     } else {
-        v.window_stroke
+        Stroke::new(1.0, palette.line_strong)
     };
     let fill = if highlight {
-        v.widgets.active.weak_bg_fill
-    } else if v.dark_mode {
-        Color32::from_gray(66)
+        palette.accent_soft
     } else {
-        Color32::from_rgb(250, 251, 253)
+        palette.elevated
     };
     let mut x = rect.left();
     for key in keys {
         let cap = Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), vec2(width(&key), 26.0));
         ui.painter()
-            .rect_filled(cap.translate(vec2(0.0, 1.5)), 6, v.window_stroke.color);
-        ui.painter().rect(cap, 6, fill, border, StrokeKind::Inside);
+            .rect_filled(cap.translate(vec2(0.0, 1.5)), 7, palette.line);
+        ui.painter().rect(cap, 7, fill, border, StrokeKind::Inside);
         ui.painter()
             .galley(cap.center() - key.size() * 0.5, key, color);
         x = cap.right() + 4.0;
@@ -681,27 +1104,27 @@ pub fn line_weight(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Resp
             label,
         )
     });
-    let v = ui.visuals();
+    let palette = Palette::from_ui(ui);
     let fill = if selected {
-        v.widgets.active.weak_bg_fill
+        palette.accent_soft
     } else if response.hovered() {
-        v.widgets.hovered.weak_bg_fill
+        palette.hover
     } else {
-        v.extreme_bg_color
+        palette.bg
     };
-    let border = if response.has_focus() {
-        Stroke::new(1.0, v.hyperlink_color)
+    let border = if selected || response.has_focus() {
+        Stroke::new(1.0, palette.accent)
     } else {
-        Stroke::NONE
+        Stroke::new(1.0, palette.line)
     };
-    ui.painter().rect(r, 7, fill, border, StrokeKind::Inside);
+    ui.painter().rect(r, 8, fill, border, StrokeKind::Inside);
     ui.painter().rect_filled(
         Rect::from_center_size(r.center(), vec2(16.0, width)),
         3,
         if selected {
-            v.hyperlink_color
+            palette.accent
         } else {
-            v.text_color()
+            palette.ink
         },
     );
     response
@@ -719,7 +1142,7 @@ pub fn accent_choice(ui: &mut Ui, label: &str, selected: bool, color: Color32) -
             label,
         )
     });
-    let v = ui.visuals();
+    let palette = Palette::from_ui(ui);
     ui.painter().circle_filled(r.center(), 11.0, color);
     if selected || response.hovered() || response.has_focus() {
         ui.painter().circle_stroke(
@@ -728,7 +1151,7 @@ pub fn accent_choice(ui: &mut Ui, label: &str, selected: bool, color: Color32) -
             Stroke::new(
                 1.5,
                 if response.has_focus() {
-                    v.text_color()
+                    palette.ink
                 } else {
                     color
                 },
@@ -740,12 +1163,8 @@ pub fn accent_choice(ui: &mut Ui, label: &str, selected: bool, color: Color32) -
             ui,
             "check",
             r.center(),
-            Vec2::splat(16.0),
-            if v.dark_mode {
-                Color32::BLACK
-            } else {
-                Color32::WHITE
-            },
+            Vec2::splat(15.0),
+            Palette::on_accent_for(color, palette.is_dark),
         );
     }
     response
@@ -753,13 +1172,7 @@ pub fn accent_choice(ui: &mut Ui, label: &str, selected: bool, color: Color32) -
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub fn theme_choice(
-    ui: &mut Ui,
-    label: &str,
-    selected: bool,
-    mode: super::theme::ThemeMode,
-) -> Response {
-    use super::theme::ThemeMode;
+pub fn theme_choice(ui: &mut Ui, label: &str, selected: bool, mode: ThemeMode) -> Response {
     let (r, response) = ui.allocate_exact_size(vec2(74.0, 66.0), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -769,7 +1182,8 @@ pub fn theme_choice(
             label,
         )
     });
-    let v = ui.visuals();
+    let palette = Palette::from_ui(ui);
+    let active_accent = palette.active_accent();
     let screen = Rect::from_min_size(r.min + vec2(5.0, 3.0), vec2(64.0, 39.0));
     for dark in [false, true] {
         if (mode == ThemeMode::Dark && !dark) || (mode == ThemeMode::Light && dark) {
@@ -783,53 +1197,46 @@ pub fn theme_choice(
                 clip.max.x = screen.center().x;
             }
         }
+        let sample = Palette::new(active_accent, dark);
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip));
-        painter.rect_filled(
-            screen,
-            5,
-            if dark {
-                Color32::from_rgb(64, 75, 126)
-            } else {
-                Color32::from_rgb(163, 202, 244)
-            },
-        );
-        let window = screen.shrink2(vec2(8.0, 6.0));
-        painter.rect_filled(
+        painter.rect_filled(screen, 6, sample.panel);
+        let window = screen.shrink2(vec2(7.0, 6.0));
+        painter.rect(
             window,
-            3,
-            if dark {
-                Color32::from_gray(53)
-            } else {
-                Color32::WHITE
-            },
+            4,
+            sample.card,
+            Stroke::new(0.8, sample.line_strong),
+            StrokeKind::Inside,
         );
         painter.rect_filled(
-            Rect::from_min_size(window.min + vec2(4.0, 4.0), vec2(14.0, 4.0)),
+            Rect::from_min_size(window.min + vec2(4.0, 4.0), vec2(15.0, 4.0)),
             2,
-            v.hyperlink_color,
+            sample.accent,
         );
-        for y in [12.0, 18.0] {
+        for (y, width) in [(12.0, 36.0), (18.0, 26.0)] {
             painter.rect_filled(
-                Rect::from_min_size(window.min + vec2(4.0, y), vec2(36.0, 2.0)),
+                Rect::from_min_size(window.min + vec2(4.0, y), vec2(width, 2.5)),
                 1,
-                if dark {
-                    Color32::from_gray(105)
-                } else {
-                    Color32::from_gray(220)
-                },
+                sample.line_strong,
             );
         }
     }
+    ui.painter().rect_stroke(
+        screen,
+        6,
+        Stroke::new(1.0, palette.line),
+        StrokeKind::Inside,
+    );
     if selected || response.hovered() || response.has_focus() {
         ui.painter().rect_stroke(
             screen.expand(2.5),
-            7,
+            8,
             Stroke::new(
                 2.0,
                 if selected || response.has_focus() {
-                    v.hyperlink_color
+                    palette.accent
                 } else {
-                    v.weak_text_color()
+                    palette.muted
                 },
             ),
             StrokeKind::Middle,
@@ -841,23 +1248,18 @@ pub fn theme_choice(
         label,
         egui::FontId::proportional(12.5),
         if selected {
-            v.hyperlink_color
+            palette.accent
         } else {
-            v.text_color()
+            palette.ink
         },
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn panel_title(ui: &mut Ui, icon: &str, label: String) {
+    let palette = Palette::from_ui(ui);
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-    paint(
-        ui,
-        icon,
-        rect.center(),
-        rect.size(),
-        ui.visuals().hyperlink_color,
-    );
+    paint(ui, icon, rect.center(), rect.size(), palette.accent);
     ui.label(
         RichText::new(label)
             .size(17.0)
@@ -879,9 +1281,11 @@ pub fn result_header(ui: &mut Ui, icon: &str, title: String, close: String) -> b
 }
 
 pub fn results(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
+    let palette = Palette::from_ui(ui);
     Frame::new()
-        .fill(ui.visuals().panel_fill)
-        .corner_radius(10)
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0, palette.line))
+        .corner_radius(12)
         .inner_margin(10)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -890,4 +1294,131 @@ pub fn results(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
                 .max_height(ui.available_height().max(40.0))
                 .show(ui, render);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::beautify::BeautifyOptions;
+    use crate::ui::theme::{Accent, Theme};
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+
+    #[test]
+    fn floating_island_uses_elevated_surface_and_floating_shadow() {
+        for dark in [false, true] {
+            let palette = Palette::new(Accent::Cobalt, dark);
+            let ctx = egui::Context::default();
+            Theme::with(
+                if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+                Accent::Cobalt,
+            )
+            .apply(&ctx, dark);
+            let mut captured = None;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                captured = Some(floating_island(ui));
+            });
+            output.textures_delta.clear();
+            let frame = captured.expect("floating_island frame");
+            assert_eq!(frame.fill, palette.elevated);
+            assert_eq!(frame.stroke.color, palette.line_strong);
+            assert_eq!(frame.shadow.color.a(), palette.floating_shadow_alpha);
+        }
+    }
+
+    #[test]
+    fn pill_filter_status_badge_and_live_beautify_preview_expose_accessible_nodes() {
+        let selected = std::cell::Cell::new(false);
+        let options = BeautifyOptions {
+            preset: "ocean".into(),
+            padding: 36,
+            radius: 18,
+            shadow: true,
+        };
+        let mut fonts_installed = false;
+        let mut harness = Harness::builder()
+            .with_size(vec2(480.0, 320.0))
+            .build_ui(|ui| {
+                if !fonts_installed {
+                    crate::ui::fonts::install(ui.ctx());
+                    fonts_installed = true;
+                }
+                Theme::with(ThemeMode::Dark, Accent::Jade).apply(ui.ctx(), true);
+                floating_island(ui).show(ui, |ui| {
+                    if pill_filter(ui, "收藏", selected.get(), Some(12)).clicked() {
+                        selected.set(!selected.get());
+                    }
+                    status_badge(ui, "录制中", BadgeTone::Danger);
+                    live_beautify_preview(ui, &options, vec2(220.0, 128.0));
+                });
+            });
+        harness.run();
+        assert!(harness.query_by_label("收藏 (12)").is_some());
+        assert!(harness.query_by_label("录制中").is_some());
+        harness.get_by_label("收藏 (12)").click();
+        harness.run();
+        assert!(selected.get());
+    }
+
+    #[test]
+    fn inspector_tabs_switches_active_index_on_click() {
+        let active = std::cell::Cell::new(0usize);
+        let mut fonts_installed = false;
+        let mut harness = Harness::builder()
+            .with_size(vec2(360.0, 120.0))
+            .build_ui(|ui| {
+                if !fonts_installed {
+                    crate::ui::fonts::install(ui.ctx());
+                    fonts_installed = true;
+                }
+                Theme::with(ThemeMode::Light, Accent::Iris).apply(ui.ctx(), false);
+                if let Some(next) = inspector_tabs(
+                    ui,
+                    &[("magic", "美化"), ("ocr", "取字"), ("qr", "二维码")],
+                    active.get(),
+                ) {
+                    active.set(next);
+                }
+            });
+        harness.run();
+        harness.get_by_label("取字").click();
+        harness.run();
+        assert_eq!(active.get(), 1);
+        harness.get_by_label("二维码").click();
+        harness.run();
+        assert_eq!(active.get(), 2);
+    }
+
+    #[test]
+    fn accent_choice_and_theme_choice_render_for_every_accent_in_light_and_dark() {
+        for dark in [false, true] {
+            for accent in Accent::ALL {
+                let palette = Palette::new(accent, dark);
+                let mut harness = Harness::builder()
+                    .with_size(vec2(320.0, 160.0))
+                    .build_ui(|ui| {
+                        Theme::with(
+                            if dark {
+                                ThemeMode::Dark
+                            } else {
+                                ThemeMode::Light
+                            },
+                            accent,
+                        )
+                        .apply(ui.ctx(), dark);
+                        ui.horizontal(|ui| {
+                            accent_choice(ui, "accent", true, palette.accent);
+                            theme_choice(ui, "theme", true, ThemeMode::System);
+                        });
+                    });
+                harness.run();
+                assert!(harness.query_by_label("accent").is_some());
+                assert!(harness.query_by_label("theme").is_some());
+            }
+        }
+    }
 }
