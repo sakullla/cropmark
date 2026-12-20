@@ -8,7 +8,7 @@ mod offscreen;
 pub use offscreen::render_ui;
 use offscreen::Offscreen;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -184,17 +184,133 @@ enum PreviewJob {
     },
 }
 
+/// 附带预览会话代际的后台任务回执：防止旧任务（例如保存对话框打开期间切换了新截图）
+/// 误清除新会话 `busy` 锁或把状态写回错误会话。
+struct PreviewJobEntry {
+    generation: u64,
+    job: PreviewJob,
+}
+
+fn preview_job_matches_view(
+    has_renderer: bool,
+    view_generation: Option<u64>,
+    job_generation: u64,
+) -> bool {
+    has_renderer && view_generation == Some(job_generation)
+}
+
 /// 历史画廊后台任务结果：全图解码、复制、保存、贴图、再编辑与磁盘变更均不在 UI 线程阻塞。
 enum HistoryJob {
     StatusKey(&'static str),
     StatusText(String),
     Error(String),
     Payload {
+        seq: u64,
         payload: Box<crate::history::HistoryListPayload>,
         status_key: Option<&'static str>,
     },
     OpenPin(Result<crate::pin::NativePin, String>),
-    OpenPreview(Result<crate::capture::buffer::Frame, String>),
+    OpenPreview(Result<(), String>),
+}
+
+/// 历史写操作串行队列项：按提交顺序 FIFO 执行并生成单调递增快照序号，
+/// 避免连续快速标星/备注/删除/撤销产生乱序快照覆盖 UI。
+enum HistoryWriteAction {
+    SetFavorite { id: String, favorite: bool },
+    SetNote { id: String, note: String },
+    Delete { id: String },
+    Clear,
+    Undo,
+}
+
+struct HistoryWriteTask {
+    dir: std::path::PathBuf,
+    action: HistoryWriteAction,
+}
+
+#[derive(Default)]
+struct HistoryWriteQueue {
+    pending: VecDeque<HistoryWriteTask>,
+    running: bool,
+    next_seq: u64,
+}
+
+fn should_apply_history_payload(last_seq: u64, incoming_seq: u64) -> bool {
+    incoming_seq > last_seq
+}
+
+fn drain_history_write_queue(
+    writes: &Mutex<HistoryWriteQueue>,
+    mut emit: impl FnMut(HistoryJob),
+) {
+    struct PanicGuard<'a> {
+        queue: &'a Mutex<HistoryWriteQueue>,
+        armed: bool,
+    }
+    impl Drop for PanicGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                if let Ok(mut guard) = self.queue.lock() {
+                    guard.running = false;
+                }
+            }
+        }
+    }
+    let mut panic_guard = PanicGuard {
+        queue: writes,
+        armed: true,
+    };
+    loop {
+        let task = {
+            let mut guard = writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(task) = guard.pending.pop_front() else {
+                guard.running = false;
+                panic_guard.armed = false;
+                return;
+            };
+            task
+        };
+        let (dir, action) = (task.dir, task.action);
+        let outcome = match action {
+            HistoryWriteAction::SetFavorite { id, favorite } => {
+                let status_key = if favorite {
+                    "history.favorited"
+                } else {
+                    "history.unfavorited"
+                };
+                crate::history::set_favorite(&dir, &id, favorite).map(|()| Some(status_key))
+            }
+            HistoryWriteAction::SetNote { id, note } => {
+                crate::history::set_note(&dir, &id, &note).map(|()| Some("history.note_saved"))
+            }
+            HistoryWriteAction::Delete { id } => {
+                crate::history::delete_entry(&dir, &id).map(|()| None)
+            }
+            HistoryWriteAction::Clear => crate::history::clear_entries(&dir).map(|()| None),
+            HistoryWriteAction::Undo => crate::history::undo_pending_delete(&dir).map(|_| None),
+        };
+        let job = match outcome {
+            Ok(status_key) => {
+                let payload = crate::history::list_payload(&dir);
+                let seq = {
+                    let mut guard = writes
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.next_seq = guard.next_seq.wrapping_add(1);
+                    guard.next_seq
+                };
+                HistoryJob::Payload {
+                    seq,
+                    payload: Box::new(payload),
+                    status_key,
+                }
+            }
+            Err(error) => HistoryJob::Error(error),
+        };
+        emit(job);
+    }
 }
 
 /// 窗口标题栏明暗主题同步：显式亮/暗强制同步 Windows DWM / macOS 原生外观，
@@ -357,10 +473,14 @@ struct NativeApp {
     /// 新建贴图窗口的首次位置/尺寸：窗口以 `visible(false)` 创建，显示前就
     /// 落到目标位置，避免先居中再跳到光标处的闪烁。
     pin_placements: HashMap<WindowKey, PinPlacement>,
-    /// 预览后台任务的结果槽：同一时间只允许一个预览重活（变换/识别/导出）。
-    preview_jobs: Arc<Mutex<Option<PreviewJob>>>,
+    /// 预览后台任务结果队列（每项附带会话 generation 校验，避免跨会话覆写）。
+    preview_jobs: Arc<Mutex<Vec<PreviewJobEntry>>>,
     /// 历史画廊后台任务结果队列。
     history_jobs: Arc<Mutex<Vec<HistoryJob>>>,
+    /// 历史写命令按需串行队列（空时不驻留线程，保证 FIFO 落盘与单调快照序号）。
+    history_writes: Arc<Mutex<HistoryWriteQueue>>,
+    /// 最近已落到 UI 的历史快照序号：丢弃过期乱序快照。
+    last_history_payload_seq: u64,
     /// HistoryView IoService 精准唤醒标记：置位后只重绘主中心/历史窗。
     history_wake_pending: Arc<AtomicBool>,
     /// 最近一次指针交互的逻辑坐标（跨窗口），贴图沿光标位置创建时使用。
@@ -410,8 +530,10 @@ impl NativeApp {
             window_keys: HashMap::new(),
             repaint_deadlines: BTreeMap::new(),
             pin_placements: HashMap::new(),
-            preview_jobs: Arc::new(Mutex::new(None)),
+            preview_jobs: Arc::new(Mutex::new(Vec::new())),
             history_jobs: Arc::new(Mutex::new(Vec::new())),
+            history_writes: Arc::new(Mutex::new(HistoryWriteQueue::default())),
+            last_history_payload_seq: 0,
             history_wake_pending: Arc::new(AtomicBool::new(false)),
             last_cursor: None,
             gpu: None,
@@ -2331,43 +2453,65 @@ impl NativeApp {
         self.request_redraw(key);
     }
 
-    /// 预览命令后台化准备：校验忙碌态、提交进行中的文字草稿并取出标注与导出快照。
+    fn push_preview_job(
+        queue: &Arc<Mutex<Vec<PreviewJobEntry>>>,
+        proxy: &EventLoopProxy<NativeEvent>,
+        generation: u64,
+        job: PreviewJob,
+    ) {
+        if let Ok(mut guard) = queue.lock() {
+            guard.push(PreviewJobEntry { generation, job });
+        }
+        wake_event_loop(proxy);
+    }
+
+    /// 预览命令后台化准备：校验忙碌态、提交进行中的文字草稿并取出会话代际、标注与导出快照。
     fn begin_preview_export_job(
         &mut self,
-    ) -> Option<(Vec<crate::annotate::Annotation>, crate::settings::ExportSettings)> {
+    ) -> Option<(
+        u64,
+        Vec<crate::annotate::Annotation>,
+        crate::settings::ExportSettings,
+    )> {
         let view = self.preview_view()?;
         if view.busy {
             return None;
         }
         view.editor.commit_text();
+        let generation = view.generation();
         let annotations = view.editor.export_list();
         let export = view.export.clone();
         view.set_busy(true);
         self.request_redraw(WindowKey::Preview);
-        Some((annotations, export))
+        Some((generation, annotations, export))
     }
 
     fn start_preview_copy(&mut self) {
-        let Some((annotations, export)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
             return;
         };
         let annotated = !annotations.is_empty();
-        let slot = self.preview_jobs.clone();
+        let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("cropmark-preview-copy".into())
             .spawn(move || {
-                let result = session::current_preview_frame(&crate::capture::CaptureHost)
-                    .map_err(|error| error.user_message())
-                    .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
-                    .and_then(|rendered| crate::export::compose_output(rendered, &export))
-                    .and_then(|output| {
-                        crate::clipboard::copy_frame(&output).map_err(|error| error.user_message())
-                    });
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some(PreviewJob::Copy { result, annotated });
-                }
-                wake_event_loop(&proxy);
+                let result = session::current_preview_frame_for_generation(
+                    &crate::capture::CaptureHost,
+                    generation,
+                )
+                .map_err(|error| error.user_message())
+                .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
+                .and_then(|rendered| crate::export::compose_output(rendered, &export))
+                .and_then(|output| {
+                    crate::clipboard::copy_frame(&output).map_err(|error| error.user_message())
+                });
+                Self::push_preview_job(
+                    &queue,
+                    &proxy,
+                    generation,
+                    PreviewJob::Copy { result, annotated },
+                );
             });
         if spawned.is_err() {
             if let Some(view) = self.preview_view() {
@@ -2378,11 +2522,27 @@ impl NativeApp {
     }
 
     fn start_preview_save(&mut self) {
-        let Some((annotations, export)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
             return;
         };
+        // 在异步弹出文件对话框前立即锁定当前帧快照：
+        // 1) 对话框打开期间若触发新截图替换预览会话，确认保存仍将旧帧与旧标注配对落盘，不跨会话混拼；
+        // 2) 对话框打开期间若关闭预览窗，确认保存仍可将已锁定快照完整写入磁盘并给出 Toast 反馈。
+        let frame = match session::current_preview_frame_for_generation(
+            &crate::capture::CaptureHost,
+            generation,
+        ) {
+            Ok(frame) => frame,
+            Err(error) => {
+                if let Some(view) = self.preview_view() {
+                    view.set_busy(false);
+                }
+                self.preview_error(error.user_message());
+                return;
+            }
+        };
         let capture_mode = session::current_capture_mode(&crate::capture::CaptureHost);
-        let slot = self.preview_jobs.clone();
+        let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
             let fallback = export.last_format;
@@ -2405,14 +2565,15 @@ impl NativeApp {
                 let target = file.path().to_path_buf();
                 let quality = export.quality;
                 match crate::host::spawn_blocking(move || {
-                    let frame = session::current_preview_frame(&crate::capture::CaptureHost)
-                        .map_err(|error| error.user_message())?;
                     let rendered = crate::export::annotated_frame(frame, &annotations)?;
                     let output = crate::export::compose_output(rendered, &export)?;
                     let (path, format) = crate::export::resolve_target(target, fallback);
                     let path = crate::filename_template::unique_path(&path);
                     write_preview_export(&path, &output, format, export.quality.value())?;
-                    session::mark_preview_file_written(&crate::capture::CaptureHost);
+                    session::mark_preview_file_written_for_generation(
+                        &crate::capture::CaptureHost,
+                        generation,
+                    );
                     let name = path
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
@@ -2437,32 +2598,29 @@ impl NativeApp {
             } else {
                 Ok(None)
             };
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some(PreviewJob::Save(result));
-            }
-            wake_event_loop(&proxy);
+            Self::push_preview_job(&queue, &proxy, generation, PreviewJob::Save(result));
         });
     }
 
     fn start_preview_pin(&mut self, event_loop: &ActiveEventLoop) {
         let work = self.pin_work_area(event_loop);
         let cursor = self.last_cursor;
-        let Some((annotations, _)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, _)) = self.begin_preview_export_job() else {
             return;
         };
-        let slot = self.preview_jobs.clone();
+        let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("cropmark-preview-pin".into())
             .spawn(move || {
-                let result = session::current_preview_frame(&crate::capture::CaptureHost)
-                    .map_err(|error| error.user_message())
-                    .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
-                    .and_then(|rendered| crate::pin::native_open_pin(rendered, None, cursor, work));
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some(PreviewJob::Pin(result));
-                }
-                wake_event_loop(&proxy);
+                let result = session::current_preview_frame_for_generation(
+                    &crate::capture::CaptureHost,
+                    generation,
+                )
+                .map_err(|error| error.user_message())
+                .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
+                .and_then(|rendered| crate::pin::native_open_pin(rendered, None, cursor, work));
+                Self::push_preview_job(&queue, &proxy, generation, PreviewJob::Pin(result));
             });
         if spawned.is_err() {
             if let Some(view) = self.preview_view() {
@@ -2477,24 +2635,29 @@ impl NativeApp {
             self.preview_error(i18n::t("error.pin.not_editing"));
             return;
         };
-        let Some((annotations, _)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, _)) = self.begin_preview_export_job() else {
             return;
         };
-        let slot = self.preview_jobs.clone();
+        let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("cropmark-preview-update-pin".into())
             .spawn(move || {
-                let result = session::current_preview_frame(&crate::capture::CaptureHost)
-                    .map_err(|error| error.user_message())
-                    .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
-                    .and_then(|rendered| {
-                        crate::pin::native_replace_content(&label, rendered).map(|_| ())
-                    });
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some(PreviewJob::UpdatePin { label, result });
-                }
-                wake_event_loop(&proxy);
+                let result = session::current_preview_frame_for_generation(
+                    &crate::capture::CaptureHost,
+                    generation,
+                )
+                .map_err(|error| error.user_message())
+                .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
+                .and_then(|rendered| {
+                    crate::pin::native_replace_content(&label, rendered).map(|_| ())
+                });
+                Self::push_preview_job(
+                    &queue,
+                    &proxy,
+                    generation,
+                    PreviewJob::UpdatePin { label, result },
+                );
             });
         if spawned.is_err() {
             if let Some(view) = self.preview_view() {
@@ -2514,6 +2677,7 @@ impl NativeApp {
         }
         // 变换会重映射整份图元列表；先提交进行中的文字，避免草稿随结果丢失。
         view.editor.commit_text();
+        let generation = view.generation();
         let annotations = view.editor.annotations();
         view.set_busy(true);
         view.set_note_key("preview.note.transforming");
@@ -2544,7 +2708,7 @@ impl NativeApp {
             PreviewTransformKind::Undo => (TransformDirection::Undo, "preview.note.transform_undone"),
             PreviewTransformKind::Redo => (TransformDirection::Redo, "preview.note.transform_redone"),
         };
-        let slot = self.preview_jobs.clone();
+        let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("cropmark-preview-transform".into())
@@ -2579,14 +2743,16 @@ impl NativeApp {
                     }
                 }
                 .map_err(|error| error.user_message());
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some(PreviewJob::Transform {
+                Self::push_preview_job(
+                    &queue,
+                    &proxy,
+                    generation,
+                    PreviewJob::Transform {
                         result,
                         direction,
                         note_key,
-                    });
-                }
-                wake_event_loop(&proxy);
+                    },
+                );
             });
         if spawned.is_err() {
             if let Some(view) = self.preview_view() {
@@ -2597,27 +2763,29 @@ impl NativeApp {
     }
 
     fn start_preview_ocr(&mut self) {
-        if let Some(view) = self.preview_view() {
-            if view.busy {
-                return;
-            }
-            view.show_ocr();
-            view.ocr.start();
-            view.set_busy(true);
+        let Some(view) = self.preview_view() else {
+            return;
+        };
+        if view.busy {
+            return;
         }
+        let generation = view.generation();
+        view.show_ocr();
+        view.ocr.start();
+        view.set_busy(true);
         self.request_redraw(WindowKey::Preview);
-        let slot = self.preview_jobs.clone();
+        let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("cropmark-preview-ocr".into())
             .spawn(move || {
-                let result = session::current_preview_frame(&crate::capture::CaptureHost)
-                    .map_err(|error| error.user_message())
-                    .and_then(|frame| super::ocr::recognize(&frame));
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some(PreviewJob::Ocr(result));
-                }
-                wake_event_loop(&proxy);
+                let result = session::current_preview_frame_for_generation(
+                    &crate::capture::CaptureHost,
+                    generation,
+                )
+                .map_err(|error| error.user_message())
+                .and_then(|frame| super::ocr::recognize(&frame));
+                Self::push_preview_job(&queue, &proxy, generation, PreviewJob::Ocr(result));
             });
         if spawned.is_err() {
             let message = i18n::t("error.capture.thread_failed");
@@ -2630,27 +2798,29 @@ impl NativeApp {
     }
 
     fn start_preview_qr(&mut self) {
-        if let Some(view) = self.preview_view() {
-            if view.busy {
-                return;
-            }
-            view.show_qr();
-            view.qr.start();
-            view.set_busy(true);
+        let Some(view) = self.preview_view() else {
+            return;
+        };
+        if view.busy {
+            return;
         }
+        let generation = view.generation();
+        view.show_qr();
+        view.qr.start();
+        view.set_busy(true);
         self.request_redraw(WindowKey::Preview);
-        let slot = self.preview_jobs.clone();
+        let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("cropmark-preview-qr".into())
             .spawn(move || {
-                let result = session::current_preview_frame(&crate::capture::CaptureHost)
-                    .map_err(|error| error.user_message())
-                    .and_then(|frame| super::qr::recognize(&frame));
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some(PreviewJob::Qr(result));
-                }
-                wake_event_loop(&proxy);
+                let result = session::current_preview_frame_for_generation(
+                    &crate::capture::CaptureHost,
+                    generation,
+                )
+                .map_err(|error| error.user_message())
+                .and_then(|frame| super::qr::recognize(&frame));
+                Self::push_preview_job(&queue, &proxy, generation, PreviewJob::Qr(result));
             });
         if spawned.is_err() {
             let message = i18n::t("error.capture.thread_failed");
@@ -2662,121 +2832,163 @@ impl NativeApp {
         }
     }
 
-    /// 取回后台预览任务结果并落到视图。窗口已关闭时静默丢弃；定向只重绘 Preview。
+    /// 取回后台预览任务结果并落到视图。
+    ///
+    /// 按 `entry.generation` 严格匹配当前 `PreviewView::generation()`：
+    /// - 窗口已关闭或已切换为新截图会话时，绝不向新会话回写状态或误清 `busy`；
+    /// - 离线保存任务在关窗/换会话后完成时，仍记住导出偏好并通过 Toast 提示结果；
+    /// - 定向只重绘 Preview 窗口。
     fn poll_preview_jobs(&mut self, event_loop: &ActiveEventLoop) {
-        let job = self
+        let jobs = self
             .preview_jobs
             .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        let Some(job) = job else {
-            return;
-        };
-        if !self.renderers.contains_key(&WindowKey::Preview) {
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        if jobs.is_empty() {
             return;
         }
-        match job {
-            PreviewJob::Transform {
-                result,
-                direction,
-                note_key,
-            } => match result {
-                Ok(outcome) => {
-                    if let Some(view) = self.preview_view() {
-                        view.apply_transform(outcome, direction, note_key);
-                    }
-                    if let Ok(frame) =
-                        session::current_preview_frame(&crate::capture::CaptureHost)
-                    {
-                        if let Some(view) = self.preview_view() {
-                            view.set_frame_pixels(frame);
+        let mut redraw_preview = false;
+        for entry in jobs {
+            let matches_current = preview_job_matches_view(
+                self.renderers.contains_key(&WindowKey::Preview),
+                self.preview_view().map(|view| view.generation()),
+                entry.generation,
+            );
+            if !matches_current {
+                if let PreviewJob::Save(result) = entry.job {
+                    match result {
+                        Ok(Some(PreviewSaveOutcome {
+                            name,
+                            format,
+                            quality,
+                            last_dir,
+                        })) => {
+                            let mut next = self.settings.clone();
+                            next.export.last_format = format;
+                            next.export.last_dir = last_dir;
+                            next.export.quality = quality;
+                            self.apply_settings(next, true);
+                            crate::capture::ui::show_toast_key_params(
+                                &crate::capture::CaptureHost,
+                                "toast.saved",
+                                &[("name", &name)],
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(message) => {
+                            crate::capture::ui::show_toast(&crate::capture::CaptureHost, &message);
                         }
                     }
                 }
-                Err(message) => {
+                continue;
+            }
+            redraw_preview = true;
+            match entry.job {
+                PreviewJob::Transform {
+                    result,
+                    direction,
+                    note_key,
+                } => match result {
+                    Ok(outcome) => {
+                        if let Some(view) = self.preview_view() {
+                            view.apply_transform(outcome, direction, note_key);
+                        }
+                        if let Ok(frame) = session::current_preview_frame_for_generation(
+                            &crate::capture::CaptureHost,
+                            entry.generation,
+                        ) {
+                            if let Some(view) = self.preview_view() {
+                                view.set_frame_pixels(frame);
+                            }
+                        }
+                    }
+                    Err(message) => {
+                        if let Some(view) = self.preview_view() {
+                            view.set_busy(false);
+                            view.set_error(message);
+                        }
+                    }
+                },
+                PreviewJob::Ocr(result) => {
+                    if let Some(view) = self.preview_view() {
+                        view.apply_ocr(result);
+                    }
+                }
+                PreviewJob::Qr(result) => {
+                    if let Some(view) = self.preview_view() {
+                        view.apply_qr(result);
+                    }
+                }
+                PreviewJob::Copy { result, annotated } => {
                     if let Some(view) = self.preview_view() {
                         view.set_busy(false);
-                        view.set_error(message);
                     }
-                }
-            },
-            PreviewJob::Ocr(result) => {
-                if let Some(view) = self.preview_view() {
-                    view.apply_ocr(result);
-                }
-            }
-            PreviewJob::Qr(result) => {
-                if let Some(view) = self.preview_view() {
-                    view.apply_qr(result);
-                }
-            }
-            PreviewJob::Copy { result, annotated } => {
-                if let Some(view) = self.preview_view() {
-                    view.set_busy(false);
-                }
-                match result {
-                    Ok(()) => {
-                        if annotated {
-                            self.preview_note("preview.copied_annotated");
-                        } else {
-                            self.preview_note("preview.copied_clean");
+                    match result {
+                        Ok(()) => {
+                            if annotated {
+                                self.preview_note("preview.copied_annotated");
+                            } else {
+                                self.preview_note("preview.copied_clean");
+                            }
                         }
+                        Err(message) => self.preview_error(message),
                     }
-                    Err(message) => self.preview_error(message),
                 }
-            }
-            PreviewJob::Save(result) => {
-                if let Some(view) = self.preview_view() {
-                    view.set_busy(false);
-                }
-                match result {
-                    Ok(Some(PreviewSaveOutcome {
-                        name,
-                        format,
-                        quality,
-                        last_dir,
-                    })) => {
-                        let mut next = self.settings.clone();
-                        next.export.last_format = format;
-                        next.export.last_dir = last_dir;
-                        next.export.quality = quality;
-                        self.apply_settings(next, true);
-                        self.preview_note_params("preview.note.saved", &[("name", &name)]);
+                PreviewJob::Save(result) => {
+                    if let Some(view) = self.preview_view() {
+                        view.set_busy(false);
                     }
-                    Ok(None) => self.preview_note("preview.note.save_canceled"),
-                    Err(message) => self.preview_error(message),
-                }
-            }
-            PreviewJob::Pin(result) => {
-                if let Some(view) = self.preview_view() {
-                    view.set_busy(false);
-                }
-                match result {
-                    Ok(pin) => match self.open_pin_window(event_loop, pin) {
-                        Ok(()) => self.preview_note("preview.note.pinned"),
-                        Err(error) => self.preview_error(error.to_string()),
-                    },
-                    Err(message) => self.preview_error(message),
-                }
-            }
-            PreviewJob::UpdatePin { label, result } => {
-                if let Some(view) = self.preview_view() {
-                    view.set_busy(false);
-                }
-                match result {
-                    Ok(()) => {
-                        if let Ok(pins) = crate::pin::native_reset_zoom(&label) {
-                            self.apply_pin_geometry_set(pins);
+                    match result {
+                        Ok(Some(PreviewSaveOutcome {
+                            name,
+                            format,
+                            quality,
+                            last_dir,
+                        })) => {
+                            let mut next = self.settings.clone();
+                            next.export.last_format = format;
+                            next.export.last_dir = last_dir;
+                            next.export.quality = quality;
+                            self.apply_settings(next, true);
+                            self.preview_note_params("preview.note.saved", &[("name", &name)]);
                         }
-                        self.refresh_pin_frame(&label);
-                        self.close_window(event_loop, WindowKey::Preview);
-                        return;
+                        Ok(None) => self.preview_note("preview.note.save_canceled"),
+                        Err(message) => self.preview_error(message),
                     }
-                    Err(message) => self.preview_error(message),
+                }
+                PreviewJob::Pin(result) => {
+                    if let Some(view) = self.preview_view() {
+                        view.set_busy(false);
+                    }
+                    match result {
+                        Ok(pin) => match self.open_pin_window(event_loop, pin) {
+                            Ok(()) => self.preview_note("preview.note.pinned"),
+                            Err(error) => self.preview_error(error.to_string()),
+                        },
+                        Err(message) => self.preview_error(message),
+                    }
+                }
+                PreviewJob::UpdatePin { label, result } => {
+                    if let Some(view) = self.preview_view() {
+                        view.set_busy(false);
+                    }
+                    match result {
+                        Ok(()) => {
+                            if let Ok(pins) = crate::pin::native_reset_zoom(&label) {
+                                self.apply_pin_geometry_set(pins);
+                            }
+                            self.refresh_pin_frame(&label);
+                            self.close_window(event_loop, WindowKey::Preview);
+                            redraw_preview = false;
+                        }
+                        Err(message) => self.preview_error(message),
+                    }
                 }
             }
         }
-        self.request_redraw(WindowKey::Preview);
+        if redraw_preview && self.renderers.contains_key(&WindowKey::Preview) {
+            self.request_redraw(WindowKey::Preview);
+        }
     }
 
     fn handle_preview_commands(
@@ -3085,11 +3297,15 @@ impl NativeApp {
                 HistoryJob::StatusText(text) => self.set_history_status_text(text),
                 HistoryJob::Error(message) => self.set_history_error(message),
                 HistoryJob::Payload {
+                    seq,
                     payload,
                     status_key,
                 } => {
-                    if let Some(view) = self.history_view_mut() {
-                        view.apply_payload(*payload);
+                    if should_apply_history_payload(self.last_history_payload_seq, seq) {
+                        self.last_history_payload_seq = seq;
+                        if let Some(view) = self.history_view_mut() {
+                            view.apply_payload(*payload);
+                        }
                     }
                     if let Some(key) = status_key {
                         self.set_history_status(key);
@@ -3108,9 +3324,9 @@ impl NativeApp {
                     Err(error) => self.set_history_error(error),
                 },
                 HistoryJob::OpenPreview(result) => match result {
-                    Ok(frame) => {
-                        if let Err(error) = crate::host::open_preview_window(&frame) {
-                            self.set_history_error(error.user_message());
+                    Ok(()) => {
+                        if let Err(error) = self.open_window(event_loop, WindowKey::Preview) {
+                            self.set_history_error(error.to_string());
                         }
                     }
                     Err(error) => self.set_history_error(error),
@@ -3120,6 +3336,53 @@ impl NativeApp {
         if redraw {
             self.redraw_history_host();
         }
+    }
+
+    /// 按 FIFO 顺序将历史写命令入队，仅在队列空闲时按需启动单条后台排空任务，
+    /// 既保持零常驻线程又确保磁盘写入与 `HistoryJob::Payload` 序号严格单调递增。
+    fn enqueue_history_write(&self, task: HistoryWriteTask) {
+        let should_spawn = {
+            let mut guard = self
+                .history_writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.pending.push_back(task);
+            if guard.running {
+                false
+            } else {
+                guard.running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let writes = self.history_writes.clone();
+        let jobs = self.history_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let writes_for_worker = writes.clone();
+            let jobs_for_worker = jobs.clone();
+            let proxy_for_worker = proxy.clone();
+            let outcome = crate::host::spawn_blocking(move || {
+                drain_history_write_queue(
+                    &writes_for_worker,
+                    |job| Self::push_history_job(&jobs_for_worker, &proxy_for_worker, job),
+                );
+            })
+            .await;
+            if outcome.is_err() {
+                if let Ok(mut guard) = writes.lock() {
+                    guard.running = false;
+                    guard.pending.clear();
+                }
+                Self::push_history_job(
+                    &jobs,
+                    &proxy,
+                    HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                );
+            }
+        });
     }
 
     /// 历史窗口动作：全部全图解码、编码、文件保存弹窗与磁盘变更均迁入后台线程，
@@ -3229,10 +3492,10 @@ impl NativeApp {
                             let frame = crate::history::load_entry_frame(&dir, &id)?;
                             crate::capture::session::adopt_history_frame(
                                 &crate::capture::CaptureHost,
-                                frame.clone(),
+                                frame,
                             )
                             .map_err(|error| error.user_message())?;
-                            Ok(frame)
+                            Ok(())
                         })
                         .await
                         {
@@ -3243,98 +3506,33 @@ impl NativeApp {
                     });
                 }
                 HistoryCommand::SetFavorite { id, favorite } => {
-                    crate::host::spawn(async move {
-                        let status_key = if favorite {
-                            "history.favorited"
-                        } else {
-                            "history.unfavorited"
-                        };
-                        let job = match crate::host::spawn_blocking(move || {
-                            crate::history::set_favorite(&dir, &id, favorite)?;
-                            Ok::<_, String>(crate::history::list_payload(&dir))
-                        })
-                        .await
-                        {
-                            Ok(Ok(payload)) => HistoryJob::Payload {
-                                payload: Box::new(payload),
-                                status_key: Some(status_key),
-                            },
-                            Ok(Err(error)) => HistoryJob::Error(error),
-                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
-                        };
-                        Self::push_history_job(&jobs, &proxy, job);
+                    self.enqueue_history_write(HistoryWriteTask {
+                        dir,
+                        action: HistoryWriteAction::SetFavorite { id, favorite },
                     });
                 }
                 HistoryCommand::SetNote { id, note } => {
-                    crate::host::spawn(async move {
-                        let job = match crate::host::spawn_blocking(move || {
-                            crate::history::set_note(&dir, &id, &note)?;
-                            Ok::<_, String>(crate::history::list_payload(&dir))
-                        })
-                        .await
-                        {
-                            Ok(Ok(payload)) => HistoryJob::Payload {
-                                payload: Box::new(payload),
-                                status_key: Some("history.note_saved"),
-                            },
-                            Ok(Err(error)) => HistoryJob::Error(error),
-                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
-                        };
-                        Self::push_history_job(&jobs, &proxy, job);
+                    self.enqueue_history_write(HistoryWriteTask {
+                        dir,
+                        action: HistoryWriteAction::SetNote { id, note },
                     });
                 }
                 HistoryCommand::Delete { id } => {
-                    crate::host::spawn(async move {
-                        let job = match crate::host::spawn_blocking(move || {
-                            crate::history::delete_entry(&dir, &id)?;
-                            Ok::<_, String>(crate::history::list_payload(&dir))
-                        })
-                        .await
-                        {
-                            Ok(Ok(payload)) => HistoryJob::Payload {
-                                payload: Box::new(payload),
-                                status_key: None,
-                            },
-                            Ok(Err(error)) => HistoryJob::Error(error),
-                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
-                        };
-                        Self::push_history_job(&jobs, &proxy, job);
+                    self.enqueue_history_write(HistoryWriteTask {
+                        dir,
+                        action: HistoryWriteAction::Delete { id },
                     });
                 }
                 HistoryCommand::Clear => {
-                    crate::host::spawn(async move {
-                        let job = match crate::host::spawn_blocking(move || {
-                            crate::history::clear_entries(&dir)?;
-                            Ok::<_, String>(crate::history::list_payload(&dir))
-                        })
-                        .await
-                        {
-                            Ok(Ok(payload)) => HistoryJob::Payload {
-                                payload: Box::new(payload),
-                                status_key: None,
-                            },
-                            Ok(Err(error)) => HistoryJob::Error(error),
-                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
-                        };
-                        Self::push_history_job(&jobs, &proxy, job);
+                    self.enqueue_history_write(HistoryWriteTask {
+                        dir,
+                        action: HistoryWriteAction::Clear,
                     });
                 }
                 HistoryCommand::Undo => {
-                    crate::host::spawn(async move {
-                        let job = match crate::host::spawn_blocking(move || {
-                            crate::history::undo_pending_delete(&dir)?;
-                            Ok::<_, String>(crate::history::list_payload(&dir))
-                        })
-                        .await
-                        {
-                            Ok(Ok(payload)) => HistoryJob::Payload {
-                                payload: Box::new(payload),
-                                status_key: None,
-                            },
-                            Ok(Err(error)) => HistoryJob::Error(error),
-                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
-                        };
-                        Self::push_history_job(&jobs, &proxy, job);
+                    self.enqueue_history_write(HistoryWriteTask {
+                        dir,
+                        action: HistoryWriteAction::Undo,
                     });
                 }
             }
@@ -4962,5 +5160,98 @@ mod tests {
             Some(winit::window::Theme::Dark)
         );
         assert_eq!(window_theme_override(ThemeMode::System), None);
+    }
+
+    #[test]
+    fn preview_job_matches_view_rejects_closed_or_stale_generations() {
+        assert!(preview_job_matches_view(true, Some(7), 7));
+        assert!(!preview_job_matches_view(true, Some(8), 7));
+        assert!(!preview_job_matches_view(false, Some(7), 7));
+        assert!(!preview_job_matches_view(true, None, 7));
+    }
+
+    #[test]
+    fn history_payload_sequence_rejects_stale_or_duplicate_snapshots() {
+        assert!(should_apply_history_payload(0, 1));
+        assert!(should_apply_history_payload(1, 2));
+        assert!(!should_apply_history_payload(2, 2));
+        assert!(!should_apply_history_payload(5, 3));
+    }
+
+    #[test]
+    fn history_write_queue_drains_fifo_with_strictly_increasing_sequences() {
+        let dir = std::env::temp_dir().join(format!(
+            "cropmark-history-write-queue-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let frame = crate::capture::buffer::Frame {
+            width: 2,
+            height: 2,
+            rgba: vec![200u8; 16],
+            scale: 1.0,
+        };
+        let png = crate::capture::buffer::encode_png(&frame).unwrap();
+        let entry = crate::history::record_frame(
+            &dir,
+            &frame,
+            10,
+            1_700_000_000_000,
+            Some("region"),
+            Some(&png),
+        )
+        .unwrap();
+        let id = entry.id;
+
+        let queue = Mutex::new(HistoryWriteQueue::default());
+        {
+            let mut guard = queue.lock().unwrap();
+            guard.running = true;
+            guard.pending.push_back(HistoryWriteTask {
+                dir: dir.clone(),
+                action: HistoryWriteAction::SetFavorite {
+                    id: id.clone(),
+                    favorite: true,
+                },
+            });
+            guard.pending.push_back(HistoryWriteTask {
+                dir: dir.clone(),
+                action: HistoryWriteAction::SetFavorite {
+                    id: id.clone(),
+                    favorite: false,
+                },
+            });
+            guard.pending.push_back(HistoryWriteTask {
+                dir: dir.clone(),
+                action: HistoryWriteAction::SetNote {
+                    id: id.clone(),
+                    note: "final note".to_owned(),
+                },
+            });
+        }
+
+        let mut emitted = Vec::new();
+        drain_history_write_queue(&queue, |job| emitted.push(job));
+
+        assert!(!queue.lock().unwrap().running);
+        assert_eq!(emitted.len(), 3);
+        let mut seqs = Vec::new();
+        let mut favs = Vec::new();
+        let mut notes = Vec::new();
+        for job in emitted {
+            let HistoryJob::Payload { seq, payload, .. } = job else {
+                panic!("expected HistoryJob::Payload");
+            };
+            seqs.push(seq);
+            favs.push(payload.entries[0].favorite);
+            notes.push(payload.entries[0].note.clone());
+        }
+        assert_eq!(seqs, vec![1, 2, 3]);
+        assert_eq!(favs, vec![true, false, false]);
+        assert_eq!(notes, vec!["", "", "final note"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

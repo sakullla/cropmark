@@ -425,9 +425,12 @@ impl SettingsView {
             return;
         }
         if self.quit_armed_at.take().is_some() {
+            let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+            self.dirty = true;
             return;
         }
         if !self.search.is_empty() {
+            let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
             self.search.clear();
             self.dirty = true;
             return;
@@ -477,6 +480,7 @@ impl SettingsView {
                 continue;
             }
             if key == Key::Escape {
+                let _ = ui.input_mut(|input| input.consume_key(modifiers, Key::Escape));
                 self.recording = None;
                 self.held.clear();
                 self.dirty = true;

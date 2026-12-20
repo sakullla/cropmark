@@ -146,6 +146,13 @@ fn select_candidate(
 }
 
 impl Engine {
+    #[cfg(test)]
+    pub(super) fn dummy_for_test() -> Self {
+        Self {
+            lite: OcrLite::new(),
+        }
+    }
+
     pub fn load(dir: &Path) -> Result<Self, OcrError> {
         if !models_present(dir) {
             return Err(OcrError::MissingModels);

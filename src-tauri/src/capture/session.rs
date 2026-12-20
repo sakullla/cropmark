@@ -2292,38 +2292,79 @@ pub fn preview_context(app: &CaptureHost) -> PreviewContext {
 }
 
 pub fn current_preview_frame(host: &impl HostArg) -> Result<Frame, CaptureError> {
-    current_preview_frame_core(&host.capture_host())
+    current_preview_frame_core(&host.capture_host(), None)
 }
 
-fn current_preview_frame_core(app: &CaptureHost) -> Result<Frame, CaptureError> {
+/// 按会话代际读取当前预览帧：仅当当前活跃会话代际与 `generation` 一致时返回帧，
+/// 防止异步保存/导出任务误读到新截屏替换后的帧。
+pub fn current_preview_frame_for_generation(
+    host: &impl HostArg,
+    generation: u64,
+) -> Result<Frame, CaptureError> {
+    current_preview_frame_core(&host.capture_host(), Some(generation))
+}
+
+fn current_preview_frame_core(
+    app: &CaptureHost,
+    expected_generation: Option<u64>,
+) -> Result<Frame, CaptureError> {
     let now = Instant::now();
     with_session_mut(app, |session| {
-        let Some(current) = session.as_mut() else {
-            return Err(CaptureError::api("error.capture.preview_missing"));
-        };
-        // A quiet-finish frame past its TTL is treated as gone, even before
-        // the cleanup task runs.
-        if frame_expired(current, now) {
-            current.freeze = None;
-            current.frame_deadline = None;
-        }
-        current
-            .freeze
-            .clone()
-            .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))
+        preview_frame_from_slot(session, expected_generation, now)
     })
 }
 
-pub fn mark_preview_file_written(host: &impl HostArg) {
-    mark_preview_file_written_core(&host.capture_host())
+fn preview_frame_from_slot(
+    session: &mut Option<ActiveSession>,
+    expected_generation: Option<u64>,
+    now: Instant,
+) -> Result<Frame, CaptureError> {
+    let Some(current) = session.as_mut() else {
+        return Err(CaptureError::api("error.capture.preview_missing"));
+    };
+    if expected_generation.is_some_and(|expected| current.generation != expected) {
+        return Err(CaptureError::api("error.capture.preview_missing"));
+    }
+    // A quiet-finish frame past its TTL is treated as gone, even before
+    // the cleanup task runs.
+    if frame_expired(current, now) {
+        current.freeze = None;
+        current.frame_deadline = None;
+    }
+    current
+        .freeze
+        .clone()
+        .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))
 }
 
-fn mark_preview_file_written_core(app: &CaptureHost) {
+pub fn mark_preview_file_written(host: &impl HostArg) {
+    mark_preview_file_written_core(&host.capture_host(), None);
+}
+
+/// 仅当当前活跃预览会话仍为指定代际时标记 `file_written`，
+/// 避免旧异步保存任务误改新会话状态。
+pub fn mark_preview_file_written_for_generation(host: &impl HostArg, generation: u64) -> bool {
+    mark_preview_file_written_core(&host.capture_host(), Some(generation))
+}
+
+fn mark_preview_file_written_core(app: &CaptureHost, expected_generation: Option<u64>) -> bool {
     with_session_mut(app, |session| {
-        if let Some(current) = session.as_mut() {
-            current.file_written = true;
-        }
-    });
+        mark_file_written_in_slot(session, expected_generation)
+    })
+}
+
+fn mark_file_written_in_slot(
+    session: &mut Option<ActiveSession>,
+    expected_generation: Option<u64>,
+) -> bool {
+    let Some(current) = session.as_mut() else {
+        return false;
+    };
+    if expected_generation.is_some_and(|expected| current.generation != expected) {
+        return false;
+    }
+    current.file_written = true;
+    true
 }
 
 /// 贴图再标注(R9):把外部帧装入预览会话并记录回写目标 label,复用全部
@@ -5374,5 +5415,35 @@ mod tests {
         assert!(runtime.has_capture_session());
         assert!(runtime.has_capture_session());
         assert!(lock(&runtime.inner).is_some());
+    }
+
+    #[test]
+    fn preview_frame_and_file_written_enforce_generation_match() {
+        let now = Instant::now();
+        let mut session = ActiveSession::new(CaptureMode::Region, 0, now);
+        let gen = session.generation;
+        session.freeze = Some(Frame {
+            width: 2,
+            height: 2,
+            rgba: vec![99u8; 16],
+            scale: 1.0,
+        });
+        let mut slot = Some(session);
+
+        // 代际不匹配时拒绝取帧与写入标记，防止跨会话污染。
+        assert!(preview_frame_from_slot(&mut slot, Some(gen + 1), now).is_err());
+        assert!(!mark_file_written_in_slot(&mut slot, Some(gen + 1)));
+        assert!(!slot.as_ref().unwrap().file_written);
+
+        // 代际匹配时正常返回帧并置位 file_written。
+        let frame = preview_frame_from_slot(&mut slot, Some(gen), now).unwrap();
+        assert_eq!((frame.width, frame.height), (2, 2));
+        assert!(mark_file_written_in_slot(&mut slot, Some(gen)));
+        assert!(slot.as_ref().unwrap().file_written);
+
+        // 会话已清空时安全返回失败/false。
+        slot = None;
+        assert!(preview_frame_from_slot(&mut slot, Some(gen), now).is_err());
+        assert!(!mark_file_written_in_slot(&mut slot, Some(gen)));
     }
 }

@@ -165,10 +165,14 @@ impl OcrRuntime {
         true
     }
 
-    /// 下一次应检查空闲卸载的时刻；引擎未加载时返回 `None`，避免空转定时器。
+    /// 下一次应检查空闲卸载的时刻；引擎未加载或正在推理中（强引用 > 1）时
+    /// 返回 `None`，避免耗时超过 `max_idle` 时触发主事件循环过期定时忙等。
     pub fn next_idle_deadline(&self, max_idle: Duration) -> Option<Instant> {
         let slot = lock(&self.engine);
-        slot.engine.as_ref()?;
+        let engine = slot.engine.as_ref()?;
+        if Arc::strong_count(engine) > 1 {
+            return None;
+        }
         slot.last_used.and_then(|used| used.checked_add(max_idle))
     }
 }
@@ -522,5 +526,32 @@ mod tests {
         assert_eq!(runtime.next_idle_deadline(Duration::from_secs(60)), None);
         assert!(!runtime.unload_engine());
         assert!(!runtime.unload_idle(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn idle_deadline_is_none_while_inference_holds_engine_ref() {
+        let runtime = OcrRuntime::default();
+        let used_at = Instant::now();
+        let max_idle = Duration::from_secs(60);
+        let engine = Arc::new(Mutex::new(Engine::dummy_for_test()));
+        {
+            let mut slot = lock(&runtime.engine);
+            slot.engine = Some(Arc::clone(&engine));
+            slot.last_used = Some(used_at);
+        }
+
+        // 推理线程仍持有强引用（Arc::strong_count > 1）：
+        // 即使超时也不能卸载，且 next_idle_deadline 必须返回 None 以免事件循环忙等。
+        assert!(runtime.is_loaded());
+        assert_eq!(runtime.next_idle_deadline(max_idle), None);
+        assert!(!runtime.unload_idle_at(max_idle, used_at + Duration::from_secs(120)));
+        assert!(runtime.is_loaded());
+
+        // 释放推理强引用后恢复空闲截止点，到期可正常卸载。
+        drop(engine);
+        assert_eq!(runtime.next_idle_deadline(max_idle), Some(used_at + max_idle));
+        assert!(runtime.unload_idle_at(max_idle, used_at + max_idle));
+        assert!(!runtime.is_loaded());
+        assert_eq!(runtime.next_idle_deadline(max_idle), None);
     }
 }

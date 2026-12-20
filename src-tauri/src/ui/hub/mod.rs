@@ -86,6 +86,7 @@ pub struct HubView {
     history_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     pub tray_available: bool,
     guide_shown: bool,
+    had_keyboard_focus: bool,
     pub dirty: bool,
 }
 
@@ -109,6 +110,7 @@ impl HubView {
             history_waker: None,
             tray_available,
             guide_shown: initial_tab == HubTab::Guide,
+            had_keyboard_focus: false,
             dirty: true,
         }
     }
@@ -133,6 +135,7 @@ impl HubView {
             history_waker: None,
             tray_available,
             guide_shown: initial_tab == HubTab::Guide,
+            had_keyboard_focus: false,
             dirty: true,
         }
     }
@@ -272,7 +275,7 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
         }
     }
 
-    let esc_search_was_empty = view.settings.search.is_empty();
+    let had_keyboard_focus = view.had_keyboard_focus || root.ctx().egui_wants_keyboard_input();
     let mut outcome = HubOutcome::None;
     let margin = if compact {
         egui::Margin::symmetric(16, 14)
@@ -311,14 +314,17 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
             },
         });
 
+    let wants_keyboard_after = root.ctx().egui_wants_keyboard_input();
+    view.had_keyboard_focus = wants_keyboard_after;
+
     if quit_requested {
         return HubOutcome::Quit;
     }
 
     if matches!(outcome, HubOutcome::None)
-        && root.input(|input| input.key_pressed(Key::Escape))
-        && !root.ctx().egui_wants_keyboard_input()
-        && !(view.active_tab == HubTab::Settings && (!esc_search_was_empty || view.settings.dirty))
+        && !had_keyboard_focus
+        && !wants_keyboard_after
+        && root.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
     {
         return HubOutcome::Close;
     }
@@ -559,5 +565,243 @@ mod tests {
         // 切回历史页可继续正常工作且不会 panic。
         harness.state_mut().0.select_tab(HubTab::History);
         assert_eq!(harness.state().0.active_tab, HubTab::History);
+    }
+
+    fn hub_with_sample_history_entry() -> HubView {
+        let settings = StoredSettings::default();
+        let entry = crate::history::HistoryEntryView {
+            id: "shot-1".to_owned(),
+            created_at: 1_700_000_000_000,
+            width: 800,
+            height: 600,
+            thumb_missing: true,
+            image_missing: false,
+            mode: Some("region".to_owned()),
+            favorite: false,
+            note: String::new(),
+        };
+        let history = HistoryView::from_payload(
+            HistoryListPayload {
+                entries: vec![entry],
+                notice: None,
+                tools_enabled: true,
+                pending_undo: None,
+            },
+            settings.history.limit,
+        );
+        HubView::with_history(
+            HubTab::History,
+            settings,
+            AutostartState {
+                enabled: false,
+                message: None,
+                rejection: None,
+            },
+            history,
+            true,
+        )
+    }
+
+    #[test]
+    fn escape_in_history_dismisses_confirm_and_detail_before_closing_hub() {
+        let mut harness = build_harness(hub_with_sample_history_entry(), [1080.0, 700.0]);
+        harness.run();
+
+        // 选中条目打开详情抽屉，并点击「清空全部」弹出二次确认条。
+        harness.key_press(Key::ArrowRight);
+        harness.run();
+        assert_eq!(
+            harness.state().0.history().unwrap().selected.as_deref(),
+            Some("shot-1")
+        );
+
+        harness.get_by_label(&i18n::t("history.clear")).click();
+        harness.run();
+
+        // 第一次 Esc 只取消清空确认条，不关闭主中心，且详情抽屉仍打开。
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(
+            !harness.state().1.contains(&HubOutcome::Close),
+            "Esc canceling history confirm must not close Hub"
+        );
+        assert_eq!(
+            harness.state().0.history().unwrap().selected.as_deref(),
+            Some("shot-1")
+        );
+
+        // 第二次 Esc 只关闭详情抽屉，不关闭主中心。
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(
+            !harness.state().1.contains(&HubOutcome::Close),
+            "Esc closing history detail drawer must not close Hub"
+        );
+        assert_eq!(
+            harness.state().0.history().unwrap().selected.as_deref(),
+            None
+        );
+
+        // 第三次 Esc 在无内部弹层/抽屉时关闭主中心。
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.state().1.contains(&HubOutcome::Close));
+    }
+
+    #[test]
+    fn escape_while_text_edit_focused_surrenders_focus_without_closing_hub() {
+        let mut harness = build_harness(hub_with_sample_history_entry(), [1080.0, 700.0]);
+        harness.run();
+
+        // 聚焦历史页搜索输入框，验证按 Esc 退出输入焦点时不会误关主中心。
+        harness
+            .get_by_label(&i18n::t("history.filter.note_label"))
+            .click();
+        harness.run();
+        assert!(harness.ctx.egui_wants_keyboard_input());
+
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(
+            !harness.state().1.contains(&HubOutcome::Close),
+            "Esc leaving focused TextEdit must not close Hub"
+        );
+        assert!(!harness.ctx.egui_wants_keyboard_input());
+
+        // 失去输入焦点后再次按 Esc 才关闭主中心。
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.state().1.contains(&HubOutcome::Close));
+    }
+
+    #[test]
+    fn escape_in_settings_cancels_quit_confirm_without_closing_hub() {
+        let mut hub = test_hub(HubTab::Settings, false);
+        hub.settings.section = crate::ui::settings::Section::About;
+        let mut harness = build_harness(hub, [1080.0, 700.0]);
+        harness.run();
+
+        // 首次点击「退出 Cropmark」进入二次确认态，并模拟运行时消费 dirty。
+        harness
+            .get_by_label(&i18n::t("settings.about.quit_button"))
+            .click();
+        harness.run();
+        let _ = harness.state_mut().0.take_dirty();
+        assert!(
+            harness
+                .query_by_label(&i18n::t("settings.about.quit_confirm"))
+                .is_some(),
+            "quit button should enter armed confirmation state"
+        );
+
+        // 第一次 Esc 仅取消退出二次确认并标脏重绘，不关闭主中心。
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(
+            !harness.state().1.contains(&HubOutcome::Close),
+            "Esc canceling Settings quit confirmation must not close Hub"
+        );
+        assert!(
+            harness.state_mut().0.take_dirty(),
+            "canceling quit confirmation should mark view dirty for redraw"
+        );
+        assert!(
+            harness
+                .query_by_label(&i18n::t("settings.about.quit_button"))
+                .is_some(),
+            "quit button should return to unarmed label after Esc"
+        );
+
+        // 第二次 Esc 在无确认态时正常关闭主中心。
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.state().1.contains(&HubOutcome::Close));
+    }
+
+    #[test]
+    fn escape_in_settings_clears_search_or_blurs_input_before_closing_hub() {
+        // 1) 非空搜索（未聚焦输入框）：第一次 Esc 清空搜索不关主中心，第二次 Esc 关闭主中心。
+        let mut hub = test_hub(HubTab::Settings, true);
+        hub.settings.search = "ocr".to_owned();
+        let mut harness = build_harness(hub, [1080.0, 700.0]);
+        harness.run();
+        let _ = harness.state_mut().0.take_dirty();
+
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.state().0.settings.search.is_empty());
+        assert!(
+            !harness.state().1.contains(&HubOutcome::Close),
+            "Esc clearing Settings search must not close Hub"
+        );
+
+        let _ = harness.state_mut().0.take_dirty();
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.state().1.contains(&HubOutcome::Close));
+
+        // 2) 空搜索框处于输入焦点：第一次 Esc 退出输入焦点不关主中心，第二次 Esc 关闭主中心。
+        let mut harness = build_harness(test_hub(HubTab::Settings, true), [1080.0, 700.0]);
+        harness.run();
+        harness
+            .get_by_label(&i18n::t("settings.search.placeholder"))
+            .click();
+        harness.run();
+        assert!(harness.ctx.egui_wants_keyboard_input());
+        let _ = harness.state_mut().0.take_dirty();
+
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(!harness.ctx.egui_wants_keyboard_input());
+        assert!(
+            !harness.state().1.contains(&HubOutcome::Close),
+            "Esc blurring Settings search box must not close Hub"
+        );
+
+        let _ = harness.state_mut().0.take_dirty();
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.state().1.contains(&HubOutcome::Close));
+    }
+
+    #[test]
+    fn escape_in_settings_cancels_hotkey_recording_without_closing_hub() {
+        let mut hub = test_hub(HubTab::Settings, true);
+        hub.settings.section = crate::ui::settings::Section::Shortcuts;
+        let mut harness = build_harness(hub, [1080.0, 700.0]);
+        harness.run();
+
+        let region_key = crate::ui::settings::display_accelerator(
+            &harness.state().0.settings.settings.hotkeys.region,
+        );
+        harness.get_by_label(&region_key).click();
+        harness.run();
+        let _ = harness.state_mut().0.take_dirty();
+        assert!(
+            harness
+                .query_by_label(&i18n::t("settings.hotkey.recording"))
+                .is_some(),
+            "clicking hotkey button should enter recording mode"
+        );
+
+        // 第一次 Esc 仅取消热键录制，不关闭主中心。
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(
+            !harness.state().1.contains(&HubOutcome::Close),
+            "Esc canceling hotkey recording must not close Hub"
+        );
+        assert!(
+            harness
+                .query_by_label(&i18n::t("settings.hotkey.recording"))
+                .is_none(),
+            "Esc should exit hotkey recording mode"
+        );
+
+        // 第二次 Esc 关闭主中心。
+        let _ = harness.state_mut().0.take_dirty();
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.state().1.contains(&HubOutcome::Close));
     }
 }

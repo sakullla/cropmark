@@ -433,6 +433,7 @@ pub struct HistoryView {
     pub load_error: Option<String>,
     pub selected: Option<String>,
     pub focused: Option<Id>,
+    had_text_edit_focus: bool,
     focus_search: bool,
     scroll_to_selected: bool,
     last_columns: usize,
@@ -472,6 +473,7 @@ impl HistoryView {
             load_error: None,
             selected: None,
             focused: None,
+            had_text_edit_focus: false,
             focus_search: false,
             scroll_to_selected: false,
             last_columns: 1,
@@ -514,6 +516,7 @@ impl HistoryView {
             load_error: None,
             selected: None,
             focused: None,
+            had_text_edit_focus: false,
             focus_search: false,
             scroll_to_selected: false,
             last_columns: 1,
@@ -978,6 +981,7 @@ pub fn history_content_ui(ui: &mut Ui, view: &mut HistoryView, embedded: bool) -
             .request_repaint_after(deadline.saturating_duration_since(Instant::now()));
     }
     view.focused = ui.ctx().memory(|memory| memory.focused());
+    view.had_text_edit_focus = ui.ctx().text_edit_focused();
 
     if close && !embedded {
         return HistoryOutcome::Close;
@@ -1013,9 +1017,12 @@ fn handle_keys(
     }
 
     if ui.input(|input| input.key_pressed(Key::Escape)) {
-        if view.confirm.take().is_some()
+        if view.had_text_edit_focus {
+            let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+        } else if view.confirm.take().is_some()
             || (selected_visible_idx.is_some() && view.selected.take().is_some())
         {
+            let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
             view.dirty = true;
         } else if !embedded {
             close = true;
