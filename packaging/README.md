@@ -84,4 +84,5 @@ CI 的 Linux Rust/打包任务不再安装 WebKitGTK/GTK/AppIndicator 开发包�
 macOS 仍使用固定的自签证书、不提交 Apple 公证；证书由
 `APPLE_CERTIFICATE`/`APPLE_CERTIFICATE_PASSWORD`/`APPLE_SIGNING_IDENTITY` 提供。
 updater 私钥继续使用 `TAURI_SIGNING_PRIVATE_KEY`（base64 或 minisign 文本）；
-若密钥带口令，需要改成无口令密钥或本地签名，因为 CI 以 `minisign -W` 非交互运行。
+CI 支持无口令和空口令密钥。签名通过生产公钥验证后，`.sig` 文件和
+`latest.json` 中的签名均以 Base64 编码，兼容旧版客户端。

@@ -192,6 +192,9 @@ pub fn run(repo: &Repo, options: &SignOptions) -> Result<String, String> {
                 path.display()
             )
         })?;
+        // Keep both the sidecar and the manifest readable by pre-migration clients.
+        let encoded = encode_signature(&signature);
+        util::write(&signature_path, encoded.as_bytes())?;
         let url = format!("{base_url}/{}", file_name(&path)?);
         if !is_allowed_download_url(&url) {
             return Err(format!(
@@ -202,7 +205,7 @@ pub fn run(repo: &Repo, options: &SignOptions) -> Result<String, String> {
             platforms.insert(
                 *key,
                 Entry {
-                    signature: signature.trim().to_string(),
+                    signature: encoded.clone(),
                     url: url.clone(),
                 },
             );
@@ -231,6 +234,11 @@ pub fn run(repo: &Repo, options: &SignOptions) -> Result<String, String> {
         manifest.platforms.len(),
         lines.join("\n")
     ))
+}
+
+fn encode_signature(signature: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(signature.as_bytes())
 }
 
 fn file_name(path: &Path) -> Result<String, String> {
@@ -335,8 +343,6 @@ fn sign(
     let mut command = std::process::Command::new(tool);
     command
         .arg("-S")
-        // CI 的密钥不带口令；带上 -W 让 minisign 明确按未加密密钥处理。
-        .arg("-W")
         .arg("-s")
         .arg(&key.path)
         .arg("-x")
@@ -345,15 +351,27 @@ fn sign(
         .arg(format!("timestamp:{timestamp}"))
         .arg("-m")
         .arg(artifact);
-    util::run(
-        &mut command,
-        &format!("minisign 签名 {}", artifact.display()),
-    )
-    .map_err(|error| {
-        format!(
-            "{error}\n如果 CI 密钥带口令，请用无口令密钥或改用本地签名；更新器只接受生产公钥能验证的签名"
-        )
-    })
+    // Legacy CI keys may have an empty passphrase. minisign reads one line
+    // for these and consumes no input for a passwordless key.
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("启动 minisign 失败: {error}"))?;
+    if let Some(mut input) = child.stdin.take() {
+        let _ = input.write_all(b"\n");
+    }
+    let status = child
+        .wait()
+        .map_err(|error| format!("等待 minisign 失败: {error}"))?;
+    if !status.success() {
+        return Err(format!(
+            "minisign 签名 {} 失败（{status}）",
+            artifact.display()
+        ));
+    }
+    Ok(())
 }
 
 fn now_epoch() -> Result<u64, String> {
@@ -449,6 +467,12 @@ mod tests {
         let key = minisign_verify::PublicKey::decode(include_str!("fixtures/minisign-test.pub"))
             .expect("fixture public key");
         let signature = include_str!("fixtures/payload.txt.sig");
+        use base64::Engine as _;
+        let wire = encode_signature(signature);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(wire)
+            .unwrap();
+        assert_eq!(bytes, signature.as_bytes());
         verify_file_with_key(&payload, signature, &key).expect("fixture signature verifies");
 
         std::fs::write(&payload, b"tampered payload\n").expect("tamper");

@@ -55,7 +55,7 @@ const STALE_DOWNLOAD_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 /// 文件，下次启动按记录删除对应临时目录（比按时间等待更快回收）。
 const CLEANUP_MARKER_FILE: &str = "update-cleanup-pending";
 
-/// `latest.json` 平台条目。签名是 minisign `.sig` 文件的完整文本。
+/// 平台条目保留旧客户端使用的 Base64 签名，也接受原始 minisign 文本。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PlatformEntry {
     pub signature: String,
@@ -553,7 +553,17 @@ pub fn verify_file_with_key(
     signature: &str,
     key: &minisign_verify::PublicKey,
 ) -> Result<(), String> {
-    let signature = minisign_verify::Signature::decode(signature)
+    let signature = signature.trim();
+    let decoded;
+    let text = if signature.starts_with("untrusted comment:") {
+        signature
+    } else {
+        decoded = base64::engine::general_purpose::STANDARD
+            .decode(signature)
+            .map_err(|error| format!("update signature base64: {error}"))?;
+        std::str::from_utf8(&decoded).map_err(|error| format!("update signature: {error}"))?
+    };
+    let signature = minisign_verify::Signature::decode(text)
         .map_err(|error| format!("update signature: {error}"))?;
     let mut file = File::open(path).map_err(|error| format!("open downloaded update: {error}"))?;
     match key.verify_stream(&signature) {
@@ -1122,7 +1132,11 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
         let file = dir.path().join("Cropmark.pkg");
         std::fs::write(&file, b"test").unwrap();
         verify_file_with_key(&file, signature, &key).expect("fixture signature verifies");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(signature);
+        verify_file_with_key(&file, &encoded, &key).expect("legacy manifest signature verifies");
+        assert!(verify_file_with_key(&file, "bWlzc2luZw==", &key).is_err());
         std::fs::write(&file, b"tampered").unwrap();
+        assert!(verify_file_with_key(&file, &encoded, &key).is_err());
         let error = verify_file_with_key(&file, signature, &key)
             .expect_err("tampered download is rejected");
         assert!(error.contains("verification failed"), "{error}");
