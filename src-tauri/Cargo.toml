@@ -166,7 +166,7 @@ objc2-foundation = { version = "0.3.2", features = [
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 # R6:Windows/macOS 的 native 托盘用 tray-icon + muda；Linux 改用 ksni。
-tray-icon = { version = "0.25.1", default-features = false, features = ["libappindicator"] }
+tray-icon = { version = "0.25.1", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["tokio"] }

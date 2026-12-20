@@ -45,7 +45,10 @@ allow = [
   "Unlicense",
   "Zlib",
 ]
-exceptions = []
+exceptions = [
+  # Embedded font assets shipped by egui. Keep these grants local to that font package.
+  { crate = "epaint_default_fonts@0.38.0", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+]
 
 [bans]
 # Duplicate versions are transitive (ort, image, winit stack) and cannot be
