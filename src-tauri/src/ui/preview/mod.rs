@@ -258,7 +258,17 @@ impl PreviewView {
     }
 
     pub fn sync(&mut self, settings: &StoredSettings) {
+        let preserved_beautify = self.beautify_options_dirty.then_some((
+            self.export.beautify.padding,
+            self.export.beautify.radius,
+            self.export.beautify.shadow,
+        ));
         self.export = settings.export.clone();
+        if let Some((padding, radius, shadow)) = preserved_beautify {
+            self.export.beautify.padding = padding;
+            self.export.beautify.radius = radius;
+            self.export.beautify.shadow = shadow;
+        }
         self.tools = settings.region_tools;
         let enabled = tool_mask(&settings.region_tools);
         if self.editor.enabled != enabled {
@@ -1970,10 +1980,37 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         floating_crop_bar(ui, view, rect, commands);
     } else {
         floating_annotation_island(ui, view, rect, commands);
-        if !view.ocr.open && !view.qr.open && view.editor.text.is_none() {
+        if !view.ocr.open
+            && !view.qr.open
+            && view.editor.text.is_none()
+            && !view.editor.more_open
+        {
             floating_style_capsule(ui, view, rect);
         }
     }
+}
+
+fn dims_badge(ui: &mut Ui, size: (u32, u32), palette: &Palette) {
+    let dims = i18n::tp(
+        "preview.zoom.dimensions",
+        &[
+            ("width", &size.0.to_string()),
+            ("height", &size.1.to_string()),
+        ],
+    );
+    EguiFrame::new()
+        .fill(palette.elevated.gamma_multiply(0.92))
+        .stroke(Stroke::new(1.0, palette.line))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(dims)
+                    .monospace()
+                    .size(11.5)
+                    .color(palette.muted),
+            );
+        });
 }
 
 fn floating_hud_pill(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
@@ -1983,45 +2020,50 @@ fn floating_hud_pill(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
     if status.is_none() && !show_dims {
         return;
     }
+    let stack_status = canvas_rect.width() < 540.0;
+    let max_width = (canvas_rect.width() - 24.0).max(120.0);
     egui::Area::new(Id::unique("preview-hud-pill"))
         .pivot(Align2::LEFT_TOP)
         .fixed_pos(Pos2::new(canvas_rect.left() + 12.0, canvas_rect.top() + 10.0))
         .constrain_to(canvas_rect.shrink(8.0))
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if show_dims {
-                    let dims = i18n::tp(
-                        "preview.zoom.dimensions",
-                        &[
-                            ("width", &view.size.0.to_string()),
-                            ("height", &view.size.1.to_string()),
-                        ],
-                    );
-                    EguiFrame::new()
-                        .fill(palette.elevated.gamma_multiply(0.92))
-                        .stroke(Stroke::new(1.0, palette.line))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(9, 4))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(dims)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(palette.muted),
-                            );
-                        });
-                }
-                if let Some((text, is_error)) = status {
-                    let tone = if is_error {
-                        BadgeTone::Danger
-                    } else {
-                        BadgeTone::Neutral
-                    };
-                    design::status_badge(ui, &text, tone);
-                }
-            });
+            ui.set_max_width(max_width);
+            if stack_status {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    // 窄画布下顶行与右上缩放浮标（高 ~38px）保持同高，确保下方状态徽标完全避让缩放浮标。
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(38.0);
+                        if show_dims {
+                            dims_badge(ui, view.size, &palette);
+                        }
+                    });
+                    if let Some((text, is_error)) = status {
+                        let tone = if is_error {
+                            BadgeTone::Danger
+                        } else {
+                            BadgeTone::Neutral
+                        };
+                        design::status_badge(ui, &text, tone);
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if show_dims {
+                        dims_badge(ui, view.size, &palette);
+                    }
+                    if let Some((text, is_error)) = status {
+                        let tone = if is_error {
+                            BadgeTone::Danger
+                        } else {
+                            BadgeTone::Neutral
+                        };
+                        design::status_badge(ui, &text, tone);
+                    }
+                });
+            }
         });
 }
 
@@ -2096,12 +2138,81 @@ fn floating_zoom_pill(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
         });
 }
 
+fn annotation_island_actions(
+    ui: &mut Ui,
+    view: &mut PreviewView,
+    commands: &mut Vec<PreviewCommand>,
+) {
+    if ui
+        .add_enabled(!view.busy, |ui: &mut Ui| {
+            design::icon_button_with_tip(
+                ui,
+                "undo",
+                &i18n::t("preview.tool.undo"),
+                &i18n::t("preview.tool.undo_title"),
+            )
+        })
+        .clicked()
+    {
+        if !view.editor.undo() && view.transform_can_undo {
+            commands.push(PreviewCommand::UndoTransform);
+        }
+        view.dirty = true;
+    }
+    if ui
+        .add_enabled(!view.busy, |ui: &mut Ui| {
+            design::icon_button_with_tip(
+                ui,
+                "redo",
+                &i18n::t("preview.tool.redo"),
+                &i18n::t("preview.tool.redo_title"),
+            )
+        })
+        .clicked()
+    {
+        if !view.editor.redo() && view.transform_can_redo {
+            commands.push(PreviewCommand::RedoTransform);
+        }
+        view.dirty = true;
+    }
+    let delete_enabled = !view.busy && view.editor.selected_index().is_some();
+    if ui
+        .add_enabled(delete_enabled, |ui: &mut Ui| {
+            design::icon_button_with_tip(
+                ui,
+                "trash",
+                &i18n::t("preview.tool.delete"),
+                &i18n::t("preview.tool.delete_title"),
+            )
+        })
+        .clicked()
+        && view.editor.delete_selected()
+    {
+        view.dirty = true;
+    }
+}
+
 fn floating_annotation_island(
     ui: &mut Ui,
     view: &mut PreviewView,
     canvas_rect: Rect,
     commands: &mut Vec<PreviewCommand>,
 ) {
+    let max_outer_width = (canvas_rect.width() - 16.0).max(160.0);
+    let primary_count = super::annotation::registry::primary_tools()
+        .filter(|tool| view.editor.enabled.contains(tool))
+        .count();
+    let has_secondary = super::annotation::registry::more_tools()
+        .any(|tool| view.editor.enabled.contains(&tool));
+    let active_secondary = super::annotation::registry::more_tools()
+        .any(|tool| view.editor.enabled.contains(&tool) && view.editor.tool == tool);
+    let tool_slots = primary_count + usize::from(has_secondary) + usize::from(active_secondary);
+    let single_row_needed = tool_slots as f32 * 37.0 + 148.0;
+    let compact = max_outer_width < single_row_needed;
+    let (margin_x, margin_y): (i8, i8) = if compact { (6, 5) } else { (10, 6) };
+    let inner_max_width = (max_outer_width - f32::from(margin_x) * 2.0 - 4.0).max(140.0);
+    let island_top = (view.tool_island_rect.height() > 0.0).then_some(view.tool_island_rect.top());
+
     let area = egui::Area::new(Id::unique("preview-tool-island"))
         .pivot(Align2::CENTER_BOTTOM)
         .fixed_pos(Pos2::new(
@@ -2113,64 +2224,60 @@ fn floating_annotation_island(
         .show(ui.ctx(), |ui| {
             design::floating_island(ui)
                 .corner_radius(CornerRadius::same(14))
-                .inner_margin(egui::Margin::symmetric(10, 6))
+                .inner_margin(egui::Margin::symmetric(margin_x, margin_y))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if annotation_toolbar_ui(ui, &mut view.editor) {
-                            view.dismiss_recognition();
-                            view.dirty = true;
-                        }
-                        bar_divider(ui);
-                        if ui
-                            .add_enabled(!view.busy, |ui: &mut Ui| {
-                                design::icon_button_with_tip(
-                                    ui,
-                                    "undo",
-                                    &i18n::t("preview.tool.undo"),
-                                    &i18n::t("preview.tool.undo_title"),
-                                )
-                            })
-                            .clicked()
-                        {
-                            if !view.editor.undo() && view.transform_can_undo {
-                                commands.push(PreviewCommand::UndoTransform);
+                    ui.set_max_width(inner_max_width);
+                    if compact {
+                        let palette = Palette::from_ui(ui);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let tools_before = ui.min_rect();
+                            if annotation_toolbar_ui(
+                                ui,
+                                &mut view.editor,
+                                canvas_rect,
+                                island_top,
+                                true,
+                            ) {
+                                view.dismiss_recognition();
+                                view.dirty = true;
                             }
-                            view.dirty = true;
-                        }
-                        if ui
-                            .add_enabled(!view.busy, |ui: &mut Ui| {
-                                design::icon_button_with_tip(
-                                    ui,
-                                    "redo",
-                                    &i18n::t("preview.tool.redo"),
-                                    &i18n::t("preview.tool.redo_title"),
-                                )
-                            })
-                            .clicked()
-                        {
-                            if !view.editor.redo() && view.transform_can_redo {
-                                commands.push(PreviewCommand::RedoTransform);
+                            let row1_w = ui.min_rect().width().max(tools_before.width());
+                            let sep_y = ui.cursor().top();
+                            let sep_left = ui.min_rect().left() + 4.0;
+                            let sep_right = (ui.min_rect().left() + row1_w - 4.0).max(sep_left);
+                            ui.painter().line_segment(
+                                [Pos2::new(sep_left, sep_y), Pos2::new(sep_right, sep_y)],
+                                Stroke::new(1.0, palette.line),
+                            );
+                            ui.add_space(2.0);
+                            let actions_w = 98.0;
+                            let pad = ((row1_w - actions_w) * 0.5).max(0.0);
+                            ui.horizontal(|ui| {
+                                if pad > 0.0 {
+                                    ui.add_space(pad);
+                                }
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                annotation_island_actions(ui, view, commands);
+                            });
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if annotation_toolbar_ui(
+                                ui,
+                                &mut view.editor,
+                                canvas_rect,
+                                island_top,
+                                false,
+                            ) {
+                                view.dismiss_recognition();
+                                view.dirty = true;
                             }
-                            view.dirty = true;
-                        }
-                        let delete_enabled =
-                            !view.busy && view.editor.selected_index().is_some();
-                        if ui
-                            .add_enabled(delete_enabled, |ui: &mut Ui| {
-                                design::icon_button_with_tip(
-                                    ui,
-                                    "trash",
-                                    &i18n::t("preview.tool.delete"),
-                                    &i18n::t("preview.tool.delete_title"),
-                                )
-                            })
-                            .clicked()
-                            && view.editor.delete_selected()
-                        {
-                            view.dirty = true;
-                        }
-                    });
+                            bar_divider(ui);
+                            annotation_island_actions(ui, view, commands);
+                        });
+                    }
                 });
         });
     view.tool_island_rect = area.response.rect;
@@ -2182,6 +2289,10 @@ fn floating_style_capsule(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect
     } else {
         canvas_rect.bottom() - 64.0
     };
+    let compact = canvas_rect.width() < 460.0;
+    let margin_x: i8 = if compact { 8 } else { 10 };
+    let max_inner_width =
+        (canvas_rect.width() - 16.0 - f32::from(margin_x) * 2.0 - 4.0).max(160.0);
     egui::Area::new(Id::unique("preview-style-capsule"))
         .pivot(Align2::CENTER_BOTTOM)
         .fixed_pos(Pos2::new(canvas_rect.center().x, anchor_y))
@@ -2190,9 +2301,9 @@ fn floating_style_capsule(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect
         .show(ui.ctx(), |ui| {
             design::floating_island(ui)
                 .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::symmetric(10, 5))
+                .inner_margin(egui::Margin::symmetric(margin_x, 5))
                 .show(ui, |ui| {
-                    ui.set_max_width((canvas_rect.width() - 32.0).max(200.0));
+                    ui.set_max_width(max_inner_width);
                     let editing_selected = view.editor.selected_annotation().is_some();
                     let style_changed = ui
                         .add_enabled_ui(!view.busy, |ui| style_panel_ui(ui, &mut view.editor))
@@ -2214,6 +2325,7 @@ fn floating_crop_bar(
     commands: &mut Vec<PreviewCommand>,
 ) {
     let palette = Palette::from_ui(ui);
+    let max_inner_width = (canvas_rect.width() - 44.0).max(160.0);
     egui::Area::new(Id::unique("preview-crop-bar"))
         .pivot(Align2::CENTER_BOTTOM)
         .fixed_pos(Pos2::new(
@@ -2227,15 +2339,19 @@ fn floating_crop_bar(
                 .corner_radius(CornerRadius::same(13))
                 .inner_margin(egui::Margin::symmetric(12, 7))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.set_max_width(max_inner_width);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                         ui.label(
                             RichText::new(i18n::t("preview.crop.hint"))
                                 .size(12.5)
                                 .color(palette.muted),
                         );
                         if ui
-                            .add(design::primary(ui, i18n::t("preview.crop.confirm")).min_size(Vec2::new(68.0, 28.0)))
+                            .add(
+                                design::primary(ui, i18n::t("preview.crop.confirm"))
+                                    .min_size(Vec2::new(68.0, 28.0)),
+                            )
                             .clicked()
                         {
                             if let Some((x, y, width, height)) = view.crop_rect_pixels() {

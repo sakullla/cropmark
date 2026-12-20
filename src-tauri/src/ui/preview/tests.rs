@@ -913,6 +913,7 @@ impl PreviewView {
         clone.load_error = self.load_error.clone();
         clone.defaults = self.defaults.clone();
         clone.style_touched = self.style_touched;
+        clone.beautify_options_dirty = self.beautify_options_dirty;
         clone.loaded_generation = self.loaded_generation;
         clone.transform_history = self.transform_history.clone();
         clone.transform_position = self.transform_position;
@@ -1241,5 +1242,248 @@ fn floating_island_renders_cleanly_in_light_and_dark_themes() {
             !zoom_rect.intersects(harness.state().0.tool_island_rect),
             "展开 320px 检视器时缩放浮标不得与底部悬浮工具岛重叠"
         );
+    }
+}
+
+#[test]
+fn sync_preserves_dirty_beautify_options_across_set_beautify_preset_and_quality() {
+    let mut persisted = StoredSettings::default();
+    persisted.export.apply_beautify = false;
+    persisted.export.beautify.padding = 48;
+    persisted.export.beautify.radius = 12;
+    persisted.export.beautify.shadow = true;
+
+    let mut view = PreviewView::with_frame(&persisted, frame(200, 120), Vec::new());
+    view.show_beautify();
+    let mut harness = harness(view);
+    harness.run_steps(2);
+
+    // 在 apply_beautify = false 时修改阴影开关并调整留白/圆角，模拟预览内实时编辑。
+    {
+        let v = &mut harness.state_mut().0;
+        v.export.beautify.padding = 84;
+        v.export.beautify.radius = 24;
+    }
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::CheckBox,
+            &i18n::t("preview.beautify.shadow"),
+        )
+        .click();
+    harness.run_steps(2);
+    assert!(commands(&harness).contains(&PreviewCommand::SetBeautify(true)));
+
+    // 模拟 runtime.rs 处理 SetBeautify(true) 后立即回调 view.sync(&settings)（旧 padding/radius/shadow）。
+    persisted.export.apply_beautify = true;
+    harness.state_mut().0.sync(&persisted);
+    harness.run_steps(1);
+    {
+        let beautify = &harness.state().0.export.beautify;
+        assert!(harness.state().0.export.apply_beautify);
+        assert_eq!(beautify.padding, 84, "SetBeautify 同步不得回弹内边距");
+        assert_eq!(beautify.radius, 24, "SetBeautify 同步不得回弹圆角");
+        assert!(!beautify.shadow, "SetBeautify 同步不得回弹阴影开关");
+    }
+
+    // 模拟切换预设卡后 runtime.rs 回调 view.sync(&settings)。
+    harness
+        .get_by_label(&i18n::t("settings.export.preset.ocean"))
+        .click();
+    harness.run_steps(2);
+    assert!(commands(&harness).contains(&PreviewCommand::SetBeautifyPreset("ocean".into())));
+    persisted.export.beautify.preset = "ocean".into();
+    harness.state_mut().0.sync(&persisted);
+    harness.run_steps(1);
+    {
+        let beautify = &harness.state().0.export.beautify;
+        assert_eq!(beautify.preset, "ocean");
+        assert_eq!(beautify.padding, 84, "切换预设同步不得丢失内边距");
+        assert_eq!(beautify.radius, 24, "切换预设同步不得丢失圆角");
+        assert!(!beautify.shadow, "切换预设同步不得丢失阴影开关");
+    }
+
+    // 模拟更改保存质量后 runtime.rs 回调 view.sync(&settings)。
+    persisted.export.quality = crate::settings::ExportQuality::Medium;
+    harness.state_mut().0.sync(&persisted);
+    {
+        let export = &harness.state().0.export;
+        assert_eq!(export.quality, crate::settings::ExportQuality::Medium);
+        assert_eq!(export.beautify.padding, 84);
+        assert_eq!(export.beautify.radius, 24);
+        assert!(!export.beautify.shadow);
+    }
+
+    // 运行时持久化并消费 dirty 标记后，后续外部设置同步应正常生效。
+    assert!(harness.state_mut().0.take_beautify_options_dirty());
+    persisted.export.beautify.padding = 32;
+    persisted.export.beautify.radius = 8;
+    persisted.export.beautify.shadow = true;
+    harness.state_mut().0.sync(&persisted);
+    let beautify = &harness.state().0.export.beautify;
+    assert_eq!(beautify.padding, 32);
+    assert_eq!(beautify.radius, 8);
+    assert!(beautify.shadow);
+}
+
+#[test]
+fn minimum_window_with_inspector_keeps_island_hud_and_zoom_inside_canvas_without_overlap() {
+    let mut settings = StoredSettings::default();
+    settings.region_tools.number = true;
+    settings.region_tools.spotlight = true;
+    settings.region_tools.magnifier = true;
+    settings.region_tools.bubble = true;
+    settings.region_tools.sticker = true;
+    settings.region_tools.erase = true;
+    settings.region_tools.ocr = true;
+    settings.region_tools.qr = true;
+
+    for tab in [InspectorTab::Ocr, InspectorTab::Beautify] {
+        let mut view = PreviewView::with_frame(&settings, frame(1920, 1080), Vec::new());
+        // 选中次级工具以覆盖最宽场景（6 主工具 + 1 当前次级工具 + 更多 + 撤销/重做/删除）。
+        view.editor.select_tool(ToolId::Number);
+        match tab {
+            InspectorTab::Ocr => view.show_ocr(),
+            InspectorTab::Beautify => view.show_beautify(),
+            InspectorTab::Qr => view.show_qr(),
+        }
+        view.set_note_key("preview.note.ocr_running");
+
+        let mut harness = harness(view);
+        harness.set_size(Vec2::new(640.0, 480.0));
+        harness.run_steps(3);
+        harness.check_accessibility();
+
+        let canvas = harness.state().0.canvas_rect;
+        let island = harness.state().0.tool_island_rect;
+        assert!(
+            island.left() >= canvas.left() && island.right() <= canvas.right(),
+            "640×480 展开检视器({tab:?})时悬浮工具岛不应超出画布左右边界: island={island:?}, canvas={canvas:?}"
+        );
+        assert!(
+            island.bottom() <= canvas.bottom(),
+            "悬浮工具岛底边不应超出画布: island={island:?}, canvas={canvas:?}"
+        );
+
+        for key in [
+            "preview.tool.arrow",
+            "preview.tool.rect",
+            "preview.tool.ellipse",
+            "preview.tool.highlighter",
+            "preview.tool.mosaic",
+            "preview.tool.text",
+            "preview.tool.number",
+            "preview.tool.more",
+            "preview.tool.undo",
+            "preview.tool.redo",
+            "preview.tool.delete",
+        ] {
+            let rect = harness.get_by_label(&i18n::t(key)).rect();
+            assert!(
+                rect.left() >= canvas.left() && rect.right() <= canvas.right(),
+                "最小窗口展开检视器({tab:?})时按钮 {key} 不应被裁切: rect={rect:?}, canvas={canvas:?}"
+            );
+            assert!(
+                rect.top() >= canvas.top() && rect.bottom() <= canvas.bottom(),
+                "最小窗口展开检视器({tab:?})时按钮 {key} 应在画布纵向范围内: rect={rect:?}, canvas={canvas:?}"
+            );
+        }
+
+        // 状态徽标应垂直堆叠在尺寸徽标下方，不得与右上角缩放浮标重叠。
+        let status_rect = harness
+            .get_by_label(&i18n::t("preview.note.ocr_running"))
+            .rect();
+        for zoom_key in [
+            "preview.zoom.out",
+            "preview.zoom.toggle_title",
+            "preview.zoom.in",
+        ] {
+            let zoom_rect = harness.get_by_label(&i18n::t(zoom_key)).rect();
+            assert!(
+                !status_rect.intersects(zoom_rect),
+                "窄画布({tab:?})状态提示不得与缩放控件 {zoom_key} 重叠: status={status_rect:?}, zoom={zoom_rect:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn more_tools_popover_hides_style_capsule_and_stays_inside_canvas() {
+    let mut settings = StoredSettings::default();
+    settings.region_tools.number = true;
+    settings.region_tools.spotlight = true;
+    settings.region_tools.magnifier = true;
+    settings.region_tools.bubble = true;
+    settings.region_tools.sticker = true;
+    settings.region_tools.erase = true;
+
+    let color_label = format!(
+        "{} {}",
+        i18n::t("preview.style.color"),
+        crate::ui::annotation::registry::STYLE_COLORS[0]
+    );
+
+    for (window_size, open_inspector) in [
+        (Vec2::new(1000.0, 640.0), false),
+        (Vec2::new(640.0, 480.0), true),
+    ] {
+        let mut view = PreviewView::with_frame(&settings, frame(200, 120), Vec::new());
+        if open_inspector {
+            view.show_beautify();
+        }
+        let mut harness = harness(view);
+        harness.set_size(window_size);
+        harness.run_steps(2);
+
+        // 展开更多工具前，上下文样式胶囊可见。
+        assert!(
+            harness.query_by_label(&color_label).is_some(),
+            "默认状态下上下文样式胶囊应可见"
+        );
+
+        // 点击「更多」展开次级工具弹层：样式胶囊必须隐去以避免重叠遮挡。
+        harness
+            .get_by_label(&i18n::t("preview.tool.more"))
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().0.editor.more_open);
+        assert!(
+            harness.query_by_label(&color_label).is_none(),
+            "展开更多工具弹层时上下文样式胶囊应自动隐去以避免重叠"
+        );
+
+        let canvas = harness.state().0.canvas_rect;
+        let island = harness.state().0.tool_island_rect;
+        for key in [
+            "preview.tool.number",
+            "preview.tool.spotlight",
+            "preview.tool.magnifier",
+            "preview.tool.bubble",
+            "preview.tool.sticker",
+            "preview.tool.erase",
+        ] {
+            let rect = harness.get_by_label(&i18n::t(key)).rect();
+            assert!(
+                rect.left() >= canvas.left() && rect.right() <= canvas.right(),
+                "更多工具弹层按钮 {key} 不得越出画布（覆盖检视器）: rect={rect:?}, canvas={canvas:?}"
+            );
+            assert!(
+                rect.bottom() <= island.top(),
+                "更多工具弹层按钮 {key} 应位于工具岛外框上方且不重叠: rect={rect:?}, island={island:?}"
+            );
+        }
+
+        // 选择一个次级工具后弹层自动收起且样式胶囊恢复可见。
+        harness
+            .get_by_label(&i18n::t("preview.tool.spotlight"))
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().0.editor.tool, ToolId::Spotlight);
+        assert!(!harness.state().0.editor.more_open);
+        assert!(harness
+            .query_by_role_and_label(
+                egui::accesskit::Role::Slider,
+                &i18n::t("preview.style.dim"),
+            )
+            .is_some());
     }
 }

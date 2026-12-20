@@ -469,8 +469,15 @@ fn island_tool_button(
     label: &str,
     tip: &str,
     selected: bool,
+    compact: bool,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 32.0), Sense::click());
+    let size = if compact {
+        Vec2::new(30.0, 28.0)
+    } else {
+        Vec2::new(34.0, 32.0)
+    };
+    let icon_size = if compact { 16.0 } else { 18.0 };
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::accesskit::Role::Button,
@@ -508,7 +515,7 @@ fn island_tool_button(
     } else {
         palette.muted
     };
-    design::paint(ui, icon, rect.center(), Vec2::splat(18.0), tint);
+    design::paint(ui, icon, rect.center(), Vec2::splat(icon_size), tint);
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip)
@@ -572,7 +579,14 @@ fn capsule_divider(ui: &mut Ui) {
 
 /// 绘制底部悬浮标注工具岛内的水平工具组（主工具直达 + 次级工具收进「更多」弹层），
 /// 返回是否有工具切换。
-pub fn annotation_toolbar_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
+/// `canvas_rect` 用于将「更多工具」弹层约束在画布范围内；`island_top` 为工具岛外框顶边。
+pub fn annotation_toolbar_ui(
+    ui: &mut Ui,
+    editor: &mut AnnotationEditor,
+    canvas_rect: Rect,
+    island_top: Option<f32>,
+    compact: bool,
+) -> bool {
     let mut changed = false;
     let primary: Vec<ToolId> = registry::primary_tools()
         .filter(|tool| editor.enabled.contains(tool))
@@ -582,21 +596,38 @@ pub fn annotation_toolbar_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool
         .collect();
 
     let mut more_rect: Option<Rect> = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        for tool in primary {
-            let selected = editor.tool == tool;
-            let response = island_tool_button(ui, tool.id(), &tool.label(), &tool.title(), selected);
+    let mut render_tools = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing = if compact {
+            Vec2::new(2.0, 3.0)
+        } else {
+            Vec2::new(3.0, 3.0)
+        };
+        for tool in &primary {
+            let selected = editor.tool == *tool;
+            let response = island_tool_button(
+                ui,
+                tool.id(),
+                &tool.label(),
+                &tool.title(),
+                selected,
+                compact,
+            );
             if response.clicked() {
-                editor.select_tool(tool);
+                editor.select_tool(*tool);
                 changed = true;
             }
         }
         if !secondary.is_empty() {
             let active_secondary = secondary.iter().copied().find(|tool| editor.tool == *tool);
             if let Some(tool) = active_secondary {
-                let response =
-                    island_tool_button(ui, tool.id(), &tool.label(), &tool.title(), true);
+                let response = island_tool_button(
+                    ui,
+                    tool.id(),
+                    &tool.label(),
+                    &tool.title(),
+                    true,
+                    compact,
+                );
                 if response.clicked() {
                     editor.more_open = !editor.more_open;
                     editor.mark_dirty();
@@ -610,6 +641,7 @@ pub fn annotation_toolbar_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool
                 &more_label,
                 &more_tip,
                 editor.more_open || active_secondary.is_some(),
+                compact,
             );
             more_rect = Some(more.rect);
             if more.clicked() {
@@ -619,21 +651,36 @@ pub fn annotation_toolbar_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool
         } else {
             editor.more_open = false;
         }
-    });
+    };
+    let tools_rect = if compact {
+        ui.horizontal_wrapped(|ui| render_tools(ui)).response.rect
+    } else {
+        ui.horizontal(|ui| render_tools(ui)).response.rect
+    };
 
     if editor.more_open && !secondary.is_empty() {
         if let Some(anchor) = more_rect {
-            let bounds = ui.ctx().content_rect().shrink(8.0);
+            let bounds = if canvas_rect.width() > 32.0 && canvas_rect.height() > 32.0 {
+                canvas_rect.shrink(8.0)
+            } else {
+                ui.ctx().content_rect().shrink(8.0)
+            };
+            let estimated_top = tools_rect.top() - if compact { 6.0 } else { 7.0 };
+            let popover_bottom = island_top
+                .map(|top| top.min(estimated_top))
+                .unwrap_or(estimated_top)
+                - 8.0;
+            let max_w = (bounds.width() - 18.0).clamp(112.0, 240.0);
             egui::Area::new(egui::Id::unique("preview-more-tools-popover"))
                 .pivot(Align2::CENTER_BOTTOM)
-                .fixed_pos(Pos2::new(anchor.center().x, anchor.top() - 10.0))
+                .fixed_pos(Pos2::new(anchor.center().x, popover_bottom))
                 .constrain_to(bounds)
                 .order(egui::Order::Foreground)
                 .show(ui.ctx(), |ui| {
                     design::floating_island(ui)
                         .inner_margin(egui::Margin::symmetric(8, 8))
                         .show(ui, |ui| {
-                            ui.set_max_width(240.0);
+                            ui.set_max_width(max_w);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                                 for tool in &secondary {
@@ -644,6 +691,7 @@ pub fn annotation_toolbar_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool
                                         &tool.label(),
                                         &tool.title(),
                                         selected,
+                                        compact,
                                     );
                                     if response.clicked() {
                                         editor.select_tool(*tool);
