@@ -116,9 +116,9 @@ mod tests {
 
     #[test]
     fn coverage_cache_reuses_bitmap_per_tier() {
-        let a = IconName::Rect.coverage(24).as_ptr();
-        let b = IconName::Rect.coverage(24).as_ptr();
-        assert_eq!(a, b);
+        let a = IconName::Rect.coverage(24);
+        let b = IconName::Rect.coverage(24);
+        assert!(Arc::ptr_eq(&a, &b));
     }
 
     #[test]

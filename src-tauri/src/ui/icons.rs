@@ -36,11 +36,26 @@ macro_rules! icon_tiles {
 
 include!("icons/generated.rs");
 
-type CoverageCache = Mutex<HashMap<(Icon, u32), Arc<[u8]>>>;
+type CoverageCache = HashMap<(Icon, u32), Arc<[u8]>>;
+const MASK_LIMIT: usize = 256;
+
+fn cache_mask(cache: &mut CoverageCache, key: (Icon, u32), mask: &Arc<[u8]>) {
+    // Keep masks still in use by another window or the native overlay.
+    if cache.len() >= MASK_LIMIT {
+        let idle = cache
+            .iter()
+            .find_map(|(key, value)| (Arc::strong_count(value) == 1).then_some(*key));
+        let Some(idle) = idle else {
+            return;
+        };
+        cache.remove(&idle);
+    }
+    cache.insert(key, Arc::clone(mask));
+}
 
 impl Icon {
     pub(crate) fn coverage(self, size: u32) -> Arc<[u8]> {
-        static CACHE: OnceLock<CoverageCache> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<CoverageCache>> = OnceLock::new();
         let size = size.clamp(1, 128);
         let mut cache = CACHE
             .get_or_init(Default::default)
@@ -70,11 +85,8 @@ impl Icon {
             }
             *alpha = ((sum + SUB * SUB / 2) / (SUB * SUB)) as u8;
         }
-        if cache.len() >= 256 {
-            cache.clear();
-        }
         let mask: Arc<[u8]> = mask.into();
-        cache.insert((self, size), mask.clone());
+        cache_mask(&mut cache, (self, size), &mask);
         mask
     }
 
@@ -193,6 +205,26 @@ impl IconCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_pressure_preserves_live_masks_and_bounds_storage() {
+        let mut cache = CoverageCache::new();
+        let live: Arc<[u8]> = Arc::from([255u8]);
+        for index in 0..MASK_LIMIT {
+            cache_mask(&mut cache, (Icon::Copy, index as u32), &live);
+        }
+        let incoming = (Icon::Save, 24);
+        cache_mask(&mut cache, incoming, &live);
+        assert_eq!(cache.len(), MASK_LIMIT);
+        assert!(!cache.contains_key(&incoming));
+        let idle = (Icon::Copy, 7);
+        cache.insert(idle, Arc::from([0u8]));
+        cache_mask(&mut cache, incoming, &live);
+        assert_eq!(cache.len(), MASK_LIMIT);
+        assert!(!cache.contains_key(&idle));
+        assert!(Arc::ptr_eq(&cache[&incoming], &live));
+        assert!(Arc::ptr_eq(&cache[&(Icon::Copy, 20)], &live));
+    }
 
     #[test]
     fn every_icon_renders_visible_pixels() {
