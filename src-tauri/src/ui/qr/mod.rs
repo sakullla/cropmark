@@ -5,11 +5,13 @@
 
 use std::sync::OnceLock;
 
-use egui::{Color32, RichText, Stroke, Ui};
+use egui::{Color32, CornerRadius, Frame as EguiFrame, RichText, Stroke, Ui};
 
 use crate::capture::buffer::Frame;
 use crate::i18n;
 use crate::qr::{self as core, QrCode, QrPayload, QrRuntime};
+use crate::ui::design::{self, BadgeTone};
+use crate::ui::theme::Palette;
 
 use super::annotation::FrameView;
 
@@ -160,12 +162,13 @@ pub fn paint_highlights(
     }
 }
 
+#[allow(dead_code)]
 pub fn qr_panel_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
     if !panel.open {
         return QrOutcome::None;
     }
     let mut outcome = QrOutcome::None;
-    if super::design::result_header(
+    if design::result_header(
         ui,
         "qr",
         i18n::t("preview.qr_panel.title"),
@@ -173,45 +176,94 @@ pub fn qr_panel_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
     ) {
         outcome = QrOutcome::Close;
     }
+    let body = qr_panel_body_ui(ui, panel);
+    if !body.is_empty() {
+        outcome = body;
+    }
+    outcome
+}
+
+/// 嵌入统一检视器内的二维码识别主体（无重复标题栏）。
+pub fn qr_panel_body_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
+    let palette = Palette::from_ui(ui);
+    let mut outcome = QrOutcome::None;
+    ui.spacing_mut().item_spacing.y = 8.0;
+
     match panel.state {
         QrState::Running => {
-            ui.spinner();
-            ui.label(i18n::t("preview.note.qr_running"));
+            EguiFrame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.line))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(i18n::t("preview.note.qr_running")).color(palette.ink),
+                        );
+                    });
+                });
             return outcome;
         }
         QrState::Idle => {
-            if super::design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true)
-                .clicked()
-            {
-                outcome = QrOutcome::Retry;
-            }
-            ui.label(i18n::t("preview.note.qr_hint"));
+            EguiFrame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.line))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(i18n::t("preview.note.qr_hint"))
+                            .size(13.0)
+                            .color(palette.muted),
+                    );
+                    ui.add_space(6.0);
+                    if design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true)
+                        .clicked()
+                    {
+                        outcome = QrOutcome::Retry;
+                    }
+                });
             return outcome;
         }
         QrState::Ready => {}
     }
 
     if let Some(message) = panel.failure.clone() {
-        ui.label(RichText::new(message).color(ui.visuals().error_fg_color));
-        if super::design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true).clicked() {
-            outcome = QrOutcome::Retry;
-        }
+        EguiFrame::new()
+            .fill(palette.danger_soft)
+            .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(message).color(palette.danger));
+                ui.add_space(6.0);
+                if design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true).clicked()
+                {
+                    outcome = QrOutcome::Retry;
+                }
+            });
         return outcome;
     }
 
-    ui.label(RichText::new(i18n::t("preview.qr_panel.text")).color(ui.visuals().weak_text_color()));
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(i18n::t("preview.qr_panel.text"))
+                .strong()
+                .size(13.0)
+                .color(palette.ink),
+        );
+        design::status_badge(ui, &panel.codes.len().to_string(), BadgeTone::Accent);
+    });
     // 复制入口放在列表之前：长结果列表会占满面板高度，按钮必须在可见区域。
     if let Some(code) = panel.selected_code().cloned() {
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(i18n::t("preview.ocr_panel.copy_selected"))
-                .clicked()
-            {
-                outcome = QrOutcome::Copy(code.text.clone());
-            }
-            if super::design::action(ui, "copy", &i18n::t("preview.action.copy_all"), true)
-                .clicked()
-            {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            if design::action(ui, "copy", &i18n::t("preview.action.copy_all"), true).clicked() {
                 let text = panel
                     .codes
                     .iter()
@@ -222,9 +274,15 @@ pub fn qr_panel_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
                     outcome = QrOutcome::Copy(text);
                 }
             }
+            if ui
+                .button(i18n::t("preview.ocr_panel.copy_selected"))
+                .clicked()
+            {
+                outcome = QrOutcome::Copy(code.text.clone());
+            }
         });
     }
-    super::design::results(ui, |ui| {
+    design::results(ui, |ui| {
         let codes = panel.codes.clone();
         for (index, code) in codes.iter().enumerate() {
             let selected = panel.selected == index;

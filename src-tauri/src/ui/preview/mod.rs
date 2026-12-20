@@ -11,8 +11,8 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Color32, CursorIcon, Id, Key, Modifiers, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Frame as EguiFrame, Id, Key, Modifiers, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::annotate::{Annotation, FrameTransform};
@@ -22,6 +22,8 @@ use crate::i18n;
 use crate::settings::{
     AnnotationDefaults, ExportQuality, ExportSettings, RegionTools, StoredSettings,
 };
+use crate::ui::design::{self, BadgeTone, BEAUTIFY_PRESETS};
+use crate::ui::theme::Palette;
 
 use super::annotation::{
     annotation_toolbar_ui, paint_annotations, style_panel_ui, AnnotationEditor, AnnotationStyle,
@@ -38,10 +40,16 @@ pub const ZOOM_STEPS: [f32; 11] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0
 /// 与 Rust `session::MIN_CROP_EDGE` 一致的最小裁剪边长（物理像素）。
 pub const MIN_CROP_EDGE: u32 = 8;
 const STATUS_HIDE: Duration = Duration::from_millis(3_600);
-const OCR_PANEL_WIDTH: f32 = 320.0;
-const RAIL_WIDTH: f32 = 60.0;
+/// 右侧统一可折叠检视器宽度（美化 / OCR / 二维码）。
+pub const INSPECTOR_WIDTH: f32 = 320.0;
 
-use crate::ui::design::{self, BEAUTIFY_PRESETS};
+/// 右侧统一检视器的当前页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorTab {
+    Beautify,
+    Ocr,
+    Qr,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum ZoomMode {
@@ -155,6 +163,8 @@ pub struct PreviewView {
     pub editor: AnnotationEditor,
     pub ocr: OcrPanel,
     pub qr: QrPanel,
+    /// 右侧统一检视器（默认 `None` 收起，把画布空间还给内容）。
+    pub inspector: Option<InspectorTab>,
     pub export: ExportSettings,
     pub tools: RegionTools,
     pub writeback: Option<String>,
@@ -168,7 +178,7 @@ pub struct PreviewView {
     pub note: Option<Notice>,
     pub quality_open: bool,
     pub focused: Option<Id>,
-    /// 最近一次画布矩形：状态栏缩放百分比与外部脚本共用。
+    /// 最近一次画布矩形：缩放控制与外部脚本共用。
     pub canvas_rect: Rect,
     size: (u32, u32),
     copy_state: u32,
@@ -180,6 +190,8 @@ pub struct PreviewView {
     load_error: Option<String>,
     defaults: AnnotationDefaults,
     style_touched: bool,
+    beautify_options_dirty: bool,
+    tool_island_rect: Rect,
     transform_history: Vec<TransformRecord>,
     transform_position: usize,
     dirty: bool,
@@ -193,6 +205,7 @@ impl PreviewView {
             editor: AnnotationEditor::new(&defaults, enabled),
             ocr: OcrPanel::new(),
             qr: QrPanel::new(),
+            inspector: None,
             export: settings.export.clone(),
             tools: settings.region_tools,
             writeback: None,
@@ -217,6 +230,8 @@ impl PreviewView {
             load_error: None,
             defaults,
             style_touched: false,
+            beautify_options_dirty: false,
+            tool_island_rect: Rect::NOTHING,
             transform_history: Vec::new(),
             transform_position: 0,
             dirty: true,
@@ -284,6 +299,12 @@ impl PreviewView {
         std::mem::take(&mut self.dirty)
     }
 
+    /// 供运行时检查预览内美化参数（留白/圆角/阴影）是否有未持久化的更新。
+    #[allow(dead_code)]
+    pub fn take_beautify_options_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.beautify_options_dirty)
+    }
+
     /// 载入（或重载）一次预览会话。
     pub fn load(&mut self, input: PreviewInput) {
         let PreviewInput {
@@ -313,6 +334,9 @@ impl PreviewView {
         self.transform_can_redo = false;
         self.transform_history.clear();
         self.transform_position = 0;
+        self.inspector = None;
+        self.beautify_options_dirty = false;
+        self.tool_island_rect = Rect::NOTHING;
         self.ocr.reset();
         self.qr.reset();
         self.loaded = true;
@@ -408,6 +432,13 @@ impl PreviewView {
         self.dirty = true;
     }
 
+    pub fn show_beautify(&mut self) {
+        self.ocr.close();
+        self.qr.close();
+        self.inspector = Some(InspectorTab::Beautify);
+        self.dirty = true;
+    }
+
     pub fn show_ocr(&mut self) {
         // 与旧版激活取字一致：先提交文字、退出绘制与选中，画布只服务文本选择。
         self.editor.commit_text();
@@ -415,6 +446,7 @@ impl PreviewView {
         self.editor.clear_selection();
         self.ocr.show();
         self.qr.close();
+        self.inspector = Some(InspectorTab::Ocr);
         self.dirty = true;
     }
 
@@ -424,15 +456,42 @@ impl PreviewView {
         self.editor.clear_selection();
         self.qr.show();
         self.ocr.close();
+        self.inspector = Some(InspectorTab::Qr);
         self.dirty = true;
     }
 
-    /// 手动切回标注工具时退出取字/二维码识别（旧版 onToolChange 语义）。
+    pub fn close_inspector(&mut self) {
+        if self.inspector.take().is_some() || self.ocr.open || self.qr.open {
+            self.ocr.close();
+            self.qr.close();
+            self.dirty = true;
+        }
+    }
+
+    /// 手动切回标注工具时退出取字/二维码识别（旧版 onToolChange 语义）；美化检视器不受影响。
     pub fn dismiss_recognition(&mut self) {
         if self.ocr.open || self.qr.open {
             self.ocr.close();
             self.qr.close();
+            if matches!(self.inspector, Some(InspectorTab::Ocr | InspectorTab::Qr)) {
+                self.inspector = None;
+            }
             self.dirty = true;
+        }
+    }
+
+    /// 与外部直接修改 `ocr.open` / `qr.open`（如离屏截图夹具）保持统一检视器状态同步。
+    fn reconcile_inspector(&mut self) {
+        if self.ocr.open && self.inspector != Some(InspectorTab::Ocr) {
+            self.qr.close();
+            self.inspector = Some(InspectorTab::Ocr);
+        } else if self.qr.open && self.inspector != Some(InspectorTab::Qr) {
+            self.ocr.close();
+            self.inspector = Some(InspectorTab::Qr);
+        } else if (!self.ocr.open && self.inspector == Some(InspectorTab::Ocr))
+            || (!self.qr.open && self.inspector == Some(InspectorTab::Qr))
+        {
+            self.inspector = None;
         }
     }
 
@@ -603,6 +662,7 @@ impl PreviewView {
             start: (f64::from(self.size.0) * 0.1, f64::from(self.size.1) * 0.1),
             current: (f64::from(self.size.0) * 0.9, f64::from(self.size.1) * 0.9),
         });
+        self.editor.more_open = false;
         self.editor.cancel_text();
         self.dirty = true;
     }
@@ -659,6 +719,8 @@ fn tool_mask(tools: &RegionTools) -> Vec<ToolId> {
 /// 画整个预览窗口。返回需要运行时执行的动作。
 pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
     view.upload_pending(root.ctx());
+    view.reconcile_inspector();
+    let palette = Palette::from_ui(root);
     let mut commands: Vec<PreviewCommand> = Vec::new();
     let mut close = false;
 
@@ -666,105 +728,43 @@ pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
 
     egui::Panel::top("preview-top")
         .frame(
-            egui::Frame::new()
-                .fill(root.visuals().window_fill)
-                .inner_margin(egui::Margin::symmetric(16, 10)),
+            EguiFrame::new()
+                .fill(palette.card)
+                .inner_margin(egui::Margin::symmetric(14, 8)),
         )
         .show(root, |ui| {
             top_bar(ui, view, &mut commands, &mut close);
+            let bottom = ui.max_rect().bottom() + 8.0;
+            let full = ui.clip_rect();
+            ui.painter().line_segment(
+                [Pos2::new(full.left(), bottom), Pos2::new(full.right(), bottom)],
+                Stroke::new(1.0, palette.line),
+            );
         });
 
-    egui::Panel::bottom("preview-status")
-        .frame(
-            egui::Frame::new()
-                .fill(root.visuals().window_fill)
-                .inner_margin(egui::Margin::symmetric(16, 4)),
-        )
-        .show(root, |ui| {
-            status_bar(ui, view, &mut commands);
-        });
-
-    egui::Panel::left("preview-rail")
-        .exact_size(RAIL_WIDTH)
-        .resizable(false)
-        .frame(
-            egui::Frame::new()
-                .fill(root.visuals().window_fill)
-                .inner_margin(egui::Margin::symmetric(10, 12)),
-        )
-        .show(root, |ui| {
-            rail(ui, view, &mut commands);
-        });
-
-    if view.ocr.open || view.qr.open {
-        egui::Panel::right("preview-panel")
-            .exact_size(OCR_PANEL_WIDTH)
+    if let Some(active_tab) = view.inspector {
+        egui::Panel::right("preview-inspector")
+            .exact_size(INSPECTOR_WIDTH)
             .resizable(false)
             .frame(
-                egui::Frame::new()
-                    .fill(root.visuals().window_fill)
+                EguiFrame::new()
+                    .fill(palette.card)
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(root, |ui| {
-                if view.ocr.open {
-                    match super::ocr::ocr_panel_ui(ui, &mut view.ocr) {
-                        OcrOutcome::None => {}
-                        OcrOutcome::Close => {
-                            view.ocr.close();
-                            view.dirty = true;
-                        }
-                        OcrOutcome::CopyAll => commands.push(PreviewCommand::CopyOcrAll),
-                        OcrOutcome::CopySelected => commands.push(PreviewCommand::CopyOcrSelected),
-                        OcrOutcome::CopyFragment(fragment) => {
-                            commands.push(PreviewCommand::CopyOcrFragment(fragment))
-                        }
-                        OcrOutcome::Select(index) => {
-                            view.ocr.selected = Some(index);
-                            view.dirty = true;
-                        }
-                        OcrOutcome::Retry => {
-                            // 运行时的 start_preview_ocr 自己会在真正派生线程前
-                            // 设 busy；这里提前设会让它被守卫直接拒绝。
-                            if !view.busy {
-                                view.ocr.start();
-                                commands.push(PreviewCommand::RecognizeOcr);
-                            }
-                        }
-                    }
-                }
-                if view.qr.open {
-                    match super::qr::qr_panel_ui(ui, &mut view.qr) {
-                        QrOutcome::None => {}
-                        QrOutcome::Close => {
-                            view.qr.close();
-                            view.dirty = true;
-                        }
-                        QrOutcome::Copy(text) => commands.push(PreviewCommand::CopyQr(text)),
-                        QrOutcome::Retry => {
-                            if !view.busy {
-                                view.qr.start();
-                                commands.push(PreviewCommand::RecognizeQr);
-                            }
-                        }
-                    }
-                }
+                let left = ui.max_rect().left() - 16.0;
+                let full = ui.clip_rect();
+                ui.painter().line_segment(
+                    [Pos2::new(left, full.top()), Pos2::new(left, full.bottom())],
+                    Stroke::new(1.0, palette.line),
+                );
+                inspector_panel(ui, view, active_tab, &mut commands);
             });
     }
 
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new()
-                .fill(root.visuals().panel_fill)
-                .inner_margin(egui::Margin::symmetric(12, 10)),
-        )
+        .frame(EguiFrame::new().fill(palette.bg).inner_margin(0))
         .show(root, |ui| {
-            design::sheet(ui)
-                .corner_radius(12)
-                .inner_margin(egui::Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    context_bar(ui, view, &mut commands);
-                });
             canvas(ui, view, &mut commands);
         });
 
@@ -796,10 +796,11 @@ fn keyboard(
             view.editor.cancel_text();
         } else if view.crop.is_some() {
             view.exit_crop();
-        } else if view.ocr.open {
-            view.ocr.close();
-        } else if view.qr.open {
-            view.qr.close();
+        } else if view.editor.more_open {
+            view.editor.more_open = false;
+            view.dirty = true;
+        } else if view.inspector.is_some() || view.ocr.open || view.qr.open {
+            view.close_inspector();
         } else {
             *close = true;
         }
@@ -870,9 +871,8 @@ fn keyboard(
         commands.push(PreviewCommand::Pin);
     }
     if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::O)) {
-        if view.ocr.open {
-            view.ocr.close();
-            view.dirty = true;
+        if view.inspector == Some(InspectorTab::Ocr) || view.ocr.open {
+            view.close_inspector();
         } else {
             view.show_ocr();
             view.ocr.start();
@@ -880,9 +880,8 @@ fn keyboard(
         }
     }
     if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Q)) {
-        if view.qr.open {
-            view.qr.close();
-            view.dirty = true;
+        if view.inspector == Some(InspectorTab::Qr) || view.qr.open {
+            view.close_inspector();
         } else {
             view.show_qr();
             view.qr.start();
@@ -944,40 +943,159 @@ fn keyboard(
     }
 }
 
+fn top_icon_button(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    tip: &str,
+    selected: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    let palette = Palette::from_ui(ui);
+    let hover_t = ui
+        .ctx()
+        .animate_bool(response.id.with("top-icon-hover"), response.hovered());
+    let fill = if selected {
+        palette.accent_soft
+    } else if hover_t > 0.0 && ui.is_enabled() {
+        Color32::TRANSPARENT.lerp_to_gamma(palette.hover, hover_t)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if response.has_focus() {
+        Stroke::new(1.5, palette.accent)
+    } else if selected {
+        Stroke::new(1.0, palette.accent.gamma_multiply(0.45))
+    } else {
+        Stroke::NONE
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
+    let tint = if !ui.is_enabled() {
+        palette.muted.gamma_multiply(0.5)
+    } else if selected {
+        palette.accent
+    } else if response.hovered() {
+        palette.ink
+    } else {
+        palette.muted
+    };
+    design::paint(ui, icon, rect.center(), Vec2::splat(17.0), tint);
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip)
+}
+
+fn bar_divider(ui: &mut Ui) {
+    let palette = Palette::from_ui(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 20.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.center().x, rect.top() + 2.0),
+            Pos2::new(rect.center().x, rect.bottom() - 2.0),
+        ],
+        Stroke::new(1.0, palette.line),
+    );
+}
+
 fn top_bar(
     ui: &mut Ui,
     view: &mut PreviewView,
     commands: &mut Vec<PreviewCommand>,
     close: &mut bool,
 ) {
+    let avail = ui.available_width();
+    let wide = avail >= 900.0;
+    let medium = avail >= 740.0;
+    let recording = view.mode == CaptureMode::Recording;
+
     ui.horizontal(|ui| {
-        let wide = ui.available_width() > 765.0;
+        ui.spacing_mut().item_spacing.x = 4.0;
         if wide {
             design::brand(ui);
         } else {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
             design::paint(ui, "brand", r.center(), r.size(), Color32::WHITE);
         }
-        if wide && view.size.0 > 0 {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(i18n::tp(
-                    "preview.zoom.dimensions",
-                    &[
-                        ("width", &view.size.0.to_string()),
-                        ("height", &view.size.1.to_string()),
-                    ],
-                ))
-                .size(12.5)
-                .weak(),
-            );
+        bar_divider(ui);
+
+        // 几何变换操作（裁剪 / 旋转），录制模式或忙碌时禁用。
+        let crop_tip = if recording {
+            i18n::t("preview.action.recording_disabled")
+        } else {
+            i18n::t("preview.action.crop_title")
+        };
+        if ui
+            .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
+                top_icon_button(
+                    ui,
+                    "crop",
+                    &i18n::t("preview.action.crop"),
+                    &crop_tip,
+                    view.crop.is_some(),
+                )
+            })
+            .clicked()
+        {
+            if view.crop.is_some() {
+                view.exit_crop();
+            } else {
+                view.enter_crop();
+            }
         }
+        let rot_left_tip = if recording {
+            i18n::t("preview.action.recording_disabled")
+        } else {
+            i18n::t("preview.action.rotate_left_title")
+        };
+        if ui
+            .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
+                top_icon_button(
+                    ui,
+                    "left",
+                    &i18n::t("preview.action.rotate_left"),
+                    &rot_left_tip,
+                    false,
+                )
+            })
+            .clicked()
+        {
+            commands.push(PreviewCommand::RotateLeft);
+        }
+        let rot_right_tip = if recording {
+            i18n::t("preview.action.recording_disabled")
+        } else {
+            i18n::t("preview.action.rotate_right_title")
+        };
+        if ui
+            .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
+                top_icon_button(
+                    ui,
+                    "right",
+                    &i18n::t("preview.action.rotate_right"),
+                    &rot_right_tip,
+                    false,
+                )
+            })
+            .clicked()
+        {
+            commands.push(PreviewCommand::RotateRight);
+        }
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             if design::icon_button(ui, "close", &i18n::t("preview.close")).clicked() {
                 *close = true;
             }
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             if ui
                 .add_enabled(!view.busy, |ui: &mut Ui| {
                     design::action(ui, "copy", &i18n::t("preview.action.copy"), true)
@@ -989,41 +1107,31 @@ fn top_bar(
             }
             if ui
                 .add_enabled(!view.busy, |ui: &mut Ui| {
-                    design::action(ui, "save", &i18n::t("preview.action.save"), false)
+                    let label = i18n::t("preview.action.save");
+                    let tip = i18n::t("preview.action.save_title");
+                    if medium {
+                        design::action(ui, "save", &label, false).on_hover_text(tip)
+                    } else {
+                        top_icon_button(ui, "save", &label, &tip, false)
+                    }
                 })
-                .on_hover_text(i18n::t("preview.action.save_title"))
                 .clicked()
             {
                 commands.push(PreviewCommand::Save);
             }
             if ui
                 .add_enabled(!view.busy, |ui: &mut Ui| {
-                    design::action(ui, "pin", &i18n::t("preview.action.pin"), false)
+                    let label = i18n::t("preview.action.pin");
+                    let tip = i18n::t("preview.action.pin_title");
+                    if medium {
+                        design::action(ui, "pin", &label, false).on_hover_text(tip)
+                    } else {
+                        top_icon_button(ui, "pin", &label, &tip, false)
+                    }
                 })
-                .on_hover_text(i18n::t("preview.action.pin_title"))
                 .clicked()
             {
                 commands.push(PreviewCommand::Pin);
-            }
-            ui.separator();
-            if design::action(
-                ui,
-                "down",
-                &quality_label(view.export.quality),
-                view.quality_open,
-            )
-            .on_hover_text(i18n::t("preview.quality.group"))
-            .clicked()
-            {
-                view.quality_open = !view.quality_open;
-                view.dirty = true;
-            }
-            if wide {
-                ui.label(
-                    RichText::new(i18n::t("preview.quality.label"))
-                        .size(13.0)
-                        .weak(),
-                );
             }
             if view.writeback.is_some()
                 && ui
@@ -1048,18 +1156,105 @@ fn top_bar(
             {
                 commands.push(PreviewCommand::CaptureAgain);
             }
+            bar_divider(ui);
+            if design::action(
+                ui,
+                "down",
+                &quality_label(view.export.quality),
+                view.quality_open,
+            )
+            .on_hover_text(i18n::t("preview.quality.group"))
+            .clicked()
+            {
+                view.quality_open = !view.quality_open;
+                view.dirty = true;
+            }
+            bar_divider(ui);
+
+            // 右侧统一检视器快捷入口（二维码 / 取字 / 美化）
+            if view.tools.qr
+                && ui
+                    .add_enabled(!view.busy, |ui: &mut Ui| {
+                        top_icon_button(
+                            ui,
+                            "qr",
+                            &i18n::t("preview.action.qr"),
+                            &i18n::t("preview.action.qr_title"),
+                            view.inspector == Some(InspectorTab::Qr),
+                        )
+                    })
+                    .clicked()
+            {
+                if view.inspector == Some(InspectorTab::Qr) {
+                    view.close_inspector();
+                } else {
+                    view.show_qr();
+                    view.qr.start();
+                    commands.push(PreviewCommand::RecognizeQr);
+                }
+            }
+            if view.tools.ocr
+                && ui
+                    .add_enabled(!view.busy, |ui: &mut Ui| {
+                        top_icon_button(
+                            ui,
+                            "ocr",
+                            &i18n::t("preview.action.ocr"),
+                            &i18n::t("preview.action.ocr_title"),
+                            view.inspector == Some(InspectorTab::Ocr),
+                        )
+                    })
+                    .clicked()
+            {
+                if view.inspector == Some(InspectorTab::Ocr) {
+                    view.close_inspector();
+                } else {
+                    view.show_ocr();
+                    view.ocr.start();
+                    commands.push(PreviewCommand::RecognizeOcr);
+                }
+            }
+            let beautify_open = view.inspector == Some(InspectorTab::Beautify);
+            let beautify_active = beautify_open || view.export.apply_beautify;
+            let beautify_label = i18n::t("preview.beautify.toggle");
+            let beautify_tip = i18n::t("preview.beautify.toggle_title");
+            let beautify_clicked = if wide {
+                design::action(ui, "magic", &beautify_label, beautify_active)
+                    .on_hover_text(beautify_tip)
+                    .clicked()
+            } else {
+                top_icon_button(ui, "magic", &beautify_label, &beautify_tip, beautify_active)
+                    .clicked()
+            };
+            if beautify_clicked {
+                if beautify_open {
+                    view.close_inspector();
+                } else {
+                    view.show_beautify();
+                    if !view.export.apply_beautify {
+                        view.export.apply_beautify = true;
+                        commands.push(PreviewCommand::SetBeautify(true));
+                    }
+                }
+            }
         });
     });
+
     if view.quality_open {
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(i18n::t("preview.quality.label"));
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.label(
+                RichText::new(i18n::t("preview.quality.label"))
+                    .size(12.5)
+                    .color(Palette::from_ui(ui).muted),
+            );
             for quality in [
                 ExportQuality::High,
                 ExportQuality::Medium,
                 ExportQuality::Low,
             ] {
-                if ui
-                    .selectable_label(view.export.quality == quality, quality_title(quality))
+                if design::choice(ui, &quality_title(quality), view.export.quality == quality, None)
                     .clicked()
                 {
                     view.export.quality = quality;
@@ -1090,27 +1285,383 @@ fn quality_title(quality: ExportQuality) -> String {
     })
 }
 
-fn note_ui(ui: &mut Ui, view: &mut PreviewView) {
-    let default_note = if view.load_error.is_some() {
-        i18n::t("preview.note.image_failed")
-    } else if view.ocr.state == OcrState::Running {
-        i18n::t("preview.note.ocr_running")
-    } else if view.qr.state == QrState::Running {
-        i18n::t("preview.note.qr_running")
-    } else if view.busy {
-        i18n::t("preview.note.transforming")
+/// 右侧 320px 统一检视器：在美化、OCR 取字与二维码识别之间切换。
+fn inspector_panel(
+    ui: &mut Ui,
+    view: &mut PreviewView,
+    active_tab: InspectorTab,
+    commands: &mut Vec<PreviewCommand>,
+) {
+    let palette = Palette::from_ui(ui);
+    let beautify_label = i18n::t("preview.inspector.beautify");
+    let ocr_label = i18n::t("preview.inspector.ocr");
+    let qr_label = i18n::t("preview.inspector.qr");
+    let tabs = [
+        ("magic", beautify_label.as_str()),
+        ("ocr", ocr_label.as_str()),
+        ("qr", qr_label.as_str()),
+    ];
+    let active_idx = match active_tab {
+        InspectorTab::Beautify => 0,
+        InspectorTab::Ocr => 1,
+        InspectorTab::Qr => 2,
+    };
+
+    let mut switch_to: Option<usize> = None;
+    let mut close_clicked = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let tabs_w = (ui.available_width() - 36.0).max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(tabs_w, 34.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                switch_to = design::inspector_tabs(ui, &tabs, active_idx);
+            },
+        );
+        if design::icon_button(ui, "close", &i18n::t("preview.inspector.close")).clicked() {
+            close_clicked = true;
+        }
+    });
+
+    if close_clicked {
+        view.close_inspector();
+        return;
+    }
+
+    if let Some(index) = switch_to {
+        match index {
+            0 => view.show_beautify(),
+            1 if !view.busy => {
+                let need_start = view.ocr.state == OcrState::Idle;
+                view.show_ocr();
+                if need_start {
+                    view.ocr.start();
+                    commands.push(PreviewCommand::RecognizeOcr);
+                }
+            }
+            2 if !view.busy => {
+                let need_start = view.qr.state == QrState::Idle;
+                view.show_qr();
+                if need_start {
+                    view.qr.start();
+                    commands.push(PreviewCommand::RecognizeQr);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ui.add_space(10.0);
+    let sep_y = ui.cursor().top();
+    ui.painter().line_segment(
+        [
+            Pos2::new(ui.min_rect().left(), sep_y),
+            Pos2::new(ui.min_rect().left() + ui.available_width(), sep_y),
+        ],
+        Stroke::new(1.0, palette.line),
+    );
+    ui.add_space(10.0);
+
+    match view.inspector {
+        Some(InspectorTab::Beautify) => beautify_inspector_body(ui, view, commands),
+        Some(InspectorTab::Ocr) => match super::ocr::ocr_panel_body_ui(ui, &mut view.ocr) {
+            OcrOutcome::None => {}
+            OcrOutcome::Close => view.close_inspector(),
+            OcrOutcome::CopyAll => commands.push(PreviewCommand::CopyOcrAll),
+            OcrOutcome::CopySelected => commands.push(PreviewCommand::CopyOcrSelected),
+            OcrOutcome::CopyFragment(fragment) => {
+                commands.push(PreviewCommand::CopyOcrFragment(fragment))
+            }
+            OcrOutcome::Select(index) => {
+                view.ocr.selected = Some(index);
+                view.dirty = true;
+            }
+            OcrOutcome::Retry => {
+                // 运行时的 start_preview_ocr 自己会在真正派生线程前
+                // 设 busy；这里提前设会让它被守卫直接拒绝。
+                if !view.busy {
+                    view.ocr.start();
+                    commands.push(PreviewCommand::RecognizeOcr);
+                }
+            }
+        },
+        Some(InspectorTab::Qr) => match super::qr::qr_panel_body_ui(ui, &mut view.qr) {
+            QrOutcome::None => {}
+            QrOutcome::Close => view.close_inspector(),
+            QrOutcome::Copy(text) => commands.push(PreviewCommand::CopyQr(text)),
+            QrOutcome::Retry => {
+                if !view.busy {
+                    view.qr.start();
+                    commands.push(PreviewCommand::RecognizeQr);
+                }
+            }
+        },
+        None => {}
+    }
+}
+
+fn beautify_preset_card(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    selected: bool,
+    width: f32,
+) -> egui::Response {
+    let palette = Palette::from_ui(ui);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::RadioButton,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    let swatch = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 34.0));
+    let (start, end) = crate::beautify::preset_colors(id);
+    paint_rounded_gradient_rect(ui.painter(), swatch, 8.0, start, end);
+    let border = if selected || response.has_focus() {
+        Stroke::new(2.0, palette.accent)
+    } else if response.hovered() {
+        Stroke::new(1.2, palette.line_strong)
     } else {
-        view.editor.hint()
+        Stroke::new(1.0, palette.line)
     };
-    let default_note = if default_note.trim().is_empty() {
-        i18n::t("preview.note.selection_hint")
+    ui.painter().rect_stroke(
+        swatch,
+        CornerRadius::same(8),
+        border,
+        StrokeKind::Inside,
+    );
+    if selected {
+        let badge_center = swatch.right_top() + Vec2::new(-10.0, 10.0);
+        ui.painter().circle(
+            badge_center,
+            7.0,
+            palette.accent,
+            Stroke::new(1.5, palette.card),
+        );
+        design::paint(ui, "check", badge_center, Vec2::splat(10.0), palette.on_accent);
+    }
+    let text_color = if selected {
+        palette.accent
     } else {
-        default_note
+        palette.ink
     };
-    let (text, error) = match view.note.as_ref() {
-        Some(notice) => (notice.text.clone(), notice.error),
-        None => (default_note, false),
-    };
+    ui.painter().text(
+        Pos2::new(rect.center().x, rect.bottom() - 2.0),
+        Align2::CENTER_BOTTOM,
+        label,
+        egui::FontId::proportional(12.0),
+        text_color,
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(i18n::tp(
+            "preview.beautify.preset_title",
+            &[("preset", label)],
+        ))
+}
+
+fn beautify_inspector_body(
+    ui: &mut Ui,
+    view: &mut PreviewView,
+    commands: &mut Vec<PreviewCommand>,
+) {
+    let palette = Palette::from_ui(ui);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
+
+            // 开启美化总开关
+            EguiFrame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.line))
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.enable"))
+                                .strong()
+                                .size(13.5)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut enabled = view.export.apply_beautify;
+                            let toggle = ui.add(design::toggle(&mut enabled));
+                            let label = i18n::t("preview.beautify.enable");
+                            ui.ctx()
+                                .accesskit_node_builder(toggle.id, |node| node.set_label(label));
+                            if toggle.changed() {
+                                view.export.apply_beautify = enabled;
+                                view.dirty = true;
+                                commands.push(PreviewCommand::SetBeautify(enabled));
+                            }
+                        });
+                    });
+                });
+
+            // 缩略预览（与主画布 GPU 实时渲染同源公式）
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(
+                    RichText::new(i18n::t("preview.beautify.preview"))
+                        .size(12.5)
+                        .color(palette.muted),
+                );
+                let preview_w = ui.available_width().max(120.0);
+                design::live_beautify_preview(
+                    ui,
+                    &view.export.beautify,
+                    Vec2::new(preview_w, 104.0),
+                );
+            });
+
+            // 6 渐变预设卡（3×2 网格）
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new(i18n::t("preview.beautify.preset"))
+                        .strong()
+                        .size(13.0)
+                        .color(palette.ink),
+                );
+                let gap = 8.0;
+                let card_w = ((ui.available_width() - gap * 2.0) / 3.0).max(54.0);
+                for row in BEAUTIFY_PRESETS.chunks(3) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &(id, label_key, _, _) in row {
+                            let label = i18n::t(label_key);
+                            let selected = view.export.beautify.preset == id;
+                            if beautify_preset_card(ui, id, &label, selected, card_w).clicked() {
+                                view.export.beautify.preset = id.to_owned();
+                                if !view.export.apply_beautify {
+                                    view.export.apply_beautify = true;
+                                    commands.push(PreviewCommand::SetBeautify(true));
+                                }
+                                view.dirty = true;
+                                commands.push(PreviewCommand::SetBeautifyPreset(id.to_owned()));
+                            }
+                        }
+                    });
+                }
+            });
+
+            // 内边距 / 圆角 / 阴影参数卡片（实时驱动 GPU 画布预览）
+            EguiFrame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.line))
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(egui::Margin::symmetric(12, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 10.0;
+
+                    // 留白（内边距）滑块
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.padding"))
+                                .size(13.0)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} px", view.export.beautify.padding))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(palette.muted),
+                            );
+                        });
+                    });
+                    let mut padding = view.export.beautify.padding;
+                    let padding_slider = ui.add(
+                        egui::Slider::new(&mut padding, 0..=crate::beautify::MAX_PADDING)
+                            .show_value(false),
+                    );
+                    let padding_label = i18n::t("preview.beautify.padding");
+                    ui.ctx().accesskit_node_builder(padding_slider.id, |node| {
+                        node.set_label(padding_label);
+                    });
+                    if padding_slider.changed() {
+                        view.export.beautify.padding = padding;
+                        view.beautify_options_dirty = true;
+                        if !view.export.apply_beautify {
+                            view.export.apply_beautify = true;
+                            commands.push(PreviewCommand::SetBeautify(true));
+                        }
+                        view.dirty = true;
+                    }
+
+                    // 圆角滑块
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.radius"))
+                                .size(13.0)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} px", view.export.beautify.radius))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(palette.muted),
+                            );
+                        });
+                    });
+                    let mut radius = view.export.beautify.radius;
+                    let radius_slider = ui.add(
+                        egui::Slider::new(&mut radius, 0..=crate::beautify::MAX_RADIUS)
+                            .show_value(false),
+                    );
+                    let radius_label = i18n::t("preview.beautify.radius");
+                    ui.ctx().accesskit_node_builder(radius_slider.id, |node| {
+                        node.set_label(radius_label);
+                    });
+                    if radius_slider.changed() {
+                        view.export.beautify.radius = radius;
+                        view.beautify_options_dirty = true;
+                        if !view.export.apply_beautify {
+                            view.export.apply_beautify = true;
+                            commands.push(PreviewCommand::SetBeautify(true));
+                        }
+                        view.dirty = true;
+                    }
+
+                    // 阴影开关
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.shadow"))
+                                .size(13.0)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut shadow = view.export.beautify.shadow;
+                            let toggle = ui.add(design::toggle(&mut shadow));
+                            let shadow_label = i18n::t("preview.beautify.shadow");
+                            ui.ctx().accesskit_node_builder(toggle.id, |node| {
+                                node.set_label(shadow_label);
+                            });
+                            if toggle.changed() {
+                                view.export.beautify.shadow = shadow;
+                                view.beautify_options_dirty = true;
+                                if !view.export.apply_beautify {
+                                    view.export.apply_beautify = true;
+                                    commands.push(PreviewCommand::SetBeautify(true));
+                                }
+                                view.dirty = true;
+                            }
+                        });
+                    });
+                });
+        });
+}
+
+fn active_status_notice(ui: &Ui, view: &mut PreviewView) -> Option<(String, bool)> {
     if let Some(until) = view.note.as_ref().and_then(|notice| notice.until) {
         let now = Instant::now();
         if now >= until {
@@ -1120,313 +1671,131 @@ fn note_ui(ui: &mut Ui, view: &mut PreviewView) {
             ui.ctx().request_repaint_after(until - now);
         }
     }
-    super::annotation::note_label(ui, &text, error);
+    if let Some(notice) = view.note.as_ref() {
+        return Some((notice.text.clone(), notice.error));
+    }
+    if view.load_error.is_some() {
+        return Some((i18n::t("preview.note.image_failed"), true));
+    }
+    if view.ocr.state == OcrState::Running {
+        return Some((i18n::t("preview.note.ocr_running"), false));
+    }
+    if view.qr.state == QrState::Running {
+        return Some((i18n::t("preview.note.qr_running"), false));
+    }
+    if view.busy {
+        return Some((i18n::t("preview.note.transforming"), false));
+    }
+    None
 }
 
-fn rail(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand>) {
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| rail_body(ui, view, commands));
-}
-
-fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand>) {
-    if annotation_toolbar_ui(ui, &mut view.editor) {
-        view.dismiss_recognition();
-        view.dirty = true;
+fn paint_rounded_gradient_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    start: [u8; 3],
+    end: [u8; 3],
+) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
     }
-    ui.separator();
-    let ocr_enabled = view.tools.ocr;
-    let qr_enabled = view.tools.qr;
-    // 识别进行中不允许再次进入 Running：运行时守卫会丢弃重复任务，面板会
-    // 永远停在识别中。
-    if ocr_enabled
-        && ui
-            .add_enabled(!view.busy, |ui: &mut Ui| {
-                crate::ui::design::nav(
-                    ui,
-                    "ocr",
-                    &i18n::t("preview.action.ocr"),
-                    view.ocr.open,
-                    32.0,
-                )
-            })
-            .on_hover_text(i18n::t("preview.action.ocr_title"))
-            .clicked()
-    {
-        if view.ocr.open {
-            view.ocr.close();
-            view.dirty = true;
-        } else {
-            view.show_ocr();
-            view.ocr.start();
-            commands.push(PreviewCommand::RecognizeOcr);
-        }
-    }
-    if qr_enabled
-        && ui
-            .add_enabled(!view.busy, |ui: &mut Ui| {
-                crate::ui::design::nav(ui, "qr", &i18n::t("preview.action.qr"), view.qr.open, 32.0)
-            })
-            .on_hover_text(i18n::t("preview.action.qr_title"))
-            .clicked()
-    {
-        if view.qr.open {
-            view.qr.close();
-            view.dirty = true;
-        } else {
-            view.show_qr();
-            view.qr.start();
-            commands.push(PreviewCommand::RecognizeQr);
-        }
-    }
-    // 录制内容不支持旋转/裁剪（旧版 recordingContent 语义）。
-    let recording = view.mode == CaptureMode::Recording;
-    let crop_response = ui
-        .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
-            crate::ui::design::nav(
-                ui,
-                "crop",
-                &i18n::t("preview.action.crop"),
-                view.crop.is_some(),
-                32.0,
-            )
-        })
-        .on_hover_text(if recording {
-            i18n::t("preview.action.recording_disabled")
-        } else {
-            i18n::t("preview.action.crop_title")
-        });
-    if crop_response.clicked() {
-        if view.crop.is_some() {
-            view.exit_crop();
-        } else {
-            view.enter_crop();
-        }
-    }
-    if ui
-        .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
-            crate::ui::design::nav(
-                ui,
-                "left",
-                &i18n::t("preview.action.rotate_left"),
-                false,
-                32.0,
-            )
-        })
-        .on_hover_text(if recording {
-            i18n::t("preview.action.recording_disabled")
-        } else {
-            i18n::t("preview.action.rotate_left_title")
-        })
-        .clicked()
-    {
-        commands.push(PreviewCommand::RotateLeft);
-    }
-    if ui
-        .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
-            crate::ui::design::nav(
-                ui,
-                "right",
-                &i18n::t("preview.action.rotate_right"),
-                false,
-                32.0,
-            )
-        })
-        .on_hover_text(if recording {
-            i18n::t("preview.action.recording_disabled")
-        } else {
-            i18n::t("preview.action.rotate_right_title")
-        })
-        .clicked()
-    {
-        commands.push(PreviewCommand::RotateRight);
-    }
-}
-
-fn context_bar(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand>) {
-    ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
-    ui.spacing_mut().item_spacing.x = 4.0;
-    ui.horizontal_wrapped(|ui| {
-        // 变换/识别进行中不接受样式或标注历史编辑，避免中途状态被结果覆盖。
-        let style_changed = ui
-            .add_enabled_ui(!view.busy, |ui| style_panel_ui(ui, &mut view.editor))
-            .inner;
-        if style_changed {
-            view.style_touched = true;
-            view.dirty = true;
-        }
-        let enabled = view.export.apply_beautify;
-        if ui
-            .add(|ui: &mut Ui| {
-                let label = i18n::t("preview.beautify.toggle");
-                if ui.available_size_before_wrap().x < 205.0 && !enabled {
-                    design::icon_button(ui, "magic", &label)
-                } else {
-                    design::action(ui, "magic", &label, enabled)
-                }
-            })
-            .on_hover_text(i18n::t("preview.beautify.toggle_title"))
-            .clicked()
-        {
-            view.export.apply_beautify = !enabled;
-            view.dirty = true;
-            commands.push(PreviewCommand::SetBeautify(!enabled));
-        }
-        if view.export.apply_beautify {
-            for (id, label_key, rgb, _) in BEAUTIFY_PRESETS {
-                let selected = view.export.beautify.preset == id;
-                let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                ui.painter().circle_filled(
-                    rect.center(),
-                    6.5,
-                    Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-                );
-                if selected {
-                    ui.painter().circle_stroke(
-                        rect.center(),
-                        7.5,
-                        Stroke::new(1.5, ui.visuals().text_color()),
-                    );
-                }
-                let label = i18n::t(label_key);
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, label.clone())
-                });
-                let response = response.on_hover_text(label);
-                if response.clicked() {
-                    view.export.beautify.preset = id.to_owned();
-                    view.dirty = true;
-                    commands.push(PreviewCommand::SetBeautifyPreset(id.to_owned()));
-                }
-            }
-        }
-        // Keep the three edit actions together when styles take up the whole row.
-        if ui.available_size_before_wrap().x < 3.0 * 30.0 + 2.0 * ui.spacing().item_spacing.x {
-            ui.end_row();
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let delete_enabled = !view.busy && view.editor.selected_index().is_some();
-            if ui
-                .add_enabled(delete_enabled, |ui: &mut Ui| {
-                    design::icon_button(ui, "trash", &i18n::t("preview.tool.delete"))
-                })
-                .on_hover_text(i18n::t("preview.tool.delete_title"))
-                .clicked()
-                && view.editor.delete_selected()
-            {
-                view.dirty = true;
-            }
-            if ui
-                .add_enabled(!view.busy, |ui: &mut Ui| {
-                    design::icon_button(ui, "redo", &i18n::t("preview.tool.redo"))
-                })
-                .clicked()
-            {
-                if !view.editor.redo() && view.transform_can_redo {
-                    commands.push(PreviewCommand::RedoTransform);
-                }
-                view.dirty = true;
-            }
-            if ui
-                .add_enabled(!view.busy, |ui: &mut Ui| {
-                    design::icon_button(ui, "undo", &i18n::t("preview.tool.undo"))
-                })
-                .clicked()
-            {
-                if !view.editor.undo() && view.transform_can_undo {
-                    commands.push(PreviewCommand::UndoTransform);
-                }
-                view.dirty = true;
-            }
-        });
-    });
-}
-
-fn status_bar(ui: &mut Ui, view: &mut PreviewView, _commands: &mut Vec<PreviewCommand>) {
-    ui.horizontal(|ui| {
-        let room = (ui.available_width() - 208.0).max(60.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(room, 30.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.5));
-                note_ui(ui, view);
-            },
+    let first = Color32::from_rgb(start[0], start[1], start[2]);
+    let last = Color32::from_rgb(end[0], end[1], end[2]);
+    if start == end {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8),
+            first,
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            let rect = if view.canvas_rect.width() > 0.0 {
-                view.canvas_rect
-            } else {
-                ui.ctx().content_rect()
-            };
-            if design::icon_button(ui, "plus", &i18n::t("preview.zoom.in")).clicked() {
-                view.zoom_step(rect, true, None);
-            }
-            let percent = view.zoom_percent(rect);
-            let label = if view.is_fit() {
-                format!("{}  {percent:.0}%", i18n::t("preview.zoom.fit"))
-            } else {
-                format!("{percent:.0}%")
-            };
-            let toggle = ui
-                .add(egui::Button::new(RichText::new(label).size(12.5)).frame(false))
-                .on_hover_text(i18n::t("preview.zoom.toggle_title"));
-            toggle.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::accesskit::Role::Button,
-                    true,
-                    i18n::t("preview.zoom.toggle_title"),
-                )
-            });
-            if toggle.clicked() {
-                view.toggle_fit(rect);
-            }
-            if design::icon_button(ui, "minus", &i18n::t("preview.zoom.out")).clicked() {
-                view.zoom_step(rect, false, None);
-            }
-        });
-    });
-}
+        return;
+    }
+    let radius = radius.clamp(0.0, (rect.width() * 0.5).min(rect.height() * 0.5));
+    let color_at = |point: Pos2| -> Color32 {
+        let tx = ((point.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let ty = ((point.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        first.lerp_to_gamma(last, (tx + ty) * 0.5)
+    };
+    let mut mesh = egui::Mesh::default();
+    if radius <= 0.0 {
+        for point in [
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ] {
+            mesh.colored_vertex(point, color_at(point));
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(mesh));
+        return;
+    }
 
-fn beautify_colors(preset: &str) -> ([u8; 3], [u8; 3]) {
-    BEAUTIFY_PRESETS
-        .iter()
-        .find(|(id, _, _, _)| *id == preset)
-        .map(|(_, _, start, end)| (*start, *end))
-        .unwrap_or(([0xF4, 0xF1, 0xEA], [0xF4, 0xF1, 0xEA]))
+    const ARC_STEPS: usize = 6;
+    let center = rect.center();
+    mesh.colored_vertex(center, color_at(center));
+    let corners = [
+        (
+            Pos2::new(rect.left() + radius, rect.top() + radius),
+            std::f32::consts::PI,
+            1.5 * std::f32::consts::PI,
+        ),
+        (
+            Pos2::new(rect.right() - radius, rect.top() + radius),
+            -0.5 * std::f32::consts::PI,
+            0.0,
+        ),
+        (
+            Pos2::new(rect.right() - radius, rect.bottom() - radius),
+            0.0,
+            0.5 * std::f32::consts::PI,
+        ),
+        (
+            Pos2::new(rect.left() + radius, rect.bottom() - radius),
+            0.5 * std::f32::consts::PI,
+            std::f32::consts::PI,
+        ),
+    ];
+    let mut perimeter: Vec<Pos2> = Vec::with_capacity(4 * (ARC_STEPS + 1));
+    for (arc_center, start_angle, end_angle) in corners {
+        for step in 0..=ARC_STEPS {
+            let frac = step as f32 / ARC_STEPS as f32;
+            let angle = start_angle + (end_angle - start_angle) * frac;
+            let point = Pos2::new(
+                (arc_center.x + radius * angle.cos()).clamp(rect.left(), rect.right()),
+                (arc_center.y + radius * angle.sin()).clamp(rect.top(), rect.bottom()),
+            );
+            if perimeter
+                .last()
+                .is_none_or(|prev| prev.distance(point) > 1e-4)
+            {
+                perimeter.push(point);
+            }
+        }
+    }
+    if perimeter.len() > 1 && perimeter.first().unwrap().distance(*perimeter.last().unwrap()) <= 1e-4
+    {
+        perimeter.pop();
+    }
+    for &point in &perimeter {
+        mesh.colored_vertex(point, color_at(point));
+    }
+    let count = perimeter.len();
+    for i in 0..count {
+        let a = 1 + i as u32;
+        let b = 1 + ((i + 1) % count) as u32;
+        mesh.add_triangle(0, a, b);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn image_corner_radius_for(radius: u32, scale: f32) -> u8 {
     (radius as f32 * scale).round().clamp(0.0, 255.0) as u8
 }
 
-/// 预设渐变背景：与导出同一组起止色，沿左上→右下方向插值。
-fn paint_gradient_rect(painter: &egui::Painter, rect: Rect, start: [u8; 3], end: [u8; 3]) {
-    if start == end {
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(start[0], start[1], start[2]));
-        return;
-    }
-    let first = Color32::from_rgb(start[0], start[1], start[2]);
-    let last = Color32::from_rgb(end[0], end[1], end[2]);
-    let mid = Color32::from_rgb(
-        ((u16::from(start[0]) + u16::from(end[0])) / 2) as u8,
-        ((u16::from(start[1]) + u16::from(end[1])) / 2) as u8,
-        ((u16::from(start[2]) + u16::from(end[2])) / 2) as u8,
-    );
-    let mut mesh = egui::Mesh::default();
-    let base = mesh.vertices.len() as u32;
-    mesh.colored_vertex(rect.left_top(), first);
-    mesh.colored_vertex(rect.right_top(), mid);
-    mesh.colored_vertex(rect.right_bottom(), last);
-    mesh.colored_vertex(rect.left_bottom(), mid);
-    mesh.add_triangle(base, base + 1, base + 2);
-    mesh.add_triangle(base, base + 2, base + 3);
-    painter.add(egui::Shape::mesh(mesh));
-}
-
-/// 画布：图像、标注、裁剪层、OCR/二维码高亮与指针交互。
+/// 画布：图像、GPU 实时美化背景/阴影/圆角、标注、裁剪层、OCR/二维码高亮与悬浮岛浮层。
 fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand>) {
+    let palette = Palette::from_ui(ui);
     let rect = ui.available_rect_before_wrap();
     view.canvas_rect = rect;
     if rect.width() < 32.0 || rect.height() < 32.0 {
@@ -1434,18 +1803,6 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     }
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let painter = ui.painter().with_clip_rect(rect);
-    if view.load_error.is_none() && view.loaded && !view.export.apply_beautify {
-        let transform = view.frame_view(rect);
-        let bounds = Rect::from_min_size(transform.origin, view.image_size() * transform.scale);
-        ui.painter().with_clip_rect(rect).add(
-            egui::epaint::RectShape::filled(
-                bounds.translate(Vec2::new(0.0, 4.0)),
-                2,
-                Color32::from_black_alpha(40),
-            )
-            .with_blur_width(16.0),
-        );
-    }
 
     if view.load_error.is_some() || !view.loaded {
         painter.text(
@@ -1455,7 +1812,7 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
                 .clone()
                 .unwrap_or_else(|| i18n::t("preview.note.loading")),
             egui::FontId::proportional(14.0),
-            ui.visuals().weak_text_color(),
+            palette.muted,
         );
         if ui
             .put(
@@ -1475,35 +1832,63 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     let view_transform = view.frame_view(rect);
     let display = view.image_size() * view_transform.scale;
     let image_rect = Rect::from_min_size(view_transform.origin, display);
-    // 美化预览与 `beautify::layout` 同几何：留白 + 圆角 + 阴影边距。
+
+    // 美化预览与 `beautify::layout` / `beautify::apply` 同源几何与配色。
     let mut image_corner_radius = 0u8;
     if view.export.apply_beautify {
-        let options = &view.export.beautify;
-        let layout = crate::beautify::layout(view.size.0, view.size.1, options);
+        let options = view.export.beautify.clone().sanitized();
+        let layout = crate::beautify::layout(view.size.0, view.size.1, &options);
         let scale = view_transform.scale;
-        let (start, end) = beautify_colors(&options.preset);
+        let (start, end) = crate::beautify::preset_colors(&options.preset);
         let inset = (layout.padding + layout.shadow_margin) as f32 * scale;
-        paint_gradient_rect(&painter, image_rect.expand(inset), start, end);
+        let backdrop_rect = image_rect.expand(inset);
+        painter.add(
+            egui::epaint::RectShape::filled(
+                backdrop_rect.translate(Vec2::new(0.0, 6.0)),
+                CornerRadius::same(4),
+                Color32::from_black_alpha(palette.floating_shadow_alpha),
+            )
+            .with_blur_width(18.0),
+        );
+        paint_rounded_gradient_rect(&painter, backdrop_rect, 0.0, start, end);
+        painter.rect_stroke(
+            backdrop_rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, palette.line.gamma_multiply(0.8)),
+            StrokeKind::Inside,
+        );
         if layout.shadow_margin > 0 {
-            let dy = (layout.shadow_margin / 5).max(1) as f32 * scale;
+            let dy = crate::beautify::shadow_offset_y(layout.shadow_margin) * scale;
+            let blur = (crate::beautify::shadow_blur_radius(layout.shadow_margin) * 2.4 * scale)
+                .clamp(2.0, 96.0);
             let radius = image_corner_radius_for(layout.radius, scale);
             painter.add(
                 egui::epaint::RectShape::filled(
                     image_rect.translate(Vec2::new(0.0, dy)),
-                    egui::CornerRadius::same(radius),
-                    Color32::from_black_alpha(90),
+                    CornerRadius::same(radius),
+                    Color32::from_black_alpha(97),
                 )
-                .with_blur_width(layout.shadow_margin as f32 * scale),
+                .with_blur_width(blur),
             );
         }
         image_corner_radius = image_corner_radius_for(layout.radius, scale);
+    } else {
+        painter.add(
+            egui::epaint::RectShape::filled(
+                image_rect.translate(Vec2::new(0.0, 5.0)),
+                CornerRadius::same(2),
+                Color32::from_black_alpha(palette.floating_shadow_alpha),
+            )
+            .with_blur_width(18.0),
+        );
     }
+
     if let Some(texture) = &view.texture {
         if image_corner_radius > 0 {
             painter.add(
                 egui::epaint::RectShape::filled(
                     image_rect,
-                    egui::CornerRadius::same(image_corner_radius),
+                    CornerRadius::same(image_corner_radius),
                     Color32::WHITE,
                 )
                 .with_texture(
@@ -1520,29 +1905,38 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
             );
         }
     }
+    if !view.export.apply_beautify {
+        painter.rect_stroke(
+            image_rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, palette.line),
+            StrokeKind::Outside,
+        );
+    }
 
     // 裁剪层。
     if let Some(crop) = view.crop {
         let (x, y, width, height) = crop.rect();
         let crop_rect = view_transform.rect(x, y, width, height);
-        let dim = Color32::from_rgba_unmultiplied(2, 6, 23, 140);
+        let dim = Color32::from_rgba_unmultiplied(8, 12, 22, 145);
         for area in subtract(rect, crop_rect) {
             painter.rect_filled(area, 0.0, dim);
         }
         painter.rect_stroke(
             crop_rect,
             0.0,
-            Stroke::new(1.5, ui.visuals().selection.bg_fill),
+            Stroke::new(1.5, palette.accent),
             StrokeKind::Inside,
         );
         let label = format!("{:.0} × {:.0}", width, height);
-        painter.text(
-            crop_rect.left_top() + Vec2::new(4.0, -18.0),
-            Align2::LEFT_BOTTOM,
-            label,
-            egui::FontId::proportional(12.0),
-            Color32::WHITE,
+        let badge_pos = Pos2::new(crop_rect.left() + 4.0, (crop_rect.top() - 8.0).max(rect.top() + 20.0));
+        let galley = painter.layout_no_wrap(label, egui::FontId::monospace(12.0), palette.on_accent);
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(badge_pos.x, badge_pos.y - galley.size().y - 6.0),
+            galley.size() + Vec2::new(12.0, 6.0),
         );
+        painter.rect_filled(badge_rect, CornerRadius::same(6), palette.accent);
+        painter.galley(badge_rect.min + Vec2::new(6.0, 3.0), galley, palette.on_accent);
     }
 
     // 标注与草稿。
@@ -1554,24 +1948,14 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         draft.as_ref(),
         view.editor
             .selected_index()
-            .map(|index| (index, ui.visuals().selection.bg_fill)),
+            .map(|index| (index, palette.accent)),
         view_transform.scale,
     );
     if view.ocr.open {
-        super::ocr::paint_highlights(
-            &painter,
-            view_transform,
-            &view.ocr,
-            ui.visuals().selection.bg_fill,
-        );
+        super::ocr::paint_highlights(&painter, view_transform, &view.ocr, palette.accent);
     }
     if view.qr.open {
-        super::qr::paint_highlights(
-            &painter,
-            view_transform,
-            &view.qr,
-            ui.visuals().selection.bg_fill,
-        );
+        super::qr::paint_highlights(&painter, view_transform, &view.qr, palette.accent);
     }
 
     interaction(ui, view, &response, rect, view_transform, commands);
@@ -1579,20 +1963,281 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     // 文字编辑：放在画布上层，提交/取消按钮保证鼠标可完成。
     text_editor(ui, view, view_transform, rect);
 
-    // 裁剪确认条。
+    // 悬浮轻 HUD：尺寸与瞬态状态提示、缩放轻浮标、底部居中标注悬浮岛与上下文样式胶囊。
+    floating_hud_pill(ui, view, rect);
+    floating_zoom_pill(ui, view, rect);
     if view.crop.is_some() {
-        let bar = Rect::from_min_size(
-            Pos2::new(rect.center().x - 150.0, rect.bottom() - 44.0),
-            Vec2::new(300.0, 34.0),
-        );
-        egui::Area::new(egui::Id::unique("preview-crop-bar"))
-            .fixed_pos(bar.min)
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
+        floating_crop_bar(ui, view, rect, commands);
+    } else {
+        floating_annotation_island(ui, view, rect, commands);
+        if !view.ocr.open && !view.qr.open && view.editor.text.is_none() {
+            floating_style_capsule(ui, view, rect);
+        }
+    }
+}
+
+fn floating_hud_pill(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
+    let palette = Palette::from_ui(ui);
+    let status = active_status_notice(ui, view);
+    let show_dims = view.size.0 > 0 && view.size.1 > 0;
+    if status.is_none() && !show_dims {
+        return;
+    }
+    egui::Area::new(Id::unique("preview-hud-pill"))
+        .pivot(Align2::LEFT_TOP)
+        .fixed_pos(Pos2::new(canvas_rect.left() + 12.0, canvas_rect.top() + 10.0))
+        .constrain_to(canvas_rect.shrink(8.0))
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if show_dims {
+                    let dims = i18n::tp(
+                        "preview.zoom.dimensions",
+                        &[
+                            ("width", &view.size.0.to_string()),
+                            ("height", &view.size.1.to_string()),
+                        ],
+                    );
+                    EguiFrame::new()
+                        .fill(palette.elevated.gamma_multiply(0.92))
+                        .stroke(Stroke::new(1.0, palette.line))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(9, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(dims)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(palette.muted),
+                            );
+                        });
+                }
+                if let Some((text, is_error)) = status {
+                    let tone = if is_error {
+                        BadgeTone::Danger
+                    } else {
+                        BadgeTone::Neutral
+                    };
+                    design::status_badge(ui, &text, tone);
+                }
+            });
+        });
+}
+
+fn floating_zoom_pill(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
+    let palette = Palette::from_ui(ui);
+    let compact = canvas_rect.width() < 760.0
+        || (view.tool_island_rect.width() > 0.0
+            && view.tool_island_rect.right() + 185.0 > canvas_rect.right());
+    let (pivot, pos) = if compact {
+        (
+            Align2::RIGHT_TOP,
+            Pos2::new(canvas_rect.right() - 12.0, canvas_rect.top() + 10.0),
+        )
+    } else {
+        (
+            Align2::RIGHT_BOTTOM,
+            Pos2::new(canvas_rect.right() - 12.0, canvas_rect.bottom() - 14.0),
+        )
+    };
+    egui::Area::new(Id::unique("preview-zoom-pill"))
+        .pivot(pivot)
+        .fixed_pos(pos)
+        .constrain_to(canvas_rect.shrink(8.0))
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            design::floating_island(ui)
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(i18n::t("preview.crop.hint"));
-                        if ui.button(i18n::t("preview.crop.confirm")).clicked() {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if design::icon_button(ui, "minus", &i18n::t("preview.zoom.out")).clicked()
+                        {
+                            view.zoom_step(canvas_rect, false, None);
+                        }
+                        let percent = view.zoom_percent(canvas_rect).round() as i32;
+                        let badge = i18n::tp(
+                            "preview.zoom.badge",
+                            &[("percent", &percent.to_string())],
+                        );
+                        let label = if view.is_fit() {
+                            format!("{} {badge}", i18n::t("preview.zoom.fit"))
+                        } else {
+                            badge
+                        };
+                        let toggle = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(palette.ink),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(i18n::t("preview.zoom.toggle_title"));
+                        toggle.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::accesskit::Role::Button,
+                                true,
+                                i18n::t("preview.zoom.toggle_title"),
+                            )
+                        });
+                        if toggle.clicked() {
+                            view.toggle_fit(canvas_rect);
+                        }
+                        if design::icon_button(ui, "plus", &i18n::t("preview.zoom.in")).clicked() {
+                            view.zoom_step(canvas_rect, true, None);
+                        }
+                    });
+                });
+        });
+}
+
+fn floating_annotation_island(
+    ui: &mut Ui,
+    view: &mut PreviewView,
+    canvas_rect: Rect,
+    commands: &mut Vec<PreviewCommand>,
+) {
+    let area = egui::Area::new(Id::unique("preview-tool-island"))
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(Pos2::new(
+            canvas_rect.center().x,
+            canvas_rect.bottom() - 14.0,
+        ))
+        .constrain_to(canvas_rect.shrink(8.0))
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            design::floating_island(ui)
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if annotation_toolbar_ui(ui, &mut view.editor) {
+                            view.dismiss_recognition();
+                            view.dirty = true;
+                        }
+                        bar_divider(ui);
+                        if ui
+                            .add_enabled(!view.busy, |ui: &mut Ui| {
+                                design::icon_button_with_tip(
+                                    ui,
+                                    "undo",
+                                    &i18n::t("preview.tool.undo"),
+                                    &i18n::t("preview.tool.undo_title"),
+                                )
+                            })
+                            .clicked()
+                        {
+                            if !view.editor.undo() && view.transform_can_undo {
+                                commands.push(PreviewCommand::UndoTransform);
+                            }
+                            view.dirty = true;
+                        }
+                        if ui
+                            .add_enabled(!view.busy, |ui: &mut Ui| {
+                                design::icon_button_with_tip(
+                                    ui,
+                                    "redo",
+                                    &i18n::t("preview.tool.redo"),
+                                    &i18n::t("preview.tool.redo_title"),
+                                )
+                            })
+                            .clicked()
+                        {
+                            if !view.editor.redo() && view.transform_can_redo {
+                                commands.push(PreviewCommand::RedoTransform);
+                            }
+                            view.dirty = true;
+                        }
+                        let delete_enabled =
+                            !view.busy && view.editor.selected_index().is_some();
+                        if ui
+                            .add_enabled(delete_enabled, |ui: &mut Ui| {
+                                design::icon_button_with_tip(
+                                    ui,
+                                    "trash",
+                                    &i18n::t("preview.tool.delete"),
+                                    &i18n::t("preview.tool.delete_title"),
+                                )
+                            })
+                            .clicked()
+                            && view.editor.delete_selected()
+                        {
+                            view.dirty = true;
+                        }
+                    });
+                });
+        });
+    view.tool_island_rect = area.response.rect;
+}
+
+fn floating_style_capsule(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
+    let anchor_y = if view.tool_island_rect.height() > 0.0 {
+        view.tool_island_rect.top() - 8.0
+    } else {
+        canvas_rect.bottom() - 64.0
+    };
+    egui::Area::new(Id::unique("preview-style-capsule"))
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(Pos2::new(canvas_rect.center().x, anchor_y))
+        .constrain_to(canvas_rect.shrink(8.0))
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            design::floating_island(ui)
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.set_max_width((canvas_rect.width() - 32.0).max(200.0));
+                    let editing_selected = view.editor.selected_annotation().is_some();
+                    let style_changed = ui
+                        .add_enabled_ui(!view.busy, |ui| style_panel_ui(ui, &mut view.editor))
+                        .inner;
+                    if style_changed {
+                        if !editing_selected {
+                            view.style_touched = true;
+                        }
+                        view.dirty = true;
+                    }
+                });
+        });
+}
+
+fn floating_crop_bar(
+    ui: &mut Ui,
+    view: &mut PreviewView,
+    canvas_rect: Rect,
+    commands: &mut Vec<PreviewCommand>,
+) {
+    let palette = Palette::from_ui(ui);
+    egui::Area::new(Id::unique("preview-crop-bar"))
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(Pos2::new(
+            canvas_rect.center().x,
+            canvas_rect.bottom() - 14.0,
+        ))
+        .constrain_to(canvas_rect.shrink(8.0))
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            design::floating_island(ui)
+                .corner_radius(CornerRadius::same(13))
+                .inner_margin(egui::Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new(i18n::t("preview.crop.hint"))
+                                .size(12.5)
+                                .color(palette.muted),
+                        );
+                        if ui
+                            .add(design::primary(ui, i18n::t("preview.crop.confirm")).min_size(Vec2::new(68.0, 28.0)))
+                            .clicked()
+                        {
                             if let Some((x, y, width, height)) = view.crop_rect_pixels() {
                                 if width >= MIN_CROP_EDGE && height >= MIN_CROP_EDGE {
                                     commands.push(PreviewCommand::Crop {
@@ -1614,8 +2259,7 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
                         }
                     });
                 });
-            });
-    }
+        });
 }
 
 fn interaction(

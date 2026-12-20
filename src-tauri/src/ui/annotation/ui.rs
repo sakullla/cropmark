@@ -6,11 +6,13 @@
 //! 才做真实像素运算），贴纸在画布上用字形占位。
 
 use egui::{
-    Align2, Color32, FontId, Painter, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind,
-    Ui, Vec2,
+    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
 use crate::annotate::Annotation;
+use crate::ui::design::{self, BadgeTone};
+use crate::ui::theme::Palette;
 
 use super::editor::{bounds_of, AnnotationEditor, STICKER_SIZES};
 use super::registry::{self, ToolId, ToolMode};
@@ -81,21 +83,29 @@ pub fn paint_annotations(
     }
 }
 
-/// 选中框：虚线包围盒（帧坐标经 `FrameView` 映射）。
+/// 选中框：虚线包围盒 + 四角微圆点手柄（帧坐标经 `FrameView` 映射）。
 fn paint_selection_box(painter: &Painter, view: FrameView, op: &Annotation, color: Color32) {
     let Some((x, y, width, height)) = bounds_of(op) else {
         return;
     };
-    let rect = view.rect(x, y, width, height).expand(3.0);
-    let stroke = Stroke::new(1.0, color);
-    let corners = [
+    let rect = view.rect(x, y, width, height).expand(4.0);
+    let stroke = Stroke::new(1.25, color);
+    let edges = [
         (rect.left_top(), rect.right_top()),
         (rect.right_top(), rect.right_bottom()),
         (rect.right_bottom(), rect.left_bottom()),
         (rect.left_bottom(), rect.left_top()),
     ];
-    for (from, to) in corners {
-        painter.extend(egui::Shape::dashed_line(&[from, to], stroke, 6.0, 4.0));
+    for (from, to) in edges {
+        painter.extend(egui::Shape::dashed_line(&[from, to], stroke, 5.0, 3.5));
+    }
+    for corner in [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ] {
+        painter.circle(corner, 3.0, Color32::WHITE, Stroke::new(1.25, color));
     }
 }
 
@@ -453,124 +463,507 @@ pub fn paint_annotation(
     }
 }
 
-/// 绘制标注工具条（竖排），返回是否有状态变化。
+fn island_tool_button(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    tip: &str,
+    selected: bool,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 32.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    let palette = Palette::from_ui(ui);
+    let hover_t = ui
+        .ctx()
+        .animate_bool(response.id.with("tool-hover"), response.hovered());
+    let fill = if selected {
+        palette.accent_soft
+    } else if hover_t > 0.0 {
+        Color32::TRANSPARENT.lerp_to_gamma(palette.hover, hover_t)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if response.has_focus() {
+        Stroke::new(1.5, palette.accent)
+    } else if selected {
+        Stroke::new(1.0, palette.accent.gamma_multiply(0.45))
+    } else {
+        Stroke::NONE
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(9), fill, stroke, StrokeKind::Inside);
+    let tint = if !ui.is_enabled() {
+        palette.muted.gamma_multiply(0.55)
+    } else if selected {
+        palette.accent
+    } else if response.hovered() {
+        palette.ink
+    } else {
+        palette.muted
+    };
+    design::paint(ui, icon, rect.center(), Vec2::splat(18.0), tint);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+}
+
+fn color_swatch(
+    ui: &mut Ui,
+    preset: &str,
+    selected: bool,
+    aria_prefix: &str,
+) -> Response {
+    let tint = color(preset);
+    let palette = Palette::from_ui(ui);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::RadioButton,
+            ui.is_enabled(),
+            selected,
+            format!("{aria_prefix} {preset}"),
+        )
+    });
+    let painter = ui.painter();
+    let display_tint = if ui.is_enabled() {
+        tint
+    } else {
+        tint.gamma_multiply(0.45)
+    };
+    painter.circle_filled(rect.center(), 7.5, display_tint);
+    painter.circle_stroke(
+        rect.center(),
+        7.5,
+        Stroke::new(0.75, palette.line_strong.gamma_multiply(0.6)),
+    );
+    if selected || response.hovered() || response.has_focus() {
+        let ring = if response.has_focus() {
+            palette.accent
+        } else if selected {
+            palette.ink
+        } else {
+            palette.muted
+        };
+        painter.circle_stroke(rect.center(), 10.0, Stroke::new(1.5, ring));
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(aria_prefix.to_owned())
+}
+
+fn capsule_divider(ui: &mut Ui) {
+    let palette = Palette::from_ui(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 20.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.center().x, rect.top() + 2.0),
+            Pos2::new(rect.center().x, rect.bottom() - 2.0),
+        ],
+        Stroke::new(1.0, palette.line),
+    );
+}
+
+/// 绘制底部悬浮标注工具岛内的水平工具组（主工具直达 + 次级工具收进「更多」弹层），
+/// 返回是否有工具切换。
 pub fn annotation_toolbar_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
     let mut changed = false;
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
-        let mut separated = false;
-        for tool in super::registry::all_tools() {
-            if !editor.enabled.contains(&tool) {
-                continue;
-            }
-            if !tool.primary() && !separated {
-                ui.separator();
-                separated = true;
-            }
+    let primary: Vec<ToolId> = registry::primary_tools()
+        .filter(|tool| editor.enabled.contains(tool))
+        .collect();
+    let secondary: Vec<ToolId> = registry::more_tools()
+        .filter(|tool| editor.enabled.contains(tool))
+        .collect();
+
+    let mut more_rect: Option<Rect> = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for tool in primary {
             let selected = editor.tool == tool;
-            let response = crate::ui::design::nav(ui, tool.id(), &tool.label(), selected, 37.0)
-                .on_hover_text(tool.title());
+            let response = island_tool_button(ui, tool.id(), &tool.label(), &tool.title(), selected);
             if response.clicked() {
                 editor.select_tool(tool);
                 changed = true;
             }
         }
+        if !secondary.is_empty() {
+            let active_secondary = secondary.iter().copied().find(|tool| editor.tool == *tool);
+            if let Some(tool) = active_secondary {
+                let response =
+                    island_tool_button(ui, tool.id(), &tool.label(), &tool.title(), true);
+                if response.clicked() {
+                    editor.more_open = !editor.more_open;
+                    editor.mark_dirty();
+                }
+            }
+            let more_label = crate::i18n::t("preview.tool.more");
+            let more_tip = crate::i18n::t("preview.tool.more_title");
+            let more = island_tool_button(
+                ui,
+                "more",
+                &more_label,
+                &more_tip,
+                editor.more_open || active_secondary.is_some(),
+            );
+            more_rect = Some(more.rect);
+            if more.clicked() {
+                editor.more_open = !editor.more_open;
+                editor.mark_dirty();
+            }
+        } else {
+            editor.more_open = false;
+        }
+    });
+
+    if editor.more_open && !secondary.is_empty() {
+        if let Some(anchor) = more_rect {
+            let bounds = ui.ctx().content_rect().shrink(8.0);
+            egui::Area::new(egui::Id::unique("preview-more-tools-popover"))
+                .pivot(Align2::CENTER_BOTTOM)
+                .fixed_pos(Pos2::new(anchor.center().x, anchor.top() - 10.0))
+                .constrain_to(bounds)
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    design::floating_island(ui)
+                        .inner_margin(egui::Margin::symmetric(8, 8))
+                        .show(ui, |ui| {
+                            ui.set_max_width(240.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                for tool in &secondary {
+                                    let selected = editor.tool == *tool;
+                                    let response = island_tool_button(
+                                        ui,
+                                        tool.id(),
+                                        &tool.label(),
+                                        &tool.title(),
+                                        selected,
+                                    );
+                                    if response.clicked() {
+                                        editor.select_tool(*tool);
+                                        editor.more_open = false;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        });
+                });
+        }
+    }
+
+    changed
+}
+
+/// 按需浮现的上下文样式胶囊内容：
+/// - 选中画布已有图元时，就地修改该图元的颜色/线宽/字号/参数并推入单步撤销；
+/// - 未选中图元时，修改当前标注工具的模式与默认样式。
+pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
+    if let Some(selected) = editor.selected_annotation().cloned() {
+        return selected_style_panel_ui(ui, editor, &selected);
+    }
+    tool_style_panel_ui(ui, editor)
+}
+
+fn selected_style_panel_ui(
+    ui: &mut Ui,
+    editor: &mut AnnotationEditor,
+    selected: &Annotation,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        design::status_badge(
+            ui,
+            &crate::i18n::t("preview.style.selected_hint"),
+            BadgeTone::Accent,
+        );
+
+        // 颜色就地修改
+        if let Some(current_color) = annotation_color(selected) {
+            capsule_divider(ui);
+            let color_prefix = crate::i18n::t("preview.style.color");
+            for preset in registry::STYLE_COLORS {
+                let active = current_color.eq_ignore_ascii_case(preset);
+                if color_swatch(ui, preset, active, &color_prefix).clicked()
+                    && editor.set_selected_color(preset)
+                {
+                    changed = true;
+                }
+            }
+        }
+
+        // 线宽就地修改
+        if let Some(current_width) = annotation_stroke_width(selected) {
+            capsule_divider(ui);
+            let effective = current_width.unwrap_or(3.0);
+            for width in registry::STYLE_WIDTHS {
+                let active = (effective - width).abs() < f64::EPSILON;
+                let label = width_label(width);
+                if design::line_weight(ui, &label, active, width as f32).clicked()
+                    && editor.set_selected_stroke_width(width)
+                {
+                    changed = true;
+                }
+            }
+        }
+
+        // 字号就地修改
+        if let Some(current_size) = annotation_text_size(selected) {
+            capsule_divider(ui);
+            for size in registry::STYLE_TEXT_SIZES {
+                let active = (current_size - size).abs() < f64::EPSILON;
+                if design::choice(ui, &text_size_label(size), active, None).clicked()
+                    && editor.set_selected_text_size(size)
+                {
+                    changed = true;
+                }
+            }
+        }
+
+        // 专属参数就地修改
+        match selected {
+            Annotation::Spotlight { dim, .. } => {
+                capsule_divider(ui);
+                let mut value = *dim;
+                let response = ui.add(
+                    egui::Slider::new(&mut value, 0.15..=0.9)
+                        .text(crate::i18n::t("preview.style.dim")),
+                );
+                if editor.edit_selected_slider(
+                    response.changed(),
+                    response.dragged(),
+                    response.drag_stopped(),
+                    |op| {
+                        if let Annotation::Spotlight { dim, .. } = op {
+                            let next = value.clamp(0.05, 0.95);
+                            if (*dim - next).abs() >= f64::EPSILON {
+                                *dim = next;
+                                return true;
+                            }
+                        }
+                        false
+                    },
+                ) {
+                    changed = true;
+                }
+            }
+            Annotation::Magnifier { zoom, .. } => {
+                capsule_divider(ui);
+                let mut value = *zoom;
+                let response = ui.add(
+                    egui::Slider::new(
+                        &mut value,
+                        crate::annotate::MIN_MAGNIFIER_ZOOM..=crate::annotate::MAX_MAGNIFIER_ZOOM,
+                    )
+                    .text(crate::i18n::t("preview.style.zoom")),
+                );
+                if editor.edit_selected_slider(
+                    response.changed(),
+                    response.dragged(),
+                    response.drag_stopped(),
+                    |op| {
+                        if let Annotation::Magnifier { zoom, .. } = op {
+                            let next = value.clamp(
+                                crate::annotate::MIN_MAGNIFIER_ZOOM,
+                                crate::annotate::MAX_MAGNIFIER_ZOOM,
+                            );
+                            if (*zoom - next).abs() >= f64::EPSILON {
+                                *zoom = next;
+                                return true;
+                            }
+                        }
+                        false
+                    },
+                ) {
+                    changed = true;
+                }
+            }
+            Annotation::Mosaic { block, .. } => {
+                capsule_divider(ui);
+                let mut value = *block;
+                let response = ui.add(
+                    egui::Slider::new(&mut value, 4..=36)
+                        .text(crate::i18n::t("preview.tool.mosaic")),
+                );
+                if editor.edit_selected_slider(
+                    response.changed(),
+                    response.dragged(),
+                    response.drag_stopped(),
+                    |op| {
+                        if let Annotation::Mosaic { block, .. } = op {
+                            let next = value.clamp(2, 48);
+                            if *block != next {
+                                *block = next;
+                                return true;
+                            }
+                        }
+                        false
+                    },
+                ) {
+                    changed = true;
+                }
+            }
+            Annotation::Blur { sigma, .. } => {
+                capsule_divider(ui);
+                let mut value = *sigma;
+                let response = ui.add(
+                    egui::Slider::new(&mut value, 3.0..=48.0)
+                        .text(crate::i18n::t("preview.tool.blur")),
+                );
+                if editor.edit_selected_slider(
+                    response.changed(),
+                    response.dragged(),
+                    response.drag_stopped(),
+                    |op| {
+                        if let Annotation::Blur { sigma, .. } = op {
+                            let next = value.clamp(
+                                crate::annotate::MIN_BLUR_SIGMA,
+                                crate::annotate::MAX_BLUR_SIGMA,
+                            );
+                            if (*sigma - next).abs() >= f64::EPSILON {
+                                *sigma = next;
+                                return true;
+                            }
+                        }
+                        false
+                    },
+                ) {
+                    changed = true;
+                }
+            }
+            Annotation::Erase { color: fill, .. } => {
+                capsule_divider(ui);
+                let mut auto = fill.is_none();
+                if ui
+                    .checkbox(&mut auto, crate::i18n::t("preview.style.erase_auto"))
+                    .on_hover_text(crate::i18n::t("preview.style.erase_auto_title"))
+                    .changed()
+                {
+                    let next = if auto {
+                        None
+                    } else {
+                        Some(editor.style.color.clone())
+                    };
+                    if editor.set_selected_erase_fill(next) {
+                        changed = true;
+                    }
+                }
+                if !auto {
+                    let fill_prefix = crate::i18n::t("preview.style.erase_fill");
+                    for preset in registry::STYLE_COLORS {
+                        let active = fill
+                            .as_deref()
+                            .is_some_and(|current| current.eq_ignore_ascii_case(preset));
+                        if color_swatch(ui, preset, active, &fill_prefix).clicked()
+                            && editor.set_selected_erase_fill(Some(preset.to_owned()))
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            Annotation::Sticker { sticker, .. } => {
+                capsule_divider(ui);
+                for id in registry::STICKERS {
+                    let active = sticker == id;
+                    if design::choice(ui, registry::sticker_glyph(id), active, None)
+                        .on_hover_text(registry::sticker_label(id))
+                        .clicked()
+                        && editor.set_selected_sticker(id)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
     });
     changed
 }
 
-/// 当前工具的样式选项；放在画布上方的常驻区域。
-pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
+fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
     let mut changed = false;
     let tool = editor.tool;
+    let mut has_prev = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(
-            if ui.available_width() < 600.0 {
+            if ui.available_width() < 560.0 {
                 4.0
             } else {
-                6.0
+                5.0
             },
             4.0,
         );
         // 合并工具的模式切换。
         let modes: Vec<ToolMode> = tool.modes().iter().map(|entry| entry.mode).collect();
-        for mode in modes {
-            let response =
-                crate::ui::design::choice(ui, &mode_title(mode), editor.mode == mode, None);
-            if response.clicked() {
-                editor.set_mode(mode);
-                changed = true;
+        if !modes.is_empty() {
+            for mode in modes {
+                let response = design::choice(ui, &mode_title(mode), editor.mode == mode, None);
+                if response.clicked() {
+                    editor.set_mode(mode);
+                    changed = true;
+                }
             }
+            has_prev = true;
         }
 
         if tool_uses_color(tool) {
-            ui.separator();
+            if has_prev {
+                capsule_divider(ui);
+            }
+            let color_prefix = crate::i18n::t("preview.style.color");
             for preset in registry::STYLE_COLORS {
-                let tint = color(preset);
                 let selected = editor.style.color.eq_ignore_ascii_case(preset);
-                let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                let painter = ui.painter();
-                painter.circle_filled(rect.center(), 7.5, tint);
-                if selected {
-                    painter.circle_stroke(
-                        rect.center(),
-                        9.5,
-                        Stroke::new(1.5, ui.visuals().text_color()),
-                    );
-                }
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::accesskit::Role::Button,
-                        true,
-                        format!("{} {preset}", crate::i18n::t("preview.style.color")),
-                    )
-                });
-                if response.clicked() {
+                if color_swatch(ui, preset, selected, &color_prefix).clicked() {
                     editor.style.color = preset.to_owned();
                     editor.mark_dirty();
                     changed = true;
                 }
-                response.on_hover_text(crate::i18n::t("preview.style.color"));
             }
+            has_prev = true;
         }
 
         if tool_uses_width(tool) {
-            ui.separator();
+            if has_prev {
+                capsule_divider(ui);
+            }
             for width in registry::STYLE_WIDTHS {
                 let selected = editor.style.width_value() == Some(width);
-                let label = match width {
-                    2.0 => crate::i18n::t("preview.style.width_thin"),
-                    3.0 => crate::i18n::t("preview.style.width_normal"),
-                    _ => crate::i18n::t("preview.style.width_thick"),
-                };
-                if crate::ui::design::line_weight(ui, &label, selected, width as f32).clicked() {
+                if design::line_weight(ui, &width_label(width), selected, width as f32).clicked() {
                     editor.style.width = Some(width);
                     editor.mark_dirty();
                     changed = true;
                 }
             }
+            has_prev = true;
         }
 
         if tool_uses_text_size(tool) {
-            ui.separator();
+            if has_prev {
+                capsule_divider(ui);
+            }
             for size in registry::STYLE_TEXT_SIZES {
                 let selected = (editor.style.text_size_value() - size).abs() < f64::EPSILON;
-                let label = match size {
-                    14.0 => crate::i18n::t("preview.style.text_small"),
-                    22.0 => crate::i18n::t("preview.style.text_medium"),
-                    _ => crate::i18n::t("preview.style.text_large"),
-                };
-                if ui.selectable_label(selected, label).clicked() {
+                if design::choice(ui, &text_size_label(size), selected, None).clicked() {
                     editor.style.text_size = Some(size);
                     editor.mark_dirty();
                     changed = true;
                 }
             }
+            has_prev = true;
         }
 
         match tool {
             ToolId::Number => {
-                ui.separator();
+                if has_prev {
+                    capsule_divider(ui);
+                }
                 let mut start = editor.style.number_start;
                 if ui
                     .add(egui::DragValue::new(&mut start).range(1..=999).speed(1))
@@ -582,7 +975,9 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                 }
             }
             ToolId::Spotlight => {
-                ui.separator();
+                if has_prev {
+                    capsule_divider(ui);
+                }
                 let mut dim = editor.spotlight_dim;
                 if ui
                     .add(
@@ -597,7 +992,9 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                 }
             }
             ToolId::Magnifier => {
-                ui.separator();
+                if has_prev {
+                    capsule_divider(ui);
+                }
                 let mut zoom = editor.magnifier_zoom;
                 if ui
                     .add(
@@ -616,7 +1013,9 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                 }
             }
             ToolId::Erase => {
-                ui.separator();
+                if has_prev {
+                    capsule_divider(ui);
+                }
                 let mut auto = editor.erase_fill.is_none();
                 if ui
                     .checkbox(&mut auto, crate::i18n::t("preview.style.erase_auto"))
@@ -632,45 +1031,27 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                     changed = true;
                 }
                 if !auto {
+                    let fill_prefix = crate::i18n::t("preview.style.erase_fill");
                     for preset in registry::STYLE_COLORS {
-                        let tint = color(preset);
                         let selected = editor
                             .erase_fill
                             .as_deref()
                             .is_some_and(|fill| fill.eq_ignore_ascii_case(preset));
-                        let (rect, response) =
-                            ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                        let painter = ui.painter();
-                        painter.circle_filled(rect.center(), 7.5, tint);
-                        if selected {
-                            painter.circle_stroke(
-                                rect.center(),
-                                9.5,
-                                Stroke::new(1.5, ui.visuals().text_color()),
-                            );
-                        }
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::accesskit::Role::Button,
-                                true,
-                                format!("{} {preset}", crate::i18n::t("preview.style.erase_fill")),
-                            )
-                        });
-                        if response.clicked() {
+                        if color_swatch(ui, preset, selected, &fill_prefix).clicked() {
                             editor.erase_fill = Some(preset.to_owned());
                             editor.mark_dirty();
                             changed = true;
                         }
-                        response.on_hover_text(crate::i18n::t("preview.style.erase_fill"));
                     }
                 }
             }
             ToolId::Sticker => {
-                ui.separator();
+                if has_prev {
+                    capsule_divider(ui);
+                }
                 for (index, id) in registry::STICKERS.iter().enumerate() {
                     let selected = editor.sticker == index;
-                    if ui
-                        .selectable_label(selected, registry::sticker_glyph(id))
+                    if design::choice(ui, registry::sticker_glyph(id), selected, None)
                         .on_hover_text(registry::sticker_label(id))
                         .clicked()
                     {
@@ -679,7 +1060,7 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                         changed = true;
                     }
                 }
-                ui.separator();
+                capsule_divider(ui);
                 for size in STICKER_SIZES {
                     let selected = (editor.sticker_size - size).abs() < f64::EPSILON;
                     let label = crate::i18n::tp(
@@ -689,7 +1070,7 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                             ("value", &format!("{size:.0}px")),
                         ],
                     );
-                    if ui.selectable_label(selected, label).clicked() {
+                    if design::choice(ui, &label, selected, None).clicked() {
                         editor.sticker_size = size;
                         editor.mark_dirty();
                         changed = true;
@@ -700,6 +1081,59 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
         }
     });
     changed
+}
+
+fn annotation_color(op: &Annotation) -> Option<&str> {
+    match op {
+        Annotation::Arrow { color, .. }
+        | Annotation::Line { color, .. }
+        | Annotation::Rect { color, .. }
+        | Annotation::Ellipse { color, .. }
+        | Annotation::Highlighter { color, .. }
+        | Annotation::Pen { color, .. }
+        | Annotation::Text { color, .. }
+        | Annotation::Number { color, .. }
+        | Annotation::Bubble { color, .. }
+        | Annotation::Magnifier { color, .. } => Some(color.as_str()),
+        _ => None,
+    }
+}
+
+fn annotation_stroke_width(op: &Annotation) -> Option<Option<f64>> {
+    match op {
+        Annotation::Arrow { stroke_width, .. }
+        | Annotation::Line { stroke_width, .. }
+        | Annotation::Rect { stroke_width, .. }
+        | Annotation::Ellipse { stroke_width, .. }
+        | Annotation::Highlighter { stroke_width, .. }
+        | Annotation::Pen { stroke_width, .. } => Some(*stroke_width),
+        _ => None,
+    }
+}
+
+fn annotation_text_size(op: &Annotation) -> Option<f64> {
+    match op {
+        Annotation::Text { size, .. }
+        | Annotation::Number { size, .. }
+        | Annotation::Bubble { size, .. } => Some(*size),
+        _ => None,
+    }
+}
+
+fn width_label(width: f64) -> String {
+    match width {
+        2.0 => crate::i18n::t("preview.style.width_thin"),
+        3.0 => crate::i18n::t("preview.style.width_normal"),
+        _ => crate::i18n::t("preview.style.width_thick"),
+    }
+}
+
+fn text_size_label(size: f64) -> String {
+    match size {
+        14.0 => crate::i18n::t("preview.style.text_small"),
+        22.0 => crate::i18n::t("preview.style.text_medium"),
+        _ => crate::i18n::t("preview.style.text_large"),
+    }
 }
 
 /// 模式按钮的无障碍名用带快捷键的标题，和工具按钮的短标签区分开。
@@ -741,10 +1175,7 @@ fn tool_uses_text_size(tool: ToolId) -> bool {
 
 /// 画面上的提示条/状态文本，返回 `Response` 以便设置焦点或读屏。
 pub fn note_label(ui: &mut Ui, text: &str, error: bool) -> Response {
-    let color = if error {
-        ui.visuals().error_fg_color
-    } else {
-        ui.visuals().weak_text_color()
-    };
+    let palette = Palette::from_ui(ui);
+    let color = if error { palette.danger } else { palette.muted };
     ui.add(egui::Label::new(RichText::new(text).color(color)).wrap())
 }

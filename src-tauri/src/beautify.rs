@@ -127,6 +127,33 @@ pub fn shadow_margin(radius: u32, shadow: bool) -> u32 {
     (12 + radius / 2).clamp(12, 48)
 }
 
+/// 预设背景的起止 RGB 色值，与 `apply` 渐变渲染同源，未知预设回退到默认预设。
+pub fn preset_colors(id: &str) -> ([u8; 3], [u8; 3]) {
+    let preset = preset_by_id(id);
+    (
+        [preset.start.r, preset.start.g, preset.start.b],
+        [preset.end.r, preset.end.g, preset.end.b],
+    )
+}
+
+/// 阴影垂直偏移（物理像素），与 `paint_shadow` 同源，供预览 GPU 绘制对齐。
+pub fn shadow_offset_y(shadow_margin: u32) -> f32 {
+    if shadow_margin == 0 {
+        0.0
+    } else {
+        (shadow_margin / 5).max(1) as f32
+    }
+}
+
+/// 阴影盒式模糊半径（物理像素），与 `paint_shadow` 同源，供预览 GPU 绘制对齐。
+pub fn shadow_blur_radius(shadow_margin: u32) -> f32 {
+    if shadow_margin == 0 {
+        0.0
+    } else {
+        (shadow_margin / 3).max(1) as f32
+    }
+}
+
 pub fn layout(width: u32, height: u32, options: &BeautifyOptions) -> BeautifyLayout {
     let options = options.clone().sanitized();
     let padding = options.padding;
@@ -508,5 +535,18 @@ mod tests {
         let geom = layout(30, 10, &dirty);
         assert_eq!(geom.padding, MAX_PADDING);
         assert_eq!(geom.radius, 5);
+    }
+
+    #[test]
+    fn preset_colors_and_shadow_helpers_match_rasterizer() {
+        assert_eq!(
+            preset_colors("dawn"),
+            ([0xFD, 0xE6, 0x8A], [0xFB, 0x71, 0x85])
+        );
+        assert_eq!(preset_colors("unknown"), preset_colors(DEFAULT_PRESET));
+        assert_eq!(shadow_offset_y(0), 0.0);
+        assert_eq!(shadow_blur_radius(0), 0.0);
+        assert_eq!(shadow_offset_y(20), 4.0);
+        assert_eq!(shadow_blur_radius(20), 6.0);
     }
 }

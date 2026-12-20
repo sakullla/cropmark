@@ -191,8 +191,12 @@ pub struct AnnotationEditor {
     /// 文本输入框上一帧是否持有焦点；用于失焦自动提交。
     pub text_focus: bool,
     pub enabled: Vec<ToolId>,
+    /// 悬浮工具岛的「更多工具」弹层是否展开。
+    pub more_open: bool,
     drag: Option<DragDraft>,
     move_state: Option<MoveDraft>,
+    /// 选中图元通过滑块连续调节时的拖拽前快照，松手时一次性推入单步撤销。
+    style_draft: Option<(usize, Annotation)>,
     selected: Option<usize>,
     next_number: u32,
     frame: (f64, f64),
@@ -229,9 +233,11 @@ impl AnnotationEditor {
             text: None,
             text_focus: false,
             enabled,
+            more_open: false,
             style,
             drag: None,
             move_state: None,
+            style_draft: None,
             selected: None,
             next_number: registry::MIN_NUMBER_START,
             frame: (1.0, 1.0),
@@ -306,7 +312,9 @@ impl AnnotationEditor {
         self.redo.clear();
         self.drag = None;
         self.move_state = None;
+        self.style_draft = None;
         self.selected = None;
+        self.more_open = false;
         self.text = None;
         self.text_focus = false;
         self.dirty = true;
@@ -324,12 +332,14 @@ impl AnnotationEditor {
         if self.text.is_some() {
             return false;
         }
+        self.commit_style_draft();
         let Some(previous) = self.undo.pop() else {
             return false;
         };
         self.redo.push(std::mem::replace(&mut self.ops, previous));
         self.drag = None;
         self.move_state = None;
+        self.style_draft = None;
         self.selected = None;
         self.dirty = true;
         true
@@ -339,12 +349,14 @@ impl AnnotationEditor {
         if self.text.is_some() {
             return false;
         }
+        self.commit_style_draft();
         let Some(next) = self.redo.pop() else {
             return false;
         };
         self.undo.push(std::mem::replace(&mut self.ops, next));
         self.drag = None;
         self.move_state = None;
+        self.style_draft = None;
         self.selected = None;
         self.dirty = true;
         true
@@ -385,6 +397,7 @@ impl AnnotationEditor {
 
     /// 删除当前选中的图元；没有选中时返回 `false`。
     pub fn delete_selected(&mut self) -> bool {
+        self.commit_style_draft();
         let Some(index) = self.selected else {
             return false;
         };
@@ -401,6 +414,7 @@ impl AnnotationEditor {
 
     /// 命中测试并删除（右键）：返回是否删除。
     pub fn delete_at(&mut self, x: f64, y: f64) -> bool {
+        self.commit_style_draft();
         let Some(index) = self.hit(x, y) else {
             return false;
         };
@@ -448,6 +462,7 @@ impl AnnotationEditor {
         }
         // 与旧编辑器一致：切工具先提交进行中的文字并清空选中/拖移。
         self.commit_text();
+        self.commit_style_draft();
         self.tool = tool;
         if let Some(mode) = tool.default_mode() {
             self.mode = mode;
@@ -455,12 +470,36 @@ impl AnnotationEditor {
         self.selected = None;
         self.drag = None;
         self.move_state = None;
+        self.more_open = false;
         self.dirty = true;
     }
 
     /// 当前选中的图元下标。
     pub fn selected_index(&self) -> Option<usize> {
         self.selected.filter(|index| *index < self.ops.len())
+    }
+
+    /// 当前选中的图元引用。
+    pub fn selected_annotation(&self) -> Option<&Annotation> {
+        self.selected_index().and_then(|index| self.ops.get(index))
+    }
+
+    /// 选中图元对应的逻辑工具类型（用于按需渲染上下文样式胶囊）。
+    pub fn selected_tool(&self) -> Option<ToolId> {
+        self.selected_annotation().map(|op| match op {
+            Annotation::Arrow { .. } | Annotation::Line { .. } => ToolId::Arrow,
+            Annotation::Rect { .. } => ToolId::Rect,
+            Annotation::Ellipse { .. } => ToolId::Ellipse,
+            Annotation::Highlighter { .. } | Annotation::Pen { .. } => ToolId::Highlighter,
+            Annotation::Mosaic { .. } | Annotation::Blur { .. } => ToolId::Mosaic,
+            Annotation::Text { .. } => ToolId::Text,
+            Annotation::Number { .. } => ToolId::Number,
+            Annotation::Spotlight { .. } => ToolId::Spotlight,
+            Annotation::Magnifier { .. } => ToolId::Magnifier,
+            Annotation::Bubble { .. } => ToolId::Bubble,
+            Annotation::Sticker { .. } => ToolId::Sticker,
+            Annotation::Erase { .. } => ToolId::Erase,
+        })
     }
 
     /// 选中图元的近似包围盒（帧坐标）。
@@ -479,6 +518,7 @@ impl AnnotationEditor {
     }
 
     pub fn clear_selection(&mut self) {
+        self.commit_style_draft();
         if self.selected.take().is_some() {
             self.dirty = true;
         }
@@ -487,6 +527,7 @@ impl AnnotationEditor {
 
     /// 命中并选中一个图元；返回是否命中。
     pub fn select_at(&mut self, x: f64, y: f64) -> bool {
+        self.commit_style_draft();
         match self.hit(x, y) {
             Some(index) => {
                 self.selected = Some(index);
@@ -498,6 +539,255 @@ impl AnnotationEditor {
                 false
             }
         }
+    }
+
+    /// 将选中图元的离散样式变更推入单步撤销，并保留当前选中态。
+    fn mutate_selected<F>(&mut self, mutate: F) -> bool
+    where
+        F: FnOnce(&mut Annotation) -> bool,
+    {
+        self.commit_style_draft();
+        let Some(index) = self.selected_index() else {
+            return false;
+        };
+        let mut next = self.ops[index].clone();
+        if !mutate(&mut next) || next == self.ops[index] {
+            return false;
+        }
+        self.snapshot();
+        self.ops[index] = next;
+        self.selected = Some(index);
+        self.dirty = true;
+        true
+    }
+
+    /// 就地修改选中图元的颜色并推入单步撤销。
+    pub fn set_selected_color(&mut self, next_color: &str) -> bool {
+        self.mutate_selected(|op| match op {
+            Annotation::Arrow { color, .. }
+            | Annotation::Line { color, .. }
+            | Annotation::Rect { color, .. }
+            | Annotation::Ellipse { color, .. }
+            | Annotation::Highlighter { color, .. }
+            | Annotation::Pen { color, .. }
+            | Annotation::Text { color, .. }
+            | Annotation::Number { color, .. }
+            | Annotation::Bubble { color, .. }
+            | Annotation::Magnifier { color, .. } => {
+                if color.eq_ignore_ascii_case(next_color) {
+                    false
+                } else {
+                    *color = next_color.to_owned();
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地修改选中图元的线宽并推入单步撤销。
+    pub fn set_selected_stroke_width(&mut self, next_width: f64) -> bool {
+        if !next_width.is_finite() || next_width <= 0.0 {
+            return false;
+        }
+        self.mutate_selected(|op| match op {
+            Annotation::Arrow { stroke_width, .. }
+            | Annotation::Line { stroke_width, .. }
+            | Annotation::Rect { stroke_width, .. }
+            | Annotation::Ellipse { stroke_width, .. }
+            | Annotation::Highlighter { stroke_width, .. }
+            | Annotation::Pen { stroke_width, .. } => {
+                if stroke_width.is_some_and(|w| (w - next_width).abs() < f64::EPSILON) {
+                    false
+                } else {
+                    *stroke_width = Some(next_width);
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地修改选中文字/序号/气泡的字号并推入单步撤销。
+    pub fn set_selected_text_size(&mut self, next_size: f64) -> bool {
+        if !next_size.is_finite() || next_size < 8.0 {
+            return false;
+        }
+        self.mutate_selected(|op| match op {
+            Annotation::Text { size, .. }
+            | Annotation::Number { size, .. }
+            | Annotation::Bubble { size, .. } => {
+                if (*size - next_size).abs() < f64::EPSILON {
+                    false
+                } else {
+                    *size = next_size;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地修改选中擦除图元的填充模式（自动取样或固定色）并推入单步撤销。
+    pub fn set_selected_erase_fill(&mut self, fill: Option<String>) -> bool {
+        self.mutate_selected(|op| match op {
+            Annotation::Erase { color, .. } => {
+                let same = match (color.as_deref(), fill.as_deref()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => false,
+                };
+                if same {
+                    false
+                } else {
+                    *color = fill;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地切换选中贴纸素材并推入单步撤销。
+    pub fn set_selected_sticker(&mut self, next_sticker: &str) -> bool {
+        self.mutate_selected(|op| match op {
+            Annotation::Sticker { sticker, .. } => {
+                if sticker == next_sticker {
+                    false
+                } else {
+                    *sticker = next_sticker.to_owned();
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地修改选中聚光灯暗度并推入单步撤销。
+    pub fn set_selected_spotlight_dim(&mut self, dim: f64) -> bool {
+        let clamped = dim.clamp(0.05, 0.95);
+        self.mutate_selected(|op| match op {
+            Annotation::Spotlight { dim: cur, .. } => {
+                if (*cur - clamped).abs() < f64::EPSILON {
+                    false
+                } else {
+                    *cur = clamped;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地修改选中放大镜倍率并推入单步撤销。
+    pub fn set_selected_magnifier_zoom(&mut self, zoom: f64) -> bool {
+        let clamped = zoom.clamp(
+            crate::annotate::MIN_MAGNIFIER_ZOOM,
+            crate::annotate::MAX_MAGNIFIER_ZOOM,
+        );
+        self.mutate_selected(|op| match op {
+            Annotation::Magnifier { zoom: cur, .. } => {
+                if (*cur - clamped).abs() < f64::EPSILON {
+                    false
+                } else {
+                    *cur = clamped;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地修改选中马赛克块大小并推入单步撤销。
+    pub fn set_selected_mosaic_block(&mut self, block: u32) -> bool {
+        let clamped = block.clamp(2, 48);
+        self.mutate_selected(|op| match op {
+            Annotation::Mosaic { block: cur, .. } => {
+                if *cur == clamped {
+                    false
+                } else {
+                    *cur = clamped;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地修改选中模糊强度并推入单步撤销。
+    pub fn set_selected_blur_sigma(&mut self, sigma: f64) -> bool {
+        let clamped = sigma.clamp(
+            crate::annotate::MIN_BLUR_SIGMA,
+            crate::annotate::MAX_BLUR_SIGMA,
+        );
+        self.mutate_selected(|op| match op {
+            Annotation::Blur { sigma: cur, .. } => {
+                if (*cur - clamped).abs() < f64::EPSILON {
+                    false
+                } else {
+                    *cur = clamped;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 滑块连续调节选中图元属性：拖拽过程中实时预览，松手或单次点击提交单步撤销。
+    pub fn edit_selected_slider<F>(
+        &mut self,
+        changed: bool,
+        dragged: bool,
+        drag_stopped: bool,
+        mutate: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut Annotation) -> bool,
+    {
+        let Some(index) = self.selected_index() else {
+            self.style_draft = None;
+            return false;
+        };
+        let mut applied = false;
+        if changed {
+            if dragged || drag_stopped {
+                if self
+                    .style_draft
+                    .as_ref()
+                    .is_none_or(|(draft_idx, _)| *draft_idx != index)
+                {
+                    self.commit_style_draft();
+                    self.style_draft = Some((index, self.ops[index].clone()));
+                }
+                if mutate(&mut self.ops[index]) {
+                    self.selected = Some(index);
+                    self.dirty = true;
+                    applied = true;
+                }
+            } else {
+                return self.mutate_selected(mutate);
+            }
+        }
+        if drag_stopped && self.commit_style_draft() {
+            applied = true;
+        }
+        applied
+    }
+
+    fn commit_style_draft(&mut self) -> bool {
+        let Some((index, before)) = self.style_draft.take() else {
+            return false;
+        };
+        if index >= self.ops.len() || self.ops[index] == before {
+            return false;
+        }
+        let after = self.ops[index].clone();
+        self.ops[index] = before;
+        self.snapshot();
+        self.ops[index] = after;
+        self.selected = Some(index);
+        self.dirty = true;
+        true
     }
 
     pub fn set_mode(&mut self, mode: ToolMode) {
@@ -586,6 +876,8 @@ impl AnnotationEditor {
         if !self.is_editable() {
             return PointerFlow::Ignored;
         }
+        self.commit_style_draft();
+        self.more_open = false;
         let (x, y) = self.clamp_point(x, y);
         if self.tool.kind() == ToolKind::Text {
             self.begin_text(x, y);
@@ -729,12 +1021,14 @@ impl AnnotationEditor {
     }
 
     pub fn cancel_draft(&mut self) {
+        self.commit_style_draft();
         if let Some(state) = self.move_state.take() {
             if state.index < self.ops.len() {
                 self.ops[state.index] = state.before;
             }
         }
         self.drag = None;
+        self.more_open = false;
         self.dirty = true;
     }
 
@@ -877,8 +1171,10 @@ impl AnnotationEditor {
 
     /// 开始新建文字输入。
     pub fn begin_text(&mut self, x: f64, y: f64) {
+        self.commit_style_draft();
         self.selected = None;
         self.move_state = None;
+        self.more_open = false;
         self.text_focus = false;
         self.text = Some(TextDraft {
             target: TextTarget::NewText,
@@ -894,6 +1190,7 @@ impl AnnotationEditor {
 
     /// 双击再编辑已放置的文字/气泡；其它图元返回 `false`。
     pub fn begin_text_target(&mut self, index: usize) -> bool {
+        self.commit_style_draft();
         let Some(op) = self.ops.get(index) else {
             return false;
         };
@@ -1716,5 +2013,125 @@ mod tests {
         assert_eq!(editor.tool, ToolId::Arrow);
         editor.select_tool(ToolId::Text);
         assert_eq!(editor.tool, ToolId::Text);
+    }
+
+    #[test]
+    fn editing_selected_annotation_color_and_width_pushes_single_undo_steps() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Rect);
+        editor.pointer_down(10.0, 10.0);
+        editor.pointer_move(80.0, 60.0);
+        assert!(editor.pointer_up());
+        assert!(editor.select_at(20.0, 20.0));
+        assert_eq!(editor.selected_tool(), Some(ToolId::Rect));
+
+        assert!(editor.set_selected_color("#2563eb"));
+        assert_eq!(editor.selected_index(), Some(0));
+        // 重复设同色不产生多余撤销步。
+        assert!(!editor.set_selected_color("#2563eb"));
+        assert!(editor.set_selected_stroke_width(5.0));
+        assert_eq!(editor.selected_index(), Some(0));
+
+        match &editor.ops[0] {
+            Annotation::Rect {
+                color,
+                stroke_width,
+                ..
+            } => {
+                assert_eq!(color, "#2563eb");
+                assert_eq!(*stroke_width, Some(5.0));
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+
+        // 单步撤销线宽，颜色保留。
+        assert!(editor.undo());
+        match &editor.ops[0] {
+            Annotation::Rect {
+                color,
+                stroke_width,
+                ..
+            } => {
+                assert_eq!(color, "#2563eb");
+                assert_eq!(*stroke_width, None);
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+
+        // 再撤销颜色回到默认。
+        assert!(editor.undo());
+        match &editor.ops[0] {
+            Annotation::Rect { color, .. } => assert_eq!(color, crate::annotate::DEFAULT_COLOR),
+            other => panic!("expected rect, got {other:?}"),
+        }
+
+        // 重做恢复颜色与线宽。
+        assert!(editor.redo());
+        assert!(editor.redo());
+        match &editor.ops[0] {
+            Annotation::Rect {
+                color,
+                stroke_width,
+                ..
+            } => {
+                assert_eq!(color, "#2563eb");
+                assert_eq!(*stroke_width, Some(5.0));
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn editing_selected_text_and_slider_properties_coalesces_into_single_undo_step() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Text);
+        editor.pointer_down(20.0, 20.0);
+        editor.text.as_mut().unwrap().text = "标题".into();
+        assert!(editor.commit_text());
+        assert!(editor.select_at(24.0, 24.0));
+        assert!(editor.set_selected_text_size(32.0));
+        assert!(editor.set_selected_color("#10b981"));
+        match &editor.ops[0] {
+            Annotation::Text { size, color, .. } => {
+                assert!((*size - 32.0).abs() < f64::EPSILON);
+                assert_eq!(color, "#10b981");
+            }
+            other => panic!("expected text, got {other:?}"),
+        }
+
+        // 连续拖动聚光灯暗度滑块，松手时合并为单步撤销。
+        editor.select_tool(ToolId::Spotlight);
+        editor.pointer_down(100.0, 100.0);
+        editor.pointer_move(220.0, 200.0);
+        assert!(editor.pointer_up());
+        assert!(editor.select_at(150.0, 150.0));
+        let original_dim = match &editor.ops[1] {
+            Annotation::Spotlight { dim, .. } => *dim,
+            other => panic!("expected spotlight, got {other:?}"),
+        };
+
+        for value in [0.4, 0.6, 0.8] {
+            assert!(editor.edit_selected_slider(true, true, false, |op| {
+                if let Annotation::Spotlight { dim, .. } = op {
+                    *dim = value;
+                    true
+                } else {
+                    false
+                }
+            }));
+        }
+        assert!(editor.edit_selected_slider(false, false, true, |_| false));
+        match &editor.ops[1] {
+            Annotation::Spotlight { dim, .. } => assert!((*dim - 0.8).abs() < f64::EPSILON),
+            other => panic!("expected spotlight, got {other:?}"),
+        }
+        // 一次撤销直接回到拖拽前的 original_dim，而不是中间值 0.6。
+        assert!(editor.undo());
+        match &editor.ops[1] {
+            Annotation::Spotlight { dim, .. } => {
+                assert!((*dim - original_dim).abs() < f64::EPSILON)
+            }
+            other => panic!("expected spotlight, got {other:?}"),
+        }
     }
 }

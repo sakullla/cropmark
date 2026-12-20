@@ -894,6 +894,7 @@ impl PreviewView {
         clone.editor = self.editor.clone();
         clone.ocr = self.ocr.clone();
         clone.qr = self.qr.clone();
+        clone.inspector = self.inspector;
         clone.export = self.export.clone();
         clone.tools = self.tools;
         clone.writeback = self.writeback.clone();
@@ -955,5 +956,290 @@ fn compact_toolbar_keeps_beautify_and_history_actions_separate() {
                 "{key} overlaps the beautify control"
             );
         }
+    }
+}
+
+#[test]
+fn frameless_canvas_has_no_permanent_left_rail_and_inspector_is_collapsed_by_default() {
+    let mut harness = harness(view_with(Vec::new()));
+    harness.run();
+    assert_eq!(harness.state().0.inspector, None);
+    let full_canvas = harness.state().0.canvas_rect;
+    // Harness 外层 CentralPanel 默认带 8px 边距（1000 - 16 = 984），无左侧 60px 工具栏。
+    assert!(
+        full_canvas.width() >= 980.0,
+        "去框化大画布默认不应有永久左侧工具栏，实测宽度 {}",
+        full_canvas.width()
+    );
+    assert!(
+        full_canvas.height() >= 560.0,
+        "去框化大画布不应保留画布上方嵌套条或永久底栏，实测高度 {}",
+        full_canvas.height()
+    );
+
+    harness.state_mut().0.show_beautify();
+    harness.run();
+    let with_inspector = harness.state().0.canvas_rect;
+    assert!(
+        (with_inspector.width() - (full_canvas.width() - INSPECTOR_WIDTH)).abs() < 1.0,
+        "展开 320px 统一检视器后画布应收缩 320px，实测宽度 {}",
+        with_inspector.width()
+    );
+}
+
+#[test]
+fn unified_inspector_switches_between_beautify_ocr_and_qr_and_collapses() {
+    let mut harness = harness(view_with(Vec::new()));
+    harness.run();
+    let full_width = harness.state().0.canvas_rect.width();
+
+    // 点击顶栏美化按钮展开右侧统一检视器并启用美化。
+    harness
+        .get_by_label(&i18n::t("preview.beautify.toggle"))
+        .click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().0.inspector, Some(InspectorTab::Beautify));
+    harness.check_accessibility();
+
+    for preset_key in [
+        "settings.export.preset.paper",
+        "settings.export.preset.slate",
+        "settings.export.preset.ink",
+        "settings.export.preset.dawn",
+        "settings.export.preset.ocean",
+        "settings.export.preset.dusk",
+    ] {
+        assert!(
+            harness.query_by_label(&i18n::t(preset_key)).is_some(),
+            "美化检视器应展示 6 个渐变预设卡之一：{preset_key}"
+        );
+    }
+
+    // 切到 OCR 页签并触发离线识别。
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Tab,
+            &i18n::t("preview.inspector.ocr"),
+        )
+        .click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().0.inspector, Some(InspectorTab::Ocr));
+    assert!(harness.state().0.ocr.open);
+    assert!(commands(&harness).contains(&PreviewCommand::RecognizeOcr));
+    harness.check_accessibility();
+
+    // 切到二维码页签并触发识别。
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Tab,
+            &i18n::t("preview.inspector.qr"),
+        )
+        .click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().0.inspector, Some(InspectorTab::Qr));
+    assert!(harness.state().0.qr.open);
+    assert!(!harness.state().0.ocr.open);
+    assert!(commands(&harness).contains(&PreviewCommand::RecognizeQr));
+    harness.check_accessibility();
+
+    // 收起检视器按钮将面板折叠并恢复全宽画布。
+    harness
+        .get_by_label(&i18n::t("preview.inspector.close"))
+        .click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().0.inspector, None);
+    assert!(!harness.state().0.qr.open);
+    assert!((harness.state().0.canvas_rect.width() - full_width).abs() < 1.0);
+
+    // Esc 优先收起美化检视器，不直接关闭预览窗。
+    harness.state_mut().0.show_beautify();
+    harness.run();
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().0.inspector, None);
+    assert_ne!(harness.state().1.last(), Some(&PreviewOutcome::Close));
+}
+
+#[test]
+fn beautify_inspector_controls_update_live_options_and_auto_enable() {
+    let mut view = view_with(Vec::new());
+    view.show_beautify();
+    view.export.apply_beautify = false;
+    view.export.beautify.shadow = true;
+    let mut harness = harness(view);
+    harness.run_steps(2);
+
+    // 关闭阴影开关应同步更新美化选项、标记参数脏位并自动启用美化预览。
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::CheckBox,
+            &i18n::t("preview.beautify.shadow"),
+        )
+        .click();
+    harness.run_steps(2);
+    assert!(!harness.state().0.export.beautify.shadow);
+    assert!(harness.state().0.export.apply_beautify);
+    assert!(harness.state_mut().0.take_beautify_options_dirty());
+    assert!(commands(&harness).contains(&PreviewCommand::SetBeautify(true)));
+
+    // 切换预设卡同步下发预设命令。
+    harness
+        .get_by_label(&i18n::t("settings.export.preset.ocean"))
+        .click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().0.export.beautify.preset, "ocean");
+    assert!(commands(&harness).contains(&PreviewCommand::SetBeautifyPreset("ocean".into())));
+}
+
+#[test]
+fn selected_annotation_in_place_style_editing_pushes_single_undo_step() {
+    let view = view_with(vec![
+        rect(10.0, 10.0, 60.0, 40.0),
+        Annotation::Text {
+            x: 100.0,
+            y: 20.0,
+            text: "标注".into(),
+            size: 22.0,
+            color: crate::annotate::DEFAULT_COLOR.into(),
+        },
+    ]);
+    let mut harness = harness(view);
+    harness.run();
+
+    // 选中第一个矩形后，上下文样式胶囊出现选中编辑提示。
+    assert!(harness.state_mut().0.editor.select_at(20.0, 20.0));
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label(&i18n::t("preview.style.selected_hint"))
+        .is_some());
+
+    let blue = crate::ui::annotation::registry::STYLE_COLORS[1];
+    let blue_label = format!("{} {blue}", i18n::t("preview.style.color"));
+    harness.get_by_label(&blue_label).click();
+    harness.run_steps(2);
+    harness
+        .get_by_label(&i18n::t("preview.style.width_thick"))
+        .click();
+    harness.run_steps(2);
+
+    // 就地改色改线宽保持选中态且不改写工具默认颜色。
+    assert_eq!(harness.state().0.editor.selected_index(), Some(0));
+    assert_eq!(
+        harness.state().0.editor.style.color,
+        crate::annotate::DEFAULT_COLOR
+    );
+    match &harness.state().0.editor.annotations()[0] {
+        Annotation::Rect {
+            color,
+            stroke_width,
+            ..
+        } => {
+            assert_eq!(color, blue);
+            assert_eq!(*stroke_width, Some(5.0));
+        }
+        other => panic!("expected rect, got {other:?}"),
+    }
+
+    // 单步撤销线宽，再单步撤销颜色。
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    match &harness.state().0.editor.annotations()[0] {
+        Annotation::Rect {
+            color,
+            stroke_width,
+            ..
+        } => {
+            assert_eq!(color, blue);
+            assert_eq!(*stroke_width, None);
+        }
+        other => panic!("expected rect, got {other:?}"),
+    }
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    match &harness.state().0.editor.annotations()[0] {
+        Annotation::Rect { color, .. } => assert_eq!(color, crate::annotate::DEFAULT_COLOR),
+        other => panic!("expected rect, got {other:?}"),
+    }
+
+    // 选中文字图元并就地修改字号。
+    assert!(harness.state_mut().0.editor.select_at(105.0, 25.0));
+    harness.run_steps(2);
+    harness
+        .get_by_label(&i18n::t("preview.style.text_large"))
+        .click();
+    harness.run_steps(2);
+    match &harness.state().0.editor.annotations()[1] {
+        Annotation::Text { size, .. } => assert!((*size - 32.0).abs() < f64::EPSILON),
+        other => panic!("expected text, got {other:?}"),
+    }
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    match &harness.state().0.editor.annotations()[1] {
+        Annotation::Text { size, .. } => assert!((*size - 22.0).abs() < f64::EPSILON),
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+#[test]
+fn secondary_tools_open_in_more_popover_and_select_cleanly() {
+    let mut settings = StoredSettings::default();
+    settings.region_tools.number = true;
+    settings.region_tools.spotlight = true;
+    settings.region_tools.erase = true;
+    let view = PreviewView::with_frame(&settings, frame(200, 120), Vec::new());
+    let mut harness = harness(view);
+    harness.run_steps(2);
+
+    harness
+        .get_by_label(&i18n::t("preview.tool.more"))
+        .click();
+    harness.run_steps(2);
+    assert!(harness.state().0.editor.more_open);
+    harness
+        .get_by_label(&i18n::t("preview.tool.number"))
+        .click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().0.editor.tool, ToolId::Number);
+    assert!(!harness.state().0.editor.more_open);
+}
+
+#[test]
+fn floating_island_renders_cleanly_in_light_and_dark_themes() {
+    use crate::ui::theme::{Accent, Theme, ThemeMode};
+
+    for (mode, dark) in [(ThemeMode::Light, false), (ThemeMode::Dark, true)] {
+        let mut view = view_with(vec![rect(12.0, 12.0, 50.0, 36.0)]);
+        view.show_beautify();
+        view.export.apply_beautify = true;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1000.0, 640.0))
+            .with_step_dt(0.05)
+            .with_context_setup(move |context| {
+                context.set_fonts(test_fonts());
+                Theme::with(mode, Accent::Cobalt).apply(context, dark);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestState| {
+                    let outcome = preview_ui(ui, &mut state.0);
+                    if !outcome.is_empty() {
+                        state.1.push(outcome);
+                    }
+                },
+                (view, Vec::new()),
+            );
+        harness.run_steps(2);
+        harness.check_accessibility();
+        assert!(harness.state().0.tool_island_rect.width() > 100.0);
+        assert!(
+            harness.state().0.tool_island_rect.right()
+                <= harness.state().0.canvas_rect.right()
+        );
+        let zoom_rect = harness
+            .get_by_label(&i18n::t("preview.zoom.toggle_title"))
+            .rect();
+        assert!(
+            !zoom_rect.intersects(harness.state().0.tool_island_rect),
+            "展开 320px 检视器时缩放浮标不得与底部悬浮工具岛重叠"
+        );
     }
 }

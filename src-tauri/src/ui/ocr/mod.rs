@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use egui::{Color32, RichText, Stroke, Ui};
+use egui::{Color32, CornerRadius, Frame as EguiFrame, RichText, Stroke, Ui};
 
 use crate::annotate::FrameTransform;
 use crate::annotate::Point;
@@ -15,6 +15,8 @@ use crate::capture::buffer::Frame;
 use crate::i18n;
 use crate::ocr::hit::{self, PanelMatch};
 use crate::ocr::{self as core, OcrDocument, OcrRuntime};
+use crate::ui::design::{self, BadgeTone};
+use crate::ui::theme::Palette;
 
 use super::annotation::FrameView;
 
@@ -368,13 +370,14 @@ fn result_count(lines: &[String]) -> String {
     )
 }
 
-/// 面板内容。返回用户动作，由运行时执行剪贴板等副作用。
+/// 面板内容（带独立标题头）。返回用户动作，由运行时执行剪贴板等副作用。
+#[allow(dead_code)]
 pub fn ocr_panel_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
     if !panel.open {
         return OcrOutcome::None;
     }
     let mut outcome = OcrOutcome::None;
-    if super::design::result_header(
+    if design::result_header(
         ui,
         "ocr",
         i18n::t("preview.ocr_panel.title"),
@@ -382,46 +385,95 @@ pub fn ocr_panel_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
     ) {
         outcome = OcrOutcome::Close;
     }
+    let body = ocr_panel_body_ui(ui, panel);
+    if !body.is_empty() {
+        outcome = body;
+    }
+    outcome
+}
+
+/// 嵌入统一检视器内的 OCR 主体内容（无重复标题栏）。
+pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
+    let palette = Palette::from_ui(ui);
+    let mut outcome = OcrOutcome::None;
+    ui.spacing_mut().item_spacing.y = 8.0;
     ui.label(
-        RichText::new(i18n::t("preview.ocr_panel.subtitle")).color(ui.visuals().weak_text_color()),
+        RichText::new(i18n::t("preview.ocr_panel.subtitle"))
+            .size(12.5)
+            .color(palette.muted),
     );
 
     match &panel.state {
         OcrState::Idle => {
-            if super::design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true)
-                .clicked()
-            {
-                outcome = OcrOutcome::Retry;
-            }
-            ui.label(i18n::t("preview.ocr_panel.empty_hint"));
+            EguiFrame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.line))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(i18n::t("preview.ocr_panel.empty_hint"))
+                            .size(13.0)
+                            .color(palette.muted),
+                    );
+                    ui.add_space(6.0);
+                    if design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true)
+                        .clicked()
+                    {
+                        outcome = OcrOutcome::Retry;
+                    }
+                });
             return outcome;
         }
         OcrState::Running => {
-            ui.spinner();
-            ui.label(i18n::t("preview.note.ocr_running"));
+            EguiFrame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.line))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(i18n::t("preview.note.ocr_running")).color(palette.ink),
+                        );
+                    });
+                });
             return outcome;
         }
         OcrState::Failed(message) => {
-            ui.label(RichText::new(message.clone()).color(ui.visuals().error_fg_color));
-            if super::design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true)
-                .clicked()
-            {
-                outcome = OcrOutcome::Retry;
-            }
+            let message = message.clone();
+            EguiFrame::new()
+                .fill(palette.danger_soft)
+                .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(message).color(palette.danger));
+                    ui.add_space(6.0);
+                    if design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true)
+                        .clicked()
+                    {
+                        outcome = OcrOutcome::Retry;
+                    }
+                });
             return outcome;
         }
         OcrState::Ready => {}
     }
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().item_spacing.x = 4.0;
         let search = ui
             .allocate_ui_with_layout(
-                egui::vec2((ui.available_width() - 66.0).max(40.0), 32.0),
+                egui::vec2((ui.available_width() - 68.0).max(40.0), 32.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     let hint = i18n::t("preview.ocr_panel.search");
-                    super::design::search(
+                    design::search(
                         ui,
                         ui.make_persistent_id("ocr-query"),
                         &mut panel.query,
@@ -438,38 +490,41 @@ pub fn ocr_panel_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
         if search.changed() {
             panel.run_search();
         }
-        if super::design::icon_button(ui, "up", &i18n::t("preview.ocr_panel.prev")).clicked() {
+        if design::icon_button(ui, "up", &i18n::t("preview.ocr_panel.prev")).clicked() {
             panel.prev_match();
         }
-        if super::design::icon_button(ui, "down", &i18n::t("preview.ocr_panel.next")).clicked() {
+        if design::icon_button(ui, "down", &i18n::t("preview.ocr_panel.next")).clicked() {
             panel.next_match();
         }
     });
+
     let lines = panel.lines();
     if panel.query.trim().is_empty() {
-        ui.label(RichText::new(result_count(&lines)).weak().small());
+        design::status_badge(ui, &result_count(&lines), BadgeTone::Neutral);
     } else if panel.matches.is_empty() {
-        ui.label(i18n::t("preview.ocr_panel.no_match"));
+        design::status_badge(ui, &i18n::t("preview.ocr_panel.no_match"), BadgeTone::Warning);
     } else {
         let current = panel.current.map_or(0, |index| index + 1);
-        ui.label(i18n::tp(
+        let text = i18n::tp(
             "preview.ocr_panel.match_count",
             &[
                 ("current", &current.to_string()),
                 ("total", &panel.matches.len().to_string()),
             ],
-        ));
+        );
+        design::status_badge(ui, &text, BadgeTone::Accent);
     }
 
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        if design::action(ui, "copy", &i18n::t("preview.action.copy_all"), true).clicked() {
+            outcome = OcrOutcome::CopyAll;
+        }
         if ui
             .button(i18n::t("preview.ocr_panel.copy_selected"))
             .clicked()
         {
             outcome = OcrOutcome::CopySelected;
-        }
-        if super::design::action(ui, "copy", &i18n::t("preview.action.copy_all"), true).clicked() {
-            outcome = OcrOutcome::CopyAll;
         }
         if let Some(fragment) = panel.current_fragment() {
             let label = i18n::t("preview.ocr_panel.copy_fragment");
@@ -489,20 +544,42 @@ pub fn ocr_panel_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
     });
 
     if let Some(fragment) = panel.current_fragment() {
-        ui.label(
-            RichText::new(fragment)
-                .strong()
-                .color(ui.visuals().selection.bg_fill),
-        );
+        EguiFrame::new()
+            .fill(palette.accent_soft)
+            .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.35)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(fragment).strong().color(palette.accent));
+            });
     }
 
-    ui.separator();
-    ui.label(RichText::new(i18n::t("preview.ocr_panel.text")).strong());
-    super::design::results(ui, |ui| {
+    ui.label(
+        RichText::new(i18n::t("preview.ocr_panel.selection_hint"))
+            .size(12.0)
+            .color(palette.muted),
+    );
+
+    ui.label(
+        RichText::new(i18n::t("preview.ocr_panel.text"))
+            .strong()
+            .size(13.0)
+            .color(palette.ink),
+    );
+    let selected_span_text = panel
+        .selected
+        .and_then(|idx| panel.document.as_ref().and_then(|doc| doc.spans.get(idx)))
+        .map(|span| span.text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    design::results(ui, |ui| {
         for line in &lines {
             let selected = panel
                 .current_fragment()
-                .is_some_and(|fragment| fragment.trim() == line.trim());
+                .is_some_and(|fragment| fragment.trim() == line.trim())
+                || selected_span_text
+                    .as_deref()
+                    .is_some_and(|span_text| line.contains(span_text));
             let response = ui.selectable_label(selected, line);
             if response.clicked() {
                 if let Some(document) = panel.document.as_ref() {
