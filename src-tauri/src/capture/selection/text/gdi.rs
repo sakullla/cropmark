@@ -1,12 +1,6 @@
-//! Windows 选区 chrome 文字:用 GDI 灰度抗锯齿光栅化。
-//!
-//! ab_glyph 不执行 TrueType hinting。雅黑在 125%/150% 下的 17–20px 汉字横竖画
-//! 会落在半像素上，铺成两行浅灰，工具条菜单、徽标和提示看起来发虚。GDI 走字体
-//! 自带的 hinting，笔画对齐像素网格，和系统其它界面一样清楚。
-//!
-//! 字号语义与 ab_glyph 的 `PxScale` 保持一致：正的 `lfHeight` 是字符单元高度
-//! (ascent + descent)，所以版面尺寸和垂直居中不变。只用于 chrome；标注文字仍走
-//! ab_glyph，和导出栅格化保持一致。
+//! Windows 选区界面使用系统字体的像素对齐。以负 lfHeight 指定 em 高度，
+//! 将子像素覆盖度合并为灰度，避免在不同底色和屏幕排列上产生彩边。
+//! 标注本身仍与导出共用 ab_glyph。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -17,9 +11,9 @@ use windows::Win32::Foundation::{COLORREF, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, GdiFlush,
     GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode, SetTextColor, TextOutW,
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DIB_RGB_COLORS, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS,
-    TEXTMETRICW, TRANSPARENT,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_NATURAL_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, FONT_QUALITY, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ,
+    OUT_TT_PRECIS, TEXTMETRICW, TRANSPARENT,
 };
 
 /// 抗锯齿边缘可能越出字符单元，四周各留出这么多像素。
@@ -89,9 +83,9 @@ impl Gdi {
                         DEFAULT_CHARSET,
                         OUT_TT_PRECIS,
                         CLIP_DEFAULT_PRECIS,
-                        ANTIALIASED_QUALITY,
+                        FONT_QUALITY(CLEARTYPE_NATURAL_QUALITY as u8),
                         0,
-                        w!("Microsoft YaHei"),
+                        w!("Microsoft YaHei UI"),
                     )
                 };
                 if font.is_invalid() {
@@ -216,7 +210,9 @@ impl Gdi {
         let mut coverage = Vec::with_capacity((width * height) as usize);
         for row in pixels.chunks_exact(stride).take(height as usize) {
             for px in row[..width as usize * 4].chunks_exact(4) {
-                coverage.push(px[0].max(px[1]).max(px[2]));
+                // 以中心子像素为主，保留细竖线的对比度。
+                let gray = u16::from(px[0]) + 2 * u16::from(px[1]) + u16::from(px[2]);
+                coverage.push(((gray + 2) / 4) as u8);
             }
         }
         Some(Run {

@@ -52,9 +52,9 @@ const BAR_BUTTON: i32 = 40;
 /// 统一横条与选区间的间距。
 const BAR_MARGIN: i32 = 12;
 /// 统一横条按钮图标外接盒。从矢量源按物理像素生成。
-const BAR_ICON: i32 = 20;
+const BAR_ICON: i32 = 22;
 /// 横条短名称字号。和菜单同一阅读尺度,避免名称被裁进图标盒。
-const BAR_FONT: f32 = 13.0;
+const BAR_FONT: f32 = 14.0;
 /// 名称按钮左右内边距、图标与文字间距。
 const BAR_PAD_X: i32 = 10;
 const BAR_GAP: i32 = 6;
@@ -73,7 +73,7 @@ const MENU_FONT: f32 = 14.0;
 /// 菜单项 hover 软底圆角(1.0 基准)。
 const MENU_HOVER_RADIUS: i32 = 6;
 /// 菜单项图标外接盒。与横条相同,走 24px 原稿,避免缩成细灰线。
-const MENU_ICON: i32 = 18;
+const MENU_ICON: i32 = 20;
 /// 浮层圆角逻辑半径(× scale,钳制 10..=40)。
 const PANEL_RADIUS: f32 = 13.0;
 

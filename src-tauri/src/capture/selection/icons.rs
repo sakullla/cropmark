@@ -62,6 +62,13 @@ fn tint(alpha: u8, ink: [u8; 4]) -> [u8; 4] {
     ]
 }
 
+// 小尺寸线稿的边缘收窄到约一个像素。保留半覆盖与对称性，不改变线宽中心。
+fn stroke_coverage(alpha: u8) -> u8 {
+    let a = u32::from(alpha);
+    let smooth = a * a * (765 - 2 * a);
+    ((a * 65025 + smooth + 65025) / (2 * 65025)) as u8
+}
+
 /// 按目标物理像素尺寸取 SVG 蒙版，以当前状态的前景色绘制。
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
@@ -80,7 +87,8 @@ pub fn draw(
     let half = size as i32 / 2;
     for dy in 0..size as i32 {
         for dx in 0..size as i32 {
-            let color = tint(mask[(dy as u32 * size + dx as u32) as usize], ink);
+            let alpha = mask[(dy as u32 * size + dx as u32) as usize];
+            let color = tint(stroke_coverage(alpha), ink);
             if color[3] == 0 {
                 continue;
             }
@@ -94,6 +102,17 @@ mod tests {
     use super::*;
 
     const INK: [u8; 4] = [255, 255, 255, 255];
+
+    #[test]
+    fn stroke_edges_keep_antialiasing_and_symmetry() {
+        assert_eq!(stroke_coverage(0), 0);
+        assert!(stroke_coverage(64) < 64);
+        assert!(stroke_coverage(192) > 192);
+        for a in 1..=255 {
+            assert!(stroke_coverage(a) >= stroke_coverage(a - 1));
+            assert_eq!(stroke_coverage(a), 255 - stroke_coverage(255 - a));
+        }
+    }
 
     #[test]
     fn all_symbols_have_visible_strokes_at_both_sizes() {
