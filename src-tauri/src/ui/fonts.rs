@@ -6,7 +6,7 @@
 //! 可指定备注、路径等动态文本的回退字体。默认自动查找系统中文字体。
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use egui::{FontData, FontDefinitions, FontFamily};
 
@@ -80,10 +80,34 @@ pub struct FontReport {
     pub warnings: Vec<String>,
 }
 
+/// 与 `egui::FontData::from_blob` 和 `annotate::raster` 共享的单一系统字体实例：
+/// 底层只持有一次 `FontVec`（20+ MB 系统 CJK 字体只读入一次、零拷贝共享，闲置可释放）。
+pub(crate) struct SharedFontVec(ab_glyph::FontVec);
+
+impl SharedFontVec {
+    pub(crate) fn font(&self) -> &ab_glyph::FontVec {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SharedFontVec {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl std::fmt::Debug for SharedFontVec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedFontVec")
+            .field("bytes", &self.0.as_slice().len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LoadedFont {
     path: PathBuf,
-    bytes: Arc<Vec<u8>>,
+    font: Arc<SharedFontVec>,
     face_index: u32,
 }
 
@@ -128,9 +152,10 @@ fn font_definitions_with(system: Option<LoadedFont>) -> (FontDefinitions, FontRe
     report.bundled_cjk = true;
 
     if let Some(loaded) = system {
+        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = loaded.font.clone();
         definitions.font_data.insert(
             SYSTEM_CJK_FAMILY.to_owned(),
-            Arc::new(FontData::from_blob(loaded.bytes, loaded.face_index)),
+            Arc::new(FontData::from_blob(blob, loaded.face_index)),
         );
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             definitions
@@ -165,27 +190,146 @@ pub fn install(context: &egui::Context) -> FontReport {
 
 fn read_font(path: PathBuf, face_index: u32) -> Option<LoadedFont> {
     let bytes = std::fs::read(&path).ok()?;
-    ab_glyph::FontRef::try_from_slice_and_index(&bytes, face_index).ok()?;
+    let font = ab_glyph::FontVec::try_from_vec_and_index(bytes, face_index).ok()?;
     Some(LoadedFont {
         path,
-        bytes: Arc::new(bytes),
+        font: Arc::new(SharedFontVec(font)),
         face_index,
     })
+}
+
+/// 进程内可回收的系统 CJK 字体缓存：所有 egui 窗口与 `annotate::raster`
+/// 共享同一份 `Arc<Vec<u8>>`，无窗口闲置后可释放归还操作系统内存。
+enum SystemFontCache {
+    Unloaded,
+    Loaded(LoadedFont),
+    Unavailable,
+}
+
+static SYSTEM_FONT: Mutex<SystemFontCache> = Mutex::new(SystemFontCache::Unloaded);
+
+fn fallback_raster_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(windows)]
+    if let Ok(windir) = std::env::var("WINDIR") {
+        let fonts = PathBuf::from(windir).join("Fonts");
+        paths.extend([
+            fonts.join("msyh.ttc"),
+            fonts.join("msyhbd.ttc"),
+            fonts.join("msyhl.ttc"),
+            fonts.join("simhei.ttf"),
+            fonts.join("simsun.ttc"),
+            fonts.join("arial.ttf"),
+            fonts.join("segoeui.ttf"),
+        ]);
+    }
+    #[cfg(target_os = "macos")]
+    paths.extend([
+        PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+        PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
+        PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
+    ]);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    paths.extend([
+        PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+        PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+    ]);
+    paths
+}
+
+fn probe_system_cjk() -> Option<LoadedFont> {
+    if let Some(found) = platform_cjk_candidates()
+        .iter()
+        .find_map(|candidate| read_font(candidate.path.into(), candidate.face_index))
+    {
+        return Some(found);
+    }
+    for path in fallback_raster_candidates() {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let mut chosen_index = None;
+        for face_index in 0..6 {
+            let Ok(face) = ab_glyph::FontRef::try_from_slice_and_index(&bytes, face_index) else {
+                continue;
+            };
+            use ab_glyph::Font as _;
+            if face.glyph_id('中').0 != 0 || face.glyph_id('A').0 != 0 {
+                chosen_index = Some(face_index);
+                break;
+            }
+        }
+        if let Some(face_index) = chosen_index {
+            if let Ok(font) = ab_glyph::FontVec::try_from_vec_and_index(bytes, face_index) {
+                return Some(LoadedFont {
+                    path,
+                    font: Arc::new(SharedFontVec(font)),
+                    face_index,
+                });
+            }
+        }
+    }
+    None
 }
 
 fn load_system_cjk() -> Option<LoadedFont> {
     if let Some(font) = std::env::var_os(CJK_FONT_ENV).and_then(|path| read_font(path.into(), 0)) {
         return Some(font);
     }
-    // A collection can exceed 20 MB. Share its backing storage across contexts.
-    static SYSTEM: std::sync::OnceLock<Option<LoadedFont>> = std::sync::OnceLock::new();
-    SYSTEM
-        .get_or_init(|| {
-            platform_cjk_candidates()
-                .iter()
-                .find_map(|candidate| read_font(candidate.path.into(), candidate.face_index))
-        })
-        .clone()
+    // A collection can exceed 20 MB. Share its backing storage across contexts
+    // and annotation rasterization, and allow reclaiming it when idle.
+    let cache = SYSTEM_FONT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match &*cache {
+        SystemFontCache::Loaded(font) => return Some(font.clone()),
+        SystemFontCache::Unavailable => return None,
+        SystemFontCache::Unloaded => {}
+    }
+    drop(cache);
+
+    let probed = probe_system_cjk();
+    let mut cache = SYSTEM_FONT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let SystemFontCache::Loaded(existing) = &*cache {
+        return Some(existing.clone());
+    }
+    match probed {
+        Some(font) => {
+            *cache = SystemFontCache::Loaded(font.clone());
+            Some(font)
+        }
+        None => {
+            *cache = SystemFontCache::Unavailable;
+            None
+        }
+    }
+}
+
+/// 共享系统字体实例，供 `annotate::raster` 复用同一份 20+ MB 内存。
+pub(crate) fn system_cjk_font() -> Option<Arc<SharedFontVec>> {
+    load_system_cjk().map(|font| font.font)
+}
+
+/// 释放缓存的系统大字体字节；下次建窗或栅格化文字时按需重新读取。
+pub fn release_system_cjk() -> bool {
+    let mut cache = SYSTEM_FONT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if matches!(*cache, SystemFontCache::Loaded(_)) {
+        *cache = SystemFontCache::Unloaded;
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn system_cjk_cached() -> bool {
+    let cache = SYSTEM_FONT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    matches!(*cache, SystemFontCache::Loaded(_))
 }
 
 #[cfg(test)]
@@ -247,7 +391,9 @@ mod tests {
     fn explicit_system_font_is_appended_after_bundled_subset() {
         let loaded = LoadedFont {
             path: PathBuf::from("/tmp/cjk.ttc"),
-            bytes: Arc::new(BUNDLED_CJK.to_vec()),
+            font: Arc::new(SharedFontVec(
+                ab_glyph::FontVec::try_from_vec_and_index(BUNDLED_CJK.to_vec(), 0).unwrap(),
+            )),
             face_index: 0,
         };
         let (definitions, report) = font_definitions_with(Some(loaded));
@@ -274,9 +420,7 @@ mod tests {
         let Some(font) = read_font(candidate.path.into(), candidate.face_index) else {
             return;
         };
-        let face =
-            ab_glyph::FontRef::try_from_slice_and_index(&font.bytes, font.face_index).unwrap();
-        if face.glyph_id('湖').0 == 0 {
+        if font.font.font().glyph_id('湖').0 == 0 {
             return;
         }
         let ctx = egui::Context::default();
@@ -297,5 +441,21 @@ mod tests {
             );
             assert_eq!(candidate.face_index, 0);
         }
+    }
+
+    #[test]
+    fn system_cjk_cache_shares_arc_and_reloads_after_release() {
+        let Some(first) = system_cjk_font() else {
+            return;
+        };
+        let second = system_cjk_font().expect("cached font");
+        assert!(Arc::ptr_eq(&first, &second), "must share one backing Arc");
+        assert!(system_cjk_cached());
+        drop(first);
+        drop(second);
+        assert!(release_system_cjk());
+        assert!(!system_cjk_cached());
+        // 下次需要时透明重载。
+        assert!(system_cjk_font().is_some());
     }
 }

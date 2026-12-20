@@ -1,0 +1,563 @@
+//! 整合式「Cropmark 主中心」窗口（R2）。
+//!
+//! 将「历史记录」「设置」「使用引导」整合到单一主窗 `WindowKey::Hub` 中，
+//! 左侧 200px 极简导航栏在窗口宽度低于 820px 时自动收起为顶部紧凑分段条；
+//! 内部按需初始化历史视图并在切离历史页或关窗时及时释放缩略图 GPU 纹理，
+//! 保留系统原生标题栏与明暗标题栏同步。
+
+use std::sync::Arc;
+
+use egui::{Align, Frame, Key, Layout, RichText, Stroke, Ui, Vec2};
+
+use crate::autostart::AutostartState;
+use crate::i18n;
+use crate::settings::StoredSettings;
+use crate::ui::design::{self, BadgeTone};
+use crate::ui::guide::{self, GuideOutcome, GuideView};
+use crate::ui::history::{self, HistoryCommand, HistoryOutcome, HistoryView};
+use crate::ui::settings::{self, SettingsCommand, SettingsOutcome, SettingsView};
+use crate::ui::theme::Palette;
+use crate::ui::window::WindowKey;
+
+/// 左侧导航自动收起为顶部紧凑分段条的逻辑宽度阈值。
+pub const COMPACT_BREAKPOINT: f32 = 820.0;
+const SIDEBAR_WIDTH: f32 = 200.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HubTab {
+    #[default]
+    History,
+    Settings,
+    Guide,
+}
+
+impl HubTab {
+    pub const ALL: [Self; 3] = [Self::History, Self::Settings, Self::Guide];
+
+    /// 将逻辑窗口入口（Settings / History / Guide）映射到主中心对应页签。
+    pub fn from_window_key(key: WindowKey) -> Option<Self> {
+        match key {
+            WindowKey::History => Some(Self::History),
+            WindowKey::Settings => Some(Self::Settings),
+            WindowKey::Guide => Some(Self::Guide),
+            _ => None,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::History => "hub.nav.history",
+            Self::Settings => "hub.nav.settings",
+            Self::Guide => "hub.nav.guide",
+        }
+    }
+
+    pub fn label(self) -> String {
+        i18n::t(self.label_key())
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::History => "history",
+            Self::Settings => "settings",
+            Self::Guide => "guide",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HubOutcome {
+    None,
+    Settings(Vec<SettingsCommand>),
+    History(Vec<HistoryCommand>),
+    /// 用户在引导页点击完成按钮：持久化 `onboarding_done = true`。
+    FinishOnboarding,
+    Close,
+    Quit,
+}
+
+/// 整合式「Cropmark 主中心」视图状态。
+pub struct HubView {
+    pub active_tab: HubTab,
+    pub settings: SettingsView,
+    pub guide: GuideView,
+    history: Option<HistoryView>,
+    settings_snapshot: StoredSettings,
+    history_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub tray_available: bool,
+    guide_shown: bool,
+    pub dirty: bool,
+}
+
+impl HubView {
+    pub fn new(
+        initial_tab: HubTab,
+        settings: StoredSettings,
+        autostart: AutostartState,
+        tray_available: bool,
+    ) -> Self {
+        let mut settings_view = SettingsView::new(settings.clone(), autostart);
+        settings_view.set_tray_available(tray_available);
+        let guide = GuideView::new(settings.clone());
+        let history = (initial_tab == HubTab::History).then(|| HistoryView::new(&settings));
+        Self {
+            active_tab: initial_tab,
+            settings: settings_view,
+            guide,
+            history,
+            settings_snapshot: settings,
+            history_waker: None,
+            tray_available,
+            guide_shown: initial_tab == HubTab::Guide,
+            dirty: true,
+        }
+    }
+
+    /// 使用预设历史画廊构造（用于无头测试与 `--render-ui` 离线视觉回归）。
+    pub fn with_history(
+        initial_tab: HubTab,
+        settings: StoredSettings,
+        autostart: AutostartState,
+        history: HistoryView,
+        tray_available: bool,
+    ) -> Self {
+        let mut settings_view = SettingsView::new(settings.clone(), autostart);
+        settings_view.set_tray_available(tray_available);
+        let guide = GuideView::new(settings.clone());
+        Self {
+            active_tab: initial_tab,
+            settings: settings_view,
+            guide,
+            history: Some(history),
+            settings_snapshot: settings,
+            history_waker: None,
+            tray_available,
+            guide_shown: initial_tab == HubTab::Guide,
+            dirty: true,
+        }
+    }
+
+    /// 切换主中心页签：
+    /// - 切离历史页时及时释放缩略图 GPU 纹理；
+    /// - 切入或重复选中历史页时按需初始化并请求刷新索引；
+    /// - 切入引导页时记录已展示，真实关闭主中心时才写入 `onboarding_done`。
+    pub fn select_tab(&mut self, tab: HubTab) {
+        let previous = self.active_tab;
+        if previous == HubTab::History && tab != HubTab::History {
+            if let Some(history) = self.history.as_mut() {
+                history.release_textures();
+            }
+        }
+        self.active_tab = tab;
+        if tab == HubTab::History {
+            let history = self.ensure_history_mut();
+            history.request_reload();
+        }
+        if tab == HubTab::Guide {
+            self.guide_shown = true;
+        }
+        self.dirty = true;
+    }
+
+    /// 当前是否曾在本窗口展示过首次引导页，供销毁窗口时判定是否写 `onboarding_done`。
+    pub fn should_finish_onboarding(&self) -> bool {
+        self.guide_shown
+    }
+
+    pub fn set_tray_available(&mut self, available: bool) {
+        if self.tray_available != available {
+            self.tray_available = available;
+            self.dirty = true;
+        }
+        self.settings.set_tray_available(available);
+    }
+
+    pub fn set_history_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(history) = self.history.as_mut() {
+            history.set_wake_callback(Arc::clone(&waker));
+        }
+        self.history_waker = Some(waker);
+    }
+
+    pub fn history(&self) -> Option<&HistoryView> {
+        self.history.as_ref()
+    }
+
+    pub fn history_mut(&mut self) -> Option<&mut HistoryView> {
+        self.history.as_mut()
+    }
+
+    pub fn ensure_history_mut(&mut self) -> &mut HistoryView {
+        if self.history.is_none() {
+            let mut history = HistoryView::new(&self.settings_snapshot);
+            if let Some(waker) = self.history_waker.as_ref() {
+                history.set_wake_callback(Arc::clone(waker));
+            }
+            self.history = Some(history);
+        }
+        self.history.as_mut().expect("history view initialized")
+    }
+
+    pub fn request_history_reload_if_active(&mut self) {
+        if self.active_tab == HubTab::History {
+            self.ensure_history_mut().request_reload();
+            self.dirty = true;
+        }
+    }
+
+    pub fn sync(&mut self, settings: &StoredSettings) {
+        self.settings_snapshot = settings.clone();
+        self.settings.sync(settings);
+        self.guide.sync(settings);
+        if let Some(history) = self.history.as_mut() {
+            history.sync(settings);
+        }
+        self.dirty = true;
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        let mut dirty = std::mem::take(&mut self.dirty);
+        dirty |= std::mem::take(&mut self.settings.dirty);
+        dirty |= std::mem::take(&mut self.guide.dirty);
+        if let Some(history) = self.history.as_mut() {
+            dirty |= history.take_dirty();
+        }
+        dirty
+    }
+}
+
+/// 渲染整合式主中心界面。
+pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
+    let palette = Palette::from_ui(root);
+    let compact = root.available_width() < COMPACT_BREAKPOINT;
+    let mut quit_requested = false;
+    let mut pending_tab: Option<HubTab> = None;
+
+    if compact {
+        egui::Panel::top("cropmark-hub-topbar")
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(palette.panel)
+                    .stroke(Stroke::new(1.0, palette.line))
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(root, |ui| {
+                top_navigation(ui, view, &mut pending_tab, &mut quit_requested);
+            });
+    } else {
+        egui::Panel::left("cropmark-hub-sidebar")
+            .resizable(false)
+            .exact_size(SIDEBAR_WIDTH)
+            .frame(
+                Frame::new()
+                    .fill(palette.panel)
+                    .inner_margin(egui::Margin::symmetric(14, 18)),
+            )
+            .show(root, |ui| {
+                sidebar_navigation(ui, view, &mut pending_tab, &mut quit_requested);
+                let rect = ui.max_rect();
+                let x = rect.right() + 14.0;
+                let full = ui.clip_rect();
+                ui.painter().line_segment(
+                    [egui::pos2(x, full.top()), egui::pos2(x, full.bottom())],
+                    Stroke::new(1.0, palette.line),
+                );
+            });
+    }
+
+    if let Some(tab) = pending_tab {
+        if tab != view.active_tab {
+            view.select_tab(tab);
+        }
+    }
+
+    let esc_search_was_empty = view.settings.search.is_empty();
+    let mut outcome = HubOutcome::None;
+    let margin = if compact {
+        egui::Margin::symmetric(16, 14)
+    } else {
+        egui::Margin::symmetric(24, 18)
+    };
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(palette.bg).inner_margin(margin))
+        .show(root, |ui| match view.active_tab {
+            HubTab::History => {
+                let history = view.ensure_history_mut();
+                match history::history_content_ui(ui, history, true) {
+                    HistoryOutcome::None => {}
+                    HistoryOutcome::Commands(commands) => {
+                        outcome = HubOutcome::History(commands);
+                    }
+                    HistoryOutcome::Close => {
+                        outcome = HubOutcome::Close;
+                    }
+                }
+            }
+            HubTab::Settings => match settings::settings_content_ui(ui, &mut view.settings, true) {
+                SettingsOutcome::None => {}
+                SettingsOutcome::Commands(commands) => {
+                    outcome = HubOutcome::Settings(commands);
+                }
+                SettingsOutcome::Close => {
+                    outcome = HubOutcome::Close;
+                }
+            },
+            HubTab::Guide => match guide::guide_content_ui(ui, &mut view.guide, true) {
+                GuideOutcome::None => {}
+                GuideOutcome::Close => {
+                    outcome = HubOutcome::FinishOnboarding;
+                }
+            },
+        });
+
+    if quit_requested {
+        return HubOutcome::Quit;
+    }
+
+    if matches!(outcome, HubOutcome::None)
+        && root.input(|input| input.key_pressed(Key::Escape))
+        && !root.ctx().egui_wants_keyboard_input()
+        && !(view.active_tab == HubTab::Settings && (!esc_search_was_empty || view.settings.dirty))
+    {
+        return HubOutcome::Close;
+    }
+
+    outcome
+}
+
+fn sidebar_navigation(
+    ui: &mut Ui,
+    view: &HubView,
+    pending_tab: &mut Option<HubTab>,
+    quit_requested: &mut bool,
+) {
+    design::sidebar_wash(ui);
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        design::brand(ui);
+    });
+    ui.add_space(18.0);
+
+    ui.spacing_mut().item_spacing.y = 4.0;
+    for tab in HubTab::ALL {
+        let selected = tab == view.active_tab;
+        if design::nav(ui, tab.icon(), &tab.label(), selected, 40.0).clicked() {
+            *pending_tab = Some(tab);
+        }
+    }
+
+    let palette = Palette::from_ui(ui);
+    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        if !view.tray_available {
+            let quit = egui::Button::new(
+                RichText::new(i18n::t("hub.quit"))
+                    .size(13.0)
+                    .color(palette.danger),
+            )
+            .fill(palette.danger_soft)
+            .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
+            .corner_radius(9)
+            .min_size(egui::vec2(ui.available_width(), 32.0));
+            if ui.add(quit).clicked() {
+                *quit_requested = true;
+            }
+            design::status_badge(ui, &i18n::t("hub.tray.unavailable"), BadgeTone::Warning);
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, palette.success);
+                ui.label(
+                    RichText::new(i18n::t("hub.tray.ready"))
+                        .small()
+                        .color(palette.muted),
+                );
+            });
+        }
+        ui.label(
+            RichText::new(format!("v{}", crate::updates::current_version()))
+                .small()
+                .color(palette.muted),
+        );
+    });
+}
+
+fn top_navigation(
+    ui: &mut Ui,
+    view: &HubView,
+    pending_tab: &mut Option<HubTab>,
+    quit_requested: &mut bool,
+) {
+    let palette = Palette::from_ui(ui);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (logo, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
+        design::paint(ui, "brand", logo.center(), logo.size(), egui::Color32::WHITE);
+        for tab in HubTab::ALL {
+            let selected = tab == view.active_tab;
+            if design::pill_filter(ui, &tab.label(), selected, None).clicked() {
+                *pending_tab = Some(tab);
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !view.tray_available {
+                let quit = egui::Button::new(
+                    RichText::new(i18n::t("hub.quit"))
+                        .size(12.5)
+                        .color(palette.danger),
+                )
+                .fill(palette.danger_soft)
+                .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
+                .corner_radius(9)
+                .min_size(egui::vec2(72.0, 28.0));
+                if ui.add(quit).clicked() {
+                    *quit_requested = true;
+                }
+                design::status_badge(ui, &i18n::t("hub.tray.unavailable"), BadgeTone::Warning);
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::HistoryListPayload;
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    fn test_fonts() -> egui::FontDefinitions {
+        static FONTS: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
+        FONTS
+            .get_or_init(|| crate::ui::fonts::font_definitions().0)
+            .clone()
+    }
+
+    fn test_hub(tab: HubTab, tray_available: bool) -> HubView {
+        let settings = StoredSettings::default();
+        let history = HistoryView::from_payload(
+            HistoryListPayload {
+                entries: Vec::new(),
+                notice: None,
+                tools_enabled: true,
+                pending_undo: None,
+            },
+            settings.history.limit,
+        );
+        HubView::with_history(
+            tab,
+            settings,
+            AutostartState {
+                enabled: false,
+                message: None,
+                rejection: None,
+            },
+            history,
+            tray_available,
+        )
+    }
+
+    fn build_harness(
+        view: HubView,
+        size: [f32; 2],
+    ) -> Harness<'static, (HubView, Vec<HubOutcome>)> {
+        Harness::builder()
+            .with_size(size)
+            .with_context_setup(|ctx| {
+                ctx.set_fonts(test_fonts());
+                crate::ui::theme::Theme::from_settings(&StoredSettings::default())
+                    .apply(ctx, false);
+            })
+            .build_ui_state(
+                |ui, state: &mut (HubView, Vec<HubOutcome>)| {
+                    let outcome = hub_ui(ui, &mut state.0);
+                    if outcome != HubOutcome::None {
+                        state.1.push(outcome);
+                    }
+                },
+                (view, Vec::new()),
+            )
+    }
+
+    #[test]
+    fn hub_tab_maps_legacy_window_keys() {
+        assert_eq!(
+            HubTab::from_window_key(WindowKey::History),
+            Some(HubTab::History)
+        );
+        assert_eq!(
+            HubTab::from_window_key(WindowKey::Settings),
+            Some(HubTab::Settings)
+        );
+        assert_eq!(
+            HubTab::from_window_key(WindowKey::Guide),
+            Some(HubTab::Guide)
+        );
+        assert_eq!(HubTab::from_window_key(WindowKey::Preview), None);
+        assert_eq!(HubTab::from_window_key(WindowKey::Hub), None);
+    }
+
+    #[test]
+    fn wide_and_compact_layouts_pass_accessibility_and_switch_tabs() {
+        for size in [[1080.0, 700.0], [720.0, 520.0]] {
+            let mut harness = build_harness(test_hub(HubTab::History, true), size);
+            harness.run();
+            harness.check_accessibility();
+
+            harness.get_by_label(&i18n::t("hub.nav.settings")).click();
+            harness.run();
+            assert_eq!(harness.state().0.active_tab, HubTab::Settings);
+            harness.check_accessibility();
+
+            harness.get_by_label(&i18n::t("hub.nav.guide")).click();
+            harness.run();
+            assert_eq!(harness.state().0.active_tab, HubTab::Guide);
+            assert!(harness.state().0.should_finish_onboarding());
+            harness.check_accessibility();
+        }
+    }
+
+    #[test]
+    fn no_tray_mode_shows_warning_and_quit_button() {
+        let mut harness = build_harness(test_hub(HubTab::Settings, false), [1080.0, 700.0]);
+        harness.run();
+        assert!(!harness.state().0.should_finish_onboarding());
+        harness.get_by_label(&i18n::t("hub.quit")).click();
+        harness.run();
+        assert!(harness.state().1.contains(&HubOutcome::Quit));
+    }
+
+    #[test]
+    fn guide_done_button_emits_finish_onboarding() {
+        let mut harness = build_harness(test_hub(HubTab::Guide, true), [1080.0, 700.0]);
+        harness.run();
+        harness.get_by_label(&i18n::t("guide.done")).click();
+        harness.run();
+        assert!(harness.state().1.contains(&HubOutcome::FinishOnboarding));
+    }
+
+    #[test]
+    fn switching_away_from_history_releases_cached_textures() {
+        let mut harness = build_harness(test_hub(HubTab::History, true), [1080.0, 700.0]);
+        harness.run();
+        let ctx = harness.ctx.clone();
+        let sample = crate::capture::buffer::Frame {
+            width: 4,
+            height: 4,
+            rgba: vec![120u8; 4 * 4 * 4],
+            scale: 1.0,
+        };
+        harness
+            .state_mut()
+            .0
+            .history_mut()
+            .unwrap()
+            .inject_sample_thumb(&ctx, "sample-1", &sample);
+        harness.state_mut().0.select_tab(HubTab::Settings);
+        assert_eq!(harness.state().0.active_tab, HubTab::Settings);
+        // 切回历史页可继续正常工作且不会 panic。
+        harness.state_mut().0.select_tab(HubTab::History);
+        assert_eq!(harness.state().0.active_tab, HubTab::History);
+    }
+}

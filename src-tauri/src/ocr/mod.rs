@@ -3,6 +3,7 @@ pub mod hit;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -96,13 +97,80 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[derive(Default)]
+struct OcrEngineSlot {
+    engine: Option<Arc<Mutex<Engine>>>,
+    last_used: Option<Instant>,
+}
+
+#[derive(Default)]
 pub struct OcrRuntime {
     /// 推理引擎独立成锁:首次模型加载与整图重试推理只占这把锁,读写
     /// `last` 的命令(预览变换、copy_ocr_*/search)不再被识别阻塞。
     /// 并发识别经内层引擎锁串行,与拆锁前的单锁行为等价。
-    engine: Mutex<Option<Arc<Mutex<Engine>>>>,
+    engine: Mutex<OcrEngineSlot>,
     /// 最近一次识别结果与写入代数。
     last: Mutex<OcrLast>,
+}
+
+impl OcrRuntime {
+    /// 清空最近一次识别结果（预览会话关闭时调用），并推进代数防止旧识别回写。
+    pub fn clear_last(&self) {
+        let mut last = lock(&self.last);
+        last.doc = None;
+        last.revision += 1;
+    }
+
+    /// 引擎当前是否已加载到内存。
+    pub fn is_loaded(&self) -> bool {
+        lock(&self.engine).engine.is_some()
+    }
+
+    /// 立即卸载未在推理中的离线 OCR 引擎；若当前仍有在途推理则保持不动。
+    pub fn unload_engine(&self) -> bool {
+        let mut slot = lock(&self.engine);
+        let Some(engine) = slot.engine.as_ref() else {
+            return false;
+        };
+        if Arc::strong_count(engine) > 1 {
+            return false;
+        }
+        slot.engine = None;
+        slot.last_used = None;
+        log::info!("ocr engine unloaded");
+        true
+    }
+
+    /// 若引擎已空闲达到 `max_idle` 且无在途推理，则卸载释放 ONNX/DirectML 会话内存。
+    pub fn unload_idle(&self, max_idle: Duration) -> bool {
+        self.unload_idle_at(max_idle, Instant::now())
+    }
+
+    fn unload_idle_at(&self, max_idle: Duration, now: Instant) -> bool {
+        let mut slot = lock(&self.engine);
+        let Some(engine) = slot.engine.as_ref() else {
+            return false;
+        };
+        if Arc::strong_count(engine) > 1 {
+            return false;
+        }
+        let expired = slot
+            .last_used
+            .is_some_and(|used| now.saturating_duration_since(used) >= max_idle);
+        if !expired {
+            return false;
+        }
+        slot.engine = None;
+        slot.last_used = None;
+        log::info!("ocr engine unloaded after idle");
+        true
+    }
+
+    /// 下一次应检查空闲卸载的时刻；引擎未加载时返回 `None`，避免空转定时器。
+    pub fn next_idle_deadline(&self, max_idle: Duration) -> Option<Instant> {
+        let slot = lock(&self.engine);
+        slot.engine.as_ref()?;
+        slot.last_used.and_then(|used| used.checked_add(max_idle))
+    }
 }
 
 #[derive(Default)]
@@ -156,11 +224,11 @@ fn recognize_inner(
     // 引擎槽锁只护住加载本身;随后释放,推理在内层引擎锁上进行。
     let engine = {
         let mut slot = lock(&runtime.engine);
-        if slot.is_none() {
+        if slot.engine.is_none() {
             match Engine::load(model_dir) {
                 Ok(engine) => {
                     log::info!("ocr loaded");
-                    *slot = Some(Arc::new(Mutex::new(engine)));
+                    slot.engine = Some(Arc::new(Mutex::new(engine)));
                 }
                 Err(error) => {
                     log::warn!("ocr load failed kind={}", error.key());
@@ -169,12 +237,17 @@ fn recognize_inner(
                 }
             }
         }
-        Arc::clone(slot.as_ref().expect("ocr engine loaded"))
+        slot.last_used = Some(Instant::now());
+        Arc::clone(slot.engine.as_ref().expect("ocr engine loaded"))
     };
     let width = frame.width;
     let height = frame.height;
-    let mut engine = lock(&engine);
-    let outcome = engine.recognize_reporting(frame, true, on_stage);
+    let outcome = {
+        let mut engine = lock(&engine);
+        engine.recognize_reporting(frame, true, on_stage)
+    };
+    // 推理完成后刷新最近使用时间，防止耗时推理刚结束就被判定空闲。
+    lock(&runtime.engine).last_used = Some(Instant::now());
     // 结果写回在引擎锁释放前完成:并发识别后完成者后写入,与拆锁前的
     // 单锁串行顺序一致。
     match outcome {
@@ -423,5 +496,31 @@ mod tests {
         assert!(OcrError::NoText.user_message().contains("没有识别到文字"));
         assert!(OcrError::Failed.user_message().contains("无法识别"));
         assert!(OcrError::Copy.user_message().contains("截图仍保留"));
+    }
+
+    #[test]
+    fn clear_last_drops_cached_document_and_advances_revision() {
+        let runtime = OcrRuntime::default();
+        store_document(
+            &runtime,
+            Some(OcrDocument {
+                spans: Vec::new(),
+                full_text: "hello".into(),
+            }),
+        );
+        assert!(document_snapshot(&runtime).is_some());
+        let rev_before = lock(&runtime.last).revision;
+        runtime.clear_last();
+        assert!(document_snapshot(&runtime).is_none());
+        assert_eq!(lock(&runtime.last).revision, rev_before + 1);
+    }
+
+    #[test]
+    fn idle_deadline_is_none_when_engine_not_loaded() {
+        let runtime = OcrRuntime::default();
+        assert!(!runtime.is_loaded());
+        assert_eq!(runtime.next_idle_deadline(Duration::from_secs(60)), None);
+        assert!(!runtime.unload_engine());
+        assert!(!runtime.unload_idle(Duration::from_secs(60)));
     }
 }

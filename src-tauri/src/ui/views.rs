@@ -16,6 +16,7 @@ use super::delay::{self, DelayOutcome, DelayView};
 use super::error::{ErrorOutcome, ErrorView};
 use super::guide::{self, GuideOutcome, GuideView};
 use super::history::{self, HistoryCommand, HistoryOutcome, HistoryView};
+use super::hub::{self, HubOutcome, HubTab, HubView};
 use super::icons::{Icon, IconCache};
 use super::pin::{self as pin_view, PinCommand, PinOutcome, PinView};
 use super::preview::{self as preview_view, PreviewCommand, PreviewOutcome, PreviewView};
@@ -31,6 +32,7 @@ use super::window::WindowKey;
 pub enum ViewRequest {
     Open(WindowKey),
     Close(WindowKey),
+    FinishOnboarding,
     Quit,
     ApplyAppearance { mode: ThemeMode, accent: Accent },
     Settings(Vec<SettingsCommand>),
@@ -144,7 +146,7 @@ pub fn text(text: ShellText) -> String {
 
 pub fn icon_for(key: WindowKey) -> Icon {
     match key {
-        WindowKey::Settings => Icon::Settings,
+        WindowKey::Hub | WindowKey::Settings => Icon::Settings,
         WindowKey::History => Icon::History,
         WindowKey::Guide => Icon::Guide,
         WindowKey::Preview
@@ -191,6 +193,7 @@ impl ShellView {
 #[allow(clippy::large_enum_variant)]
 pub enum WindowView {
     Shell(ShellView),
+    Hub(HubView),
     Settings(SettingsView),
     History(HistoryView),
     Guide(GuideView),
@@ -207,6 +210,12 @@ pub enum WindowView {
 impl WindowView {
     pub fn new(key: WindowKey, settings: &StoredSettings, theme: Theme) -> Self {
         match key {
+            WindowKey::Hub => Self::Hub(HubView::new(
+                HubTab::History,
+                settings.clone(),
+                crate::autostart::current_state(),
+                crate::context::tray_available(),
+            )),
             WindowKey::Settings => Self::Settings(SettingsView::new(
                 settings.clone(),
                 crate::autostart::current_state(),
@@ -240,6 +249,7 @@ impl WindowView {
                     view.dirty = true;
                 }
             }
+            Self::Hub(view) => view.sync(settings),
             Self::Settings(view) => view.sync(settings),
             Self::History(view) => view.sync(settings),
             Self::Guide(view) => view.sync(settings),
@@ -258,6 +268,7 @@ impl WindowView {
     pub fn take_dirty(&mut self) -> bool {
         match self {
             Self::Shell(view) => std::mem::take(&mut view.dirty),
+            Self::Hub(view) => view.take_dirty(),
             Self::Settings(view) => std::mem::take(&mut view.dirty),
             Self::History(view) => view.take_dirty(),
             Self::Guide(view) => std::mem::take(&mut view.dirty),
@@ -272,8 +283,16 @@ impl WindowView {
         }
     }
 
+    pub fn hub(&mut self) -> Option<&mut HubView> {
+        match self {
+            Self::Hub(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub fn settings(&mut self) -> Option<&mut SettingsView> {
         match self {
+            Self::Hub(view) => Some(&mut view.settings),
             Self::Settings(view) => Some(view),
             _ => None,
         }
@@ -281,6 +300,7 @@ impl WindowView {
 
     pub fn history(&mut self) -> Option<&mut HistoryView> {
         match self {
+            Self::Hub(view) => view.history_mut(),
             Self::History(view) => Some(view),
             _ => None,
         }
@@ -363,6 +383,14 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
                 })
                 .inner
         }
+        WindowView::Hub(hub) => match hub::hub_ui(root, hub) {
+            HubOutcome::None => None,
+            HubOutcome::Settings(commands) => Some(ViewRequest::Settings(commands)),
+            HubOutcome::History(commands) => Some(ViewRequest::History(commands)),
+            HubOutcome::FinishOnboarding => Some(ViewRequest::FinishOnboarding),
+            HubOutcome::Close => Some(ViewRequest::Close(WindowKey::Hub)),
+            HubOutcome::Quit => Some(ViewRequest::Quit),
+        },
         WindowView::Settings(settings) => match settings::settings_ui(root, settings) {
             SettingsOutcome::None => None,
             SettingsOutcome::Commands(commands) => Some(ViewRequest::Settings(commands)),

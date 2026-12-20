@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod fonts;
 pub mod guide;
 pub mod history;
+pub mod hub;
 pub mod icons;
 pub mod manager;
 pub mod pin;

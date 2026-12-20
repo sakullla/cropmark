@@ -39,6 +39,24 @@ include!("icons/generated.rs");
 type CoverageCache = HashMap<(Icon, u32), Arc<[u8]>>;
 const MASK_LIMIT: usize = 256;
 
+fn coverage_cache() -> &'static Mutex<CoverageCache> {
+    static CACHE: OnceLock<Mutex<CoverageCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// 清理不再被任何窗口或选区壳持有的闲置图标蒙版（`Arc::strong_count == 1`）。
+pub fn trim_idle_masks() -> usize {
+    let mut cache = coverage_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let before = cache.len();
+    cache.retain(|_, mask| Arc::strong_count(mask) > 1);
+    if cache.is_empty() {
+        cache.shrink_to_fit();
+    }
+    before.saturating_sub(cache.len())
+}
+
 fn cache_mask(cache: &mut CoverageCache, key: (Icon, u32), mask: &Arc<[u8]>) {
     // Keep masks still in use by another window or the native overlay.
     if cache.len() >= MASK_LIMIT {
@@ -55,12 +73,10 @@ fn cache_mask(cache: &mut CoverageCache, key: (Icon, u32), mask: &Arc<[u8]>) {
 
 impl Icon {
     pub(crate) fn coverage(self, size: u32) -> Arc<[u8]> {
-        static CACHE: OnceLock<Mutex<CoverageCache>> = OnceLock::new();
         let size = size.clamp(1, 128);
-        let mut cache = CACHE
-            .get_or_init(Default::default)
+        let mut cache = coverage_cache()
             .lock()
-            .expect("icon cache");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(mask) = cache.get(&(self, size)) {
             return mask.clone();
         }
@@ -274,5 +290,16 @@ mod tests {
         let rendered = render_icon(Icon::Close, 0).unwrap();
         assert_eq!(rendered.size, 1);
         assert_eq!(rendered.pixels.len(), 4);
+    }
+
+    #[test]
+    fn trim_idle_masks_reclaims_unreferenced_entries_and_keeps_live_ones() {
+        let held = Icon::Copy.coverage(19);
+        let _idle = Icon::Save.coverage(19);
+        drop(_idle);
+        let removed = trim_idle_masks();
+        assert!(removed >= 1, "unreferenced mask should be trimmed");
+        let again = Icon::Copy.coverage(19);
+        assert!(Arc::ptr_eq(&held, &again), "live mask must be preserved");
     }
 }

@@ -4,14 +4,14 @@
 //! 但允许任意颜色并支持宽度测量,供徽标/放大镜读数/操作条/菜单使用。
 //! 不修改 `annotate` 的行为;系统无可用字体时返回测量失败并跳过绘制。
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
+use ab_glyph::{Font, PxScale, ScaleFont};
 
 #[cfg(windows)]
 mod gdi;
 
 const LINE_HEIGHT: f32 = 1.25;
 
-pub(crate) fn ui_font() -> Option<&'static FontVec> {
+pub(crate) fn ui_font() -> Option<crate::annotate::raster::UiFont> {
     crate::annotate::raster::ui_font()
 }
 
@@ -437,5 +437,14 @@ mod tests {
         } else {
             assert_eq!((top, height), (0.0, size));
         }
+    }
+
+    #[test]
+    fn ui_font_reuses_shared_reclaimable_backing() {
+        let Some(first) = ui_font() else {
+            return;
+        };
+        let second = crate::annotate::raster::ui_font().expect("raster ui_font");
+        assert_eq!(first.as_slice().as_ptr(), second.as_slice().as_ptr());
     }
 }

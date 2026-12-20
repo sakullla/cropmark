@@ -261,8 +261,139 @@ fn region_sample(
         .compose_with_overlay(&engine.scene(), &engine.annotation_overlay()))
 }
 
-fn sample(key: WindowKey, settings: &StoredSettings, label: &str) -> WindowView {
+fn sample_thumb(top: [u8; 3], bottom: [u8; 3]) -> crate::capture::buffer::Frame {
+    let (width, height) = (160u32, 96u32);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let ty = y as f32 / (height - 1) as f32;
+        for x in 0..width {
+            let tx = x as f32 / (width - 1) as f32;
+            let t = (tx * 0.35 + ty * 0.65).clamp(0.0, 1.0);
+            let r = (f32::from(top[0]) * (1.0 - t) + f32::from(bottom[0]) * t).round() as u8;
+            let g = (f32::from(top[1]) * (1.0 - t) + f32::from(bottom[1]) * t).round() as u8;
+            let b = (f32::from(top[2]) * (1.0 - t) + f32::from(bottom[2]) * t).round() as u8;
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    crate::capture::buffer::Frame {
+        width,
+        height,
+        scale: 1.0,
+        rgba,
+    }
+}
+
+fn sample_history_view(
+    ctx: &egui::Context,
+    settings: &StoredSettings,
+) -> crate::ui::history::HistoryView {
+    use crate::history::{HistoryEntryView, HistoryListPayload};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1_760_000_000_000);
+    let entries = vec![
+        HistoryEntryView {
+            id: "sample-1".into(),
+            created_at: now.saturating_sub(120_000),
+            width: 1920,
+            height: 1080,
+            thumb_missing: false,
+            image_missing: false,
+            mode: Some("region".into()),
+            favorite: true,
+            note: "Cropmark UI".into(),
+        },
+        HistoryEntryView {
+            id: "sample-2".into(),
+            created_at: now.saturating_sub(900_000),
+            width: 1440,
+            height: 900,
+            thumb_missing: false,
+            image_missing: false,
+            mode: Some("window".into()),
+            favorite: false,
+            note: "Design review".into(),
+        },
+        HistoryEntryView {
+            id: "sample-3".into(),
+            created_at: now.saturating_sub(86_400_000),
+            width: 2560,
+            height: 1440,
+            thumb_missing: false,
+            image_missing: false,
+            mode: Some("fullscreen".into()),
+            favorite: false,
+            note: String::new(),
+        },
+        HistoryEntryView {
+            id: "sample-4".into(),
+            created_at: now.saturating_sub(172_800_000),
+            width: 880,
+            height: 2160,
+            thumb_missing: false,
+            image_missing: false,
+            mode: Some("long".into()),
+            favorite: true,
+            note: "Long capture".into(),
+        },
+    ];
+    let mut view = crate::ui::history::HistoryView::from_payload(
+        HistoryListPayload {
+            entries,
+            notice: None,
+            tools_enabled: true,
+            pending_undo: None,
+        },
+        settings.history.limit,
+    );
+    view.selected = Some("sample-1".into());
+    view.inject_sample_thumb(ctx, "sample-1", &sample_frame());
+    view.inject_sample_thumb(
+        ctx,
+        "sample-2",
+        &sample_thumb([0x38, 0xBD, 0xF8], [0x63, 0x66, 0xF1]),
+    );
+    view.inject_sample_thumb(
+        ctx,
+        "sample-3",
+        &sample_thumb([0xF5, 0x9E, 0x0B], [0xFB, 0x71, 0x85]),
+    );
+    view.inject_sample_thumb(
+        ctx,
+        "sample-4",
+        &sample_thumb([0x10, 0xB9, 0x81], [0x0E, 0xA5, 0xE9]),
+    );
+    view
+}
+
+fn sample(
+    ctx: &egui::Context,
+    key: WindowKey,
+    settings: &StoredSettings,
+    label: &str,
+) -> WindowView {
     match key {
+        WindowKey::Hub => {
+            use crate::ui::hub::{HubTab, HubView};
+            let tab = match label {
+                "hub-settings" => HubTab::Settings,
+                "hub-guide" => HubTab::Guide,
+                _ => HubTab::History,
+            };
+            let history = sample_history_view(ctx, settings);
+            WindowView::Hub(HubView::with_history(
+                tab,
+                settings.clone(),
+                crate::autostart::AutostartState {
+                    enabled: false,
+                    message: None,
+                    rejection: None,
+                },
+                history,
+                true,
+            ))
+        }
         WindowKey::Settings => WindowView::Settings(crate::ui::settings::SettingsView::new(
             settings.clone(),
             crate::autostart::AutostartState {
@@ -271,36 +402,42 @@ fn sample(key: WindowKey, settings: &StoredSettings, label: &str) -> WindowView 
                 rejection: None,
             },
         )),
-        WindowKey::History => WindowView::History(crate::ui::history::HistoryView::from_payload(
-            crate::history::HistoryListPayload {
-                entries: vec![],
-                notice: None,
-                tools_enabled: true,
-                pending_undo: None,
-            },
-            settings.history.limit,
-        )),
+        WindowKey::History => WindowView::History(sample_history_view(ctx, settings)),
         WindowKey::RecordControl => {
             use crate::record::{RecordFormat, RecordingPhase, RecordingStatus};
             let mut view = crate::ui::record::RecordView::new(settings.recording);
-            view.sync(
-                Some(RecordingStatus {
-                    phase: RecordingPhase::Recording,
+            if label == "record-preview" {
+                view.sync(None, Vec::new(), false, settings.recording);
+                view.set_preview(crate::record::hud::RecordingPreviewInfo {
+                    temp_path: String::new(),
                     format: RecordFormat::Mp4,
-                    frame_count: 360,
-                    elapsed_ms: 12000,
                     width: 1280,
                     height: 720,
+                    duration_ms: 8_400,
                     fps: 30,
-                    behind: false,
                     auto_stopped: false,
-                    error: None,
-                    countdown_ms: None,
-                }),
-                Vec::new(),
-                false,
-                settings.recording,
-            );
+                });
+                view.set_expanded(true);
+            } else {
+                view.sync(
+                    Some(RecordingStatus {
+                        phase: RecordingPhase::Recording,
+                        format: RecordFormat::Mp4,
+                        frame_count: 360,
+                        elapsed_ms: 12000,
+                        width: 1280,
+                        height: 720,
+                        fps: 30,
+                        behind: false,
+                        auto_stopped: false,
+                        error: None,
+                        countdown_ms: None,
+                    }),
+                    Vec::new(),
+                    false,
+                    settings.recording,
+                );
+            }
             WindowView::Record(view)
         }
         WindowKey::Preview => {
@@ -315,6 +452,14 @@ fn sample(key: WindowKey, settings: &StoredSettings, label: &str) -> WindowView 
                 generation: 1,
             });
             match label {
+                "preview-beautify" => {
+                    view.export.apply_beautify = true;
+                    view.export.beautify.preset = "ocean".into();
+                    view.export.beautify.padding = 48;
+                    view.export.beautify.radius = 14;
+                    view.export.beautify.shadow = true;
+                    view.show_beautify();
+                }
                 "ocr" => {
                     view.ocr.show();
                     view.ocr.set_document(crate::ocr::OcrDocument {
@@ -371,7 +516,9 @@ fn sample(key: WindowKey, settings: &StoredSettings, label: &str) -> WindowView 
                 }
                 WindowView::Pin(pin) => {
                     pin.set_frame(sample_frame());
-                    if label == "pin-menu" {
+                    if label == "pin-hover" {
+                        pin.set_hover_pinned(true);
+                    } else if label == "pin-menu" {
                         pin.open_menu();
                     }
                 }
@@ -393,28 +540,47 @@ fn dimensions(width: u32, height: u32, scale: f32) -> Result<[u32; 2], NativeErr
     Ok(pixels)
 }
 
+fn parse_accent(value: &str) -> Option<&'static str> {
+    match value {
+        "cobalt" => Some("cobalt"),
+        "iris" => Some("iris"),
+        "amber" => Some("amber"),
+        "jade" => Some("jade"),
+        "graphite" => Some("graphite"),
+        _ => None,
+    }
+}
+
+fn resolve_render_key(label: &str) -> Option<(WindowKey, bool)> {
+    let region = matches!(
+        label,
+        "region" | "region-pick" | "region-drag" | "region-style" | "region-menu"
+    );
+    let key = match label {
+        "hub" | "hub-history" | "hub-settings" | "hub-guide" => WindowKey::Hub,
+        "pin" | "pin-hover" | "pin-menu" => WindowKey::Pin(0),
+        "preview-beautify" | "ocr" | "qr" => WindowKey::Preview,
+        "record-preview" => WindowKey::RecordControl,
+        _ if region => WindowKey::Preview,
+        _ => WindowKey::from_label(label)
+            .filter(|key| !matches!(key, WindowKey::RecordOverlay | WindowKey::Pin(_)))?,
+    };
+    Some((key, region))
+}
+
 /// 独立的 UI 验收入口，不进入 winit 事件循环，不加载真实截图、历史或配置。
 pub fn render_ui(args: &[String]) -> Result<(), NativeError> {
     let usage = || NativeError(super::USAGE.to_owned());
     let [label, path, options @ ..] = args else {
         return Err(usage());
     };
-    let region = matches!(
-        label.as_str(),
-        "region" | "region-pick" | "region-drag" | "region-style" | "region-menu"
-    );
-    let key = match label.as_str() {
-        "pin" | "pin-menu" => WindowKey::Pin(0),
-        "ocr" | "qr" => WindowKey::Preview,
-        _ if region => WindowKey::Preview,
-        _ => WindowKey::from_label(label)
-            .filter(|key| !matches!(key, WindowKey::RecordOverlay | WindowKey::Pin(_)))
-            .ok_or_else(usage)?,
-    };
+    let (key, region) = resolve_render_key(label).ok_or_else(usage)?;
     let (w, h) = if region {
         (1200.0, 675.0)
     } else if matches!(key, WindowKey::Pin(_)) {
         (640.0, 360.0)
+    } else if label == "record-preview" {
+        (420.0, 360.0)
     } else {
         key.spec().initial_size
     };
@@ -433,10 +599,14 @@ pub fn render_ui(args: &[String]) -> Result<(), NativeError> {
             "--theme" if matches!(value.as_str(), "light" | "dark") => {
                 settings.theme.clone_from(value)
             }
+            "--accent" => {
+                let accent = parse_accent(value).ok_or_else(usage)?;
+                settings.accent = accent.to_owned();
+            }
             "--language" if matches!(value.as_str(), "zh-CN" | "en") => {
                 settings.language.clone_from(value)
             }
-            "--section" if key == WindowKey::Settings => {
+            "--section" if matches!(key, WindowKey::Settings | WindowKey::Hub) => {
                 use crate::ui::settings::Section;
                 section = match value.as_str() {
                     "capture" => Section::Capture,
@@ -480,9 +650,11 @@ pub fn render_ui(args: &[String]) -> Result<(), NativeError> {
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::ui::fonts::font_definitions().0);
     theme.apply(&ctx, false);
-    let mut view = sample(key, &settings, label);
-    if let WindowView::Settings(settings) = &mut view {
-        settings.section = section;
+    let mut view = sample(&ctx, key, &settings, label);
+    match &mut view {
+        WindowView::Settings(settings) => settings.section = section,
+        WindowView::Hub(hub) => hub.settings.section = section,
+        _ => {}
     }
     let gpu = GpuShared::new(wgpu::Instance::default(), None)?;
     if pw.max(ph) as usize > gpu.max_texture_side {
@@ -534,5 +706,38 @@ mod tests {
         assert!(dimensions(960, 640, f32::NAN).is_err());
         assert!(dimensions(8192, 8192, 1.0).is_err());
         assert!(dimensions(u32::MAX, 640, 2.0).is_err());
+    }
+
+    #[test]
+    fn render_ui_supports_accents_hub_and_new_visual_labels() {
+        for accent in ["cobalt", "iris", "amber", "jade", "graphite"] {
+            assert_eq!(parse_accent(accent), Some(accent));
+        }
+        assert_eq!(parse_accent("invalid"), None);
+        assert_eq!(resolve_render_key("hub"), Some((WindowKey::Hub, false)));
+        assert_eq!(
+            resolve_render_key("hub-history"),
+            Some((WindowKey::Hub, false))
+        );
+        assert_eq!(
+            resolve_render_key("hub-settings"),
+            Some((WindowKey::Hub, false))
+        );
+        assert_eq!(
+            resolve_render_key("hub-guide"),
+            Some((WindowKey::Hub, false))
+        );
+        assert_eq!(
+            resolve_render_key("preview-beautify"),
+            Some((WindowKey::Preview, false))
+        );
+        assert_eq!(
+            resolve_render_key("pin-hover"),
+            Some((WindowKey::Pin(0), false))
+        );
+        assert_eq!(
+            resolve_render_key("record-preview"),
+            Some((WindowKey::RecordControl, false))
+        );
     }
 }

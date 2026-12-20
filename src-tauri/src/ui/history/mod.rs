@@ -14,6 +14,7 @@ mod time;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{
@@ -306,7 +307,10 @@ enum IoResponse {
     },
 }
 
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// 单线程 IO 服务：索引与缩略图按请求顺序读取，结果回到 UI 线程再建纹理。
+/// 接入 EventLoopProxy 唤醒回调后由 IO 线程精准唤醒 UI，取消 50ms 盲轮询。
 struct IoService {
     requests: Sender<IoRequest>,
     responses: Receiver<IoResponse>,
@@ -315,9 +319,23 @@ struct IoService {
 }
 
 impl IoService {
+    #[cfg(test)]
     fn start() -> Option<Self> {
+        Self::start_with_waker(Arc::new(Mutex::new(None)))
+    }
+
+    fn start_with_waker(waker: Arc<Mutex<Option<WakeCallback>>>) -> Option<Self> {
         let (requests, request_rx) = mpsc::channel::<IoRequest>();
         let (response_tx, responses) = mpsc::channel::<IoResponse>();
+        let notify = move || {
+            let callback = waker
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().cloned());
+            if let Some(wake) = callback {
+                wake();
+            }
+        };
         std::thread::Builder::new()
             .name("cropmark-history-io".to_owned())
             .spawn(move || {
@@ -332,6 +350,7 @@ impl IoService {
                             {
                                 break;
                             }
+                            notify();
                         }
                         IoRequest::Thumb { dir, id } => {
                             let frame = history::read_thumbnail(&dir, &id).and_then(|bytes| {
@@ -340,6 +359,7 @@ impl IoService {
                             if response_tx.send(IoResponse::Thumb { id, frame }).is_err() {
                                 break;
                             }
+                            notify();
                         }
                     }
                 }
@@ -351,6 +371,10 @@ impl IoService {
             loading: false,
             requested_thumbs: HashSet::new(),
         })
+    }
+
+    fn clear_pending_thumbs(&mut self) {
+        self.requested_thumbs.clear();
     }
 
     fn request_load(&mut self, dir: PathBuf, limit: u32) {
@@ -417,6 +441,7 @@ pub struct HistoryView {
     limit: u32,
     dir: PathBuf,
     io: Option<IoService>,
+    io_waker: Arc<Mutex<Option<WakeCallback>>>,
     loaded: bool,
     reload_requested: bool,
     confirm: Option<Confirm>,
@@ -432,7 +457,8 @@ impl HistoryView {
     /// 生产构造：索引与缩略图从本机历史目录异步加载。
     pub fn new(settings: &StoredSettings) -> Self {
         let dir = history::history_dir();
-        let io = IoService::start();
+        let io_waker: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
+        let io = IoService::start_with_waker(Arc::clone(&io_waker));
         let mut view = Self {
             entries: Vec::new(),
             notice: None,
@@ -454,6 +480,7 @@ impl HistoryView {
             limit: settings.history.limit,
             dir,
             io,
+            io_waker,
             loaded: false,
             reload_requested: false,
             confirm: None,
@@ -495,6 +522,7 @@ impl HistoryView {
             limit,
             dir: PathBuf::new(),
             io: None,
+            io_waker: Arc::new(Mutex::new(None)),
             loaded: true,
             reload_requested: false,
             confirm: None,
@@ -590,6 +618,42 @@ impl HistoryView {
 
     pub fn set_error(&mut self, text: impl Into<String>) {
         self.set_status_text(text, true);
+    }
+
+    /// 安装事件循环精准唤醒回调，IO 完成后立即通知重绘而不再做 50ms 盲轮询。
+    pub fn set_wake_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.io_waker.lock() {
+            *guard = Some(callback);
+        }
+    }
+
+    fn has_wake_callback(&self) -> bool {
+        self.io_waker
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.is_some())
+    }
+
+    /// 切离历史页或窗口闲置时主动释放缩略图 GPU 纹理，回到历史页后按视口透明重载。
+    pub fn release_textures(&mut self) {
+        self.thumbs.clear();
+        self.requested_thumb_ids.clear();
+        if let Some(io) = self.io.as_mut() {
+            io.clear_pending_thumbs();
+        }
+    }
+
+    /// 离线视觉验收（`--render-ui`）注入样例缩略图纹理，避免依赖真实历史目录。
+    pub fn inject_sample_thumb(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        frame: &CaptureFrame,
+    ) {
+        let texture = thumb_texture(ctx, id, frame);
+        let pinned = self.selected.as_deref().map(str::to_owned);
+        self.thumbs
+            .insert_ready(id.to_owned(), texture, pinned.as_deref());
     }
 
     fn ensure_initial_load(&mut self) {
@@ -899,11 +963,13 @@ pub fn history_content_ui(ui: &mut Ui, view: &mut HistoryView, embedded: bool) -
 
     content(ui, view, now, embedded, &mut commands, &mut close);
 
-    // 索引或缩略图在途时保持轻量轮询（T6 将进一步接入 EventLoopProxy 唤醒）。
-    if view
-        .io
-        .as_ref()
-        .is_some_and(|io| io.loading || !io.requested_thumbs.is_empty())
+    // 仅在无 EventLoopProxy 唤醒回调（如无头单测）时退回轻量轮询；
+    // 生产运行由 IoService 完成 IO 后主动唤醒事件循环，零盲轮询。
+    if !view.has_wake_callback()
+        && view
+            .io
+            .as_ref()
+            .is_some_and(|io| io.loading || !io.requested_thumbs.is_empty())
     {
         ui.ctx().request_repaint_after(Duration::from_millis(50));
     }

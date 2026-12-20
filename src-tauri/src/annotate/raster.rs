@@ -1,6 +1,6 @@
-use std::sync::OnceLock;
+use std::sync::Arc;
 
-use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
+use ab_glyph::{Font, FontVec, GlyphId, Outline, PxScale, ScaleFont};
 
 use super::blur;
 use super::mosaic::pixelate;
@@ -1324,54 +1324,87 @@ fn draw_text(
     Ok(())
 }
 
-pub(crate) fn ui_font() -> Option<&'static FontVec> {
-    static FONT: OnceLock<Option<FontVec>> = OnceLock::new();
-    FONT.get_or_init(load_ui_font).as_ref()
+/// 与 `crate::ui::fonts` 共享同一份 `Arc<SharedFontVec>` 系统字体实例的可回收句柄，
+/// 避免与 UI 字体各自常驻一份 20+ MB 系统 CJK 字体，且保留预解析子表零开销访问。
+#[derive(Clone)]
+pub(crate) struct UiFont(Arc<crate::ui::fonts::SharedFontVec>);
+
+impl std::ops::Deref for UiFont {
+    type Target = FontVec;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.font()
+    }
 }
 
-fn load_ui_font() -> Option<FontVec> {
-    for path in font_candidates() {
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        for index in 0..6 {
-            let Ok(font) = FontVec::try_from_vec_and_index(bytes.clone(), index) else {
-                continue;
-            };
-            if font.glyph_id('中').0 != 0 || font.glyph_id('A').0 != 0 {
-                return Some(font);
-            }
-        }
+impl Font for UiFont {
+    fn units_per_em(&self) -> Option<f32> {
+        self.0.font().units_per_em()
     }
-    None
+
+    fn ascent_unscaled(&self) -> f32 {
+        self.0.font().ascent_unscaled()
+    }
+
+    fn descent_unscaled(&self) -> f32 {
+        self.0.font().descent_unscaled()
+    }
+
+    fn line_gap_unscaled(&self) -> f32 {
+        self.0.font().line_gap_unscaled()
+    }
+
+    fn italic_angle(&self) -> f32 {
+        self.0.font().italic_angle()
+    }
+
+    fn glyph_id(&self, c: char) -> GlyphId {
+        self.0.font().glyph_id(c)
+    }
+
+    fn h_advance_unscaled(&self, id: GlyphId) -> f32 {
+        self.0.font().h_advance_unscaled(id)
+    }
+
+    fn h_side_bearing_unscaled(&self, id: GlyphId) -> f32 {
+        self.0.font().h_side_bearing_unscaled(id)
+    }
+
+    fn v_advance_unscaled(&self, id: GlyphId) -> f32 {
+        self.0.font().v_advance_unscaled(id)
+    }
+
+    fn v_side_bearing_unscaled(&self, id: GlyphId) -> f32 {
+        self.0.font().v_side_bearing_unscaled(id)
+    }
+
+    fn kern_unscaled(&self, first: GlyphId, second: GlyphId) -> f32 {
+        self.0.font().kern_unscaled(first, second)
+    }
+
+    fn outline(&self, id: GlyphId) -> Option<Outline> {
+        self.0.font().outline(id)
+    }
+
+    fn glyph_count(&self) -> usize {
+        self.0.font().glyph_count()
+    }
+
+    fn codepoint_ids(&self) -> ab_glyph::CodepointIdIter<'_> {
+        self.0.font().codepoint_ids()
+    }
+
+    fn glyph_raster_image2(
+        &self,
+        id: GlyphId,
+        pixel_size: u16,
+    ) -> Option<ab_glyph::v2::GlyphImage<'_>> {
+        self.0.font().glyph_raster_image2(id, pixel_size)
+    }
 }
 
-fn font_candidates() -> Vec<std::path::PathBuf> {
-    let mut paths = Vec::new();
-    if let Ok(windir) = std::env::var("WINDIR") {
-        let fonts = std::path::PathBuf::from(windir).join("Fonts");
-        paths.extend([
-            fonts.join("msyh.ttc"),
-            fonts.join("msyhbd.ttc"),
-            fonts.join("msyhl.ttc"),
-            fonts.join("simhei.ttf"),
-            fonts.join("simsun.ttc"),
-            fonts.join("arial.ttf"),
-            fonts.join("segoeui.ttf"),
-        ]);
-    }
-    paths.extend([
-        std::path::PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
-        std::path::PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-        std::path::PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
-        std::path::PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
-        std::path::PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-        std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
-        std::path::PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
-        std::path::PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
-        std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-    ]);
-    paths
+pub(crate) fn ui_font() -> Option<UiFont> {
+    crate::ui::fonts::system_cjk_font().map(UiFont)
 }
 
 #[cfg(test)]
@@ -2204,5 +2237,17 @@ mod tests {
         // 全图整体变暗(聚光灯 dim),但未被任何图元覆盖的角落在被压暗后仍保留色相。
         let corner = pixel_at(&rendered, 63, 0);
         assert!(corner[0] < 128 && corner[0] > 0);
+    }
+
+    #[test]
+    fn ui_font_shares_reclaimable_backing_with_ui_fonts() {
+        let Some(raster_font) = ui_font() else {
+            return;
+        };
+        let shared = crate::ui::fonts::system_cjk_font().expect("shared system cjk font");
+        assert!(
+            Arc::ptr_eq(&raster_font.0, &shared),
+            "raster and ui::fonts must share one system font Arc"
+        );
     }
 }

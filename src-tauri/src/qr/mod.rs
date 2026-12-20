@@ -81,6 +81,11 @@ impl QrRuntime {
     fn store(&self, contents: Option<Vec<String>>) {
         self.lock().last = contents;
     }
+
+    /// 预览关闭时清空最近一次二维码识别结果，避免常驻保留文本。
+    pub fn clear_last(&self) {
+        self.store(None);
+    }
 }
 
 /// 对已取到的冻结帧/预览帧做二维码识别,并把结果写入运行时。
@@ -355,5 +360,14 @@ mod tests {
         assert!(QrError::NoResult.user_message().contains("二维码内容"));
         assert!(QrError::Failed.user_message().contains("无法识别"));
         assert!(QrError::Copy.user_message().contains("剪贴板"));
+    }
+
+    #[test]
+    fn clear_last_invalidates_cached_qr_results() {
+        let runtime = QrRuntime::default();
+        runtime.store(Some(vec!["https://example.com".into()]));
+        assert!(runtime.lock().last.is_some());
+        runtime.clear_last();
+        assert!(runtime.lock().last.is_none());
     }
 }

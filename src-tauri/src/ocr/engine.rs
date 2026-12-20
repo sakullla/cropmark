@@ -150,12 +150,14 @@ impl Engine {
         if !models_present(dir) {
             return Err(OcrError::MissingModels);
         }
-        let det = read_model(dir, DET_MODEL)?;
-        let cls = read_model(dir, CLS_MODEL)?;
-        let rec = read_model(dir, REC_MODEL)?;
         let mut lite = OcrLite::new();
-        lite.init_models_from_memory(&det, &cls, &rec, 2)
-            .map_err(|_| OcrError::Failed)?;
+        {
+            let det = read_model(dir, DET_MODEL)?;
+            let cls = read_model(dir, CLS_MODEL)?;
+            let rec = read_model(dir, REC_MODEL)?;
+            lite.init_models_from_memory(&det, &cls, &rec, 2)
+                .map_err(|_| OcrError::Failed)?;
+        }
         Ok(Self { lite })
     }
 

@@ -2134,44 +2134,15 @@ fn store_freeze(
     windows: Vec<ListedWindow>,
     generation: u64,
 ) -> Result<(), CaptureError> {
-    let mode = with_session(app, |session| {
-        let current = session.as_ref().ok_or_else(CaptureError::cancelled)?;
-        if current.cancelled || current.generation != generation {
-            return Err(CaptureError::cancelled());
-        }
-        Ok(current.mode)
-    })?;
-    // R24:Web 覆盖层能力子集随冻结帧下发;前端忽略不认识的字段。
-    // R19:旧入口开关移除后,可挂载浮层固定为全开能力集。
-    let capabilities = ui::OverlayCapabilities::hosted();
-    let mut overlay = ui::overlay_payload(
-        mode,
-        &frame,
-        &monitor,
-        windows.clone(),
-        overlay_reduced_capabilities(mode, region_native_shell()),
-        capabilities,
-    )?;
-    if mode == CaptureMode::Recording {
-        let recording = super::recording_settings();
-        overlay.record_even = recording.format == crate::record::RecordFormat::Mp4;
-        let spec = crate::record::hud::chrome_spec_for(&monitor, recording.format);
-        overlay.record_chrome = Some(ui::RecordChromePreview {
-            border: spec.border,
-            control_height: spec.control_height,
-            control_margin: spec.control_margin,
-            even: spec.even,
-            capture_protection: spec.capture_protection,
-            fps: crate::record::RecordConfig::from_settings(app, recording.format).fps,
-        });
-    }
     with_session_mut(app, |session| {
         let session = session.as_mut().ok_or_else(CaptureError::cancelled)?;
         if session.cancelled || session.generation != generation {
             return Err(CaptureError::cancelled());
         }
+        // R10: 废弃的 WebView OverlayPayload（JPEG + Base64 编码）不再在生产
+        // 截屏链路中分配与滞留内存，原生选区壳直接消费冻结 RGBA 帧。
         session.freeze = Some(frame);
-        session.overlay = Some(overlay);
+        session.overlay = None;
         session.monitor = Some(monitor);
         session.windows = windows;
         Ok(())
@@ -3400,6 +3371,9 @@ pub fn close_preview(host: &impl HostArg) {
 fn close_preview_core(app: &CaptureHost) {
     ui::hide_window(app, ui::PREVIEW);
     with_session_mut(app, |session| *session = None);
+    // R10: 关闭预览后立即清空离线 OCR 与二维码识别结果缓存，避免常驻保留文本/坐标。
+    crate::ui::ocr::runtime().clear_last();
+    crate::ui::qr::runtime().clear_last();
     host::demote_if_idle();
 }
 
@@ -3524,6 +3498,10 @@ struct PreviewTransformEntry {
     ocr_after: Option<OcrDocument>,
 }
 
+/// 预览几何变换历史步数上限：超出后将最早一步烘焙进 `base`，
+/// 防止长时间编辑会话让变换记录无限增长。
+const PREVIEW_TRANSFORM_LIMIT: usize = 32;
+
 /// R6:预览会话级变换快照。帧由基准帧依序重放(旋转/裁剪均无损),标注与
 /// 取字结果随每步保存;撤销/重做回放同一序列,前端标注栈按 `setAnnotations`
 /// 语义清空,两层历史拼成统一 LIFO(见 `rotate_preview`/`crop_preview` 等命令)。
@@ -3609,6 +3587,15 @@ impl PreviewTransforms {
             ocr_after,
         });
         self.position += 1;
+        while self.entries.len() > PREVIEW_TRANSFORM_LIMIT {
+            let dropped = self.entries.remove(0);
+            if let Some(base) = self.base.as_ref() {
+                if let Ok(baked) = dropped.op.apply_frame(base) {
+                    self.base = Some(baked);
+                }
+            }
+            self.position = self.position.saturating_sub(1);
+        }
         self.rebase(
             self.position,
             self.entries[self.position - 1].annotations_after.clone(),
@@ -5198,6 +5185,31 @@ mod tests {
         assert!(!flipped.can_redo);
         assert_eq!(flipped.frame.rgba, base.rgba);
         assert!(history.redo().is_err());
+    }
+
+    #[test]
+    fn preview_transforms_caps_history_length_and_preserves_replay_accuracy() {
+        let base = pattern_frame(10, 8);
+        let mut history = PreviewTransforms::default();
+        let mut current = base.clone();
+        // 连续旋转 36 次（9 个完整 360° 循环）：超过 32 步上限后自动烘焙最早记录。
+        for _ in 0..(PREVIEW_TRANSFORM_LIMIT + 4) {
+            let outcome = history
+                .push(&current, PreviewTransformOp::RotateCw, Vec::new(), None)
+                .unwrap();
+            current = outcome.frame;
+        }
+        assert_eq!(history.entries.len(), PREVIEW_TRANSFORM_LIMIT);
+        assert_eq!(history.position, PREVIEW_TRANSFORM_LIMIT);
+        // 36 次顺时针 90° 回到原图朝向与像素。
+        assert_eq!((current.width, current.height), (base.width, base.height));
+        assert_eq!(current.rgba, base.rgba);
+        // 仍可撤销完整 32 步且不越界。
+        for _ in 0..PREVIEW_TRANSFORM_LIMIT {
+            assert!(history.undo().is_ok());
+        }
+        assert!(!history.can_undo());
+        assert!(history.undo().is_err());
     }
 
     #[test]

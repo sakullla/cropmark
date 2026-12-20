@@ -18,6 +18,7 @@ pub const ERROR: &str = "capture-error";
 pub const SETTINGS: &str = "settings";
 pub const HISTORY: &str = "history";
 pub const GUIDE: &str = "guide";
+pub const HUB: &str = "hub";
 pub const TOAST: &str = "toast";
 
 pub(crate) const TOAST_WIDTH: f64 = 320.0;
@@ -197,8 +198,8 @@ pub struct DelayPayload {
     pub mode: CaptureMode,
 }
 
-pub fn product_window_labels() -> [&'static str; 4] {
-    [PREVIEW, SETTINGS, HISTORY, GUIDE]
+pub fn product_window_labels() -> [&'static str; 5] {
+    [PREVIEW, HUB, SETTINGS, HISTORY, GUIDE]
 }
 
 pub fn session_window_labels() -> [&'static str; 3] {

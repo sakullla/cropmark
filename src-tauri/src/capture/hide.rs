@@ -3,13 +3,14 @@ use std::time::{Duration, Instant};
 use super::error::CaptureError;
 
 #[allow(dead_code)]
-pub const PRODUCT_SURFACES: [&str; 5] = ["preview", "settings", "history", "guide", "tray-popup"];
+pub const PRODUCT_SURFACES: [&str; 6] = ["preview", "hub", "settings", "history", "guide", "tray-popup"];
 #[allow(dead_code)]
 pub const SESSION_SURFACES: [&str; 3] = ["overlay", "capture-delay", "capture-error"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceKind {
     Preview,
+    Hub,
     Settings,
     History,
     Guide,
@@ -24,6 +25,7 @@ impl SurfaceKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Preview => "preview",
+            Self::Hub => "hub",
             Self::Settings => "settings",
             Self::History => "history",
             Self::Guide => "guide",
@@ -37,6 +39,7 @@ impl SurfaceKind {
     pub fn from_label(label: &str) -> Option<Self> {
         match label {
             "preview" => Some(Self::Preview),
+            "hub" => Some(Self::Hub),
             "settings" => Some(Self::Settings),
             "history" => Some(Self::History),
             "guide" => Some(Self::Guide),
@@ -51,7 +54,12 @@ impl SurfaceKind {
     pub fn restore_on_cancel(self) -> bool {
         matches!(
             self,
-            Self::Preview | Self::Settings | Self::History | Self::Guide | Self::TrayPopup
+            Self::Preview
+                | Self::Hub
+                | Self::Settings
+                | Self::History
+                | Self::Guide
+                | Self::TrayPopup
         )
     }
 }
@@ -267,6 +275,16 @@ mod tests {
         let restored = wait.restore_on_cancel();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].label, "guide");
+        assert!(restored[0].kind.restore_on_cancel());
+    }
+
+    #[test]
+    fn hub_restores_with_other_product_surfaces() {
+        let mut wait = HideWait::record(vec![visible("hub")]);
+        wait.request_hide();
+        let restored = wait.restore_on_cancel();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].label, "hub");
         assert!(restored[0].kind.restore_on_cancel());
     }
 

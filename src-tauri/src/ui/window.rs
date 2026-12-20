@@ -15,6 +15,7 @@ pub const PIN_LABEL_PREFIX: &str = "pin-";
 /// 原生窗口键。`Pin(slot)` 对应 `pin-<slot>`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WindowKey {
+    Hub,
     Settings,
     Preview,
     History,
@@ -30,7 +31,8 @@ pub enum WindowKey {
 
 impl WindowKey {
     /// 非贴图窗口，按现有入口顺序排列。
-    pub const STANDARD: [Self; 10] = [
+    pub const STANDARD: [Self; 11] = [
+        Self::Hub,
         Self::Settings,
         Self::Preview,
         Self::History,
@@ -46,6 +48,7 @@ impl WindowKey {
     /// 与旧 Tauri label 完全一致的稳定标识。
     pub fn label(self) -> Cow<'static, str> {
         match self {
+            Self::Hub => Cow::Borrowed("hub"),
             Self::Settings => Cow::Borrowed("settings"),
             Self::Preview => Cow::Borrowed("preview"),
             Self::History => Cow::Borrowed("history"),
@@ -63,6 +66,7 @@ impl WindowKey {
     /// 从旧 label 还原窗口键；未知 label 返回 `None`。
     pub fn from_label(label: &str) -> Option<Self> {
         let key = match label {
+            "hub" => Self::Hub,
             "settings" => Self::Settings,
             "preview" => Self::Preview,
             "history" => Self::History,
@@ -84,6 +88,7 @@ impl WindowKey {
     /// 标题沿用现有文案；骨架期只有旧词条可用的窗口走 i18n。
     pub fn title(self) -> String {
         match self {
+            Self::Hub => i18n::t("hub.title"),
             Self::Settings => i18n::t("tray.settings"),
             Self::History => i18n::t("history.title"),
             Self::Guide => i18n::t("guide.title"),
@@ -101,6 +106,18 @@ impl WindowKey {
     /// 窗口创建与关闭策略。尺寸/标志沿用 0.3.48 的窗口创建参数。
     pub fn spec(self) -> WindowSpec {
         match self {
+            Self::Hub => WindowSpec {
+                initial_size: (1080.0, 700.0),
+                min_size: Some((720.0, 520.0)),
+                resizable: true,
+                decorations: true,
+                transparent: false,
+                always_on_top: false,
+                skip_taskbar: false,
+                focus_on_create: true,
+                visible_on_all_workspaces: false,
+                close_behavior: CloseBehavior::Destroy,
+            },
             Self::Settings => WindowSpec {
                 initial_size: (960.0, 640.0),
                 min_size: Some((720.0, 520.0)),
@@ -262,7 +279,7 @@ impl WindowKey {
     /// 标题/图标选择用；贴图与提示窗共用应用图标。
     pub fn icon_name(self) -> &'static str {
         match self {
-            Self::Settings => "settings",
+            Self::Hub | Self::Settings => "settings",
             Self::History => "history",
             Self::Guide => "guide",
             Self::Preview | Self::CaptureDelay | Self::CaptureError => "capture",
@@ -323,6 +340,14 @@ mod tests {
 
     #[test]
     fn window_specs_match_legacy_window_flags() {
+        let hub = WindowKey::Hub.spec();
+        assert_eq!(hub.initial_size, (1080.0, 700.0));
+        assert_eq!(hub.min_size, Some((720.0, 520.0)));
+        assert!(hub.resizable);
+        assert!(hub.decorations);
+        assert!(!hub.always_on_top);
+        assert_eq!(hub.close_behavior, CloseBehavior::Destroy);
+
         let settings = WindowKey::Settings.spec();
         assert_eq!(settings.initial_size, (960.0, 640.0));
         assert_eq!(settings.min_size, Some((720.0, 520.0)));
@@ -348,6 +373,7 @@ mod tests {
 
     #[test]
     fn labels_match_the_0438_window_constants() {
+        assert_eq!(WindowKey::Hub.label().as_ref(), crate::capture::ui::HUB);
         assert_eq!(
             WindowKey::Settings.label().as_ref(),
             crate::capture::ui::SETTINGS

@@ -10,6 +10,7 @@ use offscreen::Offscreen;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,11 +30,12 @@ use crate::updater::InstallForm;
 use crate::updates::UpdateStatus;
 
 use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand, UiDispatcher};
-use super::history::HistoryCommand;
+use super::history::{HistoryCommand, HistoryView};
+use super::hub::{HubTab, HubView};
 use super::manager::{CloseAction, OpenAction, WindowManager, WindowStatus};
 use super::pin::PinCommand;
 use super::preview::{PreviewCommand, PreviewInput, PreviewView, TransformDirection};
-use super::settings::SettingsCommand;
+use super::settings::{SettingsCommand, SettingsView};
 use super::theme::{Theme, ThemeMode};
 use super::toast::{work_area, TOAST_MARGIN};
 use super::views::{self, ViewRequest, WindowView};
@@ -50,15 +52,15 @@ cropmark — Cropmark 截图工具
 
 用法:
   cropmark [--window <label>]... [--demo] [--no-windows] [--exit-when-empty]
-  cropmark --render-ui <settings|guide|history|preview|record-control|region|region-pick|region-drag|region-style|region-menu|pin|pin-menu|ocr|qr|scroll|capture-delay|capture-error|toast> <文件.png>
-           [--theme light|dark] [--language zh-CN|en] [--scale 1.5] [--size 960x640]
+  cropmark --render-ui <hub|hub-history|hub-settings|hub-guide|settings|guide|history|preview|preview-beautify|record-control|record-preview|region|region-pick|region-drag|region-style|region-menu|pin|pin-hover|pin-menu|ocr|qr|scroll|capture-delay|capture-error|toast> <文件.png>
+           [--theme light|dark] [--accent cobalt|iris|amber|jade|graphite] [--language zh-CN|en] [--scale 1.5] [--size 960x640]
            [--section capture|shortcuts|recording|history|export|general|about]
 
 选项:
-  --window <label>      仅打开指定窗口，可重复：settings、preview、history、guide、
+  --window <label>      仅打开指定窗口，可重复：hub、settings、preview、history、guide、
                         scroll、record-control、record-overlay、toast、
                         capture-delay、capture-error、pin-<n>
-  --demo                打开设置、历史与使用帮助三个窗口
+  --demo                打开主中心（含设置、历史与使用帮助三页签）
   --no-windows          启动后不创建窗口（托盘常驻语义）
   --exit-when-empty     最后一个窗口关闭后退出，便于自动化/手工验收
   -h, --help            显示本帮助
@@ -148,8 +150,20 @@ enum PreviewTransformKind {
     Redo,
 }
 
-/// 预览后台任务结果：变换/识别在主线程之外计算，完成后经 `RedrawAll`
-/// 唤醒主线程取回并落到视图。
+/// 全部窗口关闭后释放共享 wgpu 设备、系统大字体与闲置图标蒙版的宽限时长。
+const GPU_RELEASE_GRACE: Duration = Duration::from_secs(5);
+/// 离线 OCR 引擎空闲超时：超过后自动卸载 3 个 ONNX/DirectML 会话，下次取字透明重载。
+const OCR_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct PreviewSaveOutcome {
+    name: String,
+    format: crate::settings::ExportFormat,
+    quality: crate::settings::ExportQuality,
+    last_dir: Option<String>,
+}
+
+/// 预览后台任务结果：变换/识别/光栅化导出在主线程之外计算，完成后定向唤醒
+/// `WindowKey::Preview`，避免重绘全部无关窗口。
 enum PreviewJob {
     Transform {
         result: Result<PreviewTransformOutcome, String>,
@@ -158,6 +172,55 @@ enum PreviewJob {
     },
     Ocr(Result<crate::ocr::OcrDocument, String>),
     Qr(Result<crate::qr::QrPayload, String>),
+    Copy {
+        result: Result<(), String>,
+        annotated: bool,
+    },
+    Save(Result<Option<PreviewSaveOutcome>, String>),
+    Pin(Result<crate::pin::NativePin, String>),
+    UpdatePin {
+        label: String,
+        result: Result<(), String>,
+    },
+}
+
+/// 历史画廊后台任务结果：全图解码、复制、保存、贴图、再编辑与磁盘变更均不在 UI 线程阻塞。
+enum HistoryJob {
+    StatusKey(&'static str),
+    StatusText(String),
+    Error(String),
+    Payload {
+        payload: Box<crate::history::HistoryListPayload>,
+        status_key: Option<&'static str>,
+    },
+    OpenPin(Result<crate::pin::NativePin, String>),
+    OpenPreview(Result<crate::capture::buffer::Frame, String>),
+}
+
+/// 窗口标题栏明暗主题同步：显式亮/暗强制同步 Windows DWM / macOS 原生外观，
+/// 跟随系统传 `None` 交由操作系统托管。
+fn window_theme_override(mode: ThemeMode) -> Option<winit::window::Theme> {
+    match mode {
+        ThemeMode::Light => Some(winit::window::Theme::Light),
+        ThemeMode::Dark => Some(winit::window::Theme::Dark),
+        ThemeMode::System => None,
+    }
+}
+
+/// 计算事件循环的下一次唤醒截止点；所有定时条件均为空时返回 `None`，进入纯 `ControlFlow::Wait`。
+fn next_wait_deadline(
+    repaint: Option<Instant>,
+    gpu_release: Option<Instant>,
+    ocr_idle: Option<Instant>,
+) -> Option<Instant> {
+    [repaint, gpu_release, ocr_idle]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
+fn wake_event_loop(proxy: &EventLoopProxy<NativeEvent>) {
+    let _ = proxy.send_event(NativeEvent::Command(UiCommand::Task(Box::new(|| {}))));
 }
 
 /// 抓取前后隐藏产品窗：始终隐藏复用，不因窗口规格的 `Destroy` 而销毁。
@@ -294,19 +357,27 @@ struct NativeApp {
     /// 新建贴图窗口的首次位置/尺寸：窗口以 `visible(false)` 创建，显示前就
     /// 落到目标位置，避免先居中再跳到光标处的闪烁。
     pin_placements: HashMap<WindowKey, PinPlacement>,
-    /// 预览后台任务的结果槽：同一时间只允许一个预览重活（变换/识别）。
+    /// 预览后台任务的结果槽：同一时间只允许一个预览重活（变换/识别/导出）。
     preview_jobs: Arc<Mutex<Option<PreviewJob>>>,
+    /// 历史画廊后台任务结果队列。
+    history_jobs: Arc<Mutex<Vec<HistoryJob>>>,
+    /// HistoryView IoService 精准唤醒标记：置位后只重绘主中心/历史窗。
+    history_wake_pending: Arc<AtomicBool>,
     /// 最近一次指针交互的逻辑坐标（跨窗口），贴图沿光标位置创建时使用。
     last_cursor: Option<(f64, f64)>,
     gpu: Option<GpuShared>,
-    fonts: egui::FontDefinitions,
+    /// 零窗口宽限截止点：到期且无活跃渲染窗时释放 wgpu、系统字体与闲置图标蒙版。
+    gpu_release_deadline: Option<Instant>,
+    /// 延迟加载的 egui 字体集合；冷启动无窗口时不读取系统大字体。
+    fonts: Option<egui::FontDefinitions>,
+    /// 创建 `WindowKey::Hub` 时的初始页签。
+    pending_hub_tab: Option<HubTab>,
     settings: crate::settings::StoredSettings,
     theme: Theme,
     system_dark: bool,
     options: NativeOptions,
     resumed: bool,
     tray: Option<tray::NativeTray>,
-    next_monitor_check: Instant,
     monitor_signature: String,
     /// 会话内已知新版本；由更新检查线程经进程级状态同步到托盘菜单。
     known_update: Option<String>,
@@ -327,16 +398,6 @@ impl NativeApp {
         options: NativeOptions,
         startup_started: Instant,
     ) -> Self {
-        let (fonts, report) = super::fonts::font_definitions();
-        for warning in report.warnings {
-            log::warn!("{warning}");
-        }
-        if report.bundled_cjk {
-            log::info!("native UI fonts: Inter + bundled Noto Sans SC subset");
-        }
-        if let Some(path) = report.system_cjk.as_ref() {
-            log::info!("native UI system CJK fallback: {}", path.display());
-        }
         let hotkey_proxy = proxy.clone();
         Self {
             hotkeys: hotkeys::NativeHotkeys::new(move |id| {
@@ -350,16 +411,19 @@ impl NativeApp {
             repaint_deadlines: BTreeMap::new(),
             pin_placements: HashMap::new(),
             preview_jobs: Arc::new(Mutex::new(None)),
+            history_jobs: Arc::new(Mutex::new(Vec::new())),
+            history_wake_pending: Arc::new(AtomicBool::new(false)),
             last_cursor: None,
             gpu: None,
-            fonts,
+            gpu_release_deadline: None,
+            fonts: None,
+            pending_hub_tab: None,
             theme: Theme::from_settings(&settings),
             settings,
             system_dark: false,
             options,
             resumed: false,
             tray: None,
-            next_monitor_check: Instant::now(),
             monitor_signature: String::new(),
             known_update: None,
             record_interactive: false,
@@ -367,6 +431,102 @@ impl NativeApp {
             record_active: false,
             startup_started,
         }
+    }
+
+    /// 首次创建可见窗口时按需加载字体；零窗口冷启动不加载系统大字体。
+    fn ensure_fonts(&mut self) -> egui::FontDefinitions {
+        if let Some(fonts) = self.fonts.as_ref() {
+            return fonts.clone();
+        }
+        let (fonts, report) = super::fonts::font_definitions();
+        for warning in report.warnings {
+            log::warn!("{warning}");
+        }
+        if report.bundled_cjk {
+            log::info!("native UI fonts: Inter + bundled Noto Sans SC subset");
+        }
+        if let Some(path) = report.system_cjk.as_ref() {
+            log::info!("native UI system CJK fallback: {}", path.display());
+        }
+        self.fonts = Some(fonts.clone());
+        fonts
+    }
+
+    fn schedule_idle_resource_release(&mut self) {
+        if self.renderers.is_empty() && (self.gpu.is_some() || self.fonts.is_some()) {
+            self.gpu_release_deadline
+                .get_or_insert_with(|| Instant::now() + GPU_RELEASE_GRACE);
+        }
+    }
+
+    fn release_idle_resources(&mut self) {
+        if !self.renderers.is_empty() {
+            return;
+        }
+        let had_gpu = self.gpu.take().is_some();
+        let had_fonts = self.fonts.take().is_some();
+        let released_cjk = super::fonts::release_system_cjk();
+        let trimmed_icons = super::icons::trim_idle_masks();
+        if had_gpu || had_fonts || released_cjk || trimmed_icons > 0 {
+            log::info!(
+                "idle resources released gpu={had_gpu} fonts={had_fonts} system_cjk={released_cjk} trimmed_icons={trimmed_icons}"
+            );
+        }
+    }
+
+    /// 按需同步显示器拓扑（替代无窗口待机期每 2 秒空转轮询）。
+    fn sync_monitors_if_changed(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.settings.capture.multi_monitor {
+            return;
+        }
+        let state = self.menu_state(event_loop);
+        let next = monitor_signature(&state);
+        if next != self.monitor_signature {
+            self.monitor_signature = next;
+            let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
+            if let Some(Err(error)) = outcome {
+                self.report_tray_unavailable(error);
+            }
+            self.clamp_pins(event_loop);
+        }
+    }
+
+    fn make_history_waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let proxy = self.proxy.clone();
+        let flag = Arc::clone(&self.history_wake_pending);
+        Arc::new(move || {
+            if !flag.swap(true, Ordering::AcqRel) {
+                wake_event_loop(&proxy);
+            }
+        })
+    }
+
+    fn settings_view_mut(&mut self) -> Option<&mut SettingsView> {
+        let key = if self.views.contains_key(&WindowKey::Hub) {
+            WindowKey::Hub
+        } else {
+            WindowKey::Settings
+        };
+        self.views.get_mut(&key).and_then(WindowView::settings)
+    }
+
+    fn history_view_mut(&mut self) -> Option<&mut HistoryView> {
+        let key = if self.views.contains_key(&WindowKey::Hub) {
+            WindowKey::Hub
+        } else {
+            WindowKey::History
+        };
+        self.views.get_mut(&key).and_then(WindowView::history)
+    }
+
+    fn redraw_settings_host(&self) {
+        self.request_redraw(WindowKey::Hub);
+        self.request_redraw(WindowKey::Settings);
+    }
+
+    fn redraw_history_host(&self) {
+        self.request_redraw(WindowKey::Hub);
+        self.request_redraw(WindowKey::History);
     }
 
     /// 当前 native 菜单状态：设置快照 + winit 显示器 + 运行时标志。
@@ -425,6 +585,9 @@ impl NativeApp {
     fn report_tray_unavailable(&mut self, error: String) {
         log::warn!("native tray unavailable: {error}");
         crate::context::mark_tray_unavailable();
+        if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub) {
+            hub.set_tray_available(false);
+        }
         if let Some(view) = self
             .views
             .get_mut(&WindowKey::Settings)
@@ -432,19 +595,18 @@ impl NativeApp {
         {
             view.set_tray_available(false);
         }
-        self.request_redraw(WindowKey::Settings);
+        self.redraw_settings_host();
     }
 
-    /// 设置窗口初次创建/重新创建时灌入运行时反馈（热键注册失败、无托盘）。
+    /// 设置窗口/主中心初次创建/重新创建时灌入运行时反馈（热键注册失败、无托盘）。
     /// 这些状态来自 [`crate::context`]，窗口晚于注册创建时也不会丢。
     fn seed_settings_feedback(&mut self) {
         let registration = crate::context::hotkey_registration();
         let tray_available = crate::context::tray_available();
-        if let Some(view) = self
-            .views
-            .get_mut(&WindowKey::Settings)
-            .and_then(WindowView::settings)
-        {
+        if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub) {
+            hub.set_tray_available(tray_available);
+        }
+        if let Some(view) = self.settings_view_mut() {
             view.set_hotkey_errors(registration.hotkeys, registration.errors);
             view.set_tray_available(tray_available);
         }
@@ -478,15 +640,12 @@ impl NativeApp {
 
     fn apply_hotkeys(&mut self) {
         let errors = self.hotkeys.apply(&self.settings.hotkeys);
-        // 注册失败进入设置窗口（OS 占用/权限），不再只写日志。
-        if let Some(view) = self
-            .views
-            .get_mut(&WindowKey::Settings)
-            .and_then(WindowView::settings)
-        {
-            view.set_hotkey_errors(self.settings.hotkeys.clone(), errors.clone());
+        // 注册失败进入设置窗口/主中心（OS 占用/权限），不再只写日志。
+        let hotkeys = self.settings.hotkeys.clone();
+        if let Some(view) = self.settings_view_mut() {
+            view.set_hotkey_errors(hotkeys, errors);
         }
-        self.request_redraw(WindowKey::Settings);
+        self.redraw_settings_host();
     }
 
     /// 把后台检查写入的进程级已知更新同步到托盘/设置页。只在版本变化时重建。
@@ -498,7 +657,7 @@ impl NativeApp {
         self.known_update = next;
         self.refresh_tray_from_settings();
         self.seed_settings_known_update();
-        self.request_redraw(WindowKey::Settings);
+        self.redraw_settings_host();
     }
 
     /// 启动静默检查/托盘检查写入的已知更新要落到设置页的「下载并安装」入口；
@@ -506,12 +665,10 @@ impl NativeApp {
     fn seed_settings_known_update(&mut self) {
         let known = crate::updates::known_update_snapshot().map(|known| (known.version, known.url));
         let changed = self
-            .views
-            .get_mut(&WindowKey::Settings)
-            .and_then(WindowView::settings)
+            .settings_view_mut()
             .is_some_and(|view| view.seed_known_update(known));
         if changed {
-            self.request_redraw(WindowKey::Settings);
+            self.redraw_settings_host();
         }
     }
 
@@ -577,6 +734,7 @@ impl NativeApp {
 
     fn product_ui_visible(&self) -> bool {
         [
+            WindowKey::Hub,
             WindowKey::Settings,
             WindowKey::History,
             WindowKey::Preview,
@@ -599,11 +757,36 @@ impl NativeApp {
         }
     }
 
+    /// 统一将历史/设置/引导入口路由至单一主中心窗口 `WindowKey::Hub` 的对应页签。
+    fn open_hub(&mut self, event_loop: &ActiveEventLoop, tab: HubTab) -> Result<(), NativeError> {
+        match self.manager.request_open(WindowKey::Hub) {
+            OpenAction::Create(_) => {
+                self.pending_hub_tab = Some(tab);
+                let result = self.create_window(event_loop, WindowKey::Hub);
+                self.pending_hub_tab = None;
+                if result.is_err() {
+                    self.manager.closed(WindowKey::Hub);
+                }
+                result
+            }
+            OpenAction::Reveal(_) => {
+                if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub) {
+                    hub.select_tab(tab);
+                }
+                self.reveal_window(event_loop, WindowKey::Hub);
+                Ok(())
+            }
+        }
+    }
+
     fn open_window(
         &mut self,
         event_loop: &ActiveEventLoop,
         key: WindowKey,
     ) -> Result<(), NativeError> {
+        if let Some(tab) = HubTab::from_window_key(key) {
+            return self.open_hub(event_loop, tab);
+        }
         match self.manager.request_open(key) {
             OpenAction::Create(_) => {
                 let result = self.create_window(event_loop, key);
@@ -681,18 +864,24 @@ impl NativeApp {
             window_effects::set_skip_taskbar(&window, true);
         }
 
+        if spec.decorations {
+            window.set_theme(window_theme_override(self.theme.mode));
+        }
+
         if self.theme.mode == ThemeMode::System {
             if let Some(theme) = window.theme() {
                 self.system_dark = theme == winit::window::Theme::Dark;
             }
         }
 
+        self.gpu_release_deadline = None;
+        let fonts = self.ensure_fonts();
         let init = RenderInit {
             event_loop,
             proxy: &self.proxy,
             theme: self.theme,
             system_dark: self.system_dark,
-            fonts: &self.fonts,
+            fonts: &fonts,
         };
         let renderer = match self.gpu.as_ref() {
             Some(gpu) => WindowRenderer::new(gpu, window.clone(), &init, spec.transparent)?,
@@ -706,12 +895,39 @@ impl NativeApp {
         self.renderers.insert(key, renderer);
 
         self.window_keys.insert(window.id(), key);
-        self.views
-            .entry(key)
-            .or_insert_with(|| WindowView::new(key, &self.settings, self.theme));
+        if key == WindowKey::Hub {
+            let tab = self.pending_hub_tab.unwrap_or(HubTab::History);
+            let waker = self.make_history_waker();
+            self.views.entry(key).or_insert_with(|| {
+                let mut hub = HubView::new(
+                    tab,
+                    self.settings.clone(),
+                    crate::autostart::current_state(),
+                    crate::context::tray_available(),
+                );
+                hub.set_history_waker(waker);
+                WindowView::Hub(hub)
+            });
+            self.seed_settings_feedback();
+            self.seed_settings_known_update();
+        } else {
+            self.views
+                .entry(key)
+                .or_insert_with(|| WindowView::new(key, &self.settings, self.theme));
+        }
         if key == WindowKey::Settings {
             self.seed_settings_feedback();
             self.seed_settings_known_update();
+        }
+        if key == WindowKey::History {
+            let waker = self.make_history_waker();
+            if let Some(view) = self
+                .views
+                .get_mut(&WindowKey::History)
+                .and_then(WindowView::history)
+            {
+                view.set_wake_callback(waker);
+            }
         }
         if matches!(key, WindowKey::Pin(_)) {
             window_effects::apply_pin_effects(&window);
@@ -1051,6 +1267,11 @@ impl NativeApp {
             window.request_redraw();
             self.manager.created(key);
             self.sync_activation_policy();
+            if key == WindowKey::Hub {
+                if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub) {
+                    hub.request_history_reload_if_active();
+                }
+            }
             if key == WindowKey::History {
                 if let Some(view) = self
                     .views
@@ -1140,13 +1361,18 @@ impl NativeApp {
         if key == WindowKey::Scroll {
             crate::capture::native_overlay::disarm_scroll_focus_restore();
         }
+        let finish_hub_onboarding = key == WindowKey::Hub
+            && self
+                .views
+                .get(&WindowKey::Hub)
+                .is_some_and(|view| matches!(view, WindowView::Hub(hub) if hub.should_finish_onboarding()));
         crate::host::set_native_window_visible(key, false);
         self.renderers.remove(&key);
         self.views.remove(&key);
         self.window_keys.retain(|_, value| *value != key);
         self.repaint_deadlines.remove(&key);
         self.pin_placements.remove(&key);
-        if disposal_finishes_onboarding(WindowDisposal::Destroy, key) {
+        if disposal_finishes_onboarding(WindowDisposal::Destroy, key) || finish_hub_onboarding {
             self.finish_onboarding();
         }
         // 预览关闭：再标注来源贴图恢复置顶；内容由确认路径决定（取消不改图）。
@@ -1160,6 +1386,7 @@ impl NativeApp {
         }
         self.manager.closed(key);
         self.sync_activation_policy();
+        self.schedule_idle_resource_release();
         log::info!("native window closed: {}", key.label());
         if self.options.exit_when_empty && self.renderers.is_empty() {
             event_loop.exit();
@@ -1726,6 +1953,18 @@ impl NativeApp {
                     }
                 }
                 ViewRequest::Close(target) => self.close_window(event_loop, target),
+                ViewRequest::FinishOnboarding => {
+                    let first_time = !self.settings.onboarding_done;
+                    self.finish_onboarding();
+                    if first_time {
+                        self.close_window(event_loop, WindowKey::Hub);
+                    } else if let Some(hub) =
+                        self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub)
+                    {
+                        hub.select_tab(HubTab::History);
+                        self.request_redraw(WindowKey::Hub);
+                    }
+                }
                 ViewRequest::Quit => event_loop.exit(),
                 ViewRequest::ApplyAppearance { mode, accent } => {
                     let mut next = self.settings.clone();
@@ -1813,7 +2052,7 @@ impl NativeApp {
                 }
             }
         }
-        if key == WindowKey::Settings {
+        if matches!(key, WindowKey::Hub | WindowKey::Settings) {
             self.sync_known_update();
         }
     }
@@ -1823,16 +2062,10 @@ impl NativeApp {
             SettingsCommand::Save(next) => self.apply_settings(next, true),
             SettingsCommand::Autostart(enabled) => {
                 let state = crate::autostart::set_enabled(enabled);
-                if let Some(view) = self
-                    .views
-                    .get_mut(&WindowKey::Settings)
-                    .and_then(WindowView::settings)
-                {
+                if let Some(view) = self.settings_view_mut() {
                     view.set_autostart(state);
                 }
-                if let Some(renderer) = self.renderers.get(&WindowKey::Settings) {
-                    renderer.window().request_redraw();
-                }
+                self.redraw_settings_host();
             }
             SettingsCommand::PruneHistory(limit) => {
                 if let Some(context) = crate::context::get() {
@@ -2098,19 +2331,177 @@ impl NativeApp {
         self.request_redraw(key);
     }
 
-    /// 预览帧 + 当前标注栅格化后的输出帧（未美化）。
-    fn preview_annotated_frame(&mut self) -> Result<crate::capture::buffer::Frame, String> {
-        let frame = session::current_preview_frame(&crate::capture::CaptureHost)
-            .map_err(|error| error.user_message())?;
-        // 复制/保存/贴图前提交进行中的文字，与旧前端一致：未提交的草稿不进入输出。
-        let annotations = match self.preview_view() {
-            Some(view) => {
-                view.editor.commit_text();
-                view.editor.export_list()
-            }
-            None => Vec::new(),
+    /// 预览命令后台化准备：校验忙碌态、提交进行中的文字草稿并取出标注与导出快照。
+    fn begin_preview_export_job(
+        &mut self,
+    ) -> Option<(Vec<crate::annotate::Annotation>, crate::settings::ExportSettings)> {
+        let view = self.preview_view()?;
+        if view.busy {
+            return None;
+        }
+        view.editor.commit_text();
+        let annotations = view.editor.export_list();
+        let export = view.export.clone();
+        view.set_busy(true);
+        self.request_redraw(WindowKey::Preview);
+        Some((annotations, export))
+    }
+
+    fn start_preview_copy(&mut self) {
+        let Some((annotations, export)) = self.begin_preview_export_job() else {
+            return;
         };
-        crate::export::annotated_frame(frame, &annotations)
+        let annotated = !annotations.is_empty();
+        let slot = self.preview_jobs.clone();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cropmark-preview-copy".into())
+            .spawn(move || {
+                let result = session::current_preview_frame(&crate::capture::CaptureHost)
+                    .map_err(|error| error.user_message())
+                    .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
+                    .and_then(|rendered| crate::export::compose_output(rendered, &export))
+                    .and_then(|output| {
+                        crate::clipboard::copy_frame(&output).map_err(|error| error.user_message())
+                    });
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(PreviewJob::Copy { result, annotated });
+                }
+                wake_event_loop(&proxy);
+            });
+        if spawned.is_err() {
+            if let Some(view) = self.preview_view() {
+                view.set_busy(false);
+            }
+            self.preview_error(i18n::t("error.capture.thread_failed"));
+        }
+    }
+
+    fn start_preview_save(&mut self) {
+        let Some((annotations, export)) = self.begin_preview_export_job() else {
+            return;
+        };
+        let capture_mode = session::current_capture_mode(&crate::capture::CaptureHost);
+        let slot = self.preview_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let fallback = export.last_format;
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .add_filter(
+                    i18n::t("dialog.images_filter"),
+                    &["png", "jpg", "jpeg", "webp"],
+                )
+                .set_file_name(crate::export::suggested_file_name(
+                    &export,
+                    capture_mode,
+                    crate::export::FileNaming::Preview,
+                    fallback.extension(),
+                ))
+                .set_title(i18n::t("dialog.save_capture_title"));
+            if let Some(directory) = export.existing_directory() {
+                dialog = dialog.set_directory(directory);
+            }
+            let result = if let Some(file) = dialog.save_file().await {
+                let target = file.path().to_path_buf();
+                let quality = export.quality;
+                match crate::host::spawn_blocking(move || {
+                    let frame = session::current_preview_frame(&crate::capture::CaptureHost)
+                        .map_err(|error| error.user_message())?;
+                    let rendered = crate::export::annotated_frame(frame, &annotations)?;
+                    let output = crate::export::compose_output(rendered, &export)?;
+                    let (path, format) = crate::export::resolve_target(target, fallback);
+                    let path = crate::filename_template::unique_path(&path);
+                    write_preview_export(&path, &output, format, export.quality.value())?;
+                    session::mark_preview_file_written(&crate::capture::CaptureHost);
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| {
+                            crate::export::default_capture_file_name(format.extension())
+                        });
+                    let last_dir = path
+                        .parent()
+                        .map(|parent| parent.to_string_lossy().into_owned());
+                    Ok(Some(PreviewSaveOutcome {
+                        name,
+                        format,
+                        quality,
+                        last_dir,
+                    }))
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(()) => Err(i18n::t("error.capture.thread_failed")),
+                }
+            } else {
+                Ok(None)
+            };
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(PreviewJob::Save(result));
+            }
+            wake_event_loop(&proxy);
+        });
+    }
+
+    fn start_preview_pin(&mut self, event_loop: &ActiveEventLoop) {
+        let work = self.pin_work_area(event_loop);
+        let cursor = self.last_cursor;
+        let Some((annotations, _)) = self.begin_preview_export_job() else {
+            return;
+        };
+        let slot = self.preview_jobs.clone();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cropmark-preview-pin".into())
+            .spawn(move || {
+                let result = session::current_preview_frame(&crate::capture::CaptureHost)
+                    .map_err(|error| error.user_message())
+                    .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
+                    .and_then(|rendered| crate::pin::native_open_pin(rendered, None, cursor, work));
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(PreviewJob::Pin(result));
+                }
+                wake_event_loop(&proxy);
+            });
+        if spawned.is_err() {
+            if let Some(view) = self.preview_view() {
+                view.set_busy(false);
+            }
+            self.preview_error(i18n::t("error.capture.thread_failed"));
+        }
+    }
+
+    fn start_preview_update_pin(&mut self) {
+        let Some(label) = session::writeback_target(&crate::capture::CaptureHost) else {
+            self.preview_error(i18n::t("error.pin.not_editing"));
+            return;
+        };
+        let Some((annotations, _)) = self.begin_preview_export_job() else {
+            return;
+        };
+        let slot = self.preview_jobs.clone();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cropmark-preview-update-pin".into())
+            .spawn(move || {
+                let result = session::current_preview_frame(&crate::capture::CaptureHost)
+                    .map_err(|error| error.user_message())
+                    .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
+                    .and_then(|rendered| {
+                        crate::pin::native_replace_content(&label, rendered).map(|_| ())
+                    });
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(PreviewJob::UpdatePin { label, result });
+                }
+                wake_event_loop(&proxy);
+            });
+        if spawned.is_err() {
+            if let Some(view) = self.preview_view() {
+                view.set_busy(false);
+            }
+            self.preview_error(i18n::t("error.capture.thread_failed"));
+        }
     }
 
     fn start_preview_transform(&mut self, kind: PreviewTransformKind) {
@@ -2195,7 +2586,7 @@ impl NativeApp {
                         note_key,
                     });
                 }
-                let _ = proxy.send_event(NativeEvent::RedrawAll);
+                wake_event_loop(&proxy);
             });
         if spawned.is_err() {
             if let Some(view) = self.preview_view() {
@@ -2226,7 +2617,7 @@ impl NativeApp {
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(PreviewJob::Ocr(result));
                 }
-                let _ = proxy.send_event(NativeEvent::RedrawAll);
+                wake_event_loop(&proxy);
             });
         if spawned.is_err() {
             let message = i18n::t("error.capture.thread_failed");
@@ -2259,7 +2650,7 @@ impl NativeApp {
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(PreviewJob::Qr(result));
                 }
-                let _ = proxy.send_event(NativeEvent::RedrawAll);
+                wake_event_loop(&proxy);
             });
         if spawned.is_err() {
             let message = i18n::t("error.capture.thread_failed");
@@ -2271,8 +2662,8 @@ impl NativeApp {
         }
     }
 
-    /// 取回后台预览任务结果并落到视图。窗口已关闭时静默丢弃。
-    fn poll_preview_jobs(&mut self, _event_loop: &ActiveEventLoop) {
+    /// 取回后台预览任务结果并落到视图。窗口已关闭时静默丢弃；定向只重绘 Preview。
+    fn poll_preview_jobs(&mut self, event_loop: &ActiveEventLoop) {
         let job = self
             .preview_jobs
             .lock()
@@ -2319,6 +2710,71 @@ impl NativeApp {
                     view.apply_qr(result);
                 }
             }
+            PreviewJob::Copy { result, annotated } => {
+                if let Some(view) = self.preview_view() {
+                    view.set_busy(false);
+                }
+                match result {
+                    Ok(()) => {
+                        if annotated {
+                            self.preview_note("preview.copied_annotated");
+                        } else {
+                            self.preview_note("preview.copied_clean");
+                        }
+                    }
+                    Err(message) => self.preview_error(message),
+                }
+            }
+            PreviewJob::Save(result) => {
+                if let Some(view) = self.preview_view() {
+                    view.set_busy(false);
+                }
+                match result {
+                    Ok(Some(PreviewSaveOutcome {
+                        name,
+                        format,
+                        quality,
+                        last_dir,
+                    })) => {
+                        let mut next = self.settings.clone();
+                        next.export.last_format = format;
+                        next.export.last_dir = last_dir;
+                        next.export.quality = quality;
+                        self.apply_settings(next, true);
+                        self.preview_note_params("preview.note.saved", &[("name", &name)]);
+                    }
+                    Ok(None) => self.preview_note("preview.note.save_canceled"),
+                    Err(message) => self.preview_error(message),
+                }
+            }
+            PreviewJob::Pin(result) => {
+                if let Some(view) = self.preview_view() {
+                    view.set_busy(false);
+                }
+                match result {
+                    Ok(pin) => match self.open_pin_window(event_loop, pin) {
+                        Ok(()) => self.preview_note("preview.note.pinned"),
+                        Err(error) => self.preview_error(error.to_string()),
+                    },
+                    Err(message) => self.preview_error(message),
+                }
+            }
+            PreviewJob::UpdatePin { label, result } => {
+                if let Some(view) = self.preview_view() {
+                    view.set_busy(false);
+                }
+                match result {
+                    Ok(()) => {
+                        if let Ok(pins) = crate::pin::native_reset_zoom(&label) {
+                            self.apply_pin_geometry_set(pins);
+                        }
+                        self.refresh_pin_frame(&label);
+                        self.close_window(event_loop, WindowKey::Preview);
+                        return;
+                    }
+                    Err(message) => self.preview_error(message),
+                }
+            }
         }
         self.request_redraw(WindowKey::Preview);
     }
@@ -2348,59 +2804,20 @@ impl NativeApp {
                 true
             }
             PreviewCommand::Copy => {
-                // 后台变换/识别期间帧与标注可能不同步，与旧版禁用语义一致直接忽略。
-                if self.preview_view().is_some_and(|view| view.busy) {
-                    return false;
-                }
-                // 先复制（内部会提交进行中的文字），再据最终图元列表选择提示。
-                let result = self.preview_copy();
-                let annotated = self
-                    .preview_view()
-                    .is_some_and(|view| !view.editor.export_list().is_empty());
-                match result {
-                    Ok(()) => {
-                        if annotated {
-                            self.preview_note("preview.copied_annotated");
-                        } else {
-                            self.preview_note("preview.copied_clean");
-                        }
-                    }
-                    Err(message) => self.preview_error(message),
-                }
+                self.start_preview_copy();
                 false
             }
             PreviewCommand::Save => {
-                if self.preview_view().is_some_and(|view| view.busy) {
-                    return false;
-                }
-                match self.preview_save() {
-                    Ok(Some(name)) => self.preview_note_params("preview.note.saved", &[("name", &name)]),
-                    Ok(None) => self.preview_note("preview.note.save_canceled"),
-                    Err(message) => self.preview_error(message),
-                }
+                self.start_preview_save();
                 false
             }
             PreviewCommand::Pin => {
-                if self.preview_view().is_some_and(|view| view.busy) {
-                    return false;
-                }
-                match self.preview_pin(event_loop) {
-                    Ok(()) => self.preview_note("preview.note.pinned"),
-                    Err(message) => self.preview_error(message),
-                }
+                self.start_preview_pin(event_loop);
                 false
             }
             PreviewCommand::UpdatePin => {
-                if self.preview_view().is_some_and(|view| view.busy) {
-                    return false;
-                }
-                match self.preview_update_pin(event_loop) {
-                    Ok(()) => true,
-                    Err(message) => {
-                        self.preview_error(message);
-                        false
-                    }
-                }
+                self.start_preview_update_pin();
+                false
             }
             PreviewCommand::CaptureAgain => {
                 match session::capture_again_long() {
@@ -2513,6 +2930,15 @@ impl NativeApp {
                 self.apply_settings(next, true);
                 false
             }
+            PreviewCommand::SetBeautifyOptions(options) => {
+                let mut next = self.settings.clone();
+                next.export.beautify = options.sanitized();
+                self.apply_settings(next, true);
+                if let Some(view) = self.preview_view() {
+                    view.take_beautify_options_dirty();
+                }
+                false
+            }
             PreviewCommand::Reload => {
                 if let Some(view) = self.preview_view() {
                     view.invalidate_session();
@@ -2521,78 +2947,6 @@ impl NativeApp {
                 false
             }
         }
-    }
-
-    fn preview_copy(&mut self) -> Result<(), String> {
-        let rendered = self.preview_annotated_frame()?;
-        let output = crate::export::compose_output(rendered, &self.settings.export)?;
-        crate::clipboard::copy_frame(&output).map_err(|error| error.user_message())
-    }
-
-    /// 预览保存：对话框扩展名决定格式，返回 `Ok(None)` 表示取消。
-    fn preview_save(&mut self) -> Result<Option<String>, String> {
-        let rendered = self.preview_annotated_frame()?;
-        let export = self.settings.export.clone();
-        let fallback = export.last_format;
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter(
-                i18n::t("dialog.images_filter"),
-                &["png", "jpg", "jpeg", "webp"],
-            )
-            .set_file_name(crate::export::suggested_file_name(
-                &export,
-                session::current_capture_mode(&crate::capture::CaptureHost),
-                crate::export::FileNaming::Preview,
-                fallback.extension(),
-            ))
-            .set_title(i18n::t("dialog.save_capture_title"));
-        if let Some(directory) = export.existing_directory() {
-            dialog = dialog.set_directory(directory);
-        }
-        let Some(file) = dialog.save_file() else {
-            return Ok(None);
-        };
-        let output = crate::export::compose_output(rendered, &export)?;
-        let (path, format) = crate::export::resolve_target(file, fallback);
-        let path = crate::filename_template::unique_path(&path);
-        write_preview_export(&path, &output, format, export.quality.value())?;
-        session::mark_preview_file_written(&crate::capture::CaptureHost);
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| crate::export::default_capture_file_name(format.extension()));
-
-        let mut next = self.settings.clone();
-        next.export.last_format = format;
-        next.export.last_dir = path
-            .parent()
-            .map(|parent| parent.to_string_lossy().into_owned());
-        next.export.quality = export.quality;
-        self.apply_settings(next, true);
-        Ok(Some(name))
-    }
-
-    fn preview_pin(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let rendered = self.preview_annotated_frame()?;
-        let work = self.pin_work_area(event_loop);
-        let pin = crate::pin::native_open_pin(rendered, None, self.last_cursor, work)?;
-        self.open_pin_window(event_loop, pin)
-            .map_err(|error| error.to_string())
-    }
-
-    /// 再标注确认：当前帧 + 标注栅格化后写回来源贴图并关闭预览。
-    fn preview_update_pin(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let Some(label) = session::writeback_target(&crate::capture::CaptureHost) else {
-            return Err(i18n::t("error.pin.not_editing"));
-        };
-        let rendered = self.preview_annotated_frame()?;
-        crate::pin::native_replace_content(&label, rendered)?;
-        if let Ok(pins) = crate::pin::native_reset_zoom(&label) {
-            self.apply_pin_geometry_set(pins);
-        }
-        self.refresh_pin_frame(&label);
-        self.close_window(event_loop, WindowKey::Preview);
-        Ok(())
     }
 
     fn save_pin_frame(&mut self, label: &str) -> Result<String, String> {
@@ -2705,8 +3059,71 @@ impl NativeApp {
         }
     }
 
-    /// 历史窗口动作：磁盘索引由核心模块保证一致，视图只接收最新快照。
-    /// 复制/保存等在 UI 线程同步执行；文件很小，且保存对话框本身是模态的。
+    fn push_history_job(
+        jobs: &Arc<Mutex<Vec<HistoryJob>>>,
+        proxy: &EventLoopProxy<NativeEvent>,
+        job: HistoryJob,
+    ) {
+        if let Ok(mut queue) = jobs.lock() {
+            queue.push(job);
+        }
+        wake_event_loop(proxy);
+    }
+
+    /// 取回历史后台任务结果并定向重绘主中心/历史窗口。
+    fn poll_history_jobs(&mut self, event_loop: &ActiveEventLoop) {
+        let mut redraw = self.history_wake_pending.swap(false, Ordering::AcqRel);
+        let jobs = self
+            .history_jobs
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        for job in jobs {
+            redraw = true;
+            match job {
+                HistoryJob::StatusKey(key) => self.set_history_status(key),
+                HistoryJob::StatusText(text) => self.set_history_status_text(text),
+                HistoryJob::Error(message) => self.set_history_error(message),
+                HistoryJob::Payload {
+                    payload,
+                    status_key,
+                } => {
+                    if let Some(view) = self.history_view_mut() {
+                        view.apply_payload(*payload);
+                    }
+                    if let Some(key) = status_key {
+                        self.set_history_status(key);
+                    }
+                }
+                HistoryJob::OpenPin(result) => match result {
+                    Ok(pin) => {
+                        if let Err(error) = self.open_pin_window(event_loop, pin) {
+                            log::error!("history pin window failed: {error}");
+                            self.set_history_error(i18n::tp(
+                                "error.pin.window_create",
+                                &[("error", &error.to_string())],
+                            ));
+                        }
+                    }
+                    Err(error) => self.set_history_error(error),
+                },
+                HistoryJob::OpenPreview(result) => match result {
+                    Ok(frame) => {
+                        if let Err(error) = crate::host::open_preview_window(&frame) {
+                            self.set_history_error(error.user_message());
+                        }
+                    }
+                    Err(error) => self.set_history_error(error),
+                },
+            }
+        }
+        if redraw {
+            self.redraw_history_host();
+        }
+    }
+
+    /// 历史窗口动作：全部全图解码、编码、文件保存弹窗与磁盘变更均迁入后台线程，
+    /// 完成后通过 `HistoryJob` 定向唤醒主中心/历史窗，不阻塞主 UI 渲染与交互。
     fn handle_history_commands(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -2717,171 +3134,228 @@ impl NativeApp {
             return;
         };
         let dir = context.paths.history_dir();
+        let cursor = self.last_cursor;
+        let work = self.pin_work_area(event_loop);
+        let export_dir = self
+            .settings
+            .export
+            .existing_directory()
+            .map(std::path::Path::to_path_buf);
         for command in commands {
+            let dir = dir.clone();
+            let jobs = self.history_jobs.clone();
+            let proxy = self.proxy.clone();
             match command {
-                HistoryCommand::Copy { id } => match crate::history::read_entry(&dir, &id) {
-                    Ok((_, png)) => match crate::capture::buffer::decode_png(&png) {
-                        Ok(frame) => match crate::clipboard::copy_frame_with_png(&frame, &png) {
-                            Ok(()) => self.set_history_status("history.copied"),
-                            Err(error) => self.set_history_error(error.user_message()),
-                        },
-                        Err(error) => self.set_history_error(error.user_message()),
-                    },
-                    Err(error) => self.set_history_error(error),
-                },
-                HistoryCommand::Save { id } => match crate::history::read_entry(&dir, &id) {
-                    Ok((_, png)) => match crate::capture::buffer::decode_png(&png) {
-                        Ok(frame) => self.save_history_frame(&frame),
-                        Err(error) => self.set_history_error(error.user_message()),
-                    },
-                    Err(error) => self.set_history_error(error),
-                },
-                HistoryCommand::Pin { id } => match crate::history::read_entry(&dir, &id) {
-                    Ok((entry, png)) => match crate::pin::native_open_png(
-                        png,
-                        entry.scale,
-                        self.last_cursor,
-                        self.pin_work_area(event_loop),
-                    ) {
-                        Ok(pin) => {
-                            if let Err(error) = self.open_pin_window(event_loop, pin) {
-                                log::error!("history pin window failed: {error}");
-                                self.set_history_error(i18n::tp(
-                                    "error.pin.window_create",
-                                    &[("error", &error.to_string())],
-                                ));
-                            }
+                HistoryCommand::Copy { id } => {
+                    crate::host::spawn(async move {
+                        let job = match crate::host::spawn_blocking(move || {
+                            let (_, png) = crate::history::read_entry(&dir, &id)?;
+                            let frame = crate::capture::buffer::decode_png(&png)
+                                .map_err(|error| error.user_message())?;
+                            crate::clipboard::copy_frame_with_png(&frame, &png)
+                                .map_err(|error| error.user_message())
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => HistoryJob::StatusKey("history.copied"),
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
+                }
+                HistoryCommand::Save { id } => {
+                    let export_dir = export_dir.clone();
+                    crate::host::spawn(async move {
+                        let name = crate::export::default_capture_file_name("png");
+                        let mut dialog = rfd::AsyncFileDialog::new()
+                            .add_filter(i18n::t("dialog.images_filter"), &["png"])
+                            .set_file_name(name)
+                            .set_title(i18n::t("dialog.save_capture_title"));
+                        if let Some(directory) = export_dir {
+                            dialog = dialog.set_directory(directory);
                         }
-                        Err(error) => self.set_history_error(error),
-                    },
-                    Err(error) => self.set_history_error(error),
-                },
+                        let Some(file) = dialog.save_file().await else {
+                            return;
+                        };
+                        let path = file.path().to_path_buf();
+                        let job = match crate::host::spawn_blocking(move || {
+                            let (_, png) = crate::history::read_entry(&dir, &id)?;
+                            let frame = crate::capture::buffer::decode_png(&png)
+                                .map_err(|error| error.user_message())?;
+                            let bytes = crate::capture::buffer::encode_png(&frame)
+                                .map_err(|error| error.user_message())?;
+                            std::fs::write(&path, bytes).map_err(|error| {
+                                i18n::tp(
+                                    "error.capture.save_to_path",
+                                    &[
+                                        ("path", &path.display().to_string()),
+                                        ("error", &error.to_string()),
+                                    ],
+                                )
+                            })?;
+                            let name = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| i18n::t("dialog.save_capture_title"));
+                            Ok::<String, String>(i18n::tp("toast.saved", &[("name", &name)]))
+                        })
+                        .await
+                        {
+                            Ok(Ok(text)) => HistoryJob::StatusText(text),
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
+                }
+                HistoryCommand::Pin { id } => {
+                    crate::host::spawn(async move {
+                        let result = match crate::host::spawn_blocking(move || {
+                            let (entry, png) = crate::history::read_entry(&dir, &id)?;
+                            crate::pin::native_open_png(png, entry.scale, cursor, work)
+                        })
+                        .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(()) => Err(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, HistoryJob::OpenPin(result));
+                    });
+                }
                 HistoryCommand::Reedit { id } => {
-                    match crate::history::load_entry_frame(&dir, &id) {
-                        Ok(frame) => {
-                            if let Err(error) = crate::capture::session::adopt_history_frame(
+                    crate::host::spawn(async move {
+                        let result = match crate::host::spawn_blocking(move || {
+                            let frame = crate::history::load_entry_frame(&dir, &id)?;
+                            crate::capture::session::adopt_history_frame(
                                 &crate::capture::CaptureHost,
                                 frame.clone(),
-                            ) {
-                                self.set_history_error(error.user_message());
-                            } else if let Err(error) = crate::host::open_preview_window(&frame) {
-                                self.set_history_error(error.user_message());
-                            }
-                        }
-                        Err(error) => self.set_history_error(error),
-                    }
+                            )
+                            .map_err(|error| error.user_message())?;
+                            Ok(frame)
+                        })
+                        .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(()) => Err(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, HistoryJob::OpenPreview(result));
+                    });
                 }
                 HistoryCommand::SetFavorite { id, favorite } => {
-                    match crate::history::set_favorite(&dir, &id, favorite) {
-                        Ok(()) => {
-                            self.refresh_history(&dir);
-                            self.set_history_status(if favorite {
-                                "history.favorited"
-                            } else {
-                                "history.unfavorited"
-                            });
-                        }
-                        Err(error) => self.set_history_error(error),
-                    }
+                    crate::host::spawn(async move {
+                        let status_key = if favorite {
+                            "history.favorited"
+                        } else {
+                            "history.unfavorited"
+                        };
+                        let job = match crate::host::spawn_blocking(move || {
+                            crate::history::set_favorite(&dir, &id, favorite)?;
+                            Ok::<_, String>(crate::history::list_payload(&dir))
+                        })
+                        .await
+                        {
+                            Ok(Ok(payload)) => HistoryJob::Payload {
+                                payload: Box::new(payload),
+                                status_key: Some(status_key),
+                            },
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
                 }
                 HistoryCommand::SetNote { id, note } => {
-                    match crate::history::set_note(&dir, &id, &note) {
-                        Ok(()) => {
-                            self.refresh_history(&dir);
-                            self.set_history_status("history.note_saved");
-                        }
-                        Err(error) => self.set_history_error(error),
-                    }
+                    crate::host::spawn(async move {
+                        let job = match crate::host::spawn_blocking(move || {
+                            crate::history::set_note(&dir, &id, &note)?;
+                            Ok::<_, String>(crate::history::list_payload(&dir))
+                        })
+                        .await
+                        {
+                            Ok(Ok(payload)) => HistoryJob::Payload {
+                                payload: Box::new(payload),
+                                status_key: Some("history.note_saved"),
+                            },
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
                 }
-                HistoryCommand::Delete { id } => match crate::history::delete_entry(&dir, &id) {
-                    Ok(()) => self.refresh_history(&dir),
-                    Err(error) => self.set_history_error(error),
-                },
-                HistoryCommand::Clear => match crate::history::clear_entries(&dir) {
-                    Ok(()) => self.refresh_history(&dir),
-                    Err(error) => self.set_history_error(error),
-                },
-                HistoryCommand::Undo => match crate::history::undo_pending_delete(&dir) {
-                    Ok(_) => self.refresh_history(&dir),
-                    Err(error) => self.set_history_error(error),
-                },
+                HistoryCommand::Delete { id } => {
+                    crate::host::spawn(async move {
+                        let job = match crate::host::spawn_blocking(move || {
+                            crate::history::delete_entry(&dir, &id)?;
+                            Ok::<_, String>(crate::history::list_payload(&dir))
+                        })
+                        .await
+                        {
+                            Ok(Ok(payload)) => HistoryJob::Payload {
+                                payload: Box::new(payload),
+                                status_key: None,
+                            },
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
+                }
+                HistoryCommand::Clear => {
+                    crate::host::spawn(async move {
+                        let job = match crate::host::spawn_blocking(move || {
+                            crate::history::clear_entries(&dir)?;
+                            Ok::<_, String>(crate::history::list_payload(&dir))
+                        })
+                        .await
+                        {
+                            Ok(Ok(payload)) => HistoryJob::Payload {
+                                payload: Box::new(payload),
+                                status_key: None,
+                            },
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
+                }
+                HistoryCommand::Undo => {
+                    crate::host::spawn(async move {
+                        let job = match crate::host::spawn_blocking(move || {
+                            crate::history::undo_pending_delete(&dir)?;
+                            Ok::<_, String>(crate::history::list_payload(&dir))
+                        })
+                        .await
+                        {
+                            Ok(Ok(payload)) => HistoryJob::Payload {
+                                payload: Box::new(payload),
+                                status_key: None,
+                            },
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
+                }
             }
         }
-        self.request_redraw(WindowKey::History);
-    }
-
-    fn refresh_history(&mut self, dir: &std::path::Path) {
-        if let Some(view) = self
-            .views
-            .get_mut(&WindowKey::History)
-            .and_then(WindowView::history)
-        {
-            view.apply_payload(crate::history::list_payload(dir));
-        }
+        self.redraw_history_host();
     }
 
     fn set_history_status(&mut self, key: &str) {
-        if let Some(view) = self
-            .views
-            .get_mut(&WindowKey::History)
-            .and_then(WindowView::history)
-        {
+        if let Some(view) = self.history_view_mut() {
             view.set_status_key(key);
         }
     }
 
     fn set_history_error(&mut self, message: String) {
-        if let Some(view) = self
-            .views
-            .get_mut(&WindowKey::History)
-            .and_then(WindowView::history)
-        {
+        if let Some(view) = self.history_view_mut() {
             view.set_error(message);
         }
     }
 
-    /// 历史「保存」：同步保存对话框 + PNG 编码写盘，成功后保留窗口与列表。
-    fn save_history_frame(&mut self, frame: &crate::capture::buffer::Frame) {
-        let name = crate::export::default_capture_file_name("png");
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(i18n::t("dialog.images_filter"), &["png"])
-            .set_file_name(name)
-            .set_title(i18n::t("dialog.save_capture_title"))
-            .save_file()
-        else {
-            return;
-        };
-        let bytes = match crate::capture::buffer::encode_png(frame) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.set_history_error(error.user_message());
-                return;
-            }
-        };
-        match std::fs::write(&path, bytes) {
-            Ok(()) => {
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| i18n::t("dialog.save_capture_title"));
-                self.set_history_status_text(i18n::tp("toast.saved", &[("name", &name)]));
-            }
-            Err(error) => self.set_history_error(i18n::tp(
-                "error.capture.save_to_path",
-                &[
-                    ("path", &path.display().to_string()),
-                    ("error", &error.to_string()),
-                ],
-            )),
-        }
-    }
-
     fn set_history_status_text(&mut self, text: String) {
-        if let Some(view) = self
-            .views
-            .get_mut(&WindowKey::History)
-            .and_then(WindowView::history)
-        {
+        if let Some(view) = self.history_view_mut() {
             view.set_status_text(text, false);
         }
     }
@@ -2900,21 +3374,13 @@ impl NativeApp {
                     crate::settings::save_to_path(&context.paths.settings_file(), &self.settings)
                 {
                     log::warn!("save settings failed: {error}");
-                    if let Some(view) = self
-                        .views
-                        .get_mut(&WindowKey::Settings)
-                        .and_then(WindowView::settings)
-                    {
+                    if let Some(view) = self.settings_view_mut() {
                         view.set_error(i18n::tp(
                             "notice.persist_failed",
                             &[("applied", &i18n::t("settings.saved")), ("error", &error)],
                         ));
                     }
-                } else if let Some(view) = self
-                    .views
-                    .get_mut(&WindowKey::Settings)
-                    .and_then(WindowView::settings)
-                {
+                } else if let Some(view) = self.settings_view_mut() {
                     view.set_saved();
                 }
                 context.events.emit(AppEvent::SettingsChanged);
@@ -2962,7 +3428,11 @@ impl NativeApp {
     }
 
     fn apply_theme_all(&mut self) {
-        for renderer in self.renderers.values_mut() {
+        let titlebar_theme = window_theme_override(self.theme.mode);
+        for (key, renderer) in &mut self.renderers {
+            if key.spec().decorations {
+                renderer.window().set_theme(titlebar_theme);
+            }
             renderer.apply_theme(self.theme, self.system_dark);
         }
         self.request_all_redraw();
@@ -2977,6 +3447,7 @@ impl NativeApp {
     fn foremost_product_window(&self) -> Option<WindowKey> {
         [
             WindowKey::Preview,
+            WindowKey::Hub,
             WindowKey::Settings,
             WindowKey::History,
             WindowKey::Guide,
@@ -3011,6 +3482,7 @@ impl NativeApp {
             }
             MenuCommand::Quit => event_loop.exit(),
             MenuCommand::Capture { mode, delay } => {
+                self.sync_monitors_if_changed(event_loop);
                 let delay_ms = match delay {
                     crate::system::menu::DelayChoice::Configured => {
                         self.settings.capture.delay_ms()
@@ -3024,12 +3496,14 @@ impl NativeApp {
                 );
             }
             MenuCommand::LastRegion => {
+                self.sync_monitors_if_changed(event_loop);
                 crate::capture::begin_last_region_core(
                     crate::capture::CaptureHost,
                     self.settings.capture.delay_ms(),
                 );
             }
             MenuCommand::Fullscreen(choice) => {
+                self.sync_monitors_if_changed(event_loop);
                 let target = match choice {
                     crate::system::menu::FullscreenMenuChoice::Pointer => {
                         crate::capture::session::FullscreenTarget::Pointer
@@ -3048,6 +3522,7 @@ impl NativeApp {
                 );
             }
             MenuCommand::RecordingStart => {
+                self.sync_monitors_if_changed(event_loop);
                 crate::capture::dispatch_recording_core(crate::capture::CaptureHost);
             }
             MenuCommand::RecordingStop => self.record_stop(event_loop),
@@ -3083,9 +3558,17 @@ impl NativeApp {
             }
             UiCommand::Close(key) => self.close_window(event_loop, key),
             UiCommand::Hide(key) => self.hide_window(key),
-            UiCommand::Focus(key) => self.reveal_window(event_loop, key),
+            UiCommand::Focus(key) => {
+                if let Some(tab) = HubTab::from_window_key(key) {
+                    let _ = self.open_hub(event_loop, tab);
+                } else {
+                    self.reveal_window(event_loop, key);
+                }
+            }
             UiCommand::Task(task) => {
                 task();
+                self.poll_preview_jobs(event_loop);
+                self.poll_history_jobs(event_loop);
                 self.pump_feedback_requests(event_loop);
                 self.sync_known_update();
             }
@@ -3479,15 +3962,22 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
                 self.close_window(event_loop, key);
             }
-            WindowEvent::Focused(true) if key == WindowKey::History => {
-                if let Some(view) = self
-                    .views
-                    .get_mut(&WindowKey::History)
-                    .and_then(WindowView::history)
-                {
-                    view.request_reload();
+            WindowEvent::Focused(true) if matches!(key, WindowKey::Hub | WindowKey::History) => {
+                if key == WindowKey::Hub {
+                    if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub) {
+                        hub.request_history_reload_if_active();
+                    }
+                    self.request_redraw(WindowKey::Hub);
+                } else {
+                    if let Some(view) = self
+                        .views
+                        .get_mut(&WindowKey::History)
+                        .and_then(WindowView::history)
+                    {
+                        view.request_reload();
+                    }
+                    self.request_redraw(WindowKey::History);
                 }
-                self.request_redraw(WindowKey::History);
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop, key),
             WindowEvent::CursorMoved { position, .. } => {
@@ -3552,6 +4042,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                self.sync_monitors_if_changed(event_loop);
                 if let Some(renderer) = self.renderers.get(&key) {
                     renderer.window().request_redraw();
                 }
@@ -3572,13 +4063,26 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 if key == WindowKey::Scroll {
                     crate::capture::scroll::handle_window_destroyed(&crate::capture::CaptureHost);
                 }
+                let finish_hub_onboarding = key == WindowKey::Hub
+                    && self
+                        .views
+                        .get(&WindowKey::Hub)
+                        .is_some_and(|view| matches!(view, WindowView::Hub(hub) if hub.should_finish_onboarding()));
                 crate::host::set_native_window_visible(key, false);
                 self.renderers.remove(&key);
                 self.views.remove(&key);
                 self.window_keys.retain(|_, value| *value != key);
                 self.repaint_deadlines.remove(&key);
-                if disposal_finishes_onboarding(WindowDisposal::Destroy, key) {
+                self.pin_placements.remove(&key);
+                if disposal_finishes_onboarding(WindowDisposal::Destroy, key)
+                    || finish_hub_onboarding
+                {
                     self.finish_onboarding();
+                }
+                // R10: 外部/系统销毁预览窗时同样补齐贴图置顶恢复与 ActiveSession/OCR/QR 清理。
+                if key == WindowKey::Preview {
+                    self.finish_native_pin_edit();
+                    session::close_preview(&crate::capture::CaptureHost);
                 }
                 // 系统销毁贴图窗口（显示器断开/合成器回收）按用户关闭处理：
                 // 清索引与内容，保证下次恢复不重现。主动关闭路径已先删状态，
@@ -3592,6 +4096,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
                 self.manager.closed(key);
                 self.sync_activation_policy();
+                self.schedule_idle_resource_release();
                 if self.options.exit_when_empty && self.renderers.is_empty() {
                     event_loop.exit();
                 }
@@ -3634,6 +4139,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             }
             NativeEvent::RedrawAll => {
                 self.poll_preview_jobs(event_loop);
+                self.poll_history_jobs(event_loop);
                 self.request_all_redraw();
             }
         }
@@ -3642,24 +4148,17 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // 事件循环醒来时的兜底：宿主也可能通过 `run_on_ui` 以外的路径投递。
         self.poll_preview_jobs(event_loop);
+        self.poll_history_jobs(event_loop);
         self.pump_feedback_requests(event_loop);
         let now = Instant::now();
-        if now >= self.next_monitor_check {
-            self.next_monitor_check = now + Duration::from_secs(2);
-            if self.settings.capture.multi_monitor {
-                let state = self.menu_state(event_loop);
-                let next = monitor_signature(&state);
-                if next != self.monitor_signature {
-                    self.monitor_signature = next;
-                    let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
-                    if let Some(Err(error)) = outcome {
-                        self.report_tray_unavailable(error);
-                    }
-                    // 分辨率/显示器数量变化：把越界贴图拉回可见区域。
-                    self.clamp_pins(event_loop);
-                }
+        if let Some(deadline) = self.gpu_release_deadline {
+            if now >= deadline {
+                self.gpu_release_deadline = None;
+                self.release_idle_resources();
             }
         }
+        // R10: 离线 OCR 引擎空闲达到 60 秒后自动卸载释放 ONNX/DirectML 会话内存。
+        let _ = super::ocr::runtime().unload_idle(OCR_IDLE_TIMEOUT);
         let mut due = Vec::new();
         self.repaint_deadlines.retain(|key, deadline| {
             if *deadline <= now {
@@ -3674,24 +4173,13 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 renderer.window().request_redraw();
             }
         }
-        let next = self
-            .repaint_deadlines
-            .values()
-            .min()
-            .copied()
-            .map(|deadline| {
-                if self.settings.capture.multi_monitor {
-                    deadline.min(self.next_monitor_check)
-                } else {
-                    deadline
-                }
-            })
-            .or_else(|| {
-                self.settings
-                    .capture
-                    .multi_monitor
-                    .then_some(self.next_monitor_check)
-            });
+        // R11: 取消无窗口待机期的 2 秒周期显示器轮询；所有定时条件均空时进入
+        // 真正的 `ControlFlow::Wait`，托盘常驻静置保持 0% CPU。
+        let next = next_wait_deadline(
+            self.repaint_deadlines.values().min().copied(),
+            self.gpu_release_deadline,
+            super::ocr::runtime().next_idle_deadline(OCR_IDLE_TIMEOUT),
+        );
         event_loop.set_control_flow(match next {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
             None => ControlFlow::Wait,
@@ -3737,9 +4225,11 @@ impl GpuShared {
             ..Default::default()
         }))
         .map_err(|error| NativeError(format!("没有可用的 GPU adapter: {error}")))?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .map_err(|error| NativeError(format!("创建 wgpu 设备失败: {error}")))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }))
+        .map_err(|error| NativeError(format!("创建 wgpu 设备失败: {error}")))?;
         let max_texture_side = device.limits().max_texture_dimension_2d as usize;
         Ok(Self {
             instance,
@@ -4445,5 +4935,32 @@ mod tests {
             manager.request_open(WindowKey::Guide),
             OpenAction::Reveal(WindowKey::Guide)
         );
+    }
+
+    #[test]
+    fn idle_event_loop_enters_pure_wait_without_monitor_polling() {
+        let now = Instant::now();
+        assert_eq!(next_wait_deadline(None, None, None), None);
+        let gpu = now + Duration::from_secs(5);
+        let ocr = now + Duration::from_secs(60);
+        let repaint = now + Duration::from_millis(100);
+        assert_eq!(next_wait_deadline(None, Some(gpu), Some(ocr)), Some(gpu));
+        assert_eq!(
+            next_wait_deadline(Some(repaint), Some(gpu), Some(ocr)),
+            Some(repaint)
+        );
+    }
+
+    #[test]
+    fn titlebar_theme_override_syncs_explicit_modes_and_defers_system() {
+        assert_eq!(
+            window_theme_override(ThemeMode::Light),
+            Some(winit::window::Theme::Light)
+        );
+        assert_eq!(
+            window_theme_override(ThemeMode::Dark),
+            Some(winit::window::Theme::Dark)
+        );
+        assert_eq!(window_theme_override(ThemeMode::System), None);
     }
 }

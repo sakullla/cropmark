@@ -126,6 +126,7 @@ pub enum PreviewCommand {
     SetQuality(ExportQuality),
     SetBeautify(bool),
     SetBeautifyPreset(String),
+    SetBeautifyOptions(crate::beautify::BeautifyOptions),
     /// 载入失败后的重试：重新读取当前会话。
     Reload,
 }
@@ -1604,6 +1605,9 @@ fn beautify_inspector_body(
                             view.export.apply_beautify = true;
                             commands.push(PreviewCommand::SetBeautify(true));
                         }
+                        commands.push(PreviewCommand::SetBeautifyOptions(
+                            view.export.beautify.clone(),
+                        ));
                         view.dirty = true;
                     }
 
@@ -1639,6 +1643,9 @@ fn beautify_inspector_body(
                             view.export.apply_beautify = true;
                             commands.push(PreviewCommand::SetBeautify(true));
                         }
+                        commands.push(PreviewCommand::SetBeautifyOptions(
+                            view.export.beautify.clone(),
+                        ));
                         view.dirty = true;
                     }
 
@@ -1663,6 +1670,9 @@ fn beautify_inspector_body(
                                     view.export.apply_beautify = true;
                                     commands.push(PreviewCommand::SetBeautify(true));
                                 }
+                                commands.push(PreviewCommand::SetBeautifyOptions(
+                                    view.export.beautify.clone(),
+                                ));
                                 view.dirty = true;
                             }
                         });
