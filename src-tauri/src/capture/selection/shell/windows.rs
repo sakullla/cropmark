@@ -33,8 +33,10 @@ use windows::Win32::UI::HiDpi::{
     GetAwarenessFromDpiAwarenessContext, GetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::Ime::{
-    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT,
-    COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING,
+    ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME,
+    ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM, CFS_EXCLUDE,
+    CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_RESULTSTR, HIMC, IACE_DEFAULT,
+    IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW, NI_COMPOSITIONSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -46,9 +48,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, PM_NOREMOVE, PM_REMOVE,
     SM_CXCURSOR, SM_CYCURSOR, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
     SW_SHOWNOACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SETCURSOR, WM_SETFOCUS, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 #[cfg(test)]
@@ -129,6 +132,8 @@ struct ShellState {
     shift_down: bool,
     /// Ctrl 按下状态:即时标注的撤销/重做快捷键(Ctrl+Z / Ctrl+Y)判定。
     ctrl_down: bool,
+    ime_enabled: bool,
+    high_surrogate: Option<u16>,
     outcome: Option<RegionOutcome>,
     /// Window 工作区确认的窗口 id;与 `outcome` 互斥。
     window_outcome: Option<String>,
@@ -335,6 +340,8 @@ fn run_shell(
             },
             shift_down: false,
             ctrl_down: false,
+            ime_enabled: false,
+            high_surrogate: None,
             outcome: None,
             window_outcome: None,
             timing: std::env::var_os("CROPMARK_CAPTURE_TIMING").is_some(),
@@ -1345,6 +1352,8 @@ unsafe fn create_overlay_window(
         None,
     )
     .map_err(|_| CaptureError::api("error.capture.window_open"))?;
+    // 框选时不启用输入法，否则中文模式会把 T 等工具快捷键当成拼音。
+    let _ = ImmAssociateContextEx(hwnd, HIMC::default(), 0);
     remember_foreground(hwnd);
     let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1522,6 +1531,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN => {
             if msg == WM_LBUTTONDOWN {
+                cancel_preedit(hwnd);
                 let _ = SetCapture(hwnd);
             }
             if msg == WM_LBUTTONUP {
@@ -1550,6 +1560,9 @@ unsafe extern "system" fn wnd_proc(
             if done {
                 let _ = ReleaseCapture();
                 PostQuitMessage(0);
+            } else if msg != WM_MOUSEMOVE {
+                // 文字在按下时开始编辑，气泡在松开时开始。
+                sync_text_input(hwnd);
             }
             LRESULT(0)
         }
@@ -1570,6 +1583,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN | WM_KEYUP => {
             let vk = wparam.0 as u32;
+            if msg == WM_KEYDOWN && vk == VK_ESCAPE && cancel_preedit(hwnd) {
+                return LRESULT(0);
+            }
             let done = STATE.with(|slot| {
                 let mut guard = slot.borrow_mut();
                 let Some(state) = guard.as_mut() else {
@@ -1626,79 +1642,67 @@ unsafe extern "system" fn wnd_proc(
             });
             if done {
                 PostQuitMessage(0);
+            } else if msg == WM_KEYDOWN && matches!(vk, VK_RETURN | VK_ESCAPE | VK_BACK | VK_DELETE)
+            {
+                sync_text_input(hwnd);
             }
             LRESULT(0)
         }
-        // 文本输入:WM_CHAR 直入(IME 关闭/英文模式);控制字符(退格/回车/
-        // 制表)由 WM_KEYDOWN 分支处理,这里丢弃避免重复。
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                if !ch.is_control() {
-                    let done = STATE.with(|slot| {
-                        let mut guard = slot.borrow_mut();
-                        let Some(state) = guard.as_mut() else {
-                            return false;
-                        };
-                        feed_event(state, InputEvent::Text(ch.to_string()), hwnd)
-                    });
-                    if done {
-                        PostQuitMessage(0);
-                    }
-                }
+            let ch = STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let state = guard.as_mut()?;
+                state.canvas.engine.text_edit()?;
+                decode_char(&mut state.high_surrogate, wparam.0 as u16)
+            });
+            if let Some(ch) = ch.filter(|ch| !ch.is_control()) {
+                send_text_input(hwnd, InputEvent::Text(ch.to_string()));
+                position_composition_window(hwnd);
             }
             LRESULT(0)
         }
-        // IME:组合串更新/提交结果都送给引擎;候选窗定位在组合开始时按文本
-        // 光标设置(基础路径,IME 不可用时 WM_CHAR 仍然工作)。
+        WM_IME_SETCONTEXT => {
+            // 组合文字已由合成器绘制，保留系统候选窗。
+            let flags = lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);
+            DefWindowProcW(hwnd, msg, wparam, LPARAM(flags))
+        }
         WM_IME_STARTCOMPOSITION => {
-            unsafe { position_composition_window(hwnd) };
-            LRESULT(0)
+            position_composition_window(hwnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_IME_COMPOSITION => {
             let flags = lparam.0 as u32;
-            let mut events: Vec<InputEvent> = Vec::new();
-            unsafe {
-                let himc = ImmGetContext(hwnd);
-                if !himc.0.is_null() {
-                    if flags & GCS_RESULTSTR.0 != 0 {
-                        if let Some(text) = read_ime_string(himc, GCS_RESULTSTR) {
-                            events.push(InputEvent::Text(text));
-                        }
-                    }
-                    if flags & GCS_COMPSTR.0 != 0 {
-                        let text = read_ime_string(himc, GCS_COMPSTR).unwrap_or_default();
-                        events.push(InputEvent::Composition(text));
-                    }
-                    let _ = ImmReleaseContext(hwnd, himc);
-                }
+            let himc = ImmGetContext(hwnd);
+            if himc.0.is_null() {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
-            let mut done = false;
-            for event in events {
-                done = STATE.with(|slot| {
-                    let mut guard = slot.borrow_mut();
-                    let Some(state) = guard.as_mut() else {
-                        return false;
-                    };
-                    feed_event(state, event, hwnd)
-                }) || done;
+            let result = (flags & GCS_RESULTSTR.0 != 0)
+                .then(|| read_ime_string(himc, GCS_RESULTSTR))
+                .flatten();
+            let preedit = if flags == 0 {
+                Some(String::new())
+            } else if flags & GCS_COMPSTR.0 != 0 {
+                Some(read_ime_string(himc, GCS_COMPSTR).unwrap_or_default())
+            } else {
+                None
+            };
+            let _ = ImmReleaseContext(hwnd, himc);
+            // 部分输入法一次消息同时提交旧词并开始下一段组合。
+            if let Some(text) = result {
+                send_text_input(hwnd, InputEvent::Text(text));
+                position_composition_window(hwnd);
+            } else if flags & GCS_RESULTSTR.0 != 0 {
+                // 读不到结果时保留系统 WM_IME_CHAR → WM_CHAR 回退路径。
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
-            if done {
-                PostQuitMessage(0);
+            if let Some(text) = preedit {
+                send_text_input(hwnd, InputEvent::Composition(text));
             }
             LRESULT(0)
         }
         WM_IME_ENDCOMPOSITION => {
-            let done = STATE.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                let Some(state) = guard.as_mut() else {
-                    return false;
-                };
-                feed_event(state, InputEvent::Composition(String::new()), hwnd)
-            });
-            if done {
-                PostQuitMessage(0);
-            }
-            LRESULT(0)
+            send_text_input(hwnd, InputEvent::Composition(String::new()));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
             ACTIVE_SHELL_HWND.store(0, Ordering::SeqCst);
@@ -1721,6 +1725,74 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// IMM 调用可能同步重入 wnd_proc，必须先释放 STATE 的借用。
+unsafe fn sync_text_input(hwnd: HWND) {
+    let Some((enabled, changed)) = STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        let enabled = state.canvas.engine.text_edit().is_some();
+        let changed = state.ime_enabled != enabled;
+        state.ime_enabled = enabled;
+        state.high_surrogate = None;
+        Some((enabled, changed))
+    }) else {
+        return;
+    };
+    if changed {
+        let flags = if enabled { IACE_DEFAULT } else { 0 };
+        let _ = ImmAssociateContextEx(hwnd, HIMC::default(), flags);
+    }
+    if enabled {
+        position_composition_window(hwnd);
+    }
+}
+
+fn send_text_input(hwnd: HWND, event: InputEvent) {
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            let Some(edit) = state.canvas.engine.text_edit() else {
+                return;
+            };
+            if matches!(&event, InputEvent::Composition(text) if *text == edit.preedit) {
+                return;
+            }
+            feed_event(state, event, hwnd);
+        }
+    });
+}
+
+unsafe fn cancel_preedit(hwnd: HWND) -> bool {
+    let composing = STATE.with(|slot| {
+        let guard = slot.borrow();
+        guard
+            .as_ref()
+            .and_then(|s| s.canvas.engine.text_edit())
+            .is_some_and(|edit| !edit.preedit.is_empty())
+    });
+    if composing {
+        let himc = ImmGetContext(hwnd);
+        if !himc.0.is_null() {
+            let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            let _ = ImmReleaseContext(hwnd, himc);
+        }
+        send_text_input(hwnd, InputEvent::Composition(String::new()));
+    }
+    composing
+}
+
+// Unicode 窗口的 WM_CHAR 每次只携带一个 UTF-16 码元。
+fn decode_char(high: &mut Option<u16>, unit: u16) -> Option<char> {
+    let prev = high.take();
+    match unit {
+        0xd800..=0xdbff => {
+            *high = Some(unit);
+            None
+        }
+        0xdc00..=0xdfff => char::decode_utf16([prev?, unit]).next()?.ok(),
+        _ => char::from_u32(u32::from(unit)),
     }
 }
 
@@ -1748,9 +1820,10 @@ unsafe fn position_composition_window(hwnd: HWND) {
         let guard = slot.borrow();
         let state = guard.as_ref()?;
         let caret = state.canvas.engine.text_caret()?;
-        Some((caret, state.canvas.width, state.canvas.height))
+        let height = state.canvas.engine.annotation_overlay().text_size.ceil() as i32;
+        Some((caret, height, state.canvas.width, state.canvas.height))
     });
-    let Some(((x, y), engine_w, engine_h)) = target else {
+    let Some(((x, y), height, engine_w, engine_h)) = target else {
         return;
     };
     let mut client = RECT::default();
@@ -1760,12 +1833,29 @@ unsafe fn position_composition_window(hwnd: HWND) {
     if himc.0.is_null() {
         return;
     }
+    let (_, bottom) = map_engine_to_client(x, y + height, client, engine_w, engine_h);
+    let area = RECT {
+        left: cx,
+        top: cy,
+        right: cx + 1,
+        bottom: bottom.max(cy + 1),
+    };
     let form = COMPOSITIONFORM {
         dwStyle: CFS_POINT,
+        ptCurrentPos: POINT {
+            x: cx,
+            y: area.bottom,
+        },
+        rcArea: area,
+    };
+    let candidate = CANDIDATEFORM {
+        dwIndex: 0,
+        dwStyle: CFS_EXCLUDE,
         ptCurrentPos: POINT { x: cx, y: cy },
-        rcArea: RECT::default(),
+        rcArea: area,
     };
     let _ = ImmSetCompositionWindow(himc, &form);
+    let _ = ImmSetCandidateWindow(himc, &candidate);
     let _ = ImmReleaseContext(hwnd, himc);
 }
 
@@ -1938,6 +2028,8 @@ mod tests {
             },
             shift_down: false,
             ctrl_down: false,
+            ime_enabled: false,
+            high_surrogate: None,
             outcome: None,
             window_outcome: None,
             timing: false,
@@ -2588,6 +2680,41 @@ mod tests {
             }
             other => panic!("expected quiet copy outcome, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn native_text_input_is_scoped_to_the_edit_and_decodes_utf16() {
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let hwnd = unsafe { create_test_message_window() };
+        let _window = MessageWindow(hwnd);
+        let mut state = test_state_with_flags(800, 600, FeatureFlags::default());
+        for event in [
+            InputEvent::LeftDown { x: 40, y: 30 },
+            InputEvent::LeftUp { x: 760, y: 560 },
+            key(LogicalKey::Tool(AnnotationTool::Text)),
+            InputEvent::LeftDown { x: 200, y: 300 },
+            InputEvent::LeftUp { x: 200, y: 300 },
+        ] {
+            assert!(!feed_event(&mut state, event, HWND::default()));
+        }
+        STATE.with(|slot| *slot.borrow_mut() = Some(state));
+        unsafe {
+            sync_text_input(hwnd);
+            assert!(STATE.with(|slot| slot.borrow().as_ref().unwrap().ime_enabled));
+            for unit in "汉𠮷".encode_utf16() {
+                SendMessageW(hwnd, WM_CHAR, Some(WPARAM(unit as usize)), None);
+            }
+            SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(VK_RETURN as usize)), None);
+            SendMessageW(hwnd, WM_CHAR, Some(WPARAM('字' as usize)), None);
+        }
+        let state = STATE.with(|slot| slot.borrow_mut().take().unwrap());
+        assert!(!state.ime_enabled);
+        assert!(state.outcome.is_none());
+        assert!(matches!(
+            state.canvas.engine.annotations(),
+            [Annotation::Text { text, .. }] if text == "汉𠮷"
+        ));
     }
 
     #[test]
@@ -3549,7 +3676,7 @@ mod tests {
         }
     }
 
-    unsafe fn create_snap_message_window() -> HWND {
+    unsafe fn create_test_message_window() -> HWND {
         let instance = GetModuleHandleW(None).unwrap();
         let serial = CLASS_SERIAL.fetch_add(1, Ordering::Relaxed);
         let class_name: Vec<u16> = format!("CropmarkSnapWake{serial}\0")
@@ -3590,7 +3717,7 @@ mod tests {
         }));
         let mut state = test_state(320, 200);
         enable_snap(&mut state, provider);
-        let hwnd = unsafe { create_snap_message_window() };
+        let hwnd = unsafe { create_test_message_window() };
         let _window = MessageWindow(hwnd);
         state.snap.as_ref().unwrap().bind(hwnd);
         let started = Instant::now();

@@ -1799,7 +1799,14 @@ impl SelectionEngine {
     fn on_key(&mut self, key: LogicalKey, shift: bool) -> EngineOutcome {
         // 文本编辑中:Esc 退出编辑、Enter 提交、退格/删除删字;其余键不改变
         // 选择交互,也不终止会话(编辑优先于整体快捷键)。
-        if self.text_edit.is_some() {
+        if let Some(edit) = self.text_edit.as_mut() {
+            // 组合期间的确认、退格都由输入法处理，等待下一次组合更新或上屏。
+            if !edit.preedit.is_empty() {
+                if key == LogicalKey::Escape {
+                    edit.preedit.clear();
+                }
+                return EngineOutcome::Redraw;
+            }
             match key {
                 LogicalKey::Escape => {
                     // Esc 放弃编辑会话:不写回文本,也必须同时丢弃气泡回写
@@ -1813,7 +1820,7 @@ impl SelectionEngine {
                     return EngineOutcome::Redraw;
                 }
                 LogicalKey::Delete => {
-                    self.backspace_text();
+                    edit.text.pop();
                     return EngineOutcome::Redraw;
                 }
                 _ => return EngineOutcome::Redraw,
@@ -2561,25 +2568,14 @@ impl SelectionEngine {
         edit.text.push_str(text);
     }
 
-    fn backspace_text(&mut self) {
-        let Some(edit) = self.text_edit.as_mut() else {
-            return;
-        };
-        if !edit.preedit.is_empty() {
-            edit.preedit.pop();
-            return;
-        }
-        edit.text.pop();
-    }
-
     /// 提交文本编辑:空白文本丢弃;Enter/切换工具/点击别处都会提交。
     /// 气泡绘制后的编辑会话把文本写回该气泡图元,而不是新建文字图元。
     fn commit_text_edit(&mut self) {
         let Some(edit) = self.text_edit.take() else {
             return;
         };
-        let mut text = edit.text;
-        text.push_str(&edit.preedit);
+        // 组合串仅供预览。点击别处或切换工具时不能把尚未选词的拼音写入标注。
+        let text = edit.text;
         if text.trim().is_empty() {
             self.bubble_edit = None;
             return;
@@ -5730,6 +5726,35 @@ mod tests {
         });
         assert!(engine.text_edit().is_none());
         assert_eq!(engine.annotations().len(), 1);
+    }
+
+    #[test]
+    fn composing_does_not_commit_or_modify_the_annotation() {
+        let mut engine = inline_engine(800, 600);
+        drag_selection(&mut engine, (40, 30), (760, 560));
+        click_action(&mut engine, SelectionAction::Tool(AnnotationTool::Text));
+        engine.handle_event(InputEvent::LeftDown { x: 200, y: 300 });
+        engine.handle_event(InputEvent::LeftUp { x: 200, y: 300 });
+        engine.handle_event(InputEvent::Text("你好".into()));
+        engine.handle_event(InputEvent::Composition("shi".into()));
+        for key in [LogicalKey::Delete, LogicalKey::Enter] {
+            engine.handle_event(InputEvent::Key { key, shift: false });
+            assert_eq!(engine.text_edit().unwrap().display(), "你好shi");
+            assert!(engine.annotations().is_empty());
+        }
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Escape,
+            shift: false,
+        });
+        assert_eq!(engine.text_edit().unwrap().display(), "你好");
+
+        engine.handle_event(InputEvent::Composition("jie".into()));
+        engine.handle_event(InputEvent::LeftDown { x: 400, y: 350 });
+        assert!(matches!(
+            engine.annotations(),
+            [Annotation::Text { text, .. }] if text == "你好"
+        ));
+        assert!(engine.text_edit().unwrap().display().is_empty());
     }
 
     #[test]
