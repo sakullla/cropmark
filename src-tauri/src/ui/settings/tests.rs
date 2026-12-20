@@ -8,8 +8,8 @@ use crate::i18n;
 use crate::settings::StoredSettings;
 
 use super::{
-    display_accelerator, settings_ui, HotkeySlot, Section, SettingsCommand, SettingsOutcome,
-    SettingsView,
+    display_accelerator, settings_content_ui, settings_ui, HotkeySlot, Section, SettingsCommand,
+    SettingsOutcome, SettingsView,
 };
 
 struct TestState {
@@ -414,4 +414,115 @@ fn known_update_seeds_the_about_install_entry() {
     // 检查结果显示已是最新后，已知更新被清除，安装入口随之消失。
     view.seed_known_update(None);
     assert!(view.update.result.is_none());
+}
+
+#[test]
+fn export_section_renders_live_beautify_preview_and_template_example() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::Export;
+    harness.state_mut().view.settings.export.apply_beautify = true;
+    harness.state_mut().view.settings.export.use_filename_template = true;
+    harness.run();
+
+    assert!(
+        harness
+            .query_by_label(&i18n::t("settings.export.beautify_preview"))
+            .is_some(),
+        "export section must display the live beautify thumbnail preview"
+    );
+    assert!(
+        harness
+            .query_by_label_contains(".png")
+            .is_some(),
+        "filename template live example should be visible"
+    );
+
+    // 切换美化预设后更新设置快照。
+    harness
+        .get_by_label(&i18n::t("settings.export.preset.ocean"))
+        .click();
+    harness.run();
+    assert_eq!(harness.state().view.settings.export.beautify.preset, "ocean");
+    harness.check_accessibility();
+}
+
+#[test]
+fn general_section_renders_live_appearance_preview_and_all_accents() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::General;
+    harness.run();
+
+    let system = crate::ui::theme::ThemeMode::System.label();
+    for accent in crate::ui::theme::Accent::ALL {
+        harness.get_by_label(&accent.label()).click();
+        harness.run();
+        assert_eq!(harness.state().view.settings.accent, accent.setting());
+        let expected_preview = format!("{system} · {}", accent.label());
+        assert!(
+            harness.query_by_label(&expected_preview).is_some(),
+            "appearance preview should reflect active accent {:?}",
+            accent
+        );
+    }
+    harness.check_accessibility();
+}
+
+#[test]
+fn shortcuts_section_resets_modified_hotkeys_to_defaults() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::Shortcuts;
+    harness.state_mut().view.settings.hotkeys.region = "Ctrl+Alt+Z".into();
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("settings.hotkeys.reset"))
+        .click();
+    harness.run();
+
+    assert_eq!(
+        harness.state().view.settings.hotkeys,
+        crate::hotkeys::Hotkeys::default()
+    );
+    let saved = last_save(harness.state()).expect("reset should request save");
+    assert_eq!(saved.hotkeys, crate::hotkeys::Hotkeys::default());
+}
+
+#[test]
+fn embedded_settings_hides_standalone_close_and_navigates_sections_via_pills() {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(860.0, 620.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let outcome = settings_content_ui(ui, &mut state.view, true);
+                    if !outcome.is_empty() {
+                        state.outcomes.push(outcome);
+                    }
+                });
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        );
+    harness.run();
+
+    assert!(
+        harness.query_by_label(&i18n::t("settings.close")).is_none(),
+        "embedded settings must not render standalone close button"
+    );
+    harness
+        .get_by_label(&i18n::t("settings.group.export"))
+        .click();
+    harness.run();
+    assert_eq!(harness.state().view.section, Section::Export);
+
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(
+        !harness.state().outcomes.contains(&SettingsOutcome::Close),
+        "Escape in embedded settings must not close host window"
+    );
+    harness.check_accessibility();
 }

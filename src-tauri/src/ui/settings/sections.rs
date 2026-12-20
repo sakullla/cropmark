@@ -1,17 +1,21 @@
 //! 七个设置分类的具体控件。
 
-use egui::{Align, Button, Id, Layout, RichText, Slider, TextEdit, Ui};
+use egui::{
+    vec2, Align, Button, Color32, CornerRadius, Frame, Id, Layout, Rect, RichText, Sense, Slider,
+    Stroke, StrokeKind, TextEdit, Ui,
+};
 
 use crate::beautify::{MAX_PADDING, MAX_RADIUS};
 use crate::filename_template::NameParts;
+use crate::hotkeys::Hotkeys;
 use crate::i18n;
 use crate::record::RecordFormat;
 use crate::settings::{
     sanitize_language, PinSettings, RegionTools, MAX_DELAY_SECONDS, MAX_HISTORY_LIMIT,
     MIN_HISTORY_LIMIT,
 };
-use crate::ui::design;
-use crate::ui::theme::{Accent, ThemeMode};
+use crate::ui::design::{self, BadgeTone};
+use crate::ui::theme::{Accent, Palette, ThemeMode};
 use crate::ui::window::WindowKey;
 
 use super::{
@@ -356,138 +360,155 @@ fn choices<T: PartialEq + Clone>(
 
 impl SettingsView {
     pub(crate) fn render_section(&mut self, ui: &mut Ui, section: Section, filter: &Filter<'_>) {
+        let palette = Palette::from_ui(ui);
         if !filter.query.is_empty() {
             ui.label(
                 RichText::new(section.label())
-                    .size(18.0)
+                    .size(17.5)
                     .strong()
-                    .variation("wght", 625.0),
+                    .variation("wght", 625.0)
+                    .color(palette.ink),
             );
+            ui.add_space(4.0);
         }
-        design::sheet(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = if section == Section::Capture {
-                9.0
-            } else {
-                6.0
-            };
-            match section {
-                Section::Capture => self.capture_section(ui, filter),
-                Section::Shortcuts => self.shortcuts_section(ui, filter),
-                Section::Recording => self.recording_section(ui, filter),
-                Section::History => self.history_section(ui, filter),
-                Section::Export => self.export_section(ui, filter),
-                Section::General => self.general_section(ui, filter),
-                Section::About => self.about_section(ui, filter),
+        match section {
+            Section::Capture => {
+                self.capture_section(ui, filter);
+                self.region_tools(ui, filter);
             }
-        });
-        ui.add_space(10.0);
-        if section == Section::Capture {
-            self.region_tools(ui, filter);
+            Section::Shortcuts => self.shortcuts_section(ui, filter),
+            Section::Recording => self.recording_section(ui, filter),
+            Section::History => self.history_section(ui, filter),
+            Section::Export => self.export_section(ui, filter),
+            Section::General => self.general_section(ui, filter),
+            Section::About => self.about_section(ui, filter),
         }
+        ui.add_space(10.0);
     }
 
     fn capture_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
-        let mut capture = self.settings.capture;
-
-        if filter.row(
+        let show_delay = filter.row(
             "settings.capture.delay_label",
             "settings.capture.delay_hint",
-        ) {
-            let response = labeled_row(
-                ui,
-                "capture-delay",
-                "settings.capture.delay_label",
-                "settings.capture.delay_hint",
-                |ui, label| {
-                    ui.horizontal(|ui| {
-                        let response = ui
-                            .add(TextEdit::singleline(&mut self.delay_draft).desired_width(50.0))
-                            .labelled_by(label);
-                        ui.label(i18n::t("settings.unit.seconds"));
-                        response
-                    })
-                    .inner
-                },
-            );
-            if response.lost_focus() {
-                match self
-                    .delay_draft
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|seconds| *seconds <= MAX_DELAY_SECONDS)
-                {
-                    Some(seconds) => {
-                        self.delay_error = None;
-                        capture.delay_seconds = seconds;
-                    }
-                    None => {
-                        self.delay_error = Some(i18n::t("settings.capture.delay_error"));
-                    }
-                }
-            }
-            if !response.has_focus() && self.delay_error.is_none() {
-                self.delay_draft = capture.delay_seconds.to_string();
-            }
-            if let Some(error) = self.delay_error.clone() {
-                error_label(ui, &error);
-            }
-            ui.separator();
-        }
-
-        if filter.row(
+        );
+        let show_cursor = filter.row(
             "settings.capture.cursor_label",
             "settings.capture.cursor_hint",
-        ) {
-            let mut value = capture.capture_cursor;
-            let response = labeled_row(
-                ui,
-                "capture-cursor",
-                "settings.capture.cursor_label",
-                "settings.capture.cursor_hint",
-                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
-            );
-            if response.changed() {
-                capture.capture_cursor = value;
-            }
-            ui.separator();
-        }
-
-        if filter.row(
+        );
+        let show_multi = filter.row(
             "settings.capture.multi_monitor_label",
             "settings.capture.multi_monitor_hint",
-        ) {
-            let mut value = capture.multi_monitor;
-            let response = labeled_row(
-                ui,
-                "capture-multi-monitor",
-                "settings.capture.multi_monitor_label",
-                "settings.capture.multi_monitor_hint",
-                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
-            );
-            if response.changed() {
-                capture.multi_monitor = value;
-            }
-            ui.separator();
-        }
-
-        if filter.row(
+        );
+        let show_long = filter.row(
             "settings.capture.long_capture_label",
             "settings.capture.long_capture_hint",
-        ) {
-            let mut value = capture.long_capture;
-            let response = labeled_row(
-                ui,
-                "capture-long",
-                "settings.capture.long_capture_label",
-                "settings.capture.long_capture_hint",
-                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
-            );
-            if response.changed() {
-                capture.long_capture = value;
-            }
+        );
+        if !(show_delay || show_cursor || show_multi || show_long) {
+            return;
         }
+        let mut capture = self.settings.capture;
+        design::sheet(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 9.0;
+            let mut drew = false;
+
+            if show_delay {
+                drew = true;
+                let response = labeled_row(
+                    ui,
+                    "capture-delay",
+                    "settings.capture.delay_label",
+                    "settings.capture.delay_hint",
+                    |ui, label| {
+                        ui.horizontal(|ui| {
+                            let response = ui
+                                .add(TextEdit::singleline(&mut self.delay_draft).desired_width(50.0))
+                                .labelled_by(label);
+                            ui.label(i18n::t("settings.unit.seconds"));
+                            response
+                        })
+                        .inner
+                    },
+                );
+                if response.lost_focus() {
+                    match self
+                        .delay_draft
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|seconds| *seconds <= MAX_DELAY_SECONDS)
+                    {
+                        Some(seconds) => {
+                            self.delay_error = None;
+                            capture.delay_seconds = seconds;
+                        }
+                        None => {
+                            self.delay_error = Some(i18n::t("settings.capture.delay_error"));
+                        }
+                    }
+                }
+                if !response.has_focus() && self.delay_error.is_none() {
+                    self.delay_draft = capture.delay_seconds.to_string();
+                }
+                if let Some(error) = self.delay_error.clone() {
+                    error_label(ui, &error);
+                }
+            }
+
+            if show_cursor {
+                if drew {
+                    ui.separator();
+                }
+                drew = true;
+                let mut value = capture.capture_cursor;
+                let response = labeled_row(
+                    ui,
+                    "capture-cursor",
+                    "settings.capture.cursor_label",
+                    "settings.capture.cursor_hint",
+                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                );
+                if response.changed() {
+                    capture.capture_cursor = value;
+                }
+            }
+
+            if show_multi {
+                if drew {
+                    ui.separator();
+                }
+                drew = true;
+                let mut value = capture.multi_monitor;
+                let response = labeled_row(
+                    ui,
+                    "capture-multi-monitor",
+                    "settings.capture.multi_monitor_label",
+                    "settings.capture.multi_monitor_hint",
+                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                );
+                if response.changed() {
+                    capture.multi_monitor = value;
+                }
+            }
+
+            if show_long {
+                if drew {
+                    ui.separator();
+                }
+                let mut value = capture.long_capture;
+                let response = labeled_row(
+                    ui,
+                    "capture-long",
+                    "settings.capture.long_capture_label",
+                    "settings.capture.long_capture_hint",
+                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                );
+                if response.changed() {
+                    capture.long_capture = value;
+                }
+            }
+        });
+        ui.add_space(12.0);
 
         if capture != self.settings.capture {
             self.settings.capture = capture.sanitized();
@@ -502,6 +523,7 @@ impl SettingsView {
         if !filter.row("settings.region_tools.title", "settings.region_tools.hint") && !tool_hit {
             return;
         }
+        let palette = Palette::from_ui(ui);
         let mut tools = self.settings.region_tools;
         let enabled = REGION_TOOL_FIELDS
             .iter()
@@ -510,27 +532,28 @@ impl SettingsView {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(i18n::t("settings.region_tools.title"))
-                    .size(18.0)
+                    .size(16.5)
                     .strong()
-                    .variation("wght", 625.0),
+                    .variation("wght", 625.0)
+                    .color(palette.ink),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(i18n::tp(
+                design::status_badge(
+                    ui,
+                    &i18n::tp(
                         "settings.region_tools.count",
                         &[
                             ("enabled", &enabled.to_string()),
                             ("total", &REGION_TOOL_FIELDS.len().to_string()),
                         ],
-                    ))
-                    .small()
-                    .weak(),
+                    ),
+                    BadgeTone::Accent,
                 );
             });
         });
-        ui.add_space(3.0);
+        ui.add_space(6.0);
         design::sheet(ui)
-            .inner_margin(egui::Margin::symmetric(12, 10))
+            .inner_margin(egui::Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.x = 3.0;
@@ -549,17 +572,22 @@ impl SettingsView {
                         }
                     });
                 }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("settings.region_tools.hint"))
+                            .size(12.5)
+                            .color(palette.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !region_tools_at_defaults(&tools)
+                            && ui.button(i18n::t("settings.region_tools.reset")).clicked()
+                        {
+                            tools = RegionTools::default();
+                        }
+                    });
+                });
             });
-        ui.label(
-            RichText::new(i18n::t("settings.region_tools.hint"))
-                .size(12.5)
-                .weak(),
-        );
-        if !region_tools_at_defaults(&tools)
-            && ui.button(i18n::t("settings.region_tools.reset")).clicked()
-        {
-            tools = RegionTools::default();
-        }
         if tools != self.settings.region_tools {
             self.settings.region_tools = tools;
             self.mark_dirty();
@@ -567,177 +595,262 @@ impl SettingsView {
     }
 
     fn shortcuts_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
-        for slot in HotkeySlot::ALL {
-            if !filter.row(slot.label_key(), "settings.hotkeys.hint") {
-                continue;
+        let palette = Palette::from_ui(ui);
+        let visible_slots: Vec<_> = HotkeySlot::ALL
+            .into_iter()
+            .filter(|slot| filter.row(slot.label_key(), "settings.hotkeys.hint"))
+            .collect();
+        if visible_slots.is_empty() {
+            return;
+        }
+        design::sheet(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            for (idx, slot) in visible_slots.into_iter().enumerate() {
+                if idx > 0 {
+                    ui.separator();
+                }
+                let accelerator = slot.get(&self.settings.hotkeys).to_string();
+                let bound = !accelerator.trim().is_empty();
+                let recording = self.recording == Some(slot);
+                let text = if recording {
+                    self.recording_label()
+                } else {
+                    display_accelerator(&accelerator)
+                };
+                let mode = i18n::t(slot.label_key());
+                let aria = if recording {
+                    i18n::tp("settings.hotkey.aria_recording", &[("mode", &mode)])
+                } else if bound {
+                    i18n::tp(
+                        "settings.hotkey.aria_current",
+                        &[
+                            ("mode", &mode),
+                            ("accelerator", &display_accelerator(&accelerator)),
+                        ],
+                    )
+                } else {
+                    i18n::tp("settings.hotkey.aria_unbound", &[("mode", &mode)])
+                };
+                let error = slot
+                    .error(&self.hotkey_errors)
+                    .map(|detail| i18n::tp("settings.hotkey.error_prefix", &[("detail", detail)]));
+                let mut start = false;
+                let mut clear = false;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(mode.clone())
+                            .size(14.5)
+                            .strong()
+                            .variation("wght", 600.0)
+                            .color(palette.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if slot.optional()
+                            && bound
+                            && !recording
+                            && ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(i18n::t("settings.hotkeys.clear"))
+                                            .size(12.5)
+                                            .color(palette.muted),
+                                    )
+                                    .fill(palette.panel)
+                                    .stroke(Stroke::new(1.0, palette.line))
+                                    .corner_radius(7),
+                                )
+                                .clicked()
+                        {
+                            clear = true;
+                        }
+                        let response = if bound && !recording {
+                            design::keycaps(ui, &text, true)
+                        } else {
+                            let stroke = if recording {
+                                Stroke::new(1.5, palette.accent)
+                            } else {
+                                Stroke::new(1.0, palette.line_strong)
+                            };
+                            let fill = if recording {
+                                palette.accent_soft
+                            } else {
+                                palette.panel
+                            };
+                            let fg = if recording {
+                                palette.accent
+                            } else {
+                                palette.muted
+                            };
+                            ui.add(
+                                Button::new(RichText::new(text).color(fg).strong())
+                                    .min_size(vec2(132.0, 32.0))
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(8),
+                            )
+                        }
+                        .on_hover_text(aria);
+                        if response.clicked() {
+                            start = true;
+                            response.request_focus();
+                        }
+                    });
+                });
+                if start {
+                    self.recording = Some(slot);
+                    self.held.clear();
+                    ui.ctx().request_repaint();
+                }
+                if clear {
+                    slot.set(&mut self.settings.hotkeys, String::new());
+                    self.recording = None;
+                    self.refresh_hotkey_errors();
+                    self.mark_dirty();
+                }
+                if let Some(error) = error {
+                    error_label(ui, &error);
+                }
             }
-            let accelerator = slot.get(&self.settings.hotkeys).to_string();
-            let bound = !accelerator.trim().is_empty();
-            let recording = self.recording == Some(slot);
-            let text = if recording {
-                self.recording_label()
-            } else {
-                display_accelerator(&accelerator)
-            };
-            let mode = i18n::t(slot.label_key());
-            let aria = if recording {
-                i18n::tp("settings.hotkey.aria_recording", &[("mode", &mode)])
-            } else if bound {
-                i18n::tp(
-                    "settings.hotkey.aria_current",
-                    &[
-                        ("mode", &mode),
-                        ("accelerator", &display_accelerator(&accelerator)),
-                    ],
-                )
-            } else {
-                i18n::tp("settings.hotkey.aria_unbound", &[("mode", &mode)])
-            };
-            let error = slot
-                .error(&self.hotkey_errors)
-                .map(|detail| i18n::tp("settings.hotkey.error_prefix", &[("detail", detail)]));
-            let mut start = false;
-            let mut clear = false;
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(mode.clone())
-                        .strong()
-                        .variation("wght", 625.0),
-                );
+
+            if self.settings.hotkeys != Hotkeys::default() {
+                ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if slot.optional()
-                        && bound
-                        && !recording
-                        && ui
-                            .add(Button::new(i18n::t("settings.hotkeys.clear")))
-                            .clicked()
-                    {
-                        clear = true;
-                    }
-                    let response = if bound && !recording {
-                        design::keycaps(ui, &text, true)
-                    } else {
-                        ui.add(
-                            Button::new(RichText::new(text).color(ui.visuals().hyperlink_color))
-                                .min_size(egui::vec2(128.0, 34.0))
-                                .fill(ui.visuals().widgets.active.weak_bg_fill),
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(i18n::t("settings.hotkeys.reset"))
+                                    .color(palette.accent),
+                            )
+                            .fill(palette.accent_soft)
+                            .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.35)))
+                            .corner_radius(8),
                         )
-                    }
-                    .on_hover_text(aria);
-                    if response.clicked() {
-                        start = true;
-                        response.request_focus();
+                        .clicked()
+                    {
+                        self.settings.hotkeys = Hotkeys::default();
+                        self.recording = None;
+                        self.held.clear();
+                        self.refresh_hotkey_errors();
+                        self.mark_dirty();
                     }
                 });
-            });
-            if start {
-                self.recording = Some(slot);
-                self.held.clear();
-                ui.ctx().request_repaint();
             }
-            if clear {
-                slot.set(&mut self.settings.hotkeys, String::new());
-                self.recording = None;
-                self.refresh_hotkey_errors();
-                self.mark_dirty();
-            }
-            if let Some(error) = error {
-                error_label(ui, &error);
-            }
-        }
+        });
     }
 
     fn recording_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
-        let mut recording = self.settings.recording;
-
-        if filter.row(
+        let show_enabled = filter.row(
             "settings.recording.enabled_label",
             "settings.recording.enabled_hint",
-        ) {
-            let mut value = recording.enabled;
-            let response = labeled_row(
-                ui,
-                "recording-enabled",
-                "settings.recording.enabled_label",
-                "settings.recording.enabled_hint",
-                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
-            );
-            if response.changed() {
-                recording.enabled = value;
-            }
-            ui.add_space(4.0);
-        }
-
-        let enabled = recording.enabled;
-        if filter.row_with(&[
+        );
+        let show_format = filter.row_with(&[
             "settings.recording.format_label",
             "settings.recording.format_hint",
             "settings.recording.format.gif",
             "settings.recording.format.webp",
             "settings.recording.format.mp4",
-        ]) {
-            let mut format = recording.format;
-            let options = [
-                (RecordFormat::Gif, i18n::t("settings.recording.format.gif")),
-                (
-                    RecordFormat::Webp,
-                    i18n::t("settings.recording.format.webp"),
-                ),
-                (RecordFormat::Mp4, i18n::t("settings.recording.format.mp4")),
-            ];
-            labeled_row(
-                ui,
-                "recording-format",
-                "settings.recording.format_label",
-                "settings.recording.format_hint",
-                |ui, _label| {
-                    radio_group(ui, "recording-format-group", &mut format, &options, enabled);
-                    ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                },
-            );
-            if format != recording.format {
-                recording.format = format;
-            }
-            ui.add_space(4.0);
-        }
-
-        if filter.row(
+        ]);
+        let show_fps = filter.row(
             "settings.recording.fps_label",
             "settings.recording.fps_hint",
-        ) {
-            let mut fps = crate::record::resolve_recording_fps(recording.format, recording.fps);
-            let options = [10_u32, 15, 30]
-                .into_iter()
-                .map(|value| {
-                    (
-                        value,
-                        i18n::tp(
-                            "settings.recording.fps_option",
-                            &[("fps", &value.to_string())],
-                        ),
-                    )
-                })
-                .collect::<Vec<_>>();
-            labeled_row(
-                ui,
-                "recording-fps",
-                "settings.recording.fps_label",
-                "settings.recording.fps_hint",
-                |ui, _label| {
-                    radio_group(ui, "recording-fps-group", &mut fps, &options, enabled);
-                    ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                },
-            );
-            if fps != crate::record::resolve_recording_fps(recording.format, recording.fps) {
-                recording.fps = Some(fps);
-            }
+        );
+        if !(show_enabled || show_format || show_fps) {
+            return;
         }
+        let mut recording = self.settings.recording;
+        design::sheet(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let mut drew = false;
 
-        if !enabled {
-            ui.add_space(4.0);
-            ui.label(RichText::new(i18n::t("settings.recording.unavailable")).weak());
-        }
+            if show_enabled {
+                drew = true;
+                let mut value = recording.enabled;
+                let response = labeled_row(
+                    ui,
+                    "recording-enabled",
+                    "settings.recording.enabled_label",
+                    "settings.recording.enabled_hint",
+                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                );
+                if response.changed() {
+                    recording.enabled = value;
+                }
+            }
+
+            let enabled = recording.enabled;
+            if show_format {
+                if drew {
+                    ui.separator();
+                }
+                drew = true;
+                let mut format = recording.format;
+                let options = [
+                    (RecordFormat::Gif, i18n::t("settings.recording.format.gif")),
+                    (
+                        RecordFormat::Webp,
+                        i18n::t("settings.recording.format.webp"),
+                    ),
+                    (RecordFormat::Mp4, i18n::t("settings.recording.format.mp4")),
+                ];
+                labeled_row(
+                    ui,
+                    "recording-format",
+                    "settings.recording.format_label",
+                    "settings.recording.format_hint",
+                    |ui, _label| {
+                        radio_group(ui, "recording-format-group", &mut format, &options, enabled);
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
+                if format != recording.format {
+                    recording.format = format;
+                }
+            }
+
+            if show_fps {
+                if drew {
+                    ui.separator();
+                }
+                let mut fps =
+                    crate::record::resolve_recording_fps(recording.format, recording.fps);
+                let options = [10_u32, 15, 30]
+                    .into_iter()
+                    .map(|value| {
+                        (
+                            value,
+                            i18n::tp(
+                                "settings.recording.fps_option",
+                                &[("fps", &value.to_string())],
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                labeled_row(
+                    ui,
+                    "recording-fps",
+                    "settings.recording.fps_label",
+                    "settings.recording.fps_hint",
+                    |ui, _label| {
+                        radio_group(ui, "recording-fps-group", &mut fps, &options, enabled);
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
+                if fps != crate::record::resolve_recording_fps(recording.format, recording.fps) {
+                    recording.fps = Some(fps);
+                }
+            }
+
+            if !enabled {
+                ui.add_space(4.0);
+                design::status_badge(
+                    ui,
+                    &i18n::t("settings.recording.unavailable"),
+                    BadgeTone::Neutral,
+                );
+            }
+        });
 
         if recording != self.settings.recording {
             self.settings.recording = recording.sanitized();
@@ -746,87 +859,114 @@ impl SettingsView {
     }
 
     fn history_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
-        let mut history = self.settings.history;
-
-        if filter.row(
+        let show_enabled = filter.row(
             "settings.history.enabled_label",
             "settings.history.enabled_hint",
-        ) {
-            let mut value = history.enabled;
-            let response = labeled_row(
-                ui,
-                "history-enabled",
-                "settings.history.enabled_label",
-                "settings.history.enabled_hint",
-                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
-            );
-            if response.changed() {
-                history.enabled = value;
-            }
-            ui.add_space(4.0);
-        }
-
-        if filter.row(
+        );
+        let show_limit = filter.row(
             "settings.history.limit_label",
             "settings.history.limit_hint",
-        ) {
-            let response = labeled_row(
-                ui,
-                "history-limit",
-                "settings.history.limit_label",
-                "settings.history.limit_hint",
-                |ui, label| {
-                    ui.horizontal(|ui| {
-                        let response = ui
-                            .add(TextEdit::singleline(&mut self.history_draft).desired_width(64.0))
-                            .labelled_by(label);
-                        ui.label(i18n::t("settings.unit.records"));
-                        response
-                    })
-                    .inner
-                },
-            );
-            if response.lost_focus() {
-                match self
-                    .history_draft
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|limit| (MIN_HISTORY_LIMIT..=MAX_HISTORY_LIMIT).contains(limit))
-                {
-                    Some(limit) => {
-                        self.history_error = None;
-                        history.limit = limit;
-                    }
-                    None => {
-                        self.history_error = Some(i18n::t("settings.history.limit_error"));
-                    }
+        );
+        let show_open = filter.row("settings.history.open_label", "settings.history.open_hint");
+        if !(show_enabled || show_limit || show_open) {
+            return;
+        }
+        let mut history = self.settings.history;
+        design::sheet(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let mut drew = false;
+
+            if show_enabled {
+                drew = true;
+                let mut value = history.enabled;
+                let response = labeled_row(
+                    ui,
+                    "history-enabled",
+                    "settings.history.enabled_label",
+                    "settings.history.enabled_hint",
+                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                );
+                if response.changed() {
+                    history.enabled = value;
                 }
             }
-            if !response.has_focus() && self.history_error.is_none() {
-                self.history_draft = history.limit.to_string();
-            }
-            if let Some(error) = self.history_error.clone() {
-                error_label(ui, &error);
-            }
-            ui.add_space(4.0);
-        }
 
-        if filter.row("settings.history.open_label", "settings.history.open_hint") {
-            labeled_row(
-                ui,
-                "history-open",
-                "settings.history.open_label",
-                "settings.history.open_hint",
-                |ui, _label| {
-                    if design::action(ui, "history", &i18n::t("settings.history.open_button"), false).clicked() {
-                        self.commands
-                            .push(SettingsCommand::Open(WindowKey::History));
+            if show_limit {
+                if drew {
+                    ui.separator();
+                }
+                drew = true;
+                let response = labeled_row(
+                    ui,
+                    "history-limit",
+                    "settings.history.limit_label",
+                    "settings.history.limit_hint",
+                    |ui, label| {
+                        ui.horizontal(|ui| {
+                            let response = ui
+                                .add(
+                                    TextEdit::singleline(&mut self.history_draft)
+                                        .desired_width(64.0),
+                                )
+                                .labelled_by(label);
+                            ui.label(i18n::t("settings.unit.records"));
+                            response
+                        })
+                        .inner
+                    },
+                );
+                if response.lost_focus() {
+                    match self
+                        .history_draft
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|limit| (MIN_HISTORY_LIMIT..=MAX_HISTORY_LIMIT).contains(limit))
+                    {
+                        Some(limit) => {
+                            self.history_error = None;
+                            history.limit = limit;
+                        }
+                        None => {
+                            self.history_error = Some(i18n::t("settings.history.limit_error"));
+                        }
                     }
-                    ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                },
-            );
-        }
+                }
+                if !response.has_focus() && self.history_error.is_none() {
+                    self.history_draft = history.limit.to_string();
+                }
+                if let Some(error) = self.history_error.clone() {
+                    error_label(ui, &error);
+                }
+            }
+
+            if show_open {
+                if drew {
+                    ui.separator();
+                }
+                labeled_row(
+                    ui,
+                    "history-open",
+                    "settings.history.open_label",
+                    "settings.history.open_hint",
+                    |ui, _label| {
+                        if design::action(
+                            ui,
+                            "history",
+                            &i18n::t("settings.history.open_button"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.commands
+                                .push(SettingsCommand::Open(WindowKey::History));
+                        }
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
+            }
+        });
 
         if history != self.settings.history {
             let next = history.sanitized();
@@ -840,36 +980,14 @@ impl SettingsView {
     }
 
     fn export_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
+        let palette = Palette::from_ui(ui);
         let mut export = self.settings.export.clone();
 
-        ui.label(
-            RichText::new(i18n::t("settings.export.beautify_title"))
-                .strong()
-                .variation("wght", 625.0),
-        );
-        ui.label(RichText::new(i18n::t("settings.export.beautify_hint")).weak());
-        ui.add_space(4.0);
-
-        if filter.row(
+        let show_apply = filter.row(
             "settings.export.apply_label",
             "settings.export.beautify_hint",
-        ) {
-            let mut value = export.apply_beautify;
-            let response = labeled_row(
-                ui,
-                "export-apply-beautify",
-                "settings.export.apply_label",
-                "",
-                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
-            );
-            if response.changed() {
-                export.apply_beautify = value;
-            }
-            ui.add_space(4.0);
-        }
-
-        let beautify_on = export.apply_beautify;
-        if filter.row_with(&[
+        );
+        let show_preset = filter.row_with(&[
             "settings.export.preset_label",
             "settings.export.beautify_hint",
             "settings.export.preset.paper",
@@ -878,214 +996,327 @@ impl SettingsView {
             "settings.export.preset.dawn",
             "settings.export.preset.ocean",
             "settings.export.preset.dusk",
-        ]) {
-            let mut preset = export.beautify.preset.clone();
-            let options = design::BEAUTIFY_PRESETS
-                .iter()
-                .map(|(id, label, ..)| ((*id).to_string(), i18n::t(label)))
-                .collect::<Vec<_>>();
-            labeled_row(
-                ui,
-                "export-preset",
-                "settings.export.preset_label",
-                "",
-                |ui, _label| {
-                    choices(
-                        ui,
-                        "export-preset-group",
-                        &mut preset,
-                        &options,
-                        beautify_on,
-                        |ui, preset, label, selected| {
-                            let color = design::BEAUTIFY_PRESETS
-                                .iter()
-                                .find(|(id, ..)| *id == preset)
-                                .map(|(_, _, [r, g, b], _)| egui::Color32::from_rgb(*r, *g, *b));
-                            design::choice(ui, label, selected, color)
-                        },
-                    );
-                    ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                },
-            );
-            if preset != export.beautify.preset {
-                export.beautify.preset = preset;
-            }
-            ui.add_space(4.0);
-        }
-
-        if filter.row(
+        ]);
+        let show_padding = filter.row(
             "settings.export.padding_label",
             "settings.export.padding_hint",
-        ) {
-            let mut padding = export.beautify.padding;
-            let response = labeled_row(
-                ui,
-                "export-padding",
-                "settings.export.padding_label",
-                "settings.export.padding_hint",
-                |ui, label| {
-                    ui.add_enabled(
-                        beautify_on,
-                        Slider::new(&mut padding, 0..=MAX_PADDING).suffix(" px"),
-                    )
-                    .labelled_by(label)
-                },
-            );
-            if response.changed() {
-                export.beautify.padding = padding;
-            }
-            ui.add_space(4.0);
-        }
-
-        if filter.row(
+        );
+        let show_radius = filter.row(
             "settings.export.radius_label",
             "settings.export.radius_hint",
-        ) {
-            let mut radius = export.beautify.radius;
-            let response = labeled_row(
-                ui,
-                "export-radius",
-                "settings.export.radius_label",
-                "settings.export.radius_hint",
-                |ui, label| {
-                    ui.add_enabled(
-                        beautify_on,
-                        Slider::new(&mut radius, 0..=MAX_RADIUS).suffix(" px"),
-                    )
-                    .labelled_by(label)
-                },
-            );
-            if response.changed() {
-                export.beautify.radius = radius;
-            }
-            ui.add_space(4.0);
-        }
-
-        if filter.row(
+        );
+        let show_shadow = filter.row(
             "settings.export.shadow_label",
             "settings.export.shadow_hint",
-        ) {
-            let mut value = export.beautify.shadow;
-            let response = labeled_row(
-                ui,
-                "export-shadow",
-                "settings.export.shadow_label",
-                "settings.export.shadow_hint",
-                |ui, label| {
-                    ui.add_enabled(beautify_on, design::toggle(&mut value))
-                        .labelled_by(label)
-                },
-            );
-            if response.changed() {
-                export.beautify.shadow = value;
-            }
-        }
-        if !beautify_on {
-            ui.label(RichText::new(i18n::t("settings.export.beautify_disabled")).weak());
-        }
-
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label(
-            RichText::new(i18n::t("settings.section.naming"))
-                .strong()
-                .variation("wght", 625.0),
         );
-        ui.add_space(4.0);
+        let show_beautify_card =
+            show_apply || show_preset || show_padding || show_radius || show_shadow;
 
-        if filter.row(
+        if show_beautify_card {
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new(i18n::t("settings.export.beautify_title"))
+                                .size(16.0)
+                                .strong()
+                                .variation("wght", 625.0)
+                                .color(palette.ink),
+                        );
+                        ui.label(
+                            RichText::new(i18n::t("settings.export.beautify_hint"))
+                                .size(13.0)
+                                .color(palette.muted),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !export.apply_beautify {
+                            design::status_badge(
+                                ui,
+                                &i18n::t("settings.export.beautify_disabled"),
+                                BadgeTone::Neutral,
+                            );
+                        }
+                    });
+                });
+
+                // 默认美化实时缩略预览：随预设、内边距、圆角与阴影即时变化。
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(palette.panel)
+                    .stroke(Stroke::new(1.0, palette.line))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.vertical_centered(|ui| {
+                            let preview_w = ui.available_width().clamp(180.0, 360.0);
+                            design::live_beautify_preview(
+                                ui,
+                                &export.beautify,
+                                vec2(preview_w, 128.0),
+                            );
+                        });
+                    });
+
+                if show_apply {
+                    let mut value = export.apply_beautify;
+                    let response = labeled_row(
+                        ui,
+                        "export-apply-beautify",
+                        "settings.export.apply_label",
+                        "",
+                        |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                    );
+                    if response.changed() {
+                        export.apply_beautify = value;
+                    }
+                }
+
+                let beautify_on = export.apply_beautify;
+                if show_preset {
+                    ui.separator();
+                    let mut preset = export.beautify.preset.clone();
+                    let options = design::BEAUTIFY_PRESETS
+                        .iter()
+                        .map(|(id, label, ..)| ((*id).to_string(), i18n::t(label)))
+                        .collect::<Vec<_>>();
+                    labeled_row(
+                        ui,
+                        "export-preset",
+                        "settings.export.preset_label",
+                        "",
+                        |ui, _label| {
+                            choices(
+                                ui,
+                                "export-preset-group",
+                                &mut preset,
+                                &options,
+                                beautify_on,
+                                |ui, preset, label, selected| {
+                                    let color = design::BEAUTIFY_PRESETS
+                                        .iter()
+                                        .find(|(id, ..)| *id == preset)
+                                        .map(|(_, _, [r, g, b], _)| {
+                                            Color32::from_rgb(*r, *g, *b)
+                                        });
+                                    design::choice(ui, label, selected, color)
+                                },
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if preset != export.beautify.preset {
+                        export.beautify.preset = preset;
+                    }
+                }
+
+                if show_padding {
+                    ui.separator();
+                    let mut padding = export.beautify.padding;
+                    let response = labeled_row(
+                        ui,
+                        "export-padding",
+                        "settings.export.padding_label",
+                        "settings.export.padding_hint",
+                        |ui, label| {
+                            ui.add_enabled(
+                                beautify_on,
+                                Slider::new(&mut padding, 0..=MAX_PADDING).suffix(" px"),
+                            )
+                            .labelled_by(label)
+                        },
+                    );
+                    if response.changed() {
+                        export.beautify.padding = padding;
+                    }
+                }
+
+                if show_radius {
+                    ui.separator();
+                    let mut radius = export.beautify.radius;
+                    let response = labeled_row(
+                        ui,
+                        "export-radius",
+                        "settings.export.radius_label",
+                        "settings.export.radius_hint",
+                        |ui, label| {
+                            ui.add_enabled(
+                                beautify_on,
+                                Slider::new(&mut radius, 0..=MAX_RADIUS).suffix(" px"),
+                            )
+                            .labelled_by(label)
+                        },
+                    );
+                    if response.changed() {
+                        export.beautify.radius = radius;
+                    }
+                }
+
+                if show_shadow {
+                    ui.separator();
+                    let mut value = export.beautify.shadow;
+                    let response = labeled_row(
+                        ui,
+                        "export-shadow",
+                        "settings.export.shadow_label",
+                        "settings.export.shadow_hint",
+                        |ui, label| {
+                            ui.add_enabled(beautify_on, design::toggle(&mut value))
+                                .labelled_by(label)
+                        },
+                    );
+                    if response.changed() {
+                        export.beautify.shadow = value;
+                    }
+                }
+            });
+            ui.add_space(12.0);
+        }
+
+        let show_apply_tpl = filter.row(
             "settings.export.apply_template_label",
             "settings.export.apply_template_hint",
-        ) {
-            let mut value = export.use_filename_template;
-            let response = labeled_row(
-                ui,
-                "export-use-template",
-                "settings.export.apply_template_label",
-                "settings.export.apply_template_hint",
-                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
-            );
-            if response.changed() {
-                export.use_filename_template = value;
-            }
-            ui.add_space(4.0);
-        }
-
-        let template_on = export.use_filename_template;
-        if filter.row(
+        );
+        let show_tpl = filter.row(
             "settings.export.template_label",
             "settings.export.template_hint",
-        ) {
-            let template_id = Id::unique("cropmark-filename-template");
-            let response = labeled_row(
-                ui,
-                "export-template",
-                "settings.export.template_label",
-                "settings.export.template_hint",
-                |ui, label| {
-                    ui.add_enabled(
-                        template_on,
-                        TextEdit::singleline(&mut self.template_draft)
-                            .id(template_id)
-                            .desired_width(240.0)
-                            .char_limit(TEMPLATE_MAX),
-                    )
-                    .labelled_by(label)
-                },
-            );
-            if response.lost_focus() {
-                let sanitized = crate::filename_template::sanitize_template(&self.template_draft);
-                self.template_draft = sanitized.clone();
-                if export.filename_template != sanitized {
-                    export.filename_template = sanitized;
-                }
-            }
+        );
+        if show_apply_tpl || show_tpl {
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new(i18n::t("settings.section.naming"))
+                        .size(16.0)
+                        .strong()
+                        .variation("wght", 625.0)
+                        .color(palette.ink),
+                );
 
-            if template_on {
-                ui.horizontal_wrapped(|ui| {
-                    for token in TEMPLATE_TOKENS {
-                        if ui
-                            .add(Button::new(token).small())
-                            .on_hover_text(i18n::tp(
-                                "settings.export.template_insert_title",
-                                &[("token", token)],
-                            ))
-                            .clicked()
-                        {
-                            insert_template_token(
-                                ui.ctx(),
-                                template_id,
-                                &mut self.template_draft,
-                                token,
-                            );
-                            self.dirty = true;
+                if show_apply_tpl {
+                    let mut value = export.use_filename_template;
+                    let response = labeled_row(
+                        ui,
+                        "export-use-template",
+                        "settings.export.apply_template_label",
+                        "settings.export.apply_template_hint",
+                        |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                    );
+                    if response.changed() {
+                        export.use_filename_template = value;
+                    }
+                }
+
+                let template_on = export.use_filename_template;
+                if show_tpl {
+                    if show_apply_tpl {
+                        ui.separator();
+                    }
+                    let template_id = Id::unique("cropmark-filename-template");
+                    let response = labeled_row(
+                        ui,
+                        "export-template",
+                        "settings.export.template_label",
+                        "settings.export.template_hint",
+                        |ui, label| {
+                            ui.add_enabled(
+                                template_on,
+                                TextEdit::singleline(&mut self.template_draft)
+                                    .id(template_id)
+                                    .desired_width(240.0)
+                                    .char_limit(TEMPLATE_MAX),
+                            )
+                            .labelled_by(label)
+                        },
+                    );
+                    if response.lost_focus() {
+                        let sanitized =
+                            crate::filename_template::sanitize_template(&self.template_draft);
+                        self.template_draft = sanitized.clone();
+                        if export.filename_template != sanitized {
+                            export.filename_template = sanitized;
                         }
                     }
-                });
-            }
-            if template_on {
-                let example = crate::filename_template::suggest_with(
-                    None,
-                    true,
-                    &self.template_draft,
-                    &NameParts::now("region"),
-                    "png",
-                );
-                ui.label(
-                    RichText::new(i18n::tp(
-                        "settings.export.template_preview",
-                        &[("example", &example)],
-                    ))
-                    .weak(),
-                );
-            }
-            if let Some(notice) = template_notice(&self.template_draft) {
-                if !template_on {
-                    ui.label(RichText::new(i18n::t("settings.export.template_disabled")).weak());
-                } else {
-                    error_label(ui, &notice);
+
+                    if template_on {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for token in TEMPLATE_TOKENS {
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(token)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(palette.accent),
+                                        )
+                                        .fill(palette.accent_soft)
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            palette.accent.gamma_multiply(0.3),
+                                        ))
+                                        .corner_radius(7),
+                                    )
+                                    .on_hover_text(i18n::tp(
+                                        "settings.export.template_insert_title",
+                                        &[("token", token)],
+                                    ))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    insert_template_token(
+                                        ui.ctx(),
+                                        template_id,
+                                        &mut self.template_draft,
+                                        token,
+                                    );
+                                    self.dirty = true;
+                                }
+                            }
+                        });
+
+                        let example = crate::filename_template::suggest_with(
+                            None,
+                            true,
+                            &self.template_draft,
+                            &NameParts::now("region"),
+                            "png",
+                        );
+                        Frame::new()
+                            .fill(palette.panel)
+                            .stroke(Stroke::new(1.0, palette.line))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(i18n::tp(
+                                        "settings.export.template_preview",
+                                        &[("example", &example)],
+                                    ))
+                                    .monospace()
+                                    .size(12.5)
+                                    .color(palette.ink),
+                                );
+                            });
+                    }
+                    if let Some(notice) = template_notice(&self.template_draft) {
+                        if !template_on {
+                            ui.label(
+                                RichText::new(i18n::t("settings.export.template_disabled"))
+                                    .color(palette.muted),
+                            );
+                        } else {
+                            error_label(ui, &notice);
+                        }
+                    }
                 }
-            }
+            });
         }
 
         if export != self.settings.export {
@@ -1095,47 +1326,16 @@ impl SettingsView {
     }
 
     fn general_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
-        if filter.row_with(&[
+        let palette = Palette::from_ui(ui);
+
+        let show_theme = filter.row_with(&[
             "settings.appearance.label",
             "settings.appearance.hint",
             "settings.appearance.system",
             "settings.appearance.light",
             "settings.appearance.dark",
-        ]) {
-            let mut mode = ThemeMode::from_setting(&self.settings.theme);
-            let options = [
-                (ThemeMode::System, i18n::t("settings.appearance.system")),
-                (ThemeMode::Light, i18n::t("settings.appearance.light")),
-                (ThemeMode::Dark, i18n::t("settings.appearance.dark")),
-            ];
-            let changed = labeled_row(
-                ui,
-                "appearance-theme",
-                "settings.appearance.label",
-                "settings.appearance.hint",
-                |ui, _label| {
-                    choices(
-                        ui,
-                        "appearance-theme-group",
-                        &mut mode,
-                        &options,
-                        true,
-                        |ui, mode, label, selected| {
-                            design::theme_choice(ui, label, selected, *mode)
-                        },
-                    );
-                    ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                },
-            );
-            let _ = changed;
-            if mode.setting() != self.settings.theme {
-                self.settings.theme = mode.setting().to_string();
-                self.mark_dirty();
-            }
-            ui.add_space(4.0);
-        }
-
-        if filter.row_with(&[
+        ]);
+        let show_accent = filter.row_with(&[
             "settings.appearance.accent_label",
             "settings.appearance.accent_hint",
             "settings.appearance.accent.cobalt",
@@ -1143,298 +1343,574 @@ impl SettingsView {
             "settings.appearance.accent.amber",
             "settings.appearance.accent.jade",
             "settings.appearance.accent.graphite",
-        ]) {
-            let mut accent = Accent::from_setting(&self.settings.accent);
-            let options = Accent::ALL
-                .into_iter()
-                .map(|value| (value, value.label()))
-                .collect::<Vec<_>>();
-            labeled_row(
-                ui,
-                "appearance-accent",
-                "settings.appearance.accent_label",
-                "settings.appearance.accent_hint",
-                |ui, _label| {
-                    let dark = ui.visuals().dark_mode;
-                    choices(
-                        ui,
-                        "appearance-accent-group",
-                        &mut accent,
-                        &options,
-                        true,
-                        |ui, accent, label, selected| {
-                            design::accent_choice(
-                                ui,
-                                label,
-                                selected,
-                                crate::ui::theme::Palette::new(*accent, dark).accent,
-                            )
-                        },
-                    );
-                    ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                },
-            );
-            if accent.setting() != self.settings.accent {
-                self.settings.accent = accent.setting().to_string();
-                self.mark_dirty();
-            }
-            ui.add_space(4.0);
-        }
-
-        if filter.row_with(&[
+        ]);
+        let show_lang = filter.row_with(&[
             "settings.language.label",
             "settings.language.hint",
             "language.system",
             "language.zh_cn",
             "language.en",
-        ]) {
-            let mut language = sanitize_language(&self.settings.language);
-            let options = [
-                ("system".to_string(), i18n::t("language.system")),
-                ("zh-CN".to_string(), i18n::t("language.zh_cn")),
-                ("en".to_string(), i18n::t("language.en")),
-            ];
-            labeled_row(
-                ui,
-                "general-language",
-                "settings.language.label",
-                "settings.language.hint",
-                |ui, _label| {
-                    radio_group(ui, "general-language-group", &mut language, &options, true);
-                    ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                },
-            );
-            if language != self.settings.language {
-                self.settings.language = sanitize_language(&language);
-                self.mark_dirty();
-            }
-            ui.add_space(10.0);
-        }
+        ]);
+        if show_theme || show_accent || show_lang {
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
 
-        ui.separator();
-        ui.label(
-            RichText::new(i18n::t("settings.autostart.title"))
-                .strong()
-                .variation("wght", 625.0),
-        );
-        ui.add_space(4.0);
+                if show_theme || show_accent {
+                    let preview_mode = ThemeMode::from_setting(&self.settings.theme);
+                    let preview_accent = Accent::from_setting(&self.settings.accent);
+                    ui.label(
+                        RichText::new(i18n::t("settings.appearance.title"))
+                            .size(16.0)
+                            .strong()
+                            .variation("wght", 625.0)
+                            .color(palette.ink),
+                    );
+                    appearance_live_preview(ui, preview_mode, preview_accent);
+                    ui.add_space(4.0);
+                }
 
-        if filter.row("settings.autostart.label", "settings.autostart.title") {
-            let mut value = self.autostart.enabled;
-            let help = self.autostart.message.clone().unwrap_or_else(|| {
-                i18n::t(if value {
-                    "autostart.help_enabled"
-                } else {
-                    "autostart.help_disabled"
-                })
+                if show_theme {
+                    let mut mode = ThemeMode::from_setting(&self.settings.theme);
+                    let options = [
+                        (ThemeMode::System, i18n::t("settings.appearance.system")),
+                        (ThemeMode::Light, i18n::t("settings.appearance.light")),
+                        (ThemeMode::Dark, i18n::t("settings.appearance.dark")),
+                    ];
+                    labeled_row(
+                        ui,
+                        "appearance-theme",
+                        "settings.appearance.label",
+                        "settings.appearance.hint",
+                        |ui, _label| {
+                            choices(
+                                ui,
+                                "appearance-theme-group",
+                                &mut mode,
+                                &options,
+                                true,
+                                |ui, mode, label, selected| {
+                                    design::theme_choice(ui, label, selected, *mode)
+                                },
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if mode.setting() != self.settings.theme {
+                        self.settings.theme = mode.setting().to_string();
+                        self.mark_dirty();
+                    }
+                }
+
+                if show_accent {
+                    if show_theme {
+                        ui.separator();
+                    }
+                    let mut accent = Accent::from_setting(&self.settings.accent);
+                    let options = Accent::ALL
+                        .into_iter()
+                        .map(|value| (value, value.label()))
+                        .collect::<Vec<_>>();
+                    labeled_row(
+                        ui,
+                        "appearance-accent",
+                        "settings.appearance.accent_label",
+                        "settings.appearance.accent_hint",
+                        |ui, _label| {
+                            let dark = ui.visuals().dark_mode;
+                            choices(
+                                ui,
+                                "appearance-accent-group",
+                                &mut accent,
+                                &options,
+                                true,
+                                |ui, accent, label, selected| {
+                                    design::accent_choice(
+                                        ui,
+                                        label,
+                                        selected,
+                                        Palette::new(*accent, dark).accent,
+                                    )
+                                },
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if accent.setting() != self.settings.accent {
+                        self.settings.accent = accent.setting().to_string();
+                        self.mark_dirty();
+                    }
+                }
+
+                if show_lang {
+                    if show_theme || show_accent {
+                        ui.separator();
+                    }
+                    let mut language = sanitize_language(&self.settings.language);
+                    let options = [
+                        ("system".to_string(), i18n::t("language.system")),
+                        ("zh-CN".to_string(), i18n::t("language.zh_cn")),
+                        ("en".to_string(), i18n::t("language.en")),
+                    ];
+                    labeled_row(
+                        ui,
+                        "general-language",
+                        "settings.language.label",
+                        "settings.language.hint",
+                        |ui, _label| {
+                            radio_group(ui, "general-language-group", &mut language, &options, true);
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if language != self.settings.language {
+                        self.settings.language = sanitize_language(&language);
+                        self.mark_dirty();
+                    }
+                }
             });
-            let response = labeled_row(
-                ui,
-                "general-autostart",
-                "settings.autostart.label",
-                "",
-                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
-            );
-            ui.label(RichText::new(help).weak());
-            if response.changed() {
-                self.autostart.enabled = value;
-                self.commands.push(SettingsCommand::Autostart(value));
-                self.dirty = true;
-            }
-            ui.add_space(4.0);
+            ui.add_space(12.0);
         }
 
-        if filter.row(
+        let show_autostart = filter.row("settings.autostart.label", "settings.autostart.title");
+        let show_update_startup = filter.row(
             "settings.update.startup_label",
             "settings.update.startup_hint",
-        ) {
-            let mut update = self.settings.update;
-            let mut value = update.check_on_startup;
-            let response = labeled_row(
-                ui,
-                "general-update-startup",
-                "settings.update.startup_label",
-                "settings.update.startup_hint",
-                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
-            );
-            if response.changed() {
-                update.check_on_startup = value;
-                self.settings.update = update;
-                self.mark_dirty();
-            }
-            ui.add_space(4.0);
-        }
-
-        if filter.row("settings.pin.restore_label", "settings.pin.restore_hint") {
-            let mut pin: PinSettings = self.settings.pin;
-            let mut value = pin.restore;
-            let response = labeled_row(
-                ui,
-                "general-pin-restore",
-                "settings.pin.restore_label",
-                "settings.pin.restore_hint",
-                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
-            );
-            if response.changed() {
-                pin.restore = value;
-                self.settings.pin = pin;
-                self.mark_dirty();
-            }
-            ui.add_space(10.0);
-        }
-
-        ui.separator();
-        ui.label(
-            RichText::new(i18n::t("settings.help.title"))
-                .strong()
-                .variation("wght", 625.0),
         );
-        ui.add_space(4.0);
+        let show_pin_restore =
+            filter.row("settings.pin.restore_label", "settings.pin.restore_hint");
+        if show_autostart || show_update_startup || show_pin_restore {
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new(i18n::t("settings.autostart.title"))
+                        .size(16.0)
+                        .strong()
+                        .variation("wght", 625.0)
+                        .color(palette.ink),
+                );
+                let mut drew = false;
 
-        if filter.row("settings.help.label", "settings.help.hint") {
-            labeled_row(
-                ui,
-                "general-help",
-                "settings.help.label",
-                "settings.help.hint",
-                |ui, _label| {
-                    if ui.button(i18n::t("settings.help.button")).clicked() {
-                        self.commands.push(SettingsCommand::Open(WindowKey::Guide));
+                if show_autostart {
+                    drew = true;
+                    let mut value = self.autostart.enabled;
+                    let help = self.autostart.message.clone().unwrap_or_else(|| {
+                        i18n::t(if value {
+                            "autostart.help_enabled"
+                        } else {
+                            "autostart.help_disabled"
+                        })
+                    });
+                    let response = labeled_row(
+                        ui,
+                        "general-autostart",
+                        "settings.autostart.label",
+                        "",
+                        |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                    );
+                    ui.label(RichText::new(help).size(12.5).color(palette.muted));
+                    if response.changed() {
+                        self.autostart.enabled = value;
+                        self.commands.push(SettingsCommand::Autostart(value));
+                        self.dirty = true;
                     }
-                    ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                },
-            );
-            ui.add_space(4.0);
+                }
+
+                if show_update_startup {
+                    if drew {
+                        ui.separator();
+                    }
+                    drew = true;
+                    let mut update = self.settings.update;
+                    let mut value = update.check_on_startup;
+                    let response = labeled_row(
+                        ui,
+                        "general-update-startup",
+                        "settings.update.startup_label",
+                        "settings.update.startup_hint",
+                        |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                    );
+                    if response.changed() {
+                        update.check_on_startup = value;
+                        self.settings.update = update;
+                        self.mark_dirty();
+                    }
+                }
+
+                if show_pin_restore {
+                    if drew {
+                        ui.separator();
+                    }
+                    let mut pin: PinSettings = self.settings.pin;
+                    let mut value = pin.restore;
+                    let response = labeled_row(
+                        ui,
+                        "general-pin-restore",
+                        "settings.pin.restore_label",
+                        "settings.pin.restore_hint",
+                        |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                    );
+                    if response.changed() {
+                        pin.restore = value;
+                        self.settings.pin = pin;
+                        self.mark_dirty();
+                    }
+                }
+            });
+            ui.add_space(12.0);
         }
 
-        if filter.row("settings.logs.label", "settings.logs.hint") {
-            let response = labeled_row(
-                ui,
-                "general-logs",
-                "settings.logs.label",
-                "settings.logs.hint",
-                |ui, _label| {
-                    if ui.button(i18n::t("settings.logs.button")).clicked() {
-                        if let Err(error) = super::logs::open_log_directory() {
-                            self.error =
-                                Some(format!("{}: {error}", i18n::t("settings.logs.open_failed")));
-                            self.dirty = true;
-                        }
+        let show_help = filter.row("settings.help.label", "settings.help.hint");
+        let show_logs = filter.row("settings.logs.label", "settings.logs.hint");
+        if show_help || show_logs {
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new(i18n::t("settings.help.title"))
+                        .size(16.0)
+                        .strong()
+                        .variation("wght", 625.0)
+                        .color(palette.ink),
+                );
+
+                if show_help {
+                    labeled_row(
+                        ui,
+                        "general-help",
+                        "settings.help.label",
+                        "settings.help.hint",
+                        |ui, _label| {
+                            if ui.button(i18n::t("settings.help.button")).clicked() {
+                                self.commands.push(SettingsCommand::Open(WindowKey::Guide));
+                            }
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                }
+
+                if show_logs {
+                    if show_help {
+                        ui.separator();
                     }
-                    ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                },
-            );
-            let _ = response;
-            let path =
-                super::logs::log_display().unwrap_or_else(|| i18n::t("settings.logs.unavailable"));
-            ui.label(RichText::new(path).weak());
+                    let _ = labeled_row(
+                        ui,
+                        "general-logs",
+                        "settings.logs.label",
+                        "settings.logs.hint",
+                        |ui, _label| {
+                            if ui.button(i18n::t("settings.logs.button")).clicked() {
+                                if let Err(error) = super::logs::open_log_directory() {
+                                    self.error = Some(format!(
+                                        "{}: {error}",
+                                        i18n::t("settings.logs.open_failed")
+                                    ));
+                                    self.dirty = true;
+                                }
+                            }
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    let path = super::logs::log_display()
+                        .unwrap_or_else(|| i18n::t("settings.logs.unavailable"));
+                    Frame::new()
+                        .fill(palette.panel)
+                        .stroke(Stroke::new(1.0, palette.line))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(path).monospace().size(12.0).color(palette.muted));
+                        });
+                }
+            });
         }
     }
 
     fn about_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
-        design::brand(ui);
-        ui.label(RichText::new(i18n::t("settings.about.hint")).weak());
-        ui.add_space(10.0);
+        let palette = Palette::from_ui(ui);
 
-        if filter.row(
+        let show_version = filter.row(
             "settings.about.version_label",
             "settings.about.version_label",
-        ) {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(i18n::t("settings.about.version_label"))
-                        .strong()
-                        .variation("wght", 625.0),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(format!("v{}", crate::updates::current_version()));
+        );
+        if show_version {
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    design::brand(ui);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        design::status_badge(
+                            ui,
+                            &format!("v{}", crate::updates::current_version()),
+                            BadgeTone::Accent,
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(i18n::t("settings.about.hint")).color(palette.muted));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("settings.about.version_label"))
+                            .strong()
+                            .variation("wght", 600.0)
+                            .color(palette.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("v{}", crate::updates::current_version()))
+                                .monospace()
+                                .color(palette.muted),
+                        );
+                    });
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(12.0);
         }
 
         if filter.row("settings.update.check_label", "settings.update.check_hint") {
-            ui.label(
-                RichText::new(i18n::t("settings.update.check_label"))
-                    .strong()
-                    .variation("wght", 625.0),
-            );
-            ui.label(RichText::new(i18n::t("settings.update.check_hint")).weak());
-            ui.add_space(4.0);
-            let install_version = match &self.update.result {
-                Some(Ok(crate::updates::UpdateStatus::Available { latest, .. })) => {
-                    Some(latest.clone())
-                }
-                _ => None,
-            };
-            ui.horizontal_wrapped(|ui| {
-                let checking = self.update.checking;
-                if ui
-                    .add_enabled(
-                        !checking,
-                        design::primary(ui, i18n::t("settings.update.button")),
-                    )
-                    .clicked()
-                {
-                    self.start_update_check();
-                    ui.ctx().request_repaint();
-                }
-                if let Some(version) = install_version {
-                    if ui.button(i18n::t("settings.update.open_button")).clicked() {
-                        self.commands
-                            .push(SettingsCommand::InstallUpdate { version });
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(
+                    RichText::new(i18n::t("settings.update.check_label"))
+                        .size(15.0)
+                        .strong()
+                        .variation("wght", 625.0)
+                        .color(palette.ink),
+                );
+                ui.label(RichText::new(i18n::t("settings.update.check_hint")).color(palette.muted));
+                ui.add_space(4.0);
+                let install_version = match &self.update.result {
+                    Some(Ok(crate::updates::UpdateStatus::Available { latest, .. })) => {
+                        Some(latest.clone())
+                    }
+                    _ => None,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    let checking = self.update.checking;
+                    if ui
+                        .add_enabled(
+                            !checking,
+                            design::primary(ui, i18n::t("settings.update.button")),
+                        )
+                        .clicked()
+                    {
+                        self.start_update_check();
+                        ui.ctx().request_repaint();
+                    }
+                    if let Some(version) = install_version {
+                        if ui.button(i18n::t("settings.update.open_button")).clicked() {
+                            self.commands
+                                .push(SettingsCommand::InstallUpdate { version });
+                        }
+                    }
+                });
+                if self.update.checking {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(15.0));
+                        ui.label(i18n::t("settings.update.checking"));
+                    });
+                } else if let Some(result) = &self.update.result {
+                    match result {
+                        Ok(crate::updates::UpdateStatus::Available { latest, .. }) => {
+                            design::status_badge(
+                                ui,
+                                &i18n::tp("updates.available", &[("version", latest)]),
+                                BadgeTone::Accent,
+                            );
+                        }
+                        Ok(crate::updates::UpdateStatus::UpToDate { current }) => {
+                            design::status_badge(
+                                ui,
+                                &i18n::tp("updates.uptodate", &[("version", current)]),
+                                BadgeTone::Success,
+                            );
+                        }
+                        Err(error) => {
+                            error_label(
+                                ui,
+                                &i18n::tp("updates.check_failed", &[("error", error)]),
+                            );
+                        }
                     }
                 }
             });
-            if self.update.checking {
-                ui.label(i18n::t("settings.update.checking"));
-            } else if let Some(result) = &self.update.result {
-                match result {
-                    Ok(crate::updates::UpdateStatus::Available { latest, .. }) => {
-                        ui.label(i18n::tp("updates.available", &[("version", latest)]));
-                    }
-                    Ok(crate::updates::UpdateStatus::UpToDate { current }) => {
-                        ui.label(i18n::tp("updates.uptodate", &[("version", current)]));
-                    }
-                    Err(error) => {
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            i18n::tp("updates.check_failed", &[("error", error)]),
-                        );
-                    }
-                }
-            }
-            ui.add_space(10.0);
+            ui.add_space(12.0);
         }
 
         if filter.row("settings.about.quit_label", "settings.about.quit_hint") {
-            ui.label(
-                RichText::new(i18n::t("settings.about.quit_label"))
-                    .strong()
-                    .variation("wght", 625.0),
-            );
-            ui.label(RichText::new(i18n::t("settings.about.quit_hint")).weak());
-            let armed = self.quit_armed_at.is_some();
-            let text = if armed {
-                i18n::t("settings.about.quit_confirm")
-            } else {
-                i18n::t("settings.about.quit_button")
-            };
-            if ui
-                .add(Button::new(
-                    RichText::new(text).color(ui.visuals().error_fg_color),
-                ))
-                .clicked()
-            {
-                if armed {
-                    self.quit_armed_at = None;
-                    self.commands.push(SettingsCommand::Quit);
-                } else {
-                    self.quit_armed_at = Some(std::time::Instant::now());
-                    self.dirty = true;
-                }
-            }
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new(i18n::t("settings.about.quit_label"))
+                                .size(15.0)
+                                .strong()
+                                .variation("wght", 625.0)
+                                .color(palette.ink),
+                        );
+                        ui.label(
+                            RichText::new(i18n::t("settings.about.quit_hint")).color(palette.muted),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let armed = self.quit_armed_at.is_some();
+                        let text = if armed {
+                            i18n::t("settings.about.quit_confirm")
+                        } else {
+                            i18n::t("settings.about.quit_button")
+                        };
+                        let (fill, fg) = if armed {
+                            (
+                                palette.danger,
+                                Palette::on_accent_for(palette.danger, palette.is_dark),
+                            )
+                        } else {
+                            (palette.danger_soft, palette.danger)
+                        };
+                        if ui
+                            .add(
+                                Button::new(RichText::new(text).color(fg).strong())
+                                    .fill(fill)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        palette.danger.gamma_multiply(0.4),
+                                    ))
+                                    .corner_radius(8),
+                            )
+                            .clicked()
+                        {
+                            if armed {
+                                self.quit_armed_at = None;
+                                self.commands.push(SettingsCommand::Quit);
+                            } else {
+                                self.quit_armed_at = Some(std::time::Instant::now());
+                                self.dirty = true;
+                            }
+                        }
+                    });
+                });
+            });
         }
+    }
+}
+
+/// 实时明暗主题 + 5 强调色预览卡，随用户切换即时反馈表面层级与强调色对比度。
+fn appearance_live_preview(ui: &mut Ui, mode: ThemeMode, accent: Accent) {
+    let sample = Palette::new(accent, mode.is_dark(ui.visuals().dark_mode));
+    let width = ui.available_width().max(220.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 76.0), Sense::hover());
+    let accessible = format!("{} · {}", mode.label(), accent.label());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Image,
+            ui.is_enabled(),
+            accessible.clone(),
+        )
+    });
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(11),
+        sample.bg,
+        Stroke::new(1.0, sample.line_strong),
+        StrokeKind::Inside,
+    );
+
+    // 左侧模拟导航条
+    let side_w = (rect.width() * 0.25).clamp(64.0, 128.0);
+    let side_rect = Rect::from_min_max(
+        rect.min + vec2(1.0, 1.0),
+        egui::pos2(rect.left() + side_w, rect.bottom() - 1.0),
+    );
+    painter.rect_filled(
+        side_rect,
+        CornerRadius {
+            nw: 10,
+            sw: 10,
+            ne: 0,
+            se: 0,
+        },
+        sample.panel,
+    );
+    // 语义状态点
+    for (idx, dot_color) in [sample.danger, sample.warning, sample.success]
+        .into_iter()
+        .enumerate()
+    {
+        painter.circle_filled(
+            side_rect.left_top() + vec2(12.0 + idx as f32 * 9.0, 12.0),
+            2.6,
+            dot_color,
+        );
+    }
+    // 激活导航高亮条
+    let nav_active = Rect::from_min_size(
+        side_rect.left_top() + vec2(8.0, 24.0),
+        vec2((side_w - 16.0).max(20.0), 16.0),
+    );
+    painter.rect_filled(nav_active, CornerRadius::same(5), sample.accent_soft);
+    painter.rect_filled(
+        Rect::from_min_size(nav_active.left_top() + vec2(6.0, 5.5), vec2(26.0, 5.0)),
+        CornerRadius::same(2),
+        sample.accent,
+    );
+    let nav_idle = Rect::from_min_size(
+        side_rect.left_top() + vec2(14.0, 48.0),
+        vec2((side_w - 30.0).max(16.0), 4.5),
+    );
+    painter.rect_filled(nav_idle, CornerRadius::same(2), sample.line_strong);
+
+    // 右侧模拟卡片与主操作胶囊按钮
+    let card_rect = Rect::from_min_max(
+        egui::pos2(side_rect.right() + 12.0, rect.top() + 11.0),
+        egui::pos2(rect.right() - 12.0, rect.bottom() - 11.0),
+    );
+    painter.rect(
+        card_rect,
+        CornerRadius::same(9),
+        sample.card,
+        Stroke::new(1.0, sample.line),
+        StrokeKind::Inside,
+    );
+    let title_bar = Rect::from_min_size(
+        card_rect.left_top() + vec2(12.0, 12.0),
+        vec2((card_rect.width() * 0.36).clamp(36.0, 110.0), 7.0),
+    );
+    painter.rect_filled(title_bar, CornerRadius::same(3), sample.ink);
+    let sub_bar = Rect::from_min_size(
+        card_rect.left_top() + vec2(12.0, 26.0),
+        vec2((card_rect.width() * 0.52).clamp(48.0, 160.0), 5.0),
+    );
+    painter.rect_filled(sub_bar, CornerRadius::same(2), sample.muted);
+    let badge_pill = Rect::from_min_size(
+        card_rect.left_top() + vec2(12.0, 37.0),
+        vec2(44.0, 10.0),
+    );
+    painter.rect_filled(badge_pill, CornerRadius::same(5), sample.success_soft);
+    painter.rect_filled(
+        Rect::from_min_size(badge_pill.left_top() + vec2(6.0, 3.0), vec2(26.0, 4.0)),
+        CornerRadius::same(2),
+        sample.success,
+    );
+
+    // 强调色主按钮（带高对比度 on_accent 文案条）
+    let btn_rect = Rect::from_min_size(
+        egui::pos2(card_rect.right() - 78.0, card_rect.center().y - 12.0),
+        vec2(66.0, 24.0),
+    );
+    if btn_rect.left() > title_bar.right() + 8.0 {
+        painter.rect_filled(btn_rect, CornerRadius::same(7), sample.accent);
+        painter.rect_filled(
+            Rect::from_center_size(btn_rect.center(), vec2(32.0, 5.0)),
+            CornerRadius::same(2),
+            sample.on_accent,
+        );
     }
 }
 

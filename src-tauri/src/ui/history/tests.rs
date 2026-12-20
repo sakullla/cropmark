@@ -1,5 +1,6 @@
-//! `egui_kittest` 覆盖：空/加载/错误状态、筛选与收藏置顶、行内动作、
-//! 删除确认/撤销、备注保存、键盘遍历与焦点保持。
+//! `egui_kittest` 覆盖：空/加载/错误状态、顶栏胶囊筛选与收藏置顶、画廊卡片悬停快捷条、
+//! 详情抽屉与内联备注、删除确认/撤销、视口按需缩略图加载、64 条 LRU 缓存、过滤结果缓存、
+//! 嵌入模式、键盘遍历与无障碍检查。
 
 use egui::Key;
 use egui_kittest::{kittest::Queryable, Harness};
@@ -8,8 +9,8 @@ use crate::history::{HistoryEntryView, HistoryListPayload, PendingUndoPayload};
 use crate::i18n;
 
 use super::{
-    history_ui, HistoryCommand, HistoryOutcome, HistoryView, IoResponse, IoService, ModeFilter,
-    TimeRange,
+    history_content_ui, history_ui, HistoryCommand, HistoryOutcome, HistoryView, IoResponse,
+    IoService, ModeFilter, TimeRange, THUMB_CACHE_CAPACITY,
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -28,6 +29,7 @@ fn test_fonts() -> egui::FontDefinitions {
 
 fn harness(payload: HistoryListPayload) -> Harness<'static, TestState> {
     Harness::builder()
+        .with_size(egui::vec2(960.0, 640.0))
         .with_context_setup(|context| context.set_fonts(test_fonts()))
         .build_ui_state(
             |ui, state: &mut TestState| {
@@ -35,6 +37,26 @@ fn harness(payload: HistoryListPayload) -> Harness<'static, TestState> {
                 if !outcome.is_empty() {
                     state.outcomes.push(outcome);
                 }
+            },
+            TestState {
+                view: HistoryView::from_payload(payload, 20),
+                outcomes: Vec::new(),
+            },
+        )
+}
+
+fn embedded_harness(payload: HistoryListPayload) -> Harness<'static, TestState> {
+    Harness::builder()
+        .with_size(egui::vec2(960.0, 640.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let outcome = history_content_ui(ui, &mut state.view, true);
+                    if !outcome.is_empty() {
+                        state.outcomes.push(outcome);
+                    }
+                });
             },
             TestState {
                 view: HistoryView::from_payload(payload, 20),
@@ -200,12 +222,8 @@ fn favorites_are_pinned_and_filters_compose() {
     let visible = harness.state().view.visible_entries(now);
     assert_eq!(visible[0].id, "old", "favorite must be pinned first");
 
-    let favorites = i18n::t("history.filter.favorites");
-    harness
-        .get_all_by_label(&favorites)
-        .next()
-        .expect("favorites filter")
-        .click();
+    let favorites_pill = format!("{} (1)", i18n::t("history.filter.favorites"));
+    harness.get_by_label(&favorites_pill).click();
     harness.run();
     assert_eq!(
         harness.state().view.visible_entries(now).len(),
@@ -214,12 +232,7 @@ fn favorites_are_pinned_and_filters_compose() {
     );
 
     // 再点一次「收藏」取消收藏筛选，时间筛选单独生效。
-    let favorites = i18n::t("history.filter.favorites");
-    harness
-        .get_all_by_label(&favorites)
-        .next()
-        .expect("favorites filter")
-        .click();
+    harness.get_by_label(&favorites_pill).click();
     let seven_days = i18n::t("history.filter.time_7d");
     harness.get_by_label(&seven_days).click();
     harness.run();
@@ -269,13 +282,18 @@ fn note_search_filters_rows_and_shows_empty_filter_state() {
 #[test]
 fn row_actions_emit_commands() {
     let mut harness = harness(payload(vec![entry("a", now(), Some("region"), false, "")]));
+    harness.state_mut().view.selected = Some("a".into());
     harness.run();
 
     harness.get_by_label(&i18n::t("history.copy")).click();
-    harness.get_by_label(&i18n::t("history.reedit")).click();
+    harness
+        .get_all_by_label(&i18n::t("history.reedit"))
+        .last()
+        .expect("reedit button")
+        .click();
     harness.get_by_label(&i18n::t("history.pin")).click();
     harness
-        .get_by_label(&i18n::t("preview.action.save"))
+        .get_by_label(&i18n::t("history.detail.save"))
         .click();
     harness.run();
 
@@ -287,6 +305,81 @@ fn row_actions_emit_commands() {
 }
 
 #[test]
+fn hover_quick_action_bar_emits_commands_from_gallery_card() {
+    let mut harness = harness(payload(vec![entry(
+        "a",
+        now(),
+        Some("region"),
+        false,
+        "hover target",
+    )]));
+    harness.run();
+
+    // 悬停到卡片上唤出底部快捷条，无需先打开详情抽屉即可执行复制/贴图/标星。
+    let card = harness.get_by_label_contains("hover target");
+    card.hover();
+    harness.run();
+
+    harness.get_by_label(&i18n::t("history.copy")).click();
+    harness.get_by_label(&i18n::t("history.pin")).click();
+    harness.get_by_label(&i18n::t("history.favorite")).click();
+    harness.run();
+
+    let emitted = commands(harness.state());
+    assert!(emitted.contains(&HistoryCommand::Copy { id: "a".into() }));
+    assert!(emitted.contains(&HistoryCommand::Pin { id: "a".into() }));
+    assert!(emitted.contains(&HistoryCommand::SetFavorite {
+        id: "a".into(),
+        favorite: true,
+    }));
+}
+
+#[test]
+fn detail_drawer_opens_on_card_click_and_supports_shortcut_copy_and_close() {
+    let mut harness = harness(payload(vec![entry(
+        "a",
+        now(),
+        Some("window"),
+        false,
+        "detail note",
+    )]));
+    harness.run();
+    assert!(harness
+        .query_by_label(&i18n::t("history.detail.title"))
+        .is_none());
+
+    harness.get_by_label_contains("detail note").click();
+    harness.run();
+    assert_eq!(harness.state().view.selected.as_deref(), Some("a"));
+    assert!(harness
+        .query_by_label(&i18n::t("history.detail.title"))
+        .is_some());
+    assert!(harness
+        .query_by_label(&i18n::t("history.detail.resolution"))
+        .is_some());
+    harness.check_accessibility();
+
+    // Ctrl/Cmd + C 在选中条目时直接复制。
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::C);
+    harness.run();
+    assert!(commands(harness.state()).contains(&HistoryCommand::Copy { id: "a".into() }));
+
+    // 关闭详情抽屉按钮收起抽屉，不关闭窗口。
+    harness
+        .get_by_label(&i18n::t("history.detail.close"))
+        .click();
+    harness.run();
+    assert!(harness.state().view.selected.is_none());
+    assert!(harness
+        .query_by_label(&i18n::t("history.detail.title"))
+        .is_none());
+    assert!(!harness
+        .state()
+        .outcomes
+        .contains(&HistoryOutcome::Close));
+}
+
+#[test]
 fn favorite_and_note_edits_emit_commands() {
     let mut harness = harness(payload(vec![entry(
         "a",
@@ -295,13 +388,14 @@ fn favorite_and_note_edits_emit_commands() {
         false,
         "old",
     )]));
+    harness.state_mut().view.selected = Some("a".into());
     harness.run();
 
     let favorite = i18n::t("history.favorite");
     harness
         .get_all_by_label(&favorite)
         .last()
-        .expect("row favorite button")
+        .expect("detail favorite button")
         .click();
     harness.run();
     assert!(
@@ -333,6 +427,7 @@ fn favorite_and_note_edits_emit_commands() {
 #[test]
 fn delete_requires_confirmation_and_reports_cancel_focus() {
     let mut harness = harness(payload(vec![entry("a", now(), Some("region"), false, "")]));
+    harness.state_mut().view.selected = Some("a".into());
     harness.run();
 
     harness.get_by_label(&i18n::t("history.delete")).click();
@@ -410,7 +505,7 @@ fn keyboard_traversal_selects_rows_and_keeps_focus_across_rerender() {
     harness.key_press(Key::Tab);
     harness.run();
     let stable = harness.state().view.focused;
-    assert!(stable.is_some(), "second Tab should focus a row control");
+    assert!(stable.is_some(), "second Tab should focus a control");
     harness.run();
     assert_eq!(
         harness.state().view.focused,
@@ -418,15 +513,18 @@ fn keyboard_traversal_selects_rows_and_keeps_focus_across_rerender() {
         "focus must survive a rerender with stable widget ids"
     );
 
-    // 文本搜索框获得焦点时方向键留给输入；Esc 退出输入后再遍历列表。
+    // 文本搜索框获得焦点时方向键留给输入；Esc 退出输入后再遍历画廊。
     harness.key_press(Key::Escape);
     harness.run();
-    harness.key_press(Key::ArrowDown);
+    harness.key_press(Key::ArrowRight);
     harness.run();
     assert_eq!(harness.state().view.selected.as_deref(), Some("a"));
-    harness.key_press(Key::ArrowDown);
+    harness.key_press(Key::ArrowRight);
     harness.run();
     assert_eq!(harness.state().view.selected.as_deref(), Some("b"));
+    harness.key_press(Key::ArrowLeft);
+    harness.run();
+    assert_eq!(harness.state().view.selected.as_deref(), Some("a"));
 
     let focused = harness.state().view.focused;
     harness.run();
@@ -434,6 +532,131 @@ fn keyboard_traversal_selects_rows_and_keeps_focus_across_rerender() {
         harness.state().view.focused,
         focused,
         "focus must survive a rerender with stable widget ids"
+    );
+    harness.check_accessibility();
+}
+
+#[test]
+fn viewport_culling_only_requests_thumbnails_near_visible_area() {
+    let now = now();
+    let entries: Vec<_> = (0..120)
+        .map(|i| {
+            let mut item = entry(
+                &format!("item-{i:03}"),
+                now - i as u64 * 1_000,
+                Some("region"),
+                false,
+                "",
+            );
+            item.thumb_missing = false;
+            item
+        })
+        .collect();
+    let mut harness = harness(payload(entries));
+    harness.step();
+    harness.step();
+
+    let requested = harness.state().view.requested_thumbnails();
+    assert!(
+        !requested.is_empty(),
+        "visible top rows must request thumbnails"
+    );
+    assert!(
+        requested.contains("item-000"),
+        "first visible item should be requested"
+    );
+    assert!(
+        requested.len() < 40,
+        "offscreen rows far below viewport must not be requested (got {})",
+        requested.len()
+    );
+    assert!(
+        !requested.contains("item-119"),
+        "bottom offscreen item should stay unrequested until scrolled into view"
+    );
+}
+
+#[test]
+fn lru_thumbnail_cache_caps_ready_textures_at_64_and_preserves_recently_used() {
+    let ctx = egui::Context::default();
+    let now = now();
+    let entries: Vec<_> = (0..72)
+        .map(|i| entry(&format!("t-{i:02}"), now - i as u64, Some("region"), false, ""))
+        .collect();
+    let mut view = HistoryView::from_payload(payload(entries), 100);
+    view.selected = Some("t-01".into());
+
+    for i in 0..64 {
+        view.insert_test_thumb(&ctx, &format!("t-{i:02}"));
+    }
+    assert_eq!(view.thumbs.ready_len(), THUMB_CACHE_CAPACITY);
+
+    // 访问最老的 t-00 刷新其 LRU 活跃度，使其免于被淘汰。
+    assert!(view.thumbs.get_and_touch("t-00").is_some());
+
+    // 再插入 6 条新缩略图，总数应始终不超过 64，且 t-00（刚访问）与 t-01（当前选中）保留。
+    for i in 64..70 {
+        view.insert_test_thumb(&ctx, &format!("t-{i:02}"));
+    }
+    assert_eq!(view.thumbs.ready_len(), THUMB_CACHE_CAPACITY);
+    assert!(view.thumbs.has_ready("t-00"), "recently touched thumb stays");
+    assert!(view.thumbs.has_ready("t-01"), "selected thumb stays pinned");
+    assert!(
+        !view.thumbs.has_ready("t-02"),
+        "oldest untouched thumb must be evicted"
+    );
+
+    view.release_thumbnails();
+    assert_eq!(view.thumbs.ready_len(), 0);
+}
+
+#[test]
+fn filter_cache_avoids_rebuilding_on_unchanged_frames_and_invalidates_on_change() {
+    let now = now();
+    let mut harness = harness(payload(vec![
+        entry("a", now, Some("region"), true, "alpha"),
+        entry("b", now - 1_000, Some("window"), false, "beta"),
+    ]));
+    harness.step();
+    let after_first = harness.state().view.filter_cache_rebuilds();
+    assert_eq!(after_first, 1);
+
+    harness.step();
+    harness.step();
+    assert_eq!(
+        harness.state().view.filter_cache_rebuilds(),
+        after_first,
+        "repeated frames with identical filters must hit cache"
+    );
+
+    harness.state_mut().view.favorites_only = true;
+    harness.step();
+    assert_eq!(harness.state().view.filter_cache_rebuilds(), after_first + 1);
+
+    harness.state_mut().view.note_query = "alpha".into();
+    harness.step();
+    assert_eq!(harness.state().view.filter_cache_rebuilds(), after_first + 2);
+}
+
+#[test]
+fn embedded_mode_hides_standalone_close_and_keeps_escape_local() {
+    let mut harness = embedded_harness(payload(vec![entry(
+        "a",
+        now(),
+        Some("region"),
+        false,
+        "embedded",
+    )]));
+    harness.run();
+    assert!(
+        harness.query_by_label(&i18n::t("history.close")).is_none(),
+        "embedded history must not render standalone close button"
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(
+        !harness.state().outcomes.contains(&HistoryOutcome::Close),
+        "Escape in embedded mode must not close the host window"
     );
     harness.check_accessibility();
 }

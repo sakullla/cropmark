@@ -17,7 +17,8 @@ use crate::autostart::AutostartState;
 use crate::hotkeys::{self, HotkeyErrors, Hotkeys};
 use crate::i18n;
 use crate::settings::StoredSettings;
-use crate::ui::design;
+use crate::ui::design::{self, BadgeTone};
+use crate::ui::theme::Palette;
 
 pub use logs::{log_display, open_log_directory, open_url};
 
@@ -408,13 +409,13 @@ impl SettingsView {
         });
     }
 
-    fn handle_keys(&mut self, ui: &mut Ui) {
+    fn handle_keys(&mut self, ui: &mut Ui, embedded: bool) {
         self.expire_timers(ui);
         if self.recording.is_some() {
             self.capture_hotkey(ui);
             return;
         }
-        // In compact mode the toolbar is drawn before the search box.
+        // In compact/embedded mode the toolbar is drawn before the search box.
         let first_tab = ui.memory(|m| m.focused().is_none())
             && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Tab));
         if first_tab || ui.input(|input| input.modifiers.command && input.key_pressed(Key::F)) {
@@ -431,8 +432,8 @@ impl SettingsView {
             self.dirty = true;
             return;
         }
-        // 输入框内 Esc 先交给输入框（egui 会失焦），只有没有键盘焦点时才关窗。
-        if !ui.ctx().egui_wants_keyboard_input() {
+        // 输入框内 Esc 先交给输入框（egui 会失焦），只有独立窗口且没有键盘焦点时才关窗。
+        if !embedded && !ui.ctx().egui_wants_keyboard_input() {
             self.close_requested = true;
         }
     }
@@ -530,10 +531,11 @@ impl SettingsView {
     }
 }
 
-/// 顶层入口：左侧导航 + 右侧独立滚动面板。
+/// 顶层入口：独立设置窗口（左侧导航 / 紧凑顶栏 + 右侧独立滚动面板）。
 pub fn settings_ui(ui: &mut Ui, view: &mut SettingsView) -> SettingsOutcome {
+    let palette = Palette::from_ui(ui);
     view.poll_update(ui);
-    view.handle_keys(ui);
+    view.handle_keys(ui, false);
 
     // 热键错误按当前语言重新解析（计划错误 + 最近一次 OS 注册失败）。
     view.refresh_hotkey_errors();
@@ -544,7 +546,7 @@ pub fn settings_ui(ui: &mut Ui, view: &mut SettingsView) -> SettingsOutcome {
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(ui.visuals().panel_fill)
+                    .fill(palette.panel)
                     .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ui, |ui| {
@@ -571,7 +573,7 @@ pub fn settings_ui(ui: &mut Ui, view: &mut SettingsView) -> SettingsOutcome {
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(ui.visuals().panel_fill)
+                    .fill(palette.panel)
                     .inner_margin(egui::Margin::symmetric(13, 24)),
             )
             .show(ui, |ui| sidebar(ui, view));
@@ -579,15 +581,47 @@ pub fn settings_ui(ui: &mut Ui, view: &mut SettingsView) -> SettingsOutcome {
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
-                .fill(ui.visuals().extreme_bg_color)
+                .fill(palette.bg)
                 .inner_margin(egui::Margin::symmetric(
-                    if compact { 22 } else { 34 },
-                    if compact { 14 } else { 25 },
+                    if compact { 22 } else { 32 },
+                    if compact { 14 } else { 24 },
                 )),
         )
-        .show(ui, |ui| content(ui, view, compact));
+        .show(ui, |ui| content(ui, view, compact, false));
 
     view.finish()
+}
+
+/// 可嵌入主中心的设置内容视图（内置顶部搜索与胶囊分类条，不创建外层独立面板）。
+pub fn settings_content_ui(
+    ui: &mut Ui,
+    view: &mut SettingsView,
+    embedded: bool,
+) -> SettingsOutcome {
+    view.poll_update(ui);
+    view.handle_keys(ui, embedded);
+    view.refresh_hotkey_errors();
+
+    if embedded {
+        embedded_section_pills(ui, view);
+    }
+    content(ui, view, embedded, embedded);
+    view.finish()
+}
+
+fn embedded_section_pills(ui: &mut Ui, view: &mut SettingsView) {
+    let mut nav = Vec::with_capacity(Section::ALL.len());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for section in Section::ALL {
+            let selected = section == view.section && view.search.is_empty();
+            let response = design::pill_filter(ui, &section.label(), selected, None);
+            select_section(view, section, &response);
+            nav.push((section, response));
+        }
+    });
+    navigate_sections(ui, view, &nav);
+    ui.add_space(10.0);
 }
 
 impl Section {
@@ -656,24 +690,24 @@ fn sidebar(ui: &mut Ui, view: &mut SettingsView) {
     navigate_sections(ui, view, &nav);
 
     if view.tray_available && ui.available_height() > 34.0 {
+        let palette = Palette::from_ui(ui);
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
                 let (dot, _) =
                     ui.allocate_exact_size(egui::Vec2::splat(10.0), egui::Sense::hover());
-                let color = egui::Color32::from_rgb(40, 177, 116);
-                ui.painter().circle_filled(dot.center(), 3.5, color);
+                ui.painter().circle_filled(dot.center(), 3.5, palette.success);
                 ui.label(
                     RichText::new(i18n::t("settings.nav.footer_status"))
                         .small()
-                        .weak(),
+                        .color(palette.muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.available_width() > 52.0 {
                         ui.label(
                             RichText::new(format!("v{}", crate::updates::current_version()))
                                 .small()
-                                .weak(),
+                                .color(palette.muted),
                         );
                     }
                 });
@@ -711,7 +745,8 @@ fn navigate_sections(ui: &Ui, view: &mut SettingsView, nav: &[(Section, egui::Re
     nav[next].1.request_focus();
 }
 
-fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool) {
+fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool, embedded: bool) {
+    let palette = Palette::from_ui(ui);
     let searching = !view.search.trim().is_empty();
     ui.horizontal(|ui| {
         let title = if searching {
@@ -721,17 +756,21 @@ fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool) {
         };
         ui.label(
             RichText::new(title)
-                .size(25.0)
+                .size(24.0)
                 .strong()
-                .variation("wght", 625.0),
+                .variation("wght", 625.0)
+                .color(palette.ink),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if design::icon_button(ui, "close", &i18n::t("settings.close")).clicked() {
+            if !embedded
+                && design::icon_button(ui, "close", &i18n::t("settings.close")).clicked()
+            {
                 view.close_requested = true;
             }
-            if compact {
+            if compact || embedded {
+                let search_w = ui.available_width().clamp(140.0, 220.0);
                 ui.allocate_ui_with_layout(
-                    egui::vec2(190.0, 32.0),
+                    egui::vec2(search_w, 32.0),
                     Layout::top_down(Align::Min),
                     |ui| search_box(ui, view),
                 );
@@ -744,23 +783,27 @@ fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool) {
                 if remaining.is_zero() {
                     view.saved_until = None;
                 } else {
-                    ui.colored_label(ui.visuals().hyperlink_color, i18n::t("settings.saved"));
+                    design::status_badge(ui, &i18n::t("settings.saved"), BadgeTone::Success);
                     ui.ctx().request_repaint_after(remaining);
                 }
             }
         });
     });
-    if !searching && !compact && view.section != Section::Capture {
-        ui.label(RichText::new(i18n::t(view.section.lead_key())).weak());
+    if !searching && !compact {
+        ui.label(RichText::new(i18n::t(view.section.lead_key())).color(palette.muted));
     }
     ui.add_space(10.0);
     if let Some(error) = view.error.clone() {
-        ui.colored_label(ui.visuals().error_fg_color, error);
+        notice_banner(ui, &error, palette.danger_soft, palette.danger);
     }
     if !view.tray_available {
         // R6/R16:托盘不可用时应用继续运行，页首常驻提示；退出入口在「关于」。
-        ui.colored_label(ui.visuals().warn_fg_color, i18n::t("tray.unavailable"));
-        ui.add_space(4.0);
+        notice_banner(
+            ui,
+            &i18n::t("tray.unavailable"),
+            palette.warning_soft,
+            palette.warning,
+        );
     }
     egui::ScrollArea::vertical()
         .id_salt((
@@ -785,9 +828,27 @@ fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool) {
                 }
             }
             if hits == 0 {
-                ui.label(RichText::new(i18n::t("settings.search.empty")).weak());
+                ui.add_space(18.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("settings.search.empty")).color(palette.muted),
+                    );
+                });
             }
         });
+}
+
+fn notice_banner(ui: &mut Ui, message: &str, fill: egui::Color32, fg: egui::Color32) {
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, fg.gamma_multiply(0.35)))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(message).size(13.0).color(fg));
+        });
+    ui.add_space(8.0);
 }
 
 /// 搜索命中判断。分类标题命中时整节保留，行标题/说明按词条当前语言匹配。
@@ -975,7 +1036,15 @@ pub fn key_name(key: Key) -> Option<String> {
 }
 
 pub(crate) fn error_label(ui: &mut Ui, message: &str) {
-    ui.colored_label(ui.visuals().error_fg_color, message);
+    let palette = Palette::from_ui(ui);
+    egui::Frame::new()
+        .fill(palette.danger_soft)
+        .stroke(egui::Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.label(RichText::new(message).size(12.5).color(palette.danger));
+        });
 }
 
 #[cfg(test)]
