@@ -333,7 +333,7 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
 
             // 滚轮缩放：光标所在点保持不动，按累计阈值每 100 点走一步。
             if let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) {
-                if rect.contains(pointer) {
+                if rect.contains(pointer) && !view.menu_open {
                     if view
                         .wheel_at
                         .is_some_and(|seen| seen.elapsed() > WHEEL_IDLE)
@@ -357,11 +357,8 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                 }
             }
 
-            toolbar_rect = toolbar_ui(ui, view, &mut commands);
-            if view.menu_open && !commands.is_empty() {
-                // 工具条动作与菜单动作一样，一旦触发就收起菜单。
-                view.menu_open = false;
-                view.dirty = true;
+            if !view.menu_open {
+                toolbar_rect = toolbar_ui(ui, view, &mut commands);
             }
             if view.menu_open {
                 menu_rect = menu_ui(ui, view, &mut commands);
@@ -413,53 +410,70 @@ fn toolbar_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -
         .anchor(Align2::RIGHT_TOP, Vec2::new(-EDGE_MARGIN, EDGE_MARGIN))
         .order(Order::Foreground)
         .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
+            super::design::sheet(ui).inner_margin(4).show(ui, |ui| {
                 ui.set_max_width(max_width);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
-                    let copy_text = view.state.copy_kind == PinCopyKind::Text;
-                    let copy_tip = i18n::t(if copy_text {
-                        "pin.toolbar.copy_text_title"
-                    } else {
-                        "pin.toolbar.copy_title"
-                    });
-                    if small_button(ui, &i18n::t("pin.toolbar.copy"), Some(copy_tip)) {
-                        commands.push(PinCommand::Copy);
+                    ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+                    let tool = |ui: &mut Ui, icon: &str, key: &str, tip: &str| {
+                        super::design::icon_button_with_tip(ui, icon, &i18n::t(key), &i18n::t(tip))
+                            .clicked()
+                    };
+                    if max_width >= 248.0 {
+                        let copy_tip = if view.state.copy_kind == PinCopyKind::Text {
+                            "pin.toolbar.copy_text_title"
+                        } else {
+                            "pin.toolbar.copy_title"
+                        };
+                        if tool(ui, "copy", "pin.toolbar.copy", copy_tip) {
+                            commands.push(PinCommand::Copy);
+                        }
+                        if tool(ui, "save", "pin.toolbar.save", "pin.toolbar.save_title") {
+                            commands.push(PinCommand::Save);
+                        }
+                        if tool(
+                            ui,
+                            "right",
+                            "pin.toolbar.rotate",
+                            "pin.toolbar.rotate_title",
+                        ) {
+                            commands.push(PinCommand::Rotate);
+                        }
+                        let percent = (view.state.opacity * 100.0).round() as i32;
+                        let next = next_opacity(view.state.opacity);
+                        let opacity_tip = i18n::tp(
+                            "pin.toolbar.opacity_cycle",
+                            &[
+                                ("current", &percent.to_string()),
+                                ("next", &((next * 100.0).round() as i32).to_string()),
+                            ],
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(format!("{percent}%")).size(12.5))
+                                    .frame(false),
+                            )
+                            .on_hover_text(opacity_tip)
+                            .clicked()
+                        {
+                            commands.push(PinCommand::SetOpacity(next));
+                        }
+                        if tool(
+                            ui,
+                            "edit",
+                            "pin.toolbar.annotate",
+                            "pin.toolbar.annotate_title",
+                        ) {
+                            commands.push(PinCommand::Annotate);
+                        }
                     }
-                    if small_button(
+                    if super::design::icon_button_with_tip(
                         ui,
-                        &i18n::t("pin.toolbar.save"),
-                        Some(i18n::t("pin.toolbar.save_title")),
-                    ) {
-                        commands.push(PinCommand::Save);
-                    }
-                    if small_button(
-                        ui,
-                        &i18n::t("pin.toolbar.rotate"),
-                        Some(i18n::t("pin.toolbar.rotate_title")),
-                    ) {
-                        commands.push(PinCommand::Rotate);
-                    }
-                    let percent = (view.state.opacity * 100.0).round() as i32;
-                    let next = next_opacity(view.state.opacity);
-                    let opacity_tip = i18n::tp(
-                        "pin.toolbar.opacity_cycle",
-                        &[
-                            ("current", &percent.to_string()),
-                            ("next", &((next * 100.0).round() as i32).to_string()),
-                        ],
-                    );
-                    if small_button(ui, &format!("{percent}%"), Some(opacity_tip)) {
-                        commands.push(PinCommand::SetOpacity(next));
-                    }
-                    if small_button(
-                        ui,
-                        &i18n::t("pin.toolbar.annotate"),
-                        Some(i18n::t("pin.toolbar.annotate_title")),
-                    ) {
-                        commands.push(PinCommand::Annotate);
-                    }
-                    if small_button(ui, &menu_button_text(), Some(i18n::t("pin.menu_label"))) {
+                        "more",
+                        &menu_button_text(),
+                        &i18n::t("pin.menu_label"),
+                    )
+                    .clicked()
+                    {
                         view.open_menu();
                         view.menu_pos = None;
                     }
@@ -468,7 +482,14 @@ fn toolbar_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -
                     } else {
                         "pin.toolbar.close_title"
                     });
-                    if small_button(ui, &i18n::t("pin.toolbar.close"), Some(close_tip)) {
+                    if super::design::icon_button_with_tip(
+                        ui,
+                        "close",
+                        &i18n::t("pin.toolbar.close"),
+                        &close_tip,
+                    )
+                    .clicked()
+                    {
                         commands.push(PinCommand::Close);
                     }
                 });
@@ -480,10 +501,13 @@ fn toolbar_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -
 
 fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> Rect {
     let screen = ui.ctx().content_rect();
+    let columns = screen.height() < 340.0 && screen.width() >= 300.0;
+    let width = (screen.width() - EDGE_MARGIN * 2.0 - 14.0)
+        .clamp(70.0, if columns { 430.0 } else { 220.0 });
     let position = view.menu_pos.unwrap_or_else(|| {
         Pos2::new(
-            (screen.right() - 200.0).max(screen.left() + EDGE_MARGIN),
-            screen.top() + EDGE_MARGIN * 2.0 + 32.0,
+            screen.right() - width - 14.0 - EDGE_MARGIN,
+            screen.top() + EDGE_MARGIN,
         )
     });
     view.menu_pos = Some(position);
@@ -493,12 +517,24 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
         .order(Order::Foreground)
         .fixed_pos(position)
         .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_max_width((screen.width() - EDGE_MARGIN * 2.0).max(140.0));
+            super::design::sheet(ui).inner_margin(6).show(ui, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 1.0;
                 egui::ScrollArea::vertical()
-                    .max_height((screen.height() - EDGE_MARGIN * 2.0).max(80.0))
+                    .max_height((screen.height() - EDGE_MARGIN * 2.0 - 14.0).max(40.0))
                     .show(ui, |ui| {
-                        menu_items(ui, view, commands);
+                        if columns {
+                            ui.columns(2, |cols| {
+                                image_actions(&mut cols[0], view, commands);
+                                pin_actions(&mut cols[1], view, commands);
+                            });
+                            opacity_choices(ui, view, commands);
+                        } else {
+                            image_actions(ui, view, commands);
+                            opacity_choices(ui, view, commands);
+                            ui.separator();
+                            pin_actions(ui, view, commands);
+                        }
                     });
             });
             rect = ui.min_rect();
@@ -518,7 +554,7 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
     rect
 }
 
-fn menu_items(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) {
+fn image_actions(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) {
     let copy_text = view.state.copy_kind == PinCopyKind::Text;
     menu_button(
         ui,
@@ -564,9 +600,13 @@ fn menu_items(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) {
         PinCommand::FlipVertical,
         commands,
     );
+}
 
+fn opacity_choices(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) {
     ui.separator();
-    ui.label(RichText::new(i18n::t("pin.menu.opacity")).small());
+    if ui.ctx().content_rect().height() >= 340.0 {
+        ui.label(RichText::new(i18n::t("pin.menu.opacity")).small().weak());
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
         for step in OPACITY_STEPS {
@@ -578,8 +618,9 @@ fn menu_items(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) {
             }
         }
     });
-    ui.separator();
+}
 
+fn pin_actions(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) {
     let click_through_blocked = !view.options.enhance
         || !view.options.click_through_supported
         || !view.options.tray_available;
@@ -654,7 +695,24 @@ fn menu_button(
     command: PinCommand,
     commands: &mut Vec<PinCommand>,
 ) {
-    let mut response = ui.add_enabled(enabled, egui::Button::new(label).small());
+    let icon = match command {
+        PinCommand::Copy => "copy",
+        PinCommand::Save => "save",
+        PinCommand::Rotate => "right",
+        PinCommand::FlipHorizontal => "flip-x",
+        PinCommand::FlipVertical => "flip-y",
+        PinCommand::SetClickThrough(_) => "cursor",
+        PinCommand::GroupAll | PinCommand::Ungroup => "group",
+        PinCommand::Annotate => "edit",
+        PinCommand::ResetZoom => "magnifier",
+        PinCommand::Close => "close",
+        _ => unreachable!("not a menu action"),
+    };
+    let mut response = ui
+        .add_enabled_ui(enabled, |ui| {
+            super::design::nav(ui, icon, label, false, 26.0)
+        })
+        .inner;
     if let Some(reason) = disabled_reason {
         response = response.on_disabled_hover_text(reason);
     }
@@ -669,15 +727,6 @@ fn close_and_push(view: &mut PinView, commands: &mut Vec<PinCommand>, command: P
     view.menu_open = false;
     view.dirty = true;
     commands.push(command);
-}
-
-fn small_button(ui: &mut Ui, label: &str, tooltip: Option<String>) -> bool {
-    let response = ui.add(egui::Button::new(RichText::new(label).small()));
-    let response = match tooltip {
-        Some(tooltip) => response.on_hover_text(tooltip),
-        None => response,
-    };
-    response.clicked()
 }
 
 fn notice_ui(ui: &mut Ui, view: &mut PinView) {

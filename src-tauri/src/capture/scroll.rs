@@ -1011,8 +1011,6 @@ fn open_control_window(
     host::open_scroll_control(&host::ScrollControlPlacement {
         physical_x: placement.physical_x,
         physical_y: placement.physical_y,
-        logical_x: placement.x,
-        logical_y: placement.y,
         width: placement.width,
         height: placement.height,
     })
@@ -1026,7 +1024,7 @@ fn hand_scroll_focus_back() {
     crate::capture::native_overlay::restore_scroll_focus();
 }
 
-/// 收起控制窗:仅隐藏,保留预创建 webview 供下一次会话复用。
+/// 收起控制窗并清理当前滚动状态。
 fn dismiss_control_window_now(_app: &CaptureHost) {
     host::dismiss_scroll_control();
     clear_status();

@@ -13,6 +13,7 @@ fn fonts() -> egui::FontDefinitions {
 
 fn harness(view: ScrollView) -> Harness<'static, TestState> {
     Harness::builder()
+        .with_size(egui::vec2(320.0, 232.0))
         .with_context_setup(|context| context.set_fonts(fonts()))
         .build_ui_state(
             |ui, state: &mut TestState| {
@@ -169,8 +170,8 @@ fn ready_signal_is_emitted_once_per_status_window() {
 #[test]
 fn placement_is_shared_with_the_native_host() {
     let expected = ScrollPlacement {
-        logical_x: 12.0,
-        logical_y: 34.0,
+        physical_x: -1920.0,
+        physical_y: 34.0,
         width: 440.0,
         height: 132.0,
     };

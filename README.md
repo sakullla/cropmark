@@ -161,6 +161,30 @@ AppImage 需要 `appimagetool`,可参考 `.github/scripts/install-appimagetool.s
 
 启动计时沿用环境变量门控:`CROPMARK_STARTUP_TIMING=1 cargo run --manifest-path src-tauri/Cargo.toml` 在托盘/热键/窗口就绪后向 stderr 输出 `startup ready tray=<ready|unavailable> elapsed_ms=<n> epoch_ms=<unix-ms>`，用于同机比较迁移前后冷启动。
 
+### 界面图标
+
+[图标生成脚本](scripts/generate_ui_icons.py) 集中定义 24×24 矢量图形、设置分类图标和应用内品牌标志。执行 `python scripts/generate_ui_icons.py` 可更新 [SVG 文件](src-tauri/assets/icons) 和 Rust 索引。脚本仅使用 Python 标准库，构建应用时直接嵌入 SVG。可加 `--check` 校验文件是否同步，或加 `--sheet icons.svg` 导出图标总览。安装包、系统窗口和托盘沿用 `src-tauri/icons/v2/` 的平台资源。
+
+### 离屏渲染与界面检查
+
+原生窗口先将 egui 绘制到可复用的 wgpu 纹理，再由 GPU 合成到窗口。只有手动导出样图时才把像素读回内存。下面的命令直接生成 PNG，无需打开窗口、托盘或注册热键，可在有可用 wgpu 适配器的环境运行。
+
+```sh
+cargo run --locked --manifest-path src-tauri/Cargo.toml -- --render-ui settings settings.png --section general
+cargo run --locked --manifest-path src-tauri/Cargo.toml -- --render-ui preview preview.png --theme dark --scale 1.5
+cargo run --locked --manifest-path src-tauri/Cargo.toml -- --render-ui guide guide.png --language en --size 760x600
+cargo run --locked --manifest-path src-tauri/Cargo.toml -- --render-ui history history.png
+cargo run --locked --manifest-path src-tauri/Cargo.toml -- --render-ui record-control recording.png
+cargo run --locked --manifest-path src-tauri/Cargo.toml -- --render-ui region-style tools.png --scale 1.5
+cargo run --locked --manifest-path src-tauri/Cargo.toml -- --render-ui pin-menu pin.png
+```
+
+区域截图支持 `region-pick`、`region-drag`、`region`、`region-style` 和 `region-menu`，分别展示取色、拖选、选定、标注和更多菜单。它们使用真实选区引擎在内存中合成，操作图标和编辑器共用同一份 SVG，按物理尺寸以四倍边长采样并缓存。其他场景包括 `pin`、`pin-menu`、`ocr`、`qr`、`scroll`、`capture-delay`、`capture-error` 和 `toast`。
+
+样图使用默认设置、空历史和内置示例图，不读取个人截图。输出目录须已存在，已存在的文件不会被覆盖。默认使用中文、浅色主题和窗口初始尺寸。设置页的 `--section` 支持 `capture`、`shortcuts`、`recording`、`history`、`export`、`general` 和 `about`。
+
+`--size` 按逻辑像素指定宽高，最小为 320×96，倒计时和提示窗口分别允许 280×88 和 320×62。`--scale` 范围为 0.5 到 4，最终图像每边不超过 8192 像素且总计不超过 16,777,216 像素。窗口焦点、系统热键、屏幕采集和多屏缩放仍需桌面实测。
+
 ## 质量与发布
 
 [CI 工作流](.github/workflows/ci.yml) 在 PR 和 `main` 推送时校验版本一致性、离线模型与打包资产,在 Windows / macOS / Linux 三平台运行 Rust 测试与 Clippy,并构建安装包(Windows 静默安装检查 `DirectML.dll` 与启动,Linux 解包执行 DEB/AppImage)。CI 不再运行前端构建、Node 发布脚本测试或 `npm ci`。

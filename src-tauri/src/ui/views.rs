@@ -345,6 +345,12 @@ impl WindowView {
 
 /// 顶层窗口内容：设置/帮助使用各自布局，其它窗口沿用骨架占位。
 pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option<ViewRequest> {
+    if key.is_compact() {
+        let spacing = root.spacing_mut();
+        spacing.interact_size.y = 22.0;
+        spacing.button_padding = egui::vec2(6.0, 3.0);
+        spacing.item_spacing = egui::vec2(5.0, 4.0);
+    }
     match view {
         WindowView::Shell(shell) => {
             egui::CentralPanel::default()
@@ -398,7 +404,11 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
         },
         WindowView::Scroll(view) => {
             match egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
+                .frame(
+                    egui::Frame::new()
+                        .fill(root.visuals().window_fill)
+                        .inner_margin(egui::Margin::symmetric(14, 12)),
+                )
                 .show(root, |ui| scroll_view::scroll_ui(ui, view))
                 .inner
             {

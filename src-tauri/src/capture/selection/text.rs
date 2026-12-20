@@ -227,7 +227,9 @@ pub fn draw_ui_text(
     #[cfg(windows)]
     if let Some((run, pad)) = gdi::render(text, size) {
         let left = x.round() as i32 - pad;
-        let top = y.round() as i32 - pad;
+        // A negative GDI font height specifies em size. Center the larger
+        // Windows character cell on the same baseline as the portable backend.
+        let top = (y + (size - (run.height - 2 * pad) as f32) * 0.5).round() as i32 - pad;
         for row in 0..run.height {
             for col in 0..run.width {
                 let cover = run.coverage[(row * run.width + col) as usize];

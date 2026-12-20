@@ -186,12 +186,8 @@ impl ToastView {
             .show(root, |ui| {
                 ui.horizontal_centered(|ui| {
                     let (mark, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        mark,
-                        CornerRadius::same(6),
-                        ui.visuals().selection.bg_fill,
-                    );
-                    ui.add_space(8.0);
+                    super::design::paint(ui, "brand", mark.center(), mark.size(), Color32::WHITE);
+                    ui.add_space(4.0);
                     self.message_ui(ui, now);
                 });
             });

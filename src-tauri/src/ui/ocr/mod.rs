@@ -357,31 +357,40 @@ pub fn paint_highlights(
     }
 }
 
+fn result_count(lines: &[String]) -> String {
+    let count = lines.iter().map(|s| s.chars().count()).sum::<usize>();
+    i18n::tp(
+        "preview.ocr_panel.count",
+        &[
+            ("count", &count.to_string()),
+            ("lines", &lines.len().to_string()),
+        ],
+    )
+}
+
 /// 面板内容。返回用户动作，由运行时执行剪贴板等副作用。
 pub fn ocr_panel_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
     if !panel.open {
         return OcrOutcome::None;
     }
     let mut outcome = OcrOutcome::None;
-    ui.horizontal(|ui| {
-        ui.heading(i18n::t("preview.ocr_panel.title"));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .button(i18n::t("preview.ocr_panel.close"))
-                .on_hover_text(i18n::t("preview.ocr_panel.close"))
-                .clicked()
-            {
-                outcome = OcrOutcome::Close;
-            }
-        });
-    });
+    if super::design::result_header(
+        ui,
+        "ocr",
+        i18n::t("preview.ocr_panel.title"),
+        i18n::t("preview.ocr_panel.close"),
+    ) {
+        outcome = OcrOutcome::Close;
+    }
     ui.label(
         RichText::new(i18n::t("preview.ocr_panel.subtitle")).color(ui.visuals().weak_text_color()),
     );
 
     match &panel.state {
         OcrState::Idle => {
-            if ui.button(i18n::t("preview.ocr_panel.retry")).clicked() {
+            if super::design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true)
+                .clicked()
+            {
                 outcome = OcrOutcome::Retry;
             }
             ui.label(i18n::t("preview.ocr_panel.empty_hint"));
@@ -394,7 +403,9 @@ pub fn ocr_panel_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
         }
         OcrState::Failed(message) => {
             ui.label(RichText::new(message.clone()).color(ui.visuals().error_fg_color));
-            if ui.button(i18n::t("preview.ocr_panel.retry")).clicked() {
+            if super::design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true)
+                .clicked()
+            {
                 outcome = OcrOutcome::Retry;
             }
             return outcome;
@@ -403,11 +414,23 @@ pub fn ocr_panel_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
     }
 
     ui.horizontal(|ui| {
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut panel.query)
-                .hint_text(i18n::t("preview.ocr_panel.search"))
-                .desired_width(140.0),
-        );
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let search = ui
+            .allocate_ui_with_layout(
+                egui::vec2((ui.available_width() - 66.0).max(40.0), 32.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    let hint = i18n::t("preview.ocr_panel.search");
+                    super::design::search(
+                        ui,
+                        ui.make_persistent_id("ocr-query"),
+                        &mut panel.query,
+                        hint.clone(),
+                        hint,
+                    )
+                },
+            )
+            .inner;
         if panel.focus_search {
             search.request_focus();
             panel.focus_search = false;
@@ -415,15 +438,16 @@ pub fn ocr_panel_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
         if search.changed() {
             panel.run_search();
         }
-        if ui.button(i18n::t("preview.ocr_panel.prev")).clicked() {
+        if super::design::icon_button(ui, "up", &i18n::t("preview.ocr_panel.prev")).clicked() {
             panel.prev_match();
         }
-        if ui.button(i18n::t("preview.ocr_panel.next")).clicked() {
+        if super::design::icon_button(ui, "down", &i18n::t("preview.ocr_panel.next")).clicked() {
             panel.next_match();
         }
     });
+    let lines = panel.lines();
     if panel.query.trim().is_empty() {
-        ui.label(i18n::t("preview.ocr_panel.count"));
+        ui.label(RichText::new(result_count(&lines)).weak().small());
     } else if panel.matches.is_empty() {
         ui.label(i18n::t("preview.ocr_panel.no_match"));
     } else {
@@ -444,7 +468,7 @@ pub fn ocr_panel_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
         {
             outcome = OcrOutcome::CopySelected;
         }
-        if ui.button(i18n::t("preview.action.copy_all")).clicked() {
+        if super::design::action(ui, "copy", &i18n::t("preview.action.copy_all"), true).clicked() {
             outcome = OcrOutcome::CopyAll;
         }
         if let Some(fragment) = panel.current_fragment() {
@@ -474,28 +498,23 @@ pub fn ocr_panel_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
 
     ui.separator();
     ui.label(RichText::new(i18n::t("preview.ocr_panel.text")).strong());
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .max_height(ui.available_height().max(80.0))
-        .show(ui, |ui| {
-            let lines = panel.lines();
-            for (index, line) in lines.iter().enumerate() {
-                let selected = panel
-                    .current_fragment()
-                    .is_some_and(|fragment| fragment.trim() == line.trim());
-                let response = ui.selectable_label(selected, line);
-                if response.clicked() {
-                    if let Some(document) = panel.document.as_ref() {
-                        if let Some(span) = document.spans.iter().position(|span| {
-                            line.contains(span.text.trim()) && !span.text.trim().is_empty()
-                        }) {
-                            outcome = OcrOutcome::Select(span);
-                        }
+    super::design::results(ui, |ui| {
+        for line in &lines {
+            let selected = panel
+                .current_fragment()
+                .is_some_and(|fragment| fragment.trim() == line.trim());
+            let response = ui.selectable_label(selected, line);
+            if response.clicked() {
+                if let Some(document) = panel.document.as_ref() {
+                    if let Some(span) = document.spans.iter().position(|span| {
+                        line.contains(span.text.trim()) && !span.text.trim().is_empty()
+                    }) {
+                        outcome = OcrOutcome::Select(span);
                     }
-                    let _ = index;
                 }
             }
-        });
+        }
+    });
     outcome
 }
 
@@ -543,6 +562,15 @@ mod tests {
             ],
             full_text: "第一行 hello\n第二行 world".into(),
         }
+    }
+
+    #[test]
+    fn result_count_uses_characters_and_visible_lines() {
+        let mut panel = OcrPanel::new();
+        panel.set_document(document());
+        let label = result_count(&panel.lines());
+        assert!(label.contains("18") && label.contains('2'));
+        assert!(!label.contains('{'));
     }
 
     #[test]

@@ -3,13 +3,9 @@
 //! 保留 0.3.48 的解析/校验/冲突文案，注册层使用独立的 `global-hotkey`：四个槽位（区域/窗口/全屏/剪贴板贴图）、符号键
 //! 按物理键码注册、注销后重注册，注册失败回写设置页错误。
 //!
-//! 事件接收线程只做一次：读取 `GlobalHotKeyEvent`，按 id 找到动作后调用
-//! native 分发器，由它投递 winit 用户事件。
+//! 管理器由 winit 主线程持有。系统回调只投递按键 ID，主线程按当前注册表分发。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -371,7 +367,7 @@ fn plan_binding(
 
 pub fn finalize_plan(
     plan: Vec<PlannedBinding>,
-    mut register: impl FnMut(HotKey) -> Result<(), String>,
+    mut register: impl FnMut(HotKey, HotkeyTarget) -> Result<(), String>,
 ) -> HotkeyErrors {
     let mut errors = HotkeyErrors::default();
     for item in plan {
@@ -382,148 +378,68 @@ pub fn finalize_plan(
         let Some(hotkey) = item.hotkey else {
             continue;
         };
-        if register(hotkey).is_err() {
+        if register(hotkey, item.target).is_err() {
             errors.set(item.target, Some("error.hotkey.register".to_string()));
         }
     }
     errors
 }
 
-type Dispatcher = Arc<dyn Fn(HotkeyTarget) + Send + Sync + 'static>;
-
-static MANAGER: Mutex<Option<GlobalHotKeyManager>> = Mutex::new(None);
-static ACTIVE: Mutex<Vec<HotKey>> = Mutex::new(Vec::new());
-static TARGETS: Mutex<Vec<(u32, HotkeyTarget)>> = Mutex::new(Vec::new());
-static DISPATCHER: Mutex<Option<Dispatcher>> = Mutex::new(None);
-static LISTENER_STARTED: AtomicBool = AtomicBool::new(false);
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Windows 的管理器持有消息窗口，创建、重注册与销毁必须在同一线程。
+#[derive(Default)]
+pub struct NativeHotkeys {
+    manager: Option<GlobalHotKeyManager>,
+    active: Vec<(HotKey, HotkeyTarget)>,
 }
 
-/// 注册/重注册全部槽位。先注销上一轮热键，再按计划注册；失败项写入错误表。
-pub fn apply_with(hotkeys: &Hotkeys, dispatcher: Dispatcher) -> HotkeyErrors {
-    *lock(&DISPATCHER) = Some(dispatcher);
-    ensure_listener();
+impl NativeHotkeys {
+    pub fn new(dispatch: impl Fn(u32) + Send + Sync + 'static) -> Self {
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            if event.state == HotKeyState::Pressed {
+                dispatch(event.id);
+            }
+        }));
+        Self::default()
+    }
 
-    let plan = plan_bindings(hotkeys);
-    let manager_ready = {
-        let mut slot = lock(&MANAGER);
-        if slot.is_none() {
+    pub fn target(&self, id: u32) -> Option<HotkeyTarget> {
+        self.active
+            .iter()
+            .find(|(key, _)| key.id() == id)
+            .map(|(_, target)| *target)
+    }
+
+    pub fn apply(&mut self, hotkeys: &Hotkeys) -> HotkeyErrors {
+        self.unregister_active();
+        if self.manager.is_none() {
             match GlobalHotKeyManager::new() {
-                Ok(manager) => *slot = Some(manager),
+                Ok(manager) => self.manager = Some(manager),
                 Err(error) => log::warn!("global hotkey manager unavailable: {error}"),
             }
         }
-        slot.is_some()
-    };
-    if !manager_ready {
-        return finalize_plan(plan, |_| {
-            Err("global hotkey manager unavailable".to_string())
+        let manager = self.manager.as_ref();
+        let errors = finalize_plan(plan_bindings(hotkeys), |key, target| {
+            manager
+                .ok_or_else(|| "global hotkey manager unavailable".to_owned())?
+                .register(key)
+                .map_err(|error| error.to_string())?;
+            self.active.push((key, target));
+            Ok(())
         });
+        crate::context::set_hotkey_registration(hotkeys.clone(), errors.clone());
+        log::info!("native hotkeys applied failed={}", errors.failed_count());
+        errors
     }
 
-    let manager_slot = lock(&MANAGER);
-    let manager = manager_slot.as_ref().expect("manager checked above");
-    let previous = std::mem::take(&mut *lock(&ACTIVE));
-    if !previous.is_empty() {
-        if let Err(error) = manager.unregister_all(&previous) {
-            log::warn!("global hotkey unregister failed: {error}");
-        }
-    }
-
-    let mut registered = Vec::new();
-    let errors = finalize_plan(plan, |hotkey| {
-        manager
-            .register(hotkey)
-            .map_err(|error| error.to_string())?;
-        registered.push(hotkey);
-        Ok(())
-    });
-
-    let mut targets = Vec::new();
-    for hotkey in &registered {
-        if let Some(target) = target_for_hotkey(hotkeys, hotkey) {
-            targets.push((hotkey.id(), target));
-        }
-    }
-    *lock(&ACTIVE) = registered;
-    *lock(&TARGETS) = targets;
-    errors
-}
-
-fn ensure_listener() {
-    if LISTENER_STARTED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let spawned = thread::Builder::new()
-        .name("cropmark-hotkeys".into())
-        .spawn(|| {
-            let receiver = GlobalHotKeyEvent::receiver();
-            while let Ok(event) = receiver.recv() {
-                if event.state != HotKeyState::Pressed {
-                    continue;
-                }
-                let target = lock(&TARGETS)
-                    .iter()
-                    .find(|(id, _)| *id == event.id)
-                    .map(|(_, target)| *target);
-                let dispatcher = lock(&DISPATCHER).clone();
-                if let (Some(target), Some(dispatcher)) = (target, dispatcher) {
-                    dispatcher(target);
+    pub fn unregister_active(&mut self) {
+        if let Some(manager) = &self.manager {
+            for (key, _) in self.active.drain(..) {
+                if let Err(error) = manager.unregister(key) {
+                    log::warn!("global hotkey unregister failed: {error}");
                 }
             }
-        });
-    if let Err(error) = spawned {
-        log::warn!("global hotkey listener unavailable: {error}");
-    }
-}
-
-/// native 壳：注册结果写入进程上下文，原生设置窗口据此显示可见失败项。
-pub fn apply_to_native(hotkeys: &Hotkeys, dispatcher: Dispatcher) -> HotkeyErrors {
-    let errors = apply_with(hotkeys, dispatcher);
-    crate::context::set_hotkey_registration(hotkeys.clone(), errors.clone());
-    log::info!("native hotkeys applied failed={}", errors.failed_count());
-    errors
-}
-
-fn target_for_hotkey(hotkeys: &Hotkeys, hotkey: &HotKey) -> Option<HotkeyTarget> {
-    for mode in CaptureMode::ALL {
-        if parse_hotkey(hotkeys.get(mode))
-            .ok()
-            .and_then(|parsed| parsed.to_hotkey())
-            .as_ref()
-            == Some(hotkey)
-        {
-            return Some(HotkeyTarget::Capture(mode));
         }
     }
-    if parse_hotkey(hotkeys.pin_clipboard())
-        .ok()
-        .and_then(|parsed| parsed.to_hotkey())
-        .as_ref()
-        == Some(hotkey)
-    {
-        return Some(HotkeyTarget::ClipboardPin);
-    }
-    None
-}
-
-/// 退出时释放全部注册；失败只记日志。
-pub fn unregister_active() {
-    let slot = lock(&MANAGER);
-    let Some(manager) = slot.as_ref() else {
-        return;
-    };
-    let previous = std::mem::take(&mut *lock(&ACTIVE));
-    if !previous.is_empty() {
-        if let Err(error) = manager.unregister_all(&previous) {
-            log::warn!("global hotkey unregister on exit failed: {error}");
-        }
-    }
-    lock(&TARGETS).clear();
 }
 
 enum Token {
@@ -611,6 +527,8 @@ pub fn menu_shortcut(hotkey: &str) -> Option<String> {
 
 /// macOS 托盘项用制表符把热键顶到右侧,不注册菜单快捷键,避免和全局热键触发两次。
 pub fn menu_item_title(title: &str, shortcut: &str) -> String {
+    #[cfg(not(target_os = "macos"))]
+    let _ = shortcut;
     #[cfg(target_os = "macos")]
     if let Some(shown) = menu_shortcut(shortcut) {
         return format!("{title}\t{shown}");
@@ -769,7 +687,7 @@ mod tests {
     #[test]
     fn registrar_conflict_records_error_and_does_not_panic() {
         let plan = plan_bindings(&Hotkeys::default());
-        let errors = finalize_plan(plan, |hotkey| {
+        let errors = finalize_plan(plan, |hotkey, _| {
             if hotkey.key == Code::KeyA {
                 Err("already registered".into())
             } else {
@@ -784,7 +702,7 @@ mod tests {
     #[test]
     fn all_register_failures_still_return() {
         let plan = plan_bindings(&Hotkeys::default());
-        let errors = finalize_plan(plan, |_| Err("no".into()));
+        let errors = finalize_plan(plan, |_, _| Err("no".into()));
         assert!(errors.region.is_some());
         assert!(errors.window.is_some());
         assert!(errors.fullscreen.is_some());
@@ -815,7 +733,7 @@ mod tests {
         assert!(plan
             .iter()
             .all(|item| item.target != HotkeyTarget::ClipboardPin));
-        let errors = finalize_plan(plan, |_| Ok(()));
+        let errors = finalize_plan(plan, |_, _| Ok(()));
         assert!(errors.pin_clipboard.is_none());
     }
 
@@ -838,10 +756,14 @@ mod tests {
             ))
         );
         assert!(item.error.is_none());
-        assert_eq!(
-            target_for_hotkey(&hotkeys, &item.hotkey.unwrap()),
-            Some(HotkeyTarget::ClipboardPin)
-        );
+        let id = item.hotkey.unwrap().id();
+        let mut bindings = NativeHotkeys::default();
+        finalize_plan(plan, |key, target| {
+            bindings.active.push((key, target));
+            Ok(())
+        });
+        assert_eq!(bindings.target(id), Some(HotkeyTarget::ClipboardPin));
+        assert_eq!(bindings.target(0), None);
     }
 
     #[test]

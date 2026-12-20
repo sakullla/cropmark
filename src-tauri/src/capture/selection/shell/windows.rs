@@ -12,7 +12,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -67,6 +69,7 @@ use super::{RegionOutcome, ShellHooks, WorkspaceOutcome, WorkspaceRequest};
 use crate::capture::snap;
 
 const CLASS: &str = "CropmarkRegionOverlay";
+#[cfg(test)]
 static CLASS_SERIAL: AtomicU32 = AtomicU32::new(1);
 /// worker 命中完成后投递的私有消息。壳只 poll 已完成的结果,不在这里调用 UIA。
 const WM_SNAP_RESULT: u32 = WM_APP + 0x53;
@@ -356,6 +359,7 @@ fn run_shell(
         }
     });
     let hwnd = match unsafe {
+        drain_thread_quit();
         create_overlay_window(
             monitor.physical_x,
             monitor.physical_y,
@@ -374,6 +378,8 @@ fn run_shell(
     };
     STATE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
+            // A 4K first paint may take longer than the focus grace period.
+            state.created_at = Instant::now();
             if let Some(snap) = state.snap.as_ref() {
                 snap.bind(hwnd);
             }
@@ -391,7 +397,6 @@ fn run_shell(
     }
     ACTIVE_SHELL_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
     unsafe {
-        drain_thread_quit();
         pump();
     }
     // 先丢掉 worker 的窗口句柄再销毁,避免把结果投到已销毁或被复用的 hwnd。
@@ -1299,20 +1304,32 @@ unsafe fn create_overlay_window(
 ) -> Result<HWND, CaptureError> {
     let instance =
         GetModuleHandleW(None).map_err(|_| CaptureError::api("error.capture.window_create"))?;
-    let serial = CLASS_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let class_name: Vec<u16> = format!("{CLASS}{serial}\0").encode_utf16().collect();
-    let class = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(wnd_proc),
-        hInstance: instance.into(),
-        hCursor: crosshair_cursor(scale),
-        lpszClassName: PCWSTR(class_name.as_ptr()),
-        ..Default::default()
+    // A registered class lives for the process lifetime. Reuse one per cursor scale.
+    static CLASSES: OnceLock<Mutex<HashMap<u64, Vec<u16>>>> = OnceLock::new();
+    let class_name = {
+        let mut classes = CLASSES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = scale.to_bits();
+        if let std::collections::hash_map::Entry::Vacant(entry) = classes.entry(key) {
+            let name: Vec<u16> = format!("{CLASS}{key}\0").encode_utf16().collect();
+            let class = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: instance.into(),
+                hCursor: crosshair_cursor(scale),
+                lpszClassName: PCWSTR(name.as_ptr()),
+                ..Default::default()
+            };
+            if RegisterClassExW(&class) == 0 {
+                return Err(CaptureError::api("error.capture.window_register"));
+            }
+            entry.insert(name);
+        }
+        classes[&key].clone()
     };
-    if RegisterClassExW(&class) == 0 {
-        return Err(CaptureError::api("error.capture.window_register"));
-    }
     let hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         PCWSTR(class_name.as_ptr()),
@@ -1446,6 +1463,10 @@ unsafe extern "system" fn wnd_proc(
                 if !state.had_focus || state.created_at.elapsed() < Duration::from_millis(500) {
                     return false;
                 }
+                log::debug!(
+                    "capture overlay lost focus after {:?}",
+                    state.created_at.elapsed()
+                );
                 cancel_on_focus_loss(state)
             });
             if done {
@@ -1685,6 +1706,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            log::debug!("capture overlay close requested");
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }

@@ -32,11 +32,11 @@ pub enum ScrollOutcome {
     Commands(Vec<ScrollCommand>),
 }
 
-/// 旧壳传来窗口放置参数（逻辑坐标与尺寸）；native 创建/唤出控制窗时应用。
+/// 位置使用目标显示器的物理坐标，尺寸使用逻辑像素。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ScrollPlacement {
-    pub logical_x: f64,
-    pub logical_y: f64,
+    pub physical_x: f64,
+    pub physical_y: f64,
     pub width: f64,
     pub height: f64,
 }
@@ -217,21 +217,12 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
         .is_some_and(|status| status.state == "ready");
     let can_undo = view.status.as_ref().is_some_and(|status| status.can_undo);
 
-    ui.vertical(|ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(i18n::t("scroll.title")).strong());
-            if let Some(status) = view.status.as_ref() {
-                ui.label(
-                    RichText::new(i18n::tp(
-                        "scroll.watching",
-                        &[
-                            ("width", &status.width.to_string()),
-                            ("height", &status.height.to_string()),
-                        ],
-                    ))
-                    .small()
-                    .color(ui.visuals().weak_text_color()),
-                );
+    use super::design;
+    ui.spacing_mut().item_spacing.y = 7.0;
+    ui.horizontal(|ui| {
+        design::panel_title(ui, "long", i18n::t("scroll.title"));
+        if let Some(status) = &view.status {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if status.appended > 0 {
                     let key = if status.axis == CaptureAxis::Horizontal {
                         "scroll.appended.horizontal"
@@ -240,94 +231,128 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                     };
                     ui.label(
                         RichText::new(i18n::tp(key, &[("count", &status.appended.to_string())]))
-                            .small(),
+                            .size(13.0)
+                            .color(ui.visuals().hyperlink_color),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("{} × {}", status.width, status.height))
+                            .small()
+                            .weak(),
+                    );
+                }
+            });
+        }
+    });
+    let height = (ui.available_height() - 40.0).max(40.0);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_height(height)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (axis, key) in [
+                    (CaptureAxis::Vertical, "scroll.axis.vertical"),
+                    (CaptureAxis::Horizontal, "scroll.axis.horizontal"),
+                ] {
+                    let response = ui
+                        .add_enabled_ui(!locked && !finishing, |ui| {
+                            design::choice(ui, &i18n::t(key), axis == view.axis, None)
+                        })
+                        .inner;
+                    if response.clicked() && axis != view.axis {
+                        view.axis = axis;
+                        view.dirty = true;
+                        commands.push(ScrollCommand::SetAxis(axis));
+                    }
+                }
+                if locked {
+                    ui.label(RichText::new(i18n::t("scroll.axis.locked")).weak().small());
+                }
+            });
+            let (status_text, attention) = view.status_text();
+            if !status_text.is_empty() {
+                let color = if attention {
+                    ui.visuals().error_fg_color
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.label(RichText::new(status_text).color(color));
+            }
+            if let Some(progress) = view.progress() {
+                if view
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.appended > 0)
+                    || finishing
+                {
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(ui.available_width())
+                            .desired_height(5.0)
+                            .animate(false),
                     );
                 }
             }
-        });
-
-        // 方向单选：首个内容变化/显式开始后锁定，锁定原因常驻。
-        ui.horizontal_wrapped(|ui| {
-            ui.label(i18n::t("scroll.axis.label"));
-            let mut axis = view.axis;
-            let response = ui.add_enabled_ui(!locked && !finishing, |ui| {
-                ui.radio_value(
-                    &mut axis,
-                    CaptureAxis::Vertical,
-                    i18n::t("scroll.axis.vertical"),
-                )
-                .union(ui.radio_value(
-                    &mut axis,
-                    CaptureAxis::Horizontal,
-                    i18n::t("scroll.axis.horizontal"),
-                ))
-            });
-            if !locked && !finishing && response.inner.changed() && axis != view.axis {
-                view.axis = axis;
-                view.dirty = true;
-                commands.push(ScrollCommand::SetAxis(axis));
+            if let Some(notice) = view.notice.as_ref() {
+                let color = if notice.is_error {
+                    ui.visuals().error_fg_color
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                ui.label(RichText::new(&notice.text).small().color(color));
             }
-            if locked {
-                ui.label(
-                    RichText::new(i18n::t("scroll.axis.locked"))
-                        .small()
-                        .color(ui.visuals().weak_text_color()),
-                );
+
+            if let Some(status) = &view.status {
+                if view.notice.is_none() && !attention && !finishing {
+                    let hint = if view.axis == CaptureAxis::Horizontal {
+                        "scroll.hint.horizontal"
+                    } else {
+                        "scroll.hint"
+                    };
+                    ui.label(RichText::new(i18n::t(hint)).small().weak())
+                        .on_hover_text(i18n::tp(
+                            "scroll.watching",
+                            &[
+                                ("width", &status.width.to_string()),
+                                ("height", &status.height.to_string()),
+                            ],
+                        ));
+                }
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
             }
         });
 
-        let (status_text, attention) = view.status_text();
-        if !status_text.is_empty() {
-            let color = if attention {
-                ui.visuals().error_fg_color
-            } else {
-                ui.visuals().text_color()
-            };
-            ui.label(RichText::new(status_text).color(color));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let undo = ui
+            .add_enabled_ui(can_undo && !finishing, |ui| {
+                design::icon_button(ui, "undo", &i18n::t("scroll.undo"))
+            })
+            .inner;
+        if undo
+            .on_disabled_hover_text(i18n::t("scroll.undo.empty"))
+            .clicked()
+        {
+            commands.push(ScrollCommand::Undo);
         }
-        if let Some(progress) = view.progress() {
-            if view
-                .status
-                .as_ref()
-                .is_some_and(|status| status.appended > 0)
-                || finishing
-            {
-                ui.add(
-                    egui::ProgressBar::new(progress)
-                        .desired_width(ui.available_width())
-                        .show_percentage(),
-                );
-            }
-        }
-        if let Some(notice) = view.notice.as_ref() {
-            let color = if notice.is_error {
-                ui.visuals().error_fg_color
-            } else {
-                ui.visuals().weak_text_color()
-            };
-            ui.label(RichText::new(&notice.text).small().color(color));
-        }
-
-        // 动作行：就绪只显示开始；运行中完成/回退；取消始终可用（finishing 除外）。
-        ui.horizontal(|ui| {
-            if ready && ui.button(i18n::t("scroll.start")).clicked() {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ready && design::action(ui, "play", &i18n::t("scroll.start"), true).clicked() {
                 commands.push(ScrollCommand::Start);
             }
-            let undo = ui.add_enabled(
-                can_undo && !finishing,
-                egui::Button::new(i18n::t("scroll.undo")),
-            );
-            if undo.on_hover_text(i18n::t("scroll.undo.empty")).clicked() {
-                commands.push(ScrollCommand::Undo);
-            }
-            let finish = ui.add_enabled(
-                view.status.is_some() && !finishing,
-                egui::Button::new(i18n::t("scroll.finish")),
-            );
+            let finish = ui
+                .add_enabled_ui(view.status.is_some() && !finishing, |ui| {
+                    design::action(ui, "check", &i18n::t("scroll.finish"), !ready)
+                })
+                .inner;
             if finish.clicked() {
                 commands.push(ScrollCommand::Finish);
             }
-            let cancel = ui.add_enabled(!finishing, egui::Button::new(i18n::t("scroll.cancel")));
+            let cancel = ui.add_enabled(
+                !finishing,
+                egui::Button::new(i18n::t("scroll.cancel")).frame(false),
+            );
             if cancel
                 .on_hover_text(i18n::t("scroll.cancel_title"))
                 .clicked()
@@ -335,24 +360,6 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                 commands.push(ScrollCommand::Cancel);
             }
         });
-
-        if !can_undo && view.status.is_some() && !finishing {
-            ui.label(
-                RichText::new(i18n::t("scroll.undo.empty"))
-                    .small()
-                    .color(ui.visuals().weak_text_color()),
-            );
-        }
-        if view.status.is_some() {
-            ui.label(
-                RichText::new(i18n::t("scroll.hint"))
-                    .small()
-                    .color(ui.visuals().weak_text_color()),
-            );
-            // 状态由核心周期推送；控制窗打开期间保持轻量轮询。
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
-        }
     });
 
     view.focused = ui.ctx().memory(|memory| memory.focused());

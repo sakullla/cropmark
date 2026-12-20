@@ -1,11 +1,5 @@
-//! 选区像素合成器。
-//!
-//! 在冻结帧(`capture::buffer::Frame`)的 RGBA 位图上合成:暗幕+选区开洞、
-//! 跟随系统明暗的强调色描边、白芯强调环手柄、尺寸徽标、放大镜(原始帧全分辨率采样 +
-//! 十字准星 + 单行色值读数)、统一横条(主行工具/动作,超出屏幕宽度时换行 +
-//! 「更多」展开面板)与右键菜单。浮层用中性表面和与选区描边同一的青绿,只有复制是实心强调。
-//! 尺寸徽标优先落在不压光标、不与横条重叠、且仍在画面内的最远角上。布局/hitbox 函数是纯几何,状态机与绘制共用
-//! 同一份,保证命中判定与合成输出一致。不含窗口代码;系统明暗只决定选区描边。
+//! 冻结帧上的选区、取色器与标注工具栏。
+//! 选区和编辑器共享主题及 SVG 图标。布局、命中测试与局部重绘使用同一套物理坐标。
 
 use std::cell::RefCell;
 
@@ -21,33 +15,18 @@ use crate::capture::error::CaptureError;
 use crate::capture::geometry::PhysicalRect;
 use crate::i18n;
 
-// ---- 配色:冷雾中性浮层 + 与选区描边相同的工作室钴蓝,和网页窗口同一套令牌。只有一个实心主动作。----
+use crate::ui::theme::{Accent, Palette, Theme};
 
-/// 复制按钮、手柄环、放大镜准星。与浅色选区描边同色,全产品只有一套强调色。
-pub const ACCENT: [u8; 4] = [0x31, 0x54, 0xE8, 255];
-/// 选区描边浅色,与网页 `--accent` 相同(#3154e8)。系统配色不可用时用此值。
-const ACCENT_LIGHT: [u8; 4] = [0x31, 0x54, 0xE8, 255];
-/// 选区描边深色,与网页暗色 `--accent` 相同(#7ca4ff)。
-const ACCENT_DARK: [u8; 4] = [0x7C, 0xA4, 0xFF, 255];
-/// 选区晕边浅色,与网页 `--focus-gap` 相同(#ffffff)。
-const HALO_LIGHT: [u8; 4] = [255, 255, 255, 255];
-/// 选区晕边深色,与网页暗色 `--focus-gap` 相同(#141720)。
+#[cfg(test)]
+const ACCENT: [u8; 4] = [0x09, 0x74, 0xE6, 255];
+#[cfg(test)]
+const CHROME_BG: [u8; 4] = [255; 4];
+#[cfg(test)]
+const CHROME_TEXT: [u8; 4] = [0x22, 0x23, 0x29, 255];
+const HALO_LIGHT: [u8; 4] = [255; 4];
 const HALO_DARK: [u8; 4] = [0x14, 0x17, 0x20, 255];
-/// 悬停文字与图标,与网页 `--accent-strong` 相同(#2341c4),压在淡底上仍清楚。
-const ACCENT_DEEP: [u8; 4] = [0x23, 0x41, 0xC4, 255];
-/// 实心强调按钮上的字形,与网页浅色 `--on-accent` 相同(#ffffff)。
-/// 横条始终铺浅色强调填充,不改用深色 `--on-accent`。
-const ON_ACCENT: [u8; 4] = [0xFF, 0xFF, 0xFF, 255];
-/// 浮层底 #f9fafc,与网页 `--panel` 相同。
-const CHROME_BG: [u8; 4] = [0xF9, 0xFA, 0xFC, 255];
-/// 正文 #11141c,与网页 `--ink` 相同。
-const CHROME_TEXT: [u8; 4] = [0x11, 0x14, 0x1C, 255];
-/// 1px 边 rgba(17,20,28,0.16),让面板在杂乱画面上仍有边。
 const CHROME_BORDER: [u8; 4] = [17, 20, 28, 41];
-/// 底部 2px 偏移,模拟浮层阴影。
-const CHROME_SHADOW: [u8; 4] = [17, 20, 28, 72];
-/// 悬停软底,约 14% 的强调色。
-const ACTIVE_BG: [u8; 4] = [0x31, 0x54, 0xE8, 36];
+const CHROME_SHADOW: [u8; 4] = [17, 20, 28, 32];
 /// 手柄白芯(亮暗背景均可见的双圆结构内芯)。
 const HANDLE_CORE: [u8; 4] = [255, 255, 255, 255];
 /// 暗幕保留 52% 亮度,对齐现 Windows 原生路径。
@@ -61,9 +40,9 @@ pub const EDGE_HIT_RADIUS: i32 = 6;
 const HANDLE_RADIUS: f32 = 5.0;
 
 // 徽标不参与命中,尺寸随 frame.scale 等比放大(150% 下字号约 22.5 物理 px)。
-const BADGE_FONT: f32 = 15.0;
+const BADGE_FONT: f32 = 13.0;
 const BADGE_PAD_X: i32 = 9;
-const BADGE_PAD_Y: i32 = 4;
+const BADGE_PAD_Y: i32 = 5;
 const BADGE_MARGIN: i32 = 6;
 
 // ---- 统一横条、「更多」面板与右键菜单几何:与引擎 hitbox 共用;以下为
@@ -71,9 +50,9 @@ const BADGE_MARGIN: i32 = 6;
 /// 统一横条按钮高度。40px 是下限;按钮变宽以放下图标和短名称,但不再变矮。
 const BAR_BUTTON: i32 = 40;
 /// 统一横条与选区间的间距。
-const BAR_MARGIN: i32 = 8;
-/// 统一横条按钮图标外接盒。24 是原稿像素网格,缩小到 20 会把描边平均成灰边。
-const BAR_ICON: i32 = 24;
+const BAR_MARGIN: i32 = 12;
+/// 统一横条按钮图标外接盒。从矢量源按物理像素生成。
+const BAR_ICON: i32 = 20;
 /// 横条短名称字号。和菜单同一阅读尺度,避免名称被裁进图标盒。
 const BAR_FONT: f32 = 13.0;
 /// 名称按钮左右内边距、图标与文字间距。
@@ -94,9 +73,9 @@ const MENU_FONT: f32 = 14.0;
 /// 菜单项 hover 软底圆角(1.0 基准)。
 const MENU_HOVER_RADIUS: i32 = 6;
 /// 菜单项图标外接盒。与横条相同,走 24px 原稿,避免缩成细灰线。
-const MENU_ICON: i32 = 24;
+const MENU_ICON: i32 = 18;
 /// 浮层圆角逻辑半径(× scale,钳制 10..=40)。
-const PANEL_RADIUS: f32 = 10.0;
+const PANEL_RADIUS: f32 = 13.0;
 
 // 1.0 基准下限:横条 40px、菜单行 34px。实际尺寸只随 DPI 放大,不缩到这以下。
 const _: () = assert!(BAR_BUTTON >= 40 && MENU_ITEM_H >= 34 && MENU_ITEM_W >= 148);
@@ -192,7 +171,7 @@ const MAG_MAX_EDGE: i32 = 140;
 const MAG_PANEL_MAX: i32 = 200;
 const MAG_FONT: f32 = 13.0;
 const MAG_OFFSET: i32 = 18;
-const MAG_PAD: i32 = 4;
+const MAG_PAD: i32 = 6;
 /// 单行读数 pill 的最坏情况宽度样本(面板宽度据此预留,与实际像素无关)。
 const MAG_READOUT_SAMPLE: &str = "#FFFFFF";
 
@@ -472,8 +451,13 @@ pub fn current_menu_items(
 }
 
 /// 主行只显示图标;名称保留在悬停提示和更多菜单中。
-pub fn toolbar_button_width(metrics: ChromeMetrics, _action: SelectionAction) -> i32 {
-    metrics.bar_button
+pub fn toolbar_button_width(metrics: ChromeMetrics, action: SelectionAction) -> i32 {
+    if action == SelectionAction::Copy {
+        // Keep the primary action legible in either language.
+        metrics.bar_button * 2
+    } else {
+        metrics.bar_button
+    }
 }
 
 fn row_width(metrics: ChromeMetrics, actions: &[SelectionAction]) -> i32 {
@@ -724,11 +708,6 @@ pub fn unified_toolbar(
     })
 }
 
-/// 「更多」面板矩形:垂直动作列表,底边对齐「更多」按钮底边、右缘对齐按钮
-/// 右缘(向上向左展开),钳制在屏幕内。几何与右键菜单同构(menu_item 尺寸)。
-/// `toolbar` 为横条面板矩形:顶边横条被钳到屏幕顶缘时,向上弹出的面板会与
-/// 横条重叠;若下方放得下,把面板下移到横条之下避免遮挡(绘制与命中共用本
-/// 几何)。放不下时保留屏内位置,由命中顺序(面板优先)保证可点。
 /// 菜单行宽跟最长标签走,右侧只留内边距。固定 168px 会在「直线」这类短标签旁留出大片空白。
 pub fn menu_row_width(metrics: ChromeMetrics, items: &[SelectionAction]) -> i32 {
     let mut text_w = 0i32;
@@ -738,11 +717,14 @@ pub fn menu_row_width(metrics: ChromeMetrics, items: &[SelectionAction]) -> i32 
             .unwrap_or(metrics.menu_font * label.chars().count() as f32);
         text_w = text_w.max(measured.ceil() as i32);
     }
-    metrics.menu_text_x + text_w + metrics.menu_pad * 2
+    (metrics.menu_text_x + text_w + metrics.menu_pad * 2)
+        .max((118.0 * metrics.scale).round() as i32)
 }
 
+/// 优先朝远离选区的方向展开。空间不足时先省去间距，再考虑反向。
 pub fn more_panel(
     metrics: ChromeMetrics,
+    selection: Option<PhysicalRect>,
     anchor: IntRect,
     toolbar: Option<IntRect>,
     screen: (u32, u32),
@@ -761,8 +743,23 @@ pub fn more_panel(
         height,
     };
     if let Some(toolbar) = toolbar {
-        if intersects(panel, toolbar) && toolbar.bottom() + height <= screen.1 as i32 {
-            panel.y = toolbar.bottom();
+        let below = selection.is_some_and(|rect| toolbar.y >= IntRect::from(rect).bottom());
+        let gap = (6.0 * metrics.scale).round() as i32;
+        for down in [below, !below] {
+            let room = if down {
+                screen.1 as i32 - toolbar.bottom()
+            } else {
+                toolbar.y
+            };
+            if room >= height {
+                let space = gap.min(room - height);
+                panel.y = if down {
+                    toolbar.bottom() + space
+                } else {
+                    toolbar.y - height - space
+                };
+                break;
+            }
         }
     }
     panel
@@ -865,7 +862,7 @@ struct MagLayout {
     gap: i32,
     pill_w: i32,
     pill_h: i32,
-    pill_pad_x: i32,
+    swatch: i32,
     font: f32,
 }
 
@@ -884,22 +881,20 @@ fn mag_layout(scale: f32) -> MagLayout {
     let edge = (half * 2 + 1) * block;
     let pad = ((MAG_PAD as f32) * scale).round().max(2.0) as i32;
     let gap = (4.0 * scale).round().max(2.0) as i32;
-    let pill_pad_x = (8.0 * scale).round().max(4.0) as i32;
-    // 读数字号随 scale 放大,但样本串超出面板宽度上限时自动收缩字号守住上限。
-    let inner = (MAG_PANEL_MAX - pad * 2 - pill_pad_x * 2).max(16) as f32;
-    let mut font = (MAG_FONT * scale).round().max(7.0);
-    let measure = |f: f32| {
-        text::measure_ui_width(MAG_READOUT_SAMPLE, f)
-            .unwrap_or(f * 0.62 * MAG_READOUT_SAMPLE.chars().count() as f32)
+    // 字符使用等宽槽，色块、间隔和七个字符必须一起放进面板。
+    let inner = MAG_PANEL_MAX - 2 * pad;
+    let mut font = (MAG_FONT * scale).round().clamp(7.0, 22.0);
+    let (swatch, pill_w) = loop {
+        let text = text::measure_ui_stable_width(MAG_READOUT_SAMPLE, font)
+            .unwrap_or(font * 0.75 * MAG_READOUT_SAMPLE.len() as f32);
+        let swatch = (font.round() as i32).max(10);
+        let width = swatch + 8 + text.ceil() as i32;
+        if width <= inner || font <= 7.0 {
+            break (swatch, width);
+        }
+        font -= 1.0;
     };
-    let sample_w = measure(font);
-    if sample_w > inner && sample_w > 0.0 {
-        font = (font * inner / sample_w).max(7.0).floor();
-    }
-    let line_h = text::line_height(font).ceil() as i32;
-    let pill_h = line_h + 2 * (3.0 * scale).round().max(2.0) as i32;
-    let text_w = measure(font);
-    let pill_w = (text_w.ceil() as i32 + 2 * pill_pad_x).min(MAG_PANEL_MAX - pad * 2);
+    let pill_h = (text::line_height(font).ceil() as i32).max(swatch) + gap * 2;
     MagLayout {
         half,
         block,
@@ -908,7 +903,7 @@ fn mag_layout(scale: f32) -> MagLayout {
         gap,
         pill_w,
         pill_h,
-        pill_pad_x,
+        swatch,
         font,
     }
 }
@@ -941,7 +936,11 @@ pub fn magnifier_hit(cursor: (i32, i32), screen: (u32, u32), scale: f32, x: i32,
 }
 
 fn magnifier_visible(scene: &Scene) -> bool {
-    scene.cursor_valid && scene.flags.magnifier
+    scene.cursor_valid
+        && scene.flags.magnifier
+        && !scene.toolbar_visible
+        && !scene.menu_open
+        && !scene.more_open
 }
 
 fn cursor_over(scene: &Scene, rect: IntRect) -> bool {
@@ -1187,6 +1186,7 @@ pub struct Composer {
     scale: f32,
     /// 全部 chrome 的物理尺寸(布局/绘制/命中同源,ADR-15)。
     metrics: ChromeMetrics,
+    palette: Palette,
     original: Vec<u8>,
     dimmed: Vec<u8>,
     /// 即时标注的选区烘焙缓存(逐笔重绘不重复应用已确认图元)。
@@ -1218,7 +1218,7 @@ impl StyleChip {
         match self {
             Self::Mode(mode) => overlay.mode == Some(mode),
             Self::Color(color) => overlay.options.color == color,
-            Self::Width(width) => overlay.options.stroke_width == Some(width),
+            Self::Width(width) => overlay.options.stroke_width.unwrap_or(3.0) == width,
             Self::TextSize(size) => overlay.options.text_size == Some(size),
             Self::Zoom(zoom) => overlay.magnifier_zoom == zoom,
             Self::Dim(dim) => overlay.spotlight_dim == dim,
@@ -1350,6 +1350,12 @@ pub fn style_strip(
     let widths: Vec<i32> = chips
         .iter()
         .map(|chip| {
+            if matches!(
+                chip,
+                StyleChip::Color(_) | StyleChip::Erase(Some(_)) | StyleChip::Width(_)
+            ) {
+                return (metrics.bar_button as f32 * 0.82).round() as i32;
+            }
             let label = style_chip_label(*chip);
             let measured = text::measure_ui_width(&label, metrics.bar_font)
                 .unwrap_or(metrics.bar_font * label.chars().count() as f32);
@@ -1367,7 +1373,7 @@ pub fn style_strip(
             continue;
         }
         let mut panel = IntRect {
-            x: toolbar.x.clamp(0, (sw - width).max(0)),
+            x: (toolbar.center().0 - width / 2).clamp(0, (sw - width).max(0)),
             y: 0,
             width,
             height,
@@ -1434,6 +1440,12 @@ impl Composer {
             height: frame.height,
             scale,
             metrics: ChromeMetrics::for_scale(scale),
+            palette: crate::context::get()
+                .map(|context| {
+                    let theme = Theme::from_settings(&context.settings());
+                    theme.palette(system_prefers_dark().unwrap_or(false))
+                })
+                .unwrap_or_else(|| Palette::new(Accent::Cobalt, false)),
             original: frame.rgba.clone(),
             dimmed,
             annotation_cache: RefCell::new(None),
@@ -1442,7 +1454,12 @@ impl Composer {
         })
     }
 
-    /// 整帧工作区合成器:原图直出 + 选区 chrome 裁剪(见 `workspace_fixed`)。
+    /// 离屏渲染使用指定的主题。
+    pub(crate) fn with_palette(mut self, palette: Palette) -> Self {
+        self.palette = palette;
+        self
+    }
+
     pub fn with_workspace_fixed(mut self, fixed: bool) -> Self {
         self.workspace_fixed = fixed;
         self
@@ -1548,7 +1565,7 @@ impl Composer {
         windows: &[WorkspaceWindow],
         hovered: Option<usize>,
     ) {
-        let scheme = system_prefers_dark();
+        let scheme = Some(self.palette.is_dark);
         let halo = halo_for_scheme(scheme);
         let ink = if scheme == Some(true) {
             [235, 238, 245, 150]
@@ -1641,7 +1658,7 @@ impl Composer {
                 // 最终复制仍走完整合成所以导出图上有、屏幕上一闪而过。
                 self.draw_annotations(out, selection, overlay);
                 if !chrome.intersect(dirty).is_empty() {
-                    outline_selection(out, self.width, self.height, selection);
+                    outline_selection(out, self.width, self.height, selection, self.palette);
                     self.draw_handles(out, self.width, self.height, selection);
                     if scene.cursor_valid {
                         self.draw_size_badge(
@@ -1723,7 +1740,7 @@ impl Composer {
                 if let Some(overlay) = overlay {
                     self.draw_annotations(out, selection, overlay);
                 }
-                outline_selection(out, w, h, selection);
+                outline_selection(out, w, h, selection, self.palette);
                 self.draw_handles(out, w, h, selection);
                 let text_input = overlay.map(|overlay| overlay.text_input).unwrap_or(false);
                 if scene.cursor_valid {
@@ -1888,6 +1905,7 @@ impl Composer {
                             {
                                 let panel = more_panel(
                                     self.metrics,
+                                    Some(selection),
                                     more_rect,
                                     Some(toolbar.panel),
                                     (self.width, self.height),
@@ -2082,7 +2100,7 @@ impl Composer {
                 y,
                 &edit.preedit,
                 size,
-                ACCENT_DEEP,
+                self.palette.accent.to_array(),
             );
         }
         let width = text::measure_width(&edit.display(), size).unwrap_or(0.0);
@@ -2098,7 +2116,7 @@ impl Composer {
                 selection.height,
                 caret_x,
                 caret_start + dy,
-                ACCENT_DEEP,
+                self.palette.accent.to_array(),
             );
         }
     }
@@ -2141,48 +2159,97 @@ impl Composer {
         let Some(strip) = style_strip(self.metrics, toolbar, selection, (w, h), tool) else {
             return;
         };
-        draw_panel_chrome(rgba, w, h, strip.panel, self.metrics.panel_radius);
-        let btn_inset = (2.5 * self.metrics.scale).round().clamp(2.0, 5.0) as i32;
-        let btn_radius = (self.metrics.panel_radius - btn_inset).max(5);
-        let swatch_inset = (6.0 * self.metrics.scale).round().max(6.0) as i32;
-        let swatch_radius = (4.0 * self.metrics.scale).round().max(4.0) as i32;
+        draw_panel_chrome(
+            rgba,
+            w,
+            h,
+            strip.panel,
+            self.metrics.panel_radius,
+            self.palette,
+        );
+        let palette = self.palette;
         for (chip, rect) in strip.chips {
-            if chip.selected(overlay) {
-                fill_round(rgba, w, h, inset(rect, btn_inset), btn_radius, ACCENT);
+            let selected = chip.selected(overlay);
+            let (x, y) = rect.center();
+            let ink = if selected {
+                palette.accent
+            } else {
+                palette.ink
             }
-            let label = style_chip_label(chip);
-            let color = match chip {
-                StyleChip::Color(color) | StyleChip::Erase(Some(color)) => {
-                    crate::annotate::parse_hex_color(color).unwrap_or(CHROME_TEXT)
+            .to_array();
+            let scale = self.metrics.scale;
+            if let StyleChip::Color(hex) | StyleChip::Erase(Some(hex)) = chip {
+                let color = crate::annotate::parse_hex_color(hex).unwrap_or(ink);
+                let radius = (8.5 * scale).round() as i32;
+                if selected {
+                    fill_circle(
+                        rgba,
+                        w,
+                        h,
+                        x,
+                        y,
+                        radius + (4.0 * scale) as i32,
+                        palette.ink.to_array(),
+                    );
+                    fill_circle(
+                        rgba,
+                        w,
+                        h,
+                        x,
+                        y,
+                        radius + (2.5 * scale) as i32,
+                        palette.card.to_array(),
+                    );
                 }
-                _ => CHROME_TEXT,
-            };
-            if matches!(chip, StyleChip::Color(_) | StyleChip::Erase(Some(_))) {
-                fill_round(rgba, w, h, inset(rect, swatch_inset), swatch_radius, color);
+                fill_circle(rgba, w, h, x, y, radius, color);
+                continue;
             }
-            text::draw_ui_text(
-                rgba,
-                w,
-                h,
-                (rect.x + self.metrics.bar_pad_x) as f32,
-                text::y_for_center(rect.center().1 as f32, self.metrics.bar_font),
-                &label,
-                self.metrics.bar_font,
-                if matches!(chip, StyleChip::Color(_) | StyleChip::Erase(Some(_))) {
-                    [0, 0, 0, 0]
-                } else if chip.selected(overlay) {
-                    ON_ACCENT
-                } else {
-                    CHROME_TEXT
-                },
-            );
+            if selected {
+                fill_round(
+                    rgba,
+                    w,
+                    h,
+                    inset(rect, (4.0 * scale) as i32),
+                    (8.0 * scale) as i32,
+                    palette.accent_soft.to_array(),
+                );
+            }
+            if let StyleChip::Width(value) = chip {
+                let width = (16.0 * scale) as i32;
+                let height = (value * scale as f64).round() as i32;
+                fill_round(
+                    rgba,
+                    w,
+                    h,
+                    IntRect {
+                        x: x - width / 2,
+                        y: y - height / 2,
+                        width,
+                        height,
+                    },
+                    height / 2,
+                    ink,
+                );
+            } else {
+                let label = style_chip_label(chip);
+                let font = self.metrics.bar_font;
+                let width = text::measure_ui_width(&label, font).unwrap_or_default();
+                text::draw_ui_text(
+                    rgba,
+                    w,
+                    h,
+                    x as f32 - width * 0.5,
+                    text::y_for_center(y as f32, font),
+                    &label,
+                    font,
+                    ink,
+                );
+            }
         }
     }
 
     /// 统一横条:中性面板 + 图标。仅复制为实心强调填充;
-    /// 当前工具保留浅底选中态,墨色与普通按钮相同;hover 软底;工具组与动作组之间画
-    /// 1px 分隔线。「更多」展开时在其按钮上方弹出动作列表面板(图标+名称,
-    /// 与右键菜单同构)。
+    /// 当前工具使用强调色浅底，更多菜单优先向选区外展开。
     fn draw_unified_toolbar(
         &self,
         rgba: &mut [u8],
@@ -2198,9 +2265,16 @@ impl Composer {
         else {
             return;
         };
-        draw_panel_chrome(rgba, w, h, toolbar.panel, metrics.panel_radius);
-        let btn_inset = (2.5 * metrics.scale).round().clamp(2.0, 5.0) as i32;
-        let radius = (metrics.panel_radius - btn_inset).max(6);
+        draw_panel_chrome(
+            rgba,
+            w,
+            h,
+            toolbar.panel,
+            metrics.panel_radius,
+            self.palette,
+        );
+        let btn_inset = (4.5 * metrics.scale).round() as i32;
+        let radius = (8.0 * metrics.scale).round() as i32;
         let mut previous: Option<SelectionAction> = None;
         for (action, rect) in toolbar.buttons.iter() {
             let hover = cursor_over(scene, *rect);
@@ -2216,14 +2290,47 @@ impl Composer {
             };
             // 只有复制是实心主操作。当前工具用浅底,避免第二个实心强调。
             let primary = *action == SelectionAction::Copy;
-            let ink = if primary { ON_ACCENT } else { CHROME_TEXT };
-            if primary {
-                fill_round(rgba, w, h, inset(*rect, btn_inset), radius, ACCENT);
-            } else if selected_tool || hover {
-                fill_round_blend(rgba, w, h, inset(*rect, btn_inset), radius, ACTIVE_BG);
+            let active = selected_tool || (*action == SelectionAction::More && scene.more_open);
+            let ink = if primary {
+                self.palette.on_accent
+            } else if active {
+                self.palette.accent
+            } else {
+                self.palette.ink
             }
-            let icon_cx = rect.x + rect.width / 2;
-            let icon_cy = rect.y + rect.height / 2;
+            .to_array();
+            let mut icon_cx = rect.center().0;
+            let icon_cy = rect.center().1;
+            if primary {
+                let fill = if hover {
+                    self.palette.accent.gamma_multiply(0.90)
+                } else {
+                    self.palette.accent
+                };
+                fill_round_blend(rgba, w, h, inset(*rect, btn_inset), radius, fill.to_array());
+                let label = action_label(*action);
+                let text_w = text::measure_ui_width(&label, metrics.bar_font).unwrap_or_default();
+                let gap = (4.0 * metrics.scale).round() as i32;
+                let start = rect.center().0 - (metrics.bar_icon + gap + text_w.round() as i32) / 2;
+                icon_cx = start + metrics.bar_icon / 2;
+                text::draw_ui_text(
+                    rgba,
+                    w,
+                    h,
+                    (start + metrics.bar_icon + gap) as f32,
+                    text::y_for_center(icon_cy as f32, metrics.bar_font),
+                    &label,
+                    metrics.bar_font,
+                    ink,
+                );
+            } else if active || hover {
+                let fill = if active {
+                    self.palette.accent_soft
+                } else {
+                    self.palette.hover
+                };
+                fill_round(rgba, w, h, inset(*rect, btn_inset), radius, fill.to_array());
+            }
             self.draw_action_icon(rgba, w, h, *action, icon_cx, icon_cy, metrics.bar_icon, ink);
             let group_break = matches!(
                 (previous, *action),
@@ -2238,13 +2345,15 @@ impl Composer {
             );
             if group_break {
                 for y in rect.y + rect.height / 4..rect.bottom() - rect.height / 4 {
-                    blend(rgba, w, h, rect.x, y, CHROME_BORDER);
+                    blend(rgba, w, h, rect.x, y, self.palette.line.to_array());
                 }
             }
             previous = Some(*action);
         }
         if let Some(overlay) = overlay {
-            self.draw_style_strip(rgba, w, h, toolbar.panel, selection, overlay);
+            if !scene.more_open && !scene.menu_open {
+                self.draw_style_strip(rgba, w, h, toolbar.panel, selection, overlay);
+            }
         }
         // 「更多」展开:带名称的列表,内容和右键菜单相同。
         if !scene.more_open {
@@ -2262,16 +2371,35 @@ impl Composer {
         if items.is_empty() {
             return;
         }
-        let panel = more_panel(metrics, *more_rect, Some(toolbar.panel), (w, h), &items);
-        draw_panel_chrome(rgba, w, h, panel, metrics.panel_radius);
+        let panel = more_panel(
+            metrics,
+            Some(selection),
+            *more_rect,
+            Some(toolbar.panel),
+            (w, h),
+            &items,
+        );
+        draw_panel_chrome(rgba, w, h, panel, metrics.panel_radius, self.palette);
         for (action, rect) in
             scrolled_action_rects(metrics, panel, &items, scene.menu_scroll, false)
         {
             let hover = cursor_over(scene, rect);
             if hover {
-                fill_round_blend(rgba, w, h, rect, metrics.menu_hover_radius, ACTIVE_BG);
+                fill_round_blend(
+                    rgba,
+                    w,
+                    h,
+                    rect,
+                    metrics.menu_hover_radius,
+                    self.palette.accent_soft.to_array(),
+                );
             }
-            let color = if hover { ACCENT_DEEP } else { CHROME_TEXT };
+            let color = if hover {
+                self.palette.accent
+            } else {
+                self.palette.ink
+            }
+            .to_array();
             let (_, cy) = rect.center();
             self.draw_action_icon(
                 rgba,
@@ -2302,7 +2430,7 @@ impl Composer {
         let core = (outer - 2).max(2);
         for kind in ALL_HANDLES {
             let (cx, cy) = handle_anchor(rect, kind);
-            fill_circle(rgba, w, h, cx, cy, outer, ACCENT);
+            fill_circle(rgba, w, h, cx, cy, outer, self.palette.accent.to_array());
             fill_circle(rgba, w, h, cx, cy, core, HANDLE_CORE);
         }
     }
@@ -2354,7 +2482,7 @@ impl Composer {
                 crate::i18n::tp("record.bar.fps", &[("fps", &fps.to_string())])
             );
         }
-        let text_width = text::measure_ui_stable_width(&label, font)?;
+        let text_width = text::measure_ui_width(&label, font)?;
         // faux bold 二次描画会向右多占约 5% 字号宽度,预留。
         let bold_slack = (font * 0.05).ceil() as i32;
         let width = text_width.ceil() as i32 + bold_slack + metrics.badge_pad_x * 2;
@@ -2388,16 +2516,17 @@ impl Composer {
         let Some((label, panel)) = self.size_badge_layout(rect, cursor, avoid, fps) else {
             return;
         };
-        draw_panel_chrome(rgba, w, h, panel, panel.height / 2);
+        draw_panel_chrome(rgba, w, h, panel, panel.height / 2, self.palette);
         text::draw_text_bold(
             rgba,
             w,
             h,
-            (panel.x + metrics.badge_pad_x) as f32,
-            (panel.y + metrics.badge_pad_y) as f32,
+            panel.center().0 as f32
+                - text::measure_ui_width(&label, font).unwrap_or_default() * 0.5,
+            text::y_for_center(panel.center().1 as f32, font),
             &label,
             font,
-            CHROME_TEXT,
+            self.palette.ink.to_array(),
         );
     }
 
@@ -2408,8 +2537,8 @@ impl Composer {
         if sel.is_empty() {
             return;
         }
-        let scheme = system_prefers_dark();
-        let accent = accent_for_scheme(scheme);
+        let scheme = Some(self.palette.is_dark);
+        let accent = self.palette.accent.to_array();
         let halo = halo_for_scheme(scheme);
         let fill = [accent[0], accent[1], accent[2], 40];
         let clip = IntRect {
@@ -2448,8 +2577,7 @@ impl Composer {
         );
     }
 
-    /// 动作图标:长截图与录屏没有位图资产,用几何笔画(长截图=竖框+箭头、
-    /// 录屏=圆环+圆点);其余动作仍走 `icons` 资产。
+    /// 共用 SVG 图标按目标物理尺寸栅格化。
     #[allow(clippy::too_many_arguments)]
     fn draw_action_icon(
         &self,
@@ -2462,14 +2590,6 @@ impl Composer {
         size: i32,
         ink: [u8; 4],
     ) {
-        if action == SelectionAction::LongCapture {
-            draw_long_capture_icon(rgba, w, h, cx, cy, size, ink);
-            return;
-        }
-        if action == SelectionAction::Recording {
-            draw_recording_icon(rgba, w, h, cx, cy, size, ink);
-            return;
-        }
         icons::draw(rgba, w, h, action, cx, cy, size, ink);
     }
 
@@ -2507,6 +2627,7 @@ impl Composer {
                 };
                 let panel = more_panel(
                     self.metrics,
+                    Some(selection),
                     *more_rect,
                     Some(toolbar.panel),
                     (w, h),
@@ -2548,7 +2669,7 @@ impl Composer {
         let Some(panel) = place_tooltip(anchor, width, height, gap, (w as i32, h as i32)) else {
             return;
         };
-        draw_panel_chrome(rgba, w, h, panel, height / 2);
+        draw_panel_chrome(rgba, w, h, panel, height / 2, self.palette);
         text::draw_ui_text(
             rgba,
             w,
@@ -2557,7 +2678,7 @@ impl Composer {
             text::y_for_center(panel.center().1 as f32, font),
             &label,
             font,
-            CHROME_TEXT,
+            self.palette.ink.to_array(),
         );
     }
 
@@ -2567,7 +2688,7 @@ impl Composer {
         let metrics = self.metrics;
         let items = current_menu_items(metrics, scene.selection, (w, h), scene.flags, text_input);
         let panel = menu_panel(metrics, scene.menu_anchor, (w, h), &items);
-        draw_panel_chrome(rgba, w, h, panel, metrics.panel_radius);
+        draw_panel_chrome(rgba, w, h, panel, metrics.panel_radius, self.palette);
         if items.len() > 1 {
             let sep_y = menu_separator_y(metrics, panel, &items);
             for x in panel.x + metrics.menu_pad..panel.right() - metrics.menu_pad {
@@ -2580,9 +2701,21 @@ impl Composer {
         {
             let hover = cursor_over(scene, rect);
             if hover {
-                fill_round_blend(rgba, w, h, rect, metrics.menu_hover_radius, ACTIVE_BG);
+                fill_round_blend(
+                    rgba,
+                    w,
+                    h,
+                    rect,
+                    metrics.menu_hover_radius,
+                    self.palette.accent_soft.to_array(),
+                );
             }
-            let color = if hover { ACCENT_DEEP } else { CHROME_TEXT };
+            let color = if hover {
+                self.palette.accent
+            } else {
+                self.palette.ink
+            }
+            .to_array();
             let (_, cy) = rect.center();
             self.draw_action_icon(
                 rgba,
@@ -2613,7 +2746,7 @@ impl Composer {
     fn draw_magnifier(&self, rgba: &mut [u8], w: u32, h: u32, cursor: (i32, i32)) {
         let layout = mag_layout(self.scale);
         let panel = magnifier_rect(cursor, (w, h), self.scale);
-        draw_panel_chrome(rgba, w, h, panel, self.metrics.panel_radius);
+        draw_panel_chrome(rgba, w, h, panel, self.metrics.panel_radius, self.palette);
         let px = panel.x + (panel.width - layout.edge) / 2;
         let py = panel.y + layout.pad;
         let block = layout.block;
@@ -2630,20 +2763,29 @@ impl Composer {
         let ox = px + layout.half * block;
         let oy = py + layout.half * block;
         for i in 0..block {
-            put(rgba, w, h, ox + i, oy, ACCENT);
-            put(rgba, w, h, ox + i, oy + block - 1, ACCENT);
-            put(rgba, w, h, ox, oy + i, ACCENT);
-            put(rgba, w, h, ox + block - 1, oy + i, ACCENT);
+            put(rgba, w, h, ox + i, oy, self.palette.accent.to_array());
+            put(
+                rgba,
+                w,
+                h,
+                ox + i,
+                oy + block - 1,
+                self.palette.accent.to_array(),
+            );
+            put(rgba, w, h, ox, oy + i, self.palette.accent.to_array());
+            put(
+                rgba,
+                w,
+                h,
+                ox + block - 1,
+                oy + i,
+                self.palette.accent.to_array(),
+            );
         }
         let center = self.sample(cursor.0, cursor.1);
         let line = magnifier_readout_line(cursor, center);
-        let text_w = text::measure_ui_stable_width(&line, layout.font).unwrap_or_else(|| {
-            text::measure_ui_width(MAG_READOUT_SAMPLE, layout.font).unwrap_or(0.0)
-        });
-        let swatch = (layout.pill_h - 8).max(10);
-        let footer_w = (swatch + 8 + text_w.ceil() as i32 + layout.pill_pad_x)
-            .min(panel.width - layout.pad * 2);
-        let footer_x = panel.x + (panel.width - footer_w) / 2;
+        let swatch = layout.swatch;
+        let footer_x = panel.x + (panel.width - layout.pill_w) / 2;
         let footer_y = panel.y + layout.pad + layout.edge + layout.gap;
         let sw = IntRect {
             x: footer_x,
@@ -2670,117 +2812,8 @@ impl Composer {
             footer_y as f32 + (layout.pill_h as f32 - line_h) / 2.0,
             &line,
             layout.font,
-            CHROME_TEXT,
+            self.palette.ink.to_array(),
         );
-    }
-}
-
-/// 长截图字形:方框里两行正文,箭头从底边穿出去。
-/// 窄框加粗箭头会糊成下载按钮,和旁边的保存分不清;采用圆头距离场抗锯齿绘制。
-fn draw_long_capture_icon(
-    rgba: &mut [u8],
-    w: u32,
-    h: u32,
-    cx: i32,
-    cy: i32,
-    size: i32,
-    ink: [u8; 4],
-) {
-    let size = size.max(16);
-    let origin_x = cx - size / 2;
-    let origin_y = cy - size / 2;
-    let scale = size as f32 / 24.0;
-    let half_stroke = (1.9f32).max(1.65 / scale) * 0.5;
-    let aa_24 = 0.5 / scale;
-    let seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
-        let dx = bx - ax;
-        let dy = by - ay;
-        let len_sq = dx * dx + dy * dy;
-        let t = if len_sq > 1e-6 {
-            (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        (px - (ax + t * dx)).hypot(py - (ay + t * dy))
-    };
-    const SEGMENTS: &[(f32, f32, f32, f32)] = &[
-        (5.0, 14.2, 5.0, 3.6),
-        (5.0, 3.6, 19.0, 3.6),
-        (19.0, 3.6, 19.0, 14.2),
-        (5.0, 14.2, 7.6, 14.2),
-        (16.4, 14.2, 19.0, 14.2),
-        (8.0, 7.0, 16.0, 7.0),
-        (8.0, 10.0, 16.0, 10.0),
-        (12.0, 12.6, 12.0, 20.4),
-        (8.8, 17.4, 12.0, 20.6),
-        (12.0, 20.6, 15.2, 17.4),
-    ];
-    for dy in 0..size {
-        let py = (dy as f32 + 0.5) / scale;
-        for dx in 0..size {
-            let px = (dx as f32 + 0.5) / scale;
-            let mut best = f32::INFINITY;
-            for &(ax, ay, bx, by) in SEGMENTS {
-                best = best.min(seg(px, py, ax, ay, bx, by));
-            }
-            let d = best - half_stroke;
-            let cov = ((aa_24 - d) / (2.0 * aa_24)).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_cov(rgba, w, h, origin_x + dx, origin_y + dy, ink, cov);
-            }
-        }
-    }
-}
-
-/// 录屏字形:同心圆环 + 实心圆点(与长截图同为几何笔画,无位图资产)。
-/// 24×24 稿,按请求尺寸缩放;圆环与圆心点均按距离场抗锯齿混合。
-fn draw_recording_icon(rgba: &mut [u8], w: u32, h: u32, cx: i32, cy: i32, size: i32, ink: [u8; 4]) {
-    let size = size.max(16) as f32;
-    let scale = size / 24.0;
-    let outer = 9.0 * scale;
-    let inner = 6.0 * scale;
-    let core = 3.25 * scale;
-    let reach = (outer + 1.0).ceil() as i32;
-    for oy in -reach..=reach {
-        for ox in -reach..=reach {
-            let d = ((ox * ox + oy * oy) as f32).sqrt();
-            let ring_cov =
-                ((outer + 0.5 - d).clamp(0.0, 1.0)) * ((d - (inner - 0.5)).clamp(0.0, 1.0));
-            let core_cov = (core + 0.5 - d).clamp(0.0, 1.0);
-            let cov = ring_cov.max(core_cov);
-            if cov > 0.0 {
-                blend_cov(rgba, w, h, cx + ox, cy + oy, ink, cov);
-            }
-        }
-    }
-}
-
-/// 混合模式的粗线(图标字形不透明落笔会把底色打穿,这里全部 blend)。
-#[allow(clippy::too_many_arguments)]
-fn blend_line(
-    rgba: &mut [u8],
-    w: u32,
-    h: u32,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    radius: i32,
-    ink: [u8; 4],
-) {
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let steps = dx.abs().max(dy.abs()).max(1);
-    for i in 0..=steps {
-        let x = x0 + dx * i / steps;
-        let y = y0 + dy * i / steps;
-        for oy in -radius..=radius {
-            for ox in -radius..=radius {
-                if ox * ox + oy * oy <= radius * radius {
-                    blend(rgba, w, h, x + ox, y + oy, ink);
-                }
-            }
-        }
     }
 }
 
@@ -2824,7 +2857,14 @@ fn place_tooltip(
     })
 }
 
-fn draw_panel_chrome(rgba: &mut [u8], w: u32, h: u32, rect: IntRect, radius: i32) {
+fn draw_panel_chrome(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    rect: IntRect,
+    radius: i32,
+    palette: Palette,
+) {
     if rect.width <= 0 || rect.height <= 0 {
         return;
     }
@@ -2840,7 +2880,7 @@ fn draw_panel_chrome(rgba: &mut [u8], w: u32, h: u32, rect: IntRect, radius: i32
         y: rect.y + 1,
         ..rect
     };
-    fill_round_blend(rgba, w, h, shadow_far, radius, [15, 23, 42, 42]);
+    fill_round_blend(rgba, w, h, shadow_far, radius, [15, 23, 42, 18]);
     fill_round_blend(rgba, w, h, shadow_near, radius, CHROME_SHADOW);
     for y in rect.y..rect.bottom() {
         for x in rect.x..rect.right() {
@@ -2850,13 +2890,13 @@ fn draw_panel_chrome(rgba: &mut [u8], w: u32, h: u32, rect: IntRect, radius: i32
             }
             let inner_cov = round_rect_offset_coverage(rect, r, -1.0, x, y);
             if inner_cov >= 1.0 {
-                put(rgba, w, h, x, y, CHROME_BG);
+                put(rgba, w, h, x, y, palette.card.to_array());
                 continue;
             }
-            blend_cov(rgba, w, h, x, y, CHROME_BG, outer_cov);
+            blend_cov(rgba, w, h, x, y, palette.card.to_array(), outer_cov);
             let border_cov = (outer_cov - inner_cov).clamp(0.0, 1.0);
             if border_cov > 0.0 {
-                blend_cov(rgba, w, h, x, y, CHROME_BORDER, border_cov);
+                blend_cov(rgba, w, h, x, y, palette.line.to_array(), border_cov);
             }
         }
     }
@@ -2901,8 +2941,8 @@ fn punch_hole(
 
 /// 选区描边:先画选区外 2px 对比晕边,再画贴边的 2px `--accent`。
 /// 晕边与强调色等宽且外移一个线宽,两条边相接,对比不靠壁纸像素。
-fn outline_selection(rgba: &mut [u8], w: u32, h: u32, rect: PhysicalRect) {
-    let scheme = system_prefers_dark();
+fn outline_selection(rgba: &mut [u8], w: u32, h: u32, rect: PhysicalRect, palette: Palette) {
+    let scheme = Some(palette.is_dark);
     let x0 = rect.x as i32;
     let y0 = rect.y as i32;
     let x1 = x0 + rect.width as i32 - 1;
@@ -2918,7 +2958,7 @@ fn outline_selection(rgba: &mut [u8], w: u32, h: u32, rect: PhysicalRect) {
         2,
         halo_for_scheme(scheme),
     );
-    paint_outline_band(rgba, w, h, x0, y0, x1, y1, 2, accent_for_scheme(scheme));
+    paint_outline_band(rgba, w, h, x0, y0, x1, y1, 2, palette.accent.to_array());
 }
 
 /// 矩形外圈 `thickness` 像素(向内),越界像素由 `put` 丢弃。
@@ -2960,14 +3000,6 @@ fn paint_outline_band(
     }
 }
 
-fn accent_for_scheme(prefers_dark: Option<bool>) -> [u8; 4] {
-    if prefers_dark == Some(true) {
-        ACCENT_DARK
-    } else {
-        ACCENT_LIGHT
-    }
-}
-
 fn halo_for_scheme(prefers_dark: Option<bool>) -> [u8; 4] {
     if prefers_dark == Some(true) {
         HALO_DARK
@@ -2989,10 +3021,6 @@ fn linux_scheme(
     } else {
         gnome_scheme
     }
-}
-
-fn selection_accent() -> [u8; 4] {
-    accent_for_scheme(system_prefers_dark())
 }
 
 /// 系统应用配色。读不到时返回 `None`,描边改用浅色强调色。
@@ -3596,7 +3624,7 @@ mod tests {
         assert_eq!(read(&composed, 200, 400), [225, 29, 72]);
 
         // 1) 描边与手柄:第一条标注产生后仍在最上层。
-        let stroke = selection_accent();
+        let stroke = composer.palette.accent.to_array();
         assert_eq!(read(&composed, 41, 300), [stroke[0], stroke[1], stroke[2]]);
         let (hx, hy) = handle_anchor(selection, HandleKind::SouthEast);
         assert_eq!(read(&composed, hx, hy), [255, 255, 255]);
@@ -3740,6 +3768,7 @@ mod tests {
                 let items = more_panel_buttons(enabled);
                 let more_panel = more_panel(
                     ChromeMetrics::for_scale(1.0),
+                    None,
                     toolbar.buttons.last().unwrap().1,
                     Some(toolbar.panel),
                     (800, 600),
@@ -4461,7 +4490,16 @@ mod tests {
     #[test]
     fn long_capture_icon_paints_ink() {
         let mut buf = vec![0u8; 48 * 48 * 4];
-        draw_long_capture_icon(&mut buf, 48, 48, 24, 24, 24, [255, 255, 255, 255]);
+        icons::draw(
+            &mut buf,
+            48,
+            48,
+            SelectionAction::LongCapture,
+            24,
+            24,
+            24,
+            [255, 255, 255, 255],
+        );
         let painted = buf.chunks_exact(4).filter(|px| px[3] > 0).count();
         assert!(painted > 20, "painted {painted}");
     }
@@ -4501,18 +4539,26 @@ mod tests {
         assert_eq!(action_label(SelectionAction::Recording), "录屏");
     }
 
-    /// R3:录屏没有位图资产,几何字形(圆环+圆点)必须实际落笔。
+    /// 录屏 SVG 镜头内保留实心录制点。
     #[test]
     fn recording_icon_paints_ink() {
         let mut buf = vec![0u8; 48 * 48 * 4];
-        draw_recording_icon(&mut buf, 48, 48, 24, 24, 24, [255, 255, 255, 255]);
+        icons::draw(
+            &mut buf,
+            48,
+            48,
+            SelectionAction::Recording,
+            24,
+            24,
+            24,
+            [255, 255, 255, 255],
+        );
         let painted = buf.chunks_exact(4).filter(|px| px[3] > 0).count();
         assert!(painted > 20, "painted {painted}");
-        // 中心为实心圆点,圆环与圆点之间留空(24 稿:圆心 3.25、环内径 6)。
-        let center = (24 * 48 + 24) * 4;
-        assert_eq!(buf[center + 3], 255);
-        let ring_gap = (24 * 48 + 29) * 4;
-        assert_eq!(buf[ring_gap + 3], 0, "ring gap must stay empty");
+        let dot = (24 * 48 + 21) * 4;
+        assert_eq!(buf[dot + 3], 255);
+        let gap = (24 * 48 + 25) * 4;
+        assert_eq!(buf[gap + 3], 0);
     }
 
     #[test]
@@ -4566,21 +4612,23 @@ mod tests {
     }
 
     #[test]
-    fn selection_stroke_uses_web_accent_pair_and_light_fallback() {
-        assert_eq!(accent_for_scheme(None), ACCENT_LIGHT);
-        assert_eq!(accent_for_scheme(Some(false)), ACCENT_LIGHT);
-        assert_eq!(accent_for_scheme(Some(true)), ACCENT_DARK);
-        assert_eq!(ACCENT_LIGHT, [0x31, 0x54, 0xE8, 255]);
-        assert_eq!(ACCENT_DARK, [0x7C, 0xA4, 0xFF, 255]);
-        assert_eq!(ACCENT_LIGHT, ACCENT);
-        assert_ne!(ACCENT_DARK, ACCENT);
-        let live = selection_accent();
-        assert!(live == ACCENT_LIGHT || live == ACCENT_DARK);
-        assert_eq!(halo_for_scheme(None), HALO_LIGHT);
-        assert_eq!(halo_for_scheme(Some(false)), HALO_LIGHT);
-        assert_eq!(halo_for_scheme(Some(true)), HALO_DARK);
-        assert_eq!(HALO_LIGHT, [255, 255, 255, 255]);
-        assert_eq!(HALO_DARK, [0x14, 0x17, 0x20, 255]);
+    fn selection_stroke_follows_the_editor_palette() {
+        let selection = PhysicalRect {
+            x: 10,
+            y: 10,
+            width: 60,
+            height: 60,
+        };
+        for dark in [true, false] {
+            for accent in Accent::ALL {
+                let palette = Palette::new(accent, dark);
+                let mut pixels = vec![0; 80 * 80 * 4];
+                outline_selection(&mut pixels, 80, 80, selection, palette);
+                let i = (80 * 20 + 10) * 4;
+                assert_eq!(pixels[i..i + 4], palette.accent.to_array());
+                assert_eq!(pixels[i - 4..i], if dark { HALO_DARK } else { HALO_LIGHT });
+            }
+        }
     }
 
     #[test]
@@ -4615,8 +4663,8 @@ mod tests {
                 composed[i + 3],
             ]
         };
-        let scheme = system_prefers_dark();
-        let accent = accent_for_scheme(scheme);
+        let scheme = Some(composer.palette.is_dark);
+        let accent = composer.palette.accent.to_array();
         let halo = halo_for_scheme(scheme);
         let dimmed = [5u8, 104, 46, 255];
         // 左边避开角点与中点手柄:选区外 2px 晕边,贴边 2px 强调色,再往外仍是暗幕。
@@ -4640,12 +4688,11 @@ mod tests {
 
     #[test]
     fn chrome_palette_uses_neutral_surface_and_shared_accent() {
-        assert_eq!(CHROME_BG, [0xF9, 0xFA, 0xFC, 255]);
-        assert_eq!(CHROME_TEXT, [0x11, 0x14, 0x1C, 255]);
-        assert_eq!(CHROME_BORDER, [17, 20, 28, 41]);
-        assert_eq!(ACTIVE_BG, [0x31, 0x54, 0xE8, 36]);
-        assert_eq!(ACCENT, ACCENT_LIGHT);
-        assert_eq!(ON_ACCENT, [0xFF, 0xFF, 0xFF, 255]);
+        let palette = Palette::new(Accent::Cobalt, false);
+        assert_eq!(palette.card.to_array(), CHROME_BG);
+        assert_eq!(palette.ink.to_array(), CHROME_TEXT);
+        assert_eq!(palette.accent.to_array(), ACCENT);
+        assert_eq!(palette.on_accent.to_array(), [255; 4]);
         // 压暗系数保持 52%。
         assert_eq!(DIM_KEEP, 52);
     }
@@ -4764,6 +4811,9 @@ mod tests {
             assert_eq!(layout.block, 5, "scale {scale}: 放大块边长");
             assert_eq!(layout.edge, 105, "scale {scale}: 放大区边长");
             assert!(layout.edge <= MAG_MAX_EDGE);
+            assert!(layout.pill_w + 2 * layout.pad <= MAG_PANEL_MAX);
+            let text = text::measure_ui_stable_width("#D6BDD0", layout.font).unwrap_or_default();
+            assert!(layout.swatch + 8 + text.ceil() as i32 <= layout.pill_w);
         }
         // 面板宽度上限 200 物理 px(读数字号自动收缩)。
         for scale in [1.0, 1.5, 2.0, 4.0] {
@@ -5162,7 +5212,7 @@ mod tests {
             "valid cursor should keep the snap badge, got {:?}",
             read(&snap_on, 100, snap_badge_y)
         );
-        let stroke = selection_accent();
+        let stroke = composer.palette.accent.to_array();
         assert_eq!(
             read(&snap_off, highlight.x as i32, 100),
             [stroke[0], stroke[1], stroke[2]]
@@ -5388,7 +5438,7 @@ mod tests {
             width: BAR_BUTTON,
             height: BAR_BUTTON,
         };
-        let panel = more_panel(metrics, anchor, None, (1280, 800), &items);
+        let panel = more_panel(metrics, None, anchor, None, (1280, 800), &items);
         let row = menu_row_width(metrics, &items);
         assert!(row < metrics.menu_item_w, "短标签不应撑满旧的 168px 槽");
         assert_eq!(panel.width, row + metrics.menu_pad * 2);
@@ -5422,13 +5472,33 @@ mod tests {
             width: BAR_BUTTON,
             height: BAR_BUTTON,
         };
-        let flipped = more_panel(metrics, tight, None, (200, 120), &short);
+        let flipped = more_panel(metrics, None, tight, None, (200, 120), &short);
         assert!(flipped.x >= 0 && flipped.y >= 0);
         assert!(flipped.right() <= 200 && flipped.bottom() <= 120);
     }
 
     /// 顶边横条(y=0)向上弹出的「更多」面板不得与横条重叠:放得下时下移到
     /// 横条之下且仍在屏内;屏高不足时保留屏内位置(命中顺序兜底)。
+    #[test]
+    fn more_panel_opens_away_from_selection() {
+        let metrics = metrics_1();
+        let items = more_panel_buttons(FeatureFlags::default());
+        let selection = PhysicalRect {
+            x: 50,
+            y: 200,
+            width: 600,
+            height: 200,
+        };
+        let bar = IntRect {
+            x: 360,
+            y: 410,
+            width: 280,
+            height: 40,
+        };
+        let panel = more_panel(metrics, Some(selection), bar, Some(bar), (800, 800), &items);
+        assert!(panel.y > bar.bottom());
+    }
+
     #[test]
     fn more_panel_avoids_overlapping_top_edge_toolbar() {
         let metrics = metrics_1();
@@ -5445,7 +5515,7 @@ mod tests {
             width: BAR_BUTTON,
             height: BAR_BUTTON,
         };
-        let panel = more_panel(metrics, anchor, Some(toolbar), (1920, 1080), &items);
+        let panel = more_panel(metrics, None, anchor, Some(toolbar), (1920, 1080), &items);
         assert!(
             !intersects(panel, toolbar),
             "面板应下移到横条之下: {panel:?}"
@@ -5454,7 +5524,14 @@ mod tests {
         // 屏高不足以避开时:保持屏内,命中顺序(面板优先)保证可点。
         let panel_h = items.len() as i32 * metrics.menu_item_h + metrics.menu_pad * 2;
         let too_short = (toolbar.height + panel_h - 1).max(1) as u32;
-        let short_screen = more_panel(metrics, anchor, Some(toolbar), (1920, too_short), &items);
+        let short_screen = more_panel(
+            metrics,
+            None,
+            anchor,
+            Some(toolbar),
+            (1920, too_short),
+            &items,
+        );
         assert!(short_screen.y >= 0 && short_screen.bottom() <= too_short as i32);
         assert!(intersects(short_screen, toolbar));
     }
@@ -5513,7 +5590,7 @@ mod tests {
         assert_eq!(read(300, 15), [dimmed[0], dimmed[1], dimmed[2]]);
         // 复制按钮是实心强调,探针落在图标外的填充上。
         assert_eq!(
-            read(copy_rect.center().0, copy_rect.bottom() - 6),
+            read(copy_rect.x + 8, copy_rect.center().1),
             [ACCENT[0], ACCENT[1], ACCENT[2]]
         );
         // 横条面板内部是浮层底(取左缘内 2px,避开图标与分隔线)。
@@ -5526,7 +5603,7 @@ mod tests {
             "toolbar panel should be the chrome surface, got {probe:?}"
         );
         // 描边:选区左边框(避开手柄)为与网页相同的明暗强调色。
-        let stroke = selection_accent();
+        let stroke = composer.palette.accent.to_array();
         assert_eq!(read(41, 90), [stroke[0], stroke[1], stroke[2]]);
     }
 
@@ -5757,6 +5834,7 @@ mod tests {
             let more = more_panel_buttons(FeatureFlags::default());
             let m_panel = more_panel(
                 metrics,
+                None,
                 toolbar.buttons.last().unwrap().1,
                 Some(toolbar.panel),
                 (800, 600),
@@ -5834,7 +5912,10 @@ mod tests {
             .map(|(_, rect)| *rect)
             .unwrap();
         assert_eq!(
-            read(copy_rect.center().0, copy_rect.bottom() - 6),
+            read(
+                copy_rect.x + (8.0 * metrics.scale).round() as i32,
+                copy_rect.center().1
+            ),
             [ACCENT[0], ACCENT[1], ACCENT[2]]
         );
         let other = toolbar

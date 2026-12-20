@@ -468,9 +468,8 @@ pub fn annotation_toolbar_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool
                 separated = true;
             }
             let selected = editor.tool == tool;
-            let button =
-                egui::Button::new(RichText::new(tool.label()).size(12.0)).selected(selected);
-            let response = ui.add(button).on_hover_text(tool.title());
+            let response = crate::ui::design::nav(ui, tool.id(), &tool.label(), selected, 37.0)
+                .on_hover_text(tool.title());
             if response.clicked() {
                 editor.select_tool(tool);
                 changed = true;
@@ -485,11 +484,19 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
     let mut changed = false;
     let tool = editor.tool;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        ui.spacing_mut().item_spacing = Vec2::new(
+            if ui.available_width() < 600.0 {
+                4.0
+            } else {
+                6.0
+            },
+            4.0,
+        );
         // 合并工具的模式切换。
         let modes: Vec<ToolMode> = tool.modes().iter().map(|entry| entry.mode).collect();
         for mode in modes {
-            let response = ui.selectable_label(editor.mode == mode, mode_title(mode));
+            let response =
+                crate::ui::design::choice(ui, &mode_title(mode), editor.mode == mode, None);
             if response.clicked() {
                 editor.set_mode(mode);
                 changed = true;
@@ -507,8 +514,8 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                 if selected {
                     painter.circle_stroke(
                         rect.center(),
-                        8.5,
-                        Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                        9.5,
+                        Stroke::new(1.5, ui.visuals().text_color()),
                     );
                 }
                 response.widget_info(|| {
@@ -536,7 +543,7 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                     3.0 => crate::i18n::t("preview.style.width_normal"),
                     _ => crate::i18n::t("preview.style.width_thick"),
                 };
-                if ui.selectable_label(selected, label).clicked() {
+                if crate::ui::design::line_weight(ui, &label, selected, width as f32).clicked() {
                     editor.style.width = Some(width);
                     editor.mark_dirty();
                     changed = true;
@@ -638,8 +645,8 @@ pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                         if selected {
                             painter.circle_stroke(
                                 rect.center(),
-                                8.5,
-                                Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                                9.5,
+                                Stroke::new(1.5, ui.visuals().text_color()),
                             );
                         }
                         response.widget_info(|| {

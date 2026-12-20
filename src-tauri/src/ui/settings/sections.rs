@@ -1,6 +1,6 @@
 //! 七个设置分类的具体控件。
 
-use egui::{Align, Button, Checkbox, Id, Layout, RichText, Slider, TextEdit, Ui};
+use egui::{Align, Button, Id, Layout, RichText, Slider, TextEdit, Ui};
 
 use crate::beautify::{MAX_PADDING, MAX_RADIUS};
 use crate::filename_template::NameParts;
@@ -10,6 +10,7 @@ use crate::settings::{
     sanitize_language, PinSettings, RegionTools, MAX_DELAY_SECONDS, MAX_HISTORY_LIMIT,
     MIN_HISTORY_LIMIT,
 };
+use crate::ui::design;
 use crate::ui::theme::{Accent, ThemeMode};
 use crate::ui::window::WindowKey;
 
@@ -35,15 +36,6 @@ const REGION_TOOL_FIELDS: [(&str, &str); 14] = [
     ("erase", "selection.tool.erase"),
     ("ocr", "selection.action.ocr"),
     ("qr", "selection.action.qr"),
-];
-
-const BEAUTIFY_PRESETS: [(&str, &str); 6] = [
-    ("paper", "settings.export.preset.paper"),
-    ("slate", "settings.export.preset.slate"),
-    ("ink", "settings.export.preset.ink"),
-    ("dawn", "settings.export.preset.dawn"),
-    ("ocean", "settings.export.preset.ocean"),
-    ("dusk", "settings.export.preset.dusk"),
 ];
 
 /// 搜索面板需要知道每个分类包含哪些行；与渲染时的判定共用同一组词条。
@@ -202,25 +194,84 @@ pub(crate) fn labeled_row(
     hint_key: &str,
     control: impl FnOnce(&mut Ui, Id) -> egui::Response,
 ) -> egui::Response {
-    egui::Grid::new(id)
-        .num_columns(2)
-        .spacing([18.0, 6.0])
-        .min_col_width(120.0)
-        .show(ui, |ui| {
+    ui.push_id(id, |ui| {
+        let width = ui.available_width();
+        let compact = matches!(
+            id,
+            "capture-cursor"
+                | "capture-multi-monitor"
+                | "capture-long"
+                | "capture-delay"
+                | "history-limit"
+                | "history-enabled"
+                | "recording-enabled"
+                | "general-autostart"
+                | "general-pin-restore"
+                | "general-update-startup"
+                | "export-use-template"
+                | "export-shadow"
+                | "export-apply-beautify"
+        );
+        let controls = if compact {
+            if matches!(id, "capture-delay" | "history-limit") {
+                94.0
+            } else {
+                44.0
+            }
+        } else if id == "export-preset" {
+            (width - 116.0).clamp(440.0, 550.0)
+        } else {
+            (width * 0.48).clamp(240.0, 365.0)
+        };
+        let label = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let title = ui.label(
+                RichText::new(i18n::t(label_key))
+                    .size(14.5)
+                    .variation("wght", 550.0),
+            );
+            if !hint_key.is_empty() {
+                ui.label(
+                    RichText::new(i18n::t(hint_key))
+                        .size(13.0)
+                        .weak()
+                        .line_height(Some(18.0)),
+                );
+            }
+            title.id
+        };
+        if width < controls + if id == "export-preset" { 110.0 } else { 200.0 } {
+            let label_id = label(ui);
+            return control(ui, label_id);
+        }
+        ui.horizontal(|ui| {
             let label_id = ui
-                .vertical(|ui| {
-                    let label = ui.label(RichText::new(i18n::t(label_key)).strong());
-                    if !hint_key.is_empty() {
-                        ui.label(RichText::new(i18n::t(hint_key)).weak());
-                    }
-                    label.id
-                })
+                .allocate_ui_with_layout(
+                    egui::vec2(
+                        width - controls - 16.0,
+                        if hint_key.is_empty() { 20.0 } else { 40.0 },
+                    ),
+                    Layout::top_down(Align::Min),
+                    label,
+                )
                 .inner;
-            let response = ui.vertical(|ui| control(ui, label_id)).inner;
-            ui.end_row();
-            response
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if compact && !matches!(id, "capture-delay" | "history-limit") {
+                    control(ui, label_id)
+                } else {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(controls, if id == "appearance-theme" { 66.0 } else { 31.0 }),
+                        Layout::top_down(Align::Min),
+                        |ui| control(ui, label_id),
+                    )
+                    .inner
+                }
+            })
+            .inner
         })
         .inner
+    })
+    .inner
 }
 
 /// 单选组：水平排列，方向键/Home/End 在组内漫游并立即选中。
@@ -231,14 +282,33 @@ pub(crate) fn radio_group<T: PartialEq + Clone>(
     options: &[(T, String)],
     enabled: bool,
 ) -> bool {
+    choices(
+        ui,
+        id_salt,
+        current,
+        options,
+        enabled,
+        |ui, _, label, selected| design::choice(ui, label, selected, None),
+    )
+}
+
+fn choices<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    id_salt: &str,
+    current: &mut T,
+    options: &[(T, String)],
+    enabled: bool,
+    draw: impl Fn(&mut Ui, &T, &str, bool) -> egui::Response,
+) -> bool {
     let mut changed = false;
     let mut responses: Vec<(T, egui::Response)> = Vec::new();
     ui.push_id(id_salt, |ui| {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
             for (value, label) in options {
                 let selected = current == value;
                 let response =
-                    ui.add_enabled(enabled, egui::RadioButton::new(selected, label.as_str()));
+                    ui.add_enabled(enabled, |ui: &mut Ui| draw(ui, value, label, selected));
                 if enabled && response.clicked() && !selected {
                     *current = value.clone();
                     changed = true;
@@ -272,6 +342,7 @@ pub(crate) fn radio_group<T: PartialEq + Clone>(
                 }
             });
             if let Some(next) = next {
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
                 responses[next].1.request_focus();
                 if current != &options[next].0 {
                     *current = options[next].0.clone();
@@ -285,17 +356,34 @@ pub(crate) fn radio_group<T: PartialEq + Clone>(
 
 impl SettingsView {
     pub(crate) fn render_section(&mut self, ui: &mut Ui, section: Section, filter: &Filter<'_>) {
-        ui.heading(section.label());
-        ui.label(RichText::new(i18n::t(section.lead_key())).weak());
+        if !filter.query.is_empty() {
+            ui.label(
+                RichText::new(section.label())
+                    .size(18.0)
+                    .strong()
+                    .variation("wght", 625.0),
+            );
+        }
+        design::sheet(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = if section == Section::Capture {
+                9.0
+            } else {
+                6.0
+            };
+            match section {
+                Section::Capture => self.capture_section(ui, filter),
+                Section::Shortcuts => self.shortcuts_section(ui, filter),
+                Section::Recording => self.recording_section(ui, filter),
+                Section::History => self.history_section(ui, filter),
+                Section::Export => self.export_section(ui, filter),
+                Section::General => self.general_section(ui, filter),
+                Section::About => self.about_section(ui, filter),
+            }
+        });
         ui.add_space(10.0);
-        match section {
-            Section::Capture => self.capture_section(ui, filter),
-            Section::Shortcuts => self.shortcuts_section(ui, filter),
-            Section::Recording => self.recording_section(ui, filter),
-            Section::History => self.history_section(ui, filter),
-            Section::Export => self.export_section(ui, filter),
-            Section::General => self.general_section(ui, filter),
-            Section::About => self.about_section(ui, filter),
+        if section == Section::Capture {
+            self.region_tools(ui, filter);
         }
     }
 
@@ -314,7 +402,7 @@ impl SettingsView {
                 |ui, label| {
                     ui.horizontal(|ui| {
                         let response = ui
-                            .add(TextEdit::singleline(&mut self.delay_draft).desired_width(64.0))
+                            .add(TextEdit::singleline(&mut self.delay_draft).desired_width(50.0))
                             .labelled_by(label);
                         ui.label(i18n::t("settings.unit.seconds"));
                         response
@@ -345,7 +433,7 @@ impl SettingsView {
             if let Some(error) = self.delay_error.clone() {
                 error_label(ui, &error);
             }
-            ui.add_space(4.0);
+            ui.separator();
         }
 
         if filter.row(
@@ -358,15 +446,12 @@ impl SettingsView {
                 "capture-cursor",
                 "settings.capture.cursor_label",
                 "settings.capture.cursor_hint",
-                |ui, label| {
-                    ui.add(Checkbox::without_text(&mut value))
-                        .labelled_by(label)
-                },
+                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
             );
             if response.changed() {
                 capture.capture_cursor = value;
             }
-            ui.add_space(4.0);
+            ui.separator();
         }
 
         if filter.row(
@@ -379,15 +464,12 @@ impl SettingsView {
                 "capture-multi-monitor",
                 "settings.capture.multi_monitor_label",
                 "settings.capture.multi_monitor_hint",
-                |ui, label| {
-                    ui.add(Checkbox::without_text(&mut value))
-                        .labelled_by(label)
-                },
+                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
             );
             if response.changed() {
                 capture.multi_monitor = value;
             }
-            ui.add_space(4.0);
+            ui.separator();
         }
 
         if filter.row(
@@ -400,10 +482,7 @@ impl SettingsView {
                 "capture-long",
                 "settings.capture.long_capture_label",
                 "settings.capture.long_capture_hint",
-                |ui, label| {
-                    ui.add(Checkbox::without_text(&mut value))
-                        .labelled_by(label)
-                },
+                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
             );
             if response.changed() {
                 capture.long_capture = value;
@@ -414,8 +493,6 @@ impl SettingsView {
             self.settings.capture = capture.sanitized();
             self.mark_dirty();
         }
-
-        self.region_tools(ui, filter);
     }
 
     fn region_tools(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
@@ -425,50 +502,59 @@ impl SettingsView {
         if !filter.row("settings.region_tools.title", "settings.region_tools.hint") && !tool_hit {
             return;
         }
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label(RichText::new(i18n::t("settings.region_tools.title")).strong());
         let mut tools = self.settings.region_tools;
         let enabled = REGION_TOOL_FIELDS
             .iter()
             .filter(|(field, _)| region_tool_get(&tools, field))
             .count();
-        ui.label(
-            RichText::new(i18n::tp(
-                "settings.region_tools.count",
-                &[
-                    ("enabled", &enabled.to_string()),
-                    ("total", &REGION_TOOL_FIELDS.len().to_string()),
-                ],
-            ))
-            .weak(),
-        );
-        ui.label(RichText::new(i18n::t("settings.region_tools.hint")).weak());
-        ui.add_space(6.0);
-
-        egui::Grid::new("region-tools-grid")
-            .num_columns(2)
-            .spacing([18.0, 6.0])
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(i18n::t("settings.region_tools.title"))
+                    .size(18.0)
+                    .strong()
+                    .variation("wght", 625.0),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(i18n::tp(
+                        "settings.region_tools.count",
+                        &[
+                            ("enabled", &enabled.to_string()),
+                            ("total", &REGION_TOOL_FIELDS.len().to_string()),
+                        ],
+                    ))
+                    .small()
+                    .weak(),
+                );
+            });
+        });
+        ui.add_space(3.0);
+        design::sheet(ui)
+            .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
-                let mut column = 0;
-                for (field, label_key) in REGION_TOOL_FIELDS {
-                    if !filter.row(label_key, "") {
-                        continue;
-                    }
-                    let mut value = region_tool_get(&tools, field);
-                    if ui.checkbox(&mut value, i18n::t(label_key)).changed() {
-                        region_tool_set(&mut tools, field, value);
-                    }
-                    column += 1;
-                    if column % 2 == 0 {
-                        ui.end_row();
-                    }
-                }
-                if column % 2 == 1 {
-                    ui.end_row();
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let fields: Vec<_> = REGION_TOOL_FIELDS
+                    .iter()
+                    .filter(|(_, key)| filter.row(key, ""))
+                    .collect();
+                let columns = if ui.available_width() >= 552.0 { 7 } else { 5 };
+                for row in fields.chunks(columns) {
+                    ui.columns(columns, |cells| {
+                        for (cell, (field, key)) in cells.iter_mut().zip(row.iter().copied()) {
+                            let value = region_tool_get(&tools, field);
+                            if design::tile(cell, field, &i18n::t(key), value, false).clicked() {
+                                region_tool_set(&mut tools, field, !value);
+                            }
+                        }
+                    });
                 }
             });
-
+        ui.label(
+            RichText::new(i18n::t("settings.region_tools.hint"))
+                .size(12.5)
+                .weak(),
+        );
         if !region_tools_at_defaults(&tools)
             && ui.button(i18n::t("settings.region_tools.reset")).clicked()
         {
@@ -514,7 +600,11 @@ impl SettingsView {
             let mut clear = false;
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(mode.clone()).strong());
+                ui.label(
+                    RichText::new(mode.clone())
+                        .strong()
+                        .variation("wght", 625.0),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if slot.optional()
                         && bound
@@ -525,7 +615,16 @@ impl SettingsView {
                     {
                         clear = true;
                     }
-                    let response = ui.add(Button::new(text)).on_hover_text(aria);
+                    let response = if bound && !recording {
+                        design::keycaps(ui, &text, true)
+                    } else {
+                        ui.add(
+                            Button::new(RichText::new(text).color(ui.visuals().hyperlink_color))
+                                .min_size(egui::vec2(128.0, 34.0))
+                                .fill(ui.visuals().widgets.active.weak_bg_fill),
+                        )
+                    }
+                    .on_hover_text(aria);
                     if response.clicked() {
                         start = true;
                         response.request_focus();
@@ -562,10 +661,7 @@ impl SettingsView {
                 "recording-enabled",
                 "settings.recording.enabled_label",
                 "settings.recording.enabled_hint",
-                |ui, label| {
-                    ui.add(Checkbox::without_text(&mut value))
-                        .labelled_by(label)
-                },
+                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
             );
             if response.changed() {
                 recording.enabled = value;
@@ -662,10 +758,7 @@ impl SettingsView {
                 "history-enabled",
                 "settings.history.enabled_label",
                 "settings.history.enabled_hint",
-                |ui, label| {
-                    ui.add(Checkbox::without_text(&mut value))
-                        .labelled_by(label)
-                },
+                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
             );
             if response.changed() {
                 history.enabled = value;
@@ -726,7 +819,7 @@ impl SettingsView {
                 "settings.history.open_label",
                 "settings.history.open_hint",
                 |ui, _label| {
-                    if ui.button(i18n::t("settings.history.open_button")).clicked() {
+                    if design::action(ui, "history", &i18n::t("settings.history.open_button"), false).clicked() {
                         self.commands
                             .push(SettingsCommand::Open(WindowKey::History));
                     }
@@ -749,7 +842,11 @@ impl SettingsView {
     fn export_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
         let mut export = self.settings.export.clone();
 
-        ui.label(RichText::new(i18n::t("settings.export.beautify_title")).strong());
+        ui.label(
+            RichText::new(i18n::t("settings.export.beautify_title"))
+                .strong()
+                .variation("wght", 625.0),
+        );
         ui.label(RichText::new(i18n::t("settings.export.beautify_hint")).weak());
         ui.add_space(4.0);
 
@@ -763,10 +860,7 @@ impl SettingsView {
                 "export-apply-beautify",
                 "settings.export.apply_label",
                 "",
-                |ui, label| {
-                    ui.add(Checkbox::without_text(&mut value))
-                        .labelled_by(label)
-                },
+                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
             );
             if response.changed() {
                 export.apply_beautify = value;
@@ -786,22 +880,29 @@ impl SettingsView {
             "settings.export.preset.dusk",
         ]) {
             let mut preset = export.beautify.preset.clone();
-            let options = BEAUTIFY_PRESETS
+            let options = design::BEAUTIFY_PRESETS
                 .iter()
-                .map(|(id, label)| ((*id).to_string(), i18n::t(label)))
+                .map(|(id, label, ..)| ((*id).to_string(), i18n::t(label)))
                 .collect::<Vec<_>>();
             labeled_row(
                 ui,
                 "export-preset",
                 "settings.export.preset_label",
-                "settings.export.beautify_hint",
+                "",
                 |ui, _label| {
-                    radio_group(
+                    choices(
                         ui,
                         "export-preset-group",
                         &mut preset,
                         &options,
                         beautify_on,
+                        |ui, preset, label, selected| {
+                            let color = design::BEAUTIFY_PRESETS
+                                .iter()
+                                .find(|(id, ..)| *id == preset)
+                                .map(|(_, _, [r, g, b], _)| egui::Color32::from_rgb(*r, *g, *b));
+                            design::choice(ui, label, selected, color)
+                        },
                     );
                     ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
                 },
@@ -871,7 +972,7 @@ impl SettingsView {
                 "settings.export.shadow_label",
                 "settings.export.shadow_hint",
                 |ui, label| {
-                    ui.add_enabled(beautify_on, Checkbox::without_text(&mut value))
+                    ui.add_enabled(beautify_on, design::toggle(&mut value))
                         .labelled_by(label)
                 },
             );
@@ -885,7 +986,11 @@ impl SettingsView {
 
         ui.add_space(12.0);
         ui.separator();
-        ui.label(RichText::new(i18n::t("settings.section.naming")).strong());
+        ui.label(
+            RichText::new(i18n::t("settings.section.naming"))
+                .strong()
+                .variation("wght", 625.0),
+        );
         ui.add_space(4.0);
 
         if filter.row(
@@ -898,10 +1003,7 @@ impl SettingsView {
                 "export-use-template",
                 "settings.export.apply_template_label",
                 "settings.export.apply_template_hint",
-                |ui, label| {
-                    ui.add(Checkbox::without_text(&mut value))
-                        .labelled_by(label)
-                },
+                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
             );
             if response.changed() {
                 export.use_filename_template = value;
@@ -1012,7 +1114,16 @@ impl SettingsView {
                 "settings.appearance.label",
                 "settings.appearance.hint",
                 |ui, _label| {
-                    radio_group(ui, "appearance-theme-group", &mut mode, &options, true);
+                    choices(
+                        ui,
+                        "appearance-theme-group",
+                        &mut mode,
+                        &options,
+                        true,
+                        |ui, mode, label, selected| {
+                            design::theme_choice(ui, label, selected, *mode)
+                        },
+                    );
                     ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
                 },
             );
@@ -1044,7 +1155,22 @@ impl SettingsView {
                 "settings.appearance.accent_label",
                 "settings.appearance.accent_hint",
                 |ui, _label| {
-                    radio_group(ui, "appearance-accent-group", &mut accent, &options, true);
+                    let dark = ui.visuals().dark_mode;
+                    choices(
+                        ui,
+                        "appearance-accent-group",
+                        &mut accent,
+                        &options,
+                        true,
+                        |ui, accent, label, selected| {
+                            design::accent_choice(
+                                ui,
+                                label,
+                                selected,
+                                crate::ui::theme::Palette::new(*accent, dark).accent,
+                            )
+                        },
+                    );
                     ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
                 },
             );
@@ -1086,7 +1212,11 @@ impl SettingsView {
         }
 
         ui.separator();
-        ui.label(RichText::new(i18n::t("settings.autostart.title")).strong());
+        ui.label(
+            RichText::new(i18n::t("settings.autostart.title"))
+                .strong()
+                .variation("wght", 625.0),
+        );
         ui.add_space(4.0);
 
         if filter.row("settings.autostart.label", "settings.autostart.title") {
@@ -1103,10 +1233,7 @@ impl SettingsView {
                 "general-autostart",
                 "settings.autostart.label",
                 "",
-                |ui, label| {
-                    ui.add(Checkbox::without_text(&mut value))
-                        .labelled_by(label)
-                },
+                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
             );
             ui.label(RichText::new(help).weak());
             if response.changed() {
@@ -1128,10 +1255,7 @@ impl SettingsView {
                 "general-update-startup",
                 "settings.update.startup_label",
                 "settings.update.startup_hint",
-                |ui, label| {
-                    ui.add(Checkbox::without_text(&mut value))
-                        .labelled_by(label)
-                },
+                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
             );
             if response.changed() {
                 update.check_on_startup = value;
@@ -1149,10 +1273,7 @@ impl SettingsView {
                 "general-pin-restore",
                 "settings.pin.restore_label",
                 "settings.pin.restore_hint",
-                |ui, label| {
-                    ui.add(Checkbox::without_text(&mut value))
-                        .labelled_by(label)
-                },
+                |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
             );
             if response.changed() {
                 pin.restore = value;
@@ -1163,7 +1284,11 @@ impl SettingsView {
         }
 
         ui.separator();
-        ui.label(RichText::new(i18n::t("settings.help.title")).strong());
+        ui.label(
+            RichText::new(i18n::t("settings.help.title"))
+                .strong()
+                .variation("wght", 625.0),
+        );
         ui.add_space(4.0);
 
         if filter.row("settings.help.label", "settings.help.hint") {
@@ -1207,7 +1332,7 @@ impl SettingsView {
     }
 
     fn about_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
-        ui.label(RichText::new("Cropmark").heading());
+        design::brand(ui);
         ui.label(RichText::new(i18n::t("settings.about.hint")).weak());
         ui.add_space(10.0);
 
@@ -1216,7 +1341,11 @@ impl SettingsView {
             "settings.about.version_label",
         ) {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(i18n::t("settings.about.version_label")).strong());
+                ui.label(
+                    RichText::new(i18n::t("settings.about.version_label"))
+                        .strong()
+                        .variation("wght", 625.0),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(format!("v{}", crate::updates::current_version()));
                 });
@@ -1225,7 +1354,11 @@ impl SettingsView {
         }
 
         if filter.row("settings.update.check_label", "settings.update.check_hint") {
-            ui.label(RichText::new(i18n::t("settings.update.check_label")).strong());
+            ui.label(
+                RichText::new(i18n::t("settings.update.check_label"))
+                    .strong()
+                    .variation("wght", 625.0),
+            );
             ui.label(RichText::new(i18n::t("settings.update.check_hint")).weak());
             ui.add_space(4.0);
             let install_version = match &self.update.result {
@@ -1237,7 +1370,10 @@ impl SettingsView {
             ui.horizontal_wrapped(|ui| {
                 let checking = self.update.checking;
                 if ui
-                    .add_enabled(!checking, Button::new(i18n::t("settings.update.button")))
+                    .add_enabled(
+                        !checking,
+                        design::primary(ui, i18n::t("settings.update.button")),
+                    )
                     .clicked()
                 {
                     self.start_update_check();
@@ -1272,7 +1408,11 @@ impl SettingsView {
         }
 
         if filter.row("settings.about.quit_label", "settings.about.quit_hint") {
-            ui.label(RichText::new(i18n::t("settings.about.quit_label")).strong());
+            ui.label(
+                RichText::new(i18n::t("settings.about.quit_label"))
+                    .strong()
+                    .variation("wght", 625.0),
+            );
             ui.label(RichText::new(i18n::t("settings.about.quit_hint")).weak());
             let armed = self.quit_armed_at.is_some();
             let text = if armed {
@@ -1280,7 +1420,12 @@ impl SettingsView {
             } else {
                 i18n::t("settings.about.quit_button")
             };
-            if ui.add(Button::new(text)).clicked() {
+            if ui
+                .add(Button::new(
+                    RichText::new(text).color(ui.visuals().error_fg_color),
+                ))
+                .clicked()
+            {
                 if armed {
                     self.quit_armed_at = None;
                     self.commands.push(SettingsCommand::Quit);

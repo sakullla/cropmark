@@ -31,6 +31,7 @@ use crate::record::{
 };
 use crate::settings::RecordingSettings;
 
+use super::design;
 use super::video::{format_time, VideoView};
 
 /// native 宿主暂存的停止预览：保存/丢弃前只留在临时文件里。
@@ -278,7 +279,7 @@ pub struct RecordView {
     confirm: Option<DiscardTarget>,
     preview: Option<PreviewState>,
     settings: RecordingSettings,
-    size_request: Option<Vec2>,
+    last_requested_size: Option<Vec2>,
     focused: Option<Id>,
     dirty: bool,
 }
@@ -302,7 +303,7 @@ impl RecordView {
             confirm: None,
             preview: None,
             settings,
-            size_request: Some(Vec2::new(CONTROL_WIDTH, COMPACT_HEIGHT)),
+            last_requested_size: None,
             focused: None,
             dirty: true,
         }
@@ -315,11 +316,17 @@ impl RecordView {
         interactive: bool,
         settings: RecordingSettings,
     ) {
+        let new_pending = pending.iter().any(|item| {
+            !self
+                .pending
+                .iter()
+                .any(|old| old.temp_path == item.temp_path)
+        });
         self.status = status;
         self.pending = pending;
         self.interactive = interactive;
         self.settings = settings;
-        if !self.pending.is_empty() {
+        if new_pending {
             self.expanded = true;
         }
         self.dirty = true;
@@ -347,6 +354,10 @@ impl RecordView {
 
     pub fn is_interactive(&self) -> bool {
         self.interactive
+    }
+
+    pub fn confirming_discard(&self) -> bool {
+        self.confirm.is_some()
     }
 
     pub fn is_expanded(&self) -> bool {
@@ -411,7 +422,12 @@ impl RecordView {
 
     /// 控制条高度变化：运行时据此调整窗口内尺寸。
     pub fn take_size_request(&mut self) -> Option<Vec2> {
-        self.size_request.take()
+        let desired = Vec2::new(CONTROL_WIDTH, self.desired_height());
+        if self.last_requested_size == Some(desired) {
+            return None;
+        }
+        self.last_requested_size = Some(desired);
+        Some(desired)
     }
 
     pub fn has_work(&self) -> bool {
@@ -421,14 +437,12 @@ impl RecordView {
     pub fn toggle_expanded(&mut self) {
         self.expanded = !self.expanded;
         self.dirty = true;
-        self.size_request = Some(Vec2::new(CONTROL_WIDTH, self.desired_height()));
     }
 
     pub fn set_expanded(&mut self, expanded: bool) {
         if self.expanded != expanded {
             self.expanded = expanded;
             self.dirty = true;
-            self.size_request = Some(Vec2::new(CONTROL_WIDTH, self.desired_height()));
         }
     }
 
@@ -525,7 +539,7 @@ impl RecordView {
     }
 
     fn desired_height(&self) -> f32 {
-        if !self.expanded && self.pending.is_empty() {
+        if !self.expanded {
             return COMPACT_HEIGHT;
         }
         let mut height = 96.0;
@@ -568,17 +582,30 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
     let phase = status.as_ref().map(|status| status.phase);
 
     egui::Frame::default()
-        .inner_margin(egui::Margin::symmetric(10, 8))
+        .fill(ui.visuals().window_fill)
+        .stroke(ui.visuals().window_stroke)
+        .inner_margin(egui::Margin::symmetric(12, 3))
         .show(ui, |ui| {
+            ui.set_min_height(ui.available_height());
+            ui.spacing_mut().item_spacing.y = 3.0;
             ui.horizontal(|ui| {
-                ui.label(RichText::new(i18n::t("record.bar.time_title")).small());
+                let indicator = match phase {
+                    Some(RecordingPhase::Recording) => egui::Color32::from_rgb(235, 63, 80),
+                    Some(RecordingPhase::Paused) => egui::Color32::from_rgb(234, 155, 26),
+                    _ => ui.visuals().hyperlink_color,
+                };
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(r.center(), 8.0, indicator.gamma_multiply(0.16));
+                ui.painter().circle_filled(r.center(), 4.5, indicator);
                 let elapsed = status.as_ref().map(|status| status.elapsed_ms).unwrap_or(0);
                 let limit = MAX_RECORDING_MS;
-                ui.label(RichText::new(format!(
-                    "{} / {}",
-                    format_time(elapsed),
-                    format_time(limit)
-                )));
+                ui.label(
+                    RichText::new(format!("{} / {}", format_time(elapsed), format_time(limit)))
+                        .size(15.0)
+                        .variation("wght", 620.0),
+                )
+                .on_hover_text(i18n::t("record.bar.time_title"));
                 if let Some(label) = view.phase_label() {
                     ui.label(RichText::new(label).small());
                 }
@@ -593,9 +620,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let expand = expand_label(view.expanded);
-                    if ui
-                        .button(expand)
-                        .on_hover_text(i18n::t("record.bar.toggle_title"))
+                    if design::icon_button(ui, if view.expanded { "up" } else { "down" }, &expand)
                         .clicked()
                     {
                         commands.push(RecordCommand::ToggleExpanded);
@@ -614,10 +639,14 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
             let idle_error = view.idle_error();
 
             ui.horizontal(|ui| {
-                if recording && ui.button(i18n::t("record.bar.pause")).clicked() {
+                if recording
+                    && design::action(ui, "pause", &i18n::t("record.bar.pause"), false).clicked()
+                {
                     commands.push(RecordCommand::Pause);
                 }
-                if paused && ui.button(i18n::t("record.bar.resume")).clicked() {
+                if paused
+                    && design::action(ui, "play", &i18n::t("record.bar.resume"), false).clicked()
+                {
                     commands.push(RecordCommand::Resume);
                 }
                 if matches!(phase, Some(RecordingPhase::Ready))
@@ -631,7 +660,21 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                     } else {
                         i18n::t("record.bar.stop")
                     };
-                    let button = ui.add_enabled(status.is_some(), egui::Button::new(label));
+                    let stop = if cancelling {
+                        egui::Button::new(label)
+                    } else {
+                        egui::Button::new(
+                            RichText::new(label)
+                                .color(egui::Color32::WHITE)
+                                .variation("wght", 550.0),
+                        )
+                        .fill(egui::Color32::from_rgb(194, 43, 64))
+                        .stroke(egui::Stroke::NONE)
+                    };
+                    let button = ui.add_enabled(
+                        status.is_some(),
+                        stop.min_size(egui::vec2(106.0, 31.0)).corner_radius(9),
+                    );
                     if button
                         .on_hover_text(if cancelling {
                             i18n::t("record.bar.cancel_title")
@@ -644,7 +687,10 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                     }
                 }
                 if reviewing {
-                    if ui.button(i18n::t("record.bar.save")).clicked() {
+                    if ui
+                        .add(super::design::primary(ui, i18n::t("record.bar.save")))
+                        .clicked()
+                    {
                         commands.push(RecordCommand::SavePreview);
                     }
                     if ui.button(i18n::t("record.pending.discard")).clicked() {
@@ -664,8 +710,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                     } else {
                         i18n::t("record.bar.draw")
                     };
-                    if ui
-                        .button(draw)
+                    if design::action(ui, "edit", &draw, false)
                         .on_hover_text(if view.interactive {
                             i18n::t("record.bar.draw_done_title")
                         } else {
@@ -684,7 +729,8 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                 } else {
                     ui.visuals().weak_text_color()
                 };
-                ui.label(RichText::new(text).small().color(color));
+                ui.add(egui::Label::new(RichText::new(&text).small().color(color)).truncate())
+                    .on_hover_text(text);
             }
 
             if view.expanded {
@@ -788,10 +834,6 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
         }
     }
 
-    let desired = Vec2::new(CONTROL_WIDTH, view.desired_height());
-    if view.size_request != Some(desired) {
-        view.size_request = Some(desired);
-    }
     view.focused = ui.ctx().memory(|memory| memory.focused());
     if view.status.is_some() || view.preview.is_some() {
         let preview_playing = view

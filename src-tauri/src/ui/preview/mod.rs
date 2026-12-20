@@ -39,47 +39,9 @@ pub const ZOOM_STEPS: [f32; 11] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0
 pub const MIN_CROP_EDGE: u32 = 8;
 const STATUS_HIDE: Duration = Duration::from_millis(3_600);
 const OCR_PANEL_WIDTH: f32 = 320.0;
-const RAIL_WIDTH: f32 = 78.0;
+const RAIL_WIDTH: f32 = 60.0;
 
-/// 美化快捷预设；id/渐变端点与 `crate::beautify` 的预设一致。
-const BEAUTIFY_PRESETS: [(&str, &str, [u8; 3], [u8; 3]); 6] = [
-    (
-        "paper",
-        "settings.export.preset.paper",
-        [0xF4, 0xF1, 0xEA],
-        [0xF4, 0xF1, 0xEA],
-    ),
-    (
-        "slate",
-        "settings.export.preset.slate",
-        [0x33, 0x41, 0x55],
-        [0x33, 0x41, 0x55],
-    ),
-    (
-        "ink",
-        "settings.export.preset.ink",
-        [0x0B, 0x12, 0x20],
-        [0x0B, 0x12, 0x20],
-    ),
-    (
-        "dawn",
-        "settings.export.preset.dawn",
-        [0xFD, 0xE6, 0x8A],
-        [0xFB, 0x71, 0x85],
-    ),
-    (
-        "ocean",
-        "settings.export.preset.ocean",
-        [0x38, 0xBD, 0xF8],
-        [0x1E, 0x3A, 0x8A],
-    ),
-    (
-        "dusk",
-        "settings.export.preset.dusk",
-        [0x31, 0x2E, 0x81],
-        [0xF4, 0x72, 0xB6],
-    ),
-];
+use crate::ui::design::{self, BEAUTIFY_PRESETS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum ZoomMode {
@@ -543,7 +505,17 @@ impl PreviewView {
         }
         match self.zoom {
             ZoomMode::Manual(scale) => scale.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]),
-            ZoomMode::Fit => (rect.width() / size.x).min(rect.height() / size.y).min(1.0),
+            ZoomMode::Fit => {
+                let output = if self.export.apply_beautify {
+                    let layout =
+                        crate::beautify::layout(self.size.0, self.size.1, &self.export.beautify);
+                    Vec2::new(layout.output_width as f32, layout.output_height as f32)
+                } else {
+                    size
+                };
+                let margin = (rect.width().min(rect.height()) * 0.04).min(18.0);
+                (rect.shrink(margin).size() / output).min_elem().min(1.0)
+            }
         }
     }
 
@@ -693,14 +665,21 @@ pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
     keyboard(root, view, &mut commands, &mut close);
 
     egui::Panel::top("preview-top")
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
+        .frame(
+            egui::Frame::new()
+                .fill(root.visuals().window_fill)
+                .inner_margin(egui::Margin::symmetric(16, 10)),
+        )
         .show(root, |ui| {
             top_bar(ui, view, &mut commands, &mut close);
-            note_ui(ui, view);
         });
 
     egui::Panel::bottom("preview-status")
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 4)))
+        .frame(
+            egui::Frame::new()
+                .fill(root.visuals().window_fill)
+                .inner_margin(egui::Margin::symmetric(16, 4)),
+        )
         .show(root, |ui| {
             status_bar(ui, view, &mut commands);
         });
@@ -708,7 +687,11 @@ pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
     egui::Panel::left("preview-rail")
         .exact_size(RAIL_WIDTH)
         .resizable(false)
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 4)))
+        .frame(
+            egui::Frame::new()
+                .fill(root.visuals().window_fill)
+                .inner_margin(egui::Margin::symmetric(10, 12)),
+        )
         .show(root, |ui| {
             rail(ui, view, &mut commands);
         });
@@ -718,8 +701,9 @@ pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
             .exact_size(OCR_PANEL_WIDTH)
             .resizable(false)
             .frame(
-                egui::Frame::side_top_panel(&ui_style(root))
-                    .inner_margin(egui::Margin::symmetric(8, 6)),
+                egui::Frame::new()
+                    .fill(root.visuals().window_fill)
+                    .inner_margin(egui::Margin::same(16)),
             )
             .show(root, |ui| {
                 if view.ocr.open {
@@ -768,9 +752,19 @@ pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
     }
 
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 4)))
+        .frame(
+            egui::Frame::new()
+                .fill(root.visuals().panel_fill)
+                .inner_margin(egui::Margin::symmetric(12, 10)),
+        )
         .show(root, |ui| {
-            context_bar(ui, view, &mut commands);
+            design::sheet(ui)
+                .corner_radius(12)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    context_bar(ui, view, &mut commands);
+                });
             canvas(ui, view, &mut commands);
         });
 
@@ -784,17 +778,6 @@ pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
     } else {
         PreviewOutcome::Commands(commands)
     }
-}
-
-mod command_shortcuts {
-    pub const COPY: &str = "Ctrl/⌘+C";
-    pub const SAVE: &str = "Ctrl/⌘+S";
-    pub const PIN: &str = "I";
-    pub const CROP: &str = "V";
-}
-
-fn ui_style(root: &Ui) -> egui::Style {
-    root.style().as_ref().clone()
 }
 
 fn keyboard(
@@ -967,9 +950,16 @@ fn top_bar(
     commands: &mut Vec<PreviewCommand>,
     close: &mut bool,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.heading("Cropmark");
-        if view.size.0 > 0 {
+    ui.horizontal(|ui| {
+        let wide = ui.available_width() > 765.0;
+        if wide {
+            design::brand(ui);
+        } else {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+            design::paint(ui, "brand", r.center(), r.size(), Color32::WHITE);
+        }
+        if wide && view.size.0 > 0 {
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(i18n::tp(
                     "preview.zoom.dimensions",
@@ -978,76 +968,87 @@ fn top_bar(
                         ("height", &view.size.1.to_string()),
                     ],
                 ))
-                .color(ui.visuals().weak_text_color()),
+                .size(12.5)
+                .weak(),
             );
         }
-        ui.separator();
-        // “再来一次”只属于长截图会话本身，而不是开启长截图功能后的所有预览。
-        if view.mode == CaptureMode::LongCapture
-            && view.long_capture
-            && ui
-                .add_enabled(
-                    !view.busy,
-                    egui::Button::new(i18n::t("preview.action.again")),
-                )
-                .on_hover_text(i18n::t("preview.action.again_title"))
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if design::icon_button(ui, "close", &i18n::t("preview.close")).clicked() {
+                *close = true;
+            }
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(!view.busy, |ui: &mut Ui| {
+                    design::action(ui, "copy", &i18n::t("preview.action.copy"), true)
+                })
+                .on_hover_text(i18n::t("preview.action.copy_title"))
                 .clicked()
-        {
-            commands.push(PreviewCommand::CaptureAgain);
-        }
-        if view.writeback.is_some()
-            && ui
-                .add_enabled(
-                    !view.busy,
-                    egui::Button::new(i18n::t("preview.action.update_pin")),
-                )
-                .on_hover_text(i18n::t("preview.action.update_pin_title"))
+            {
+                commands.push(PreviewCommand::Copy);
+            }
+            if ui
+                .add_enabled(!view.busy, |ui: &mut Ui| {
+                    design::action(ui, "save", &i18n::t("preview.action.save"), false)
+                })
+                .on_hover_text(i18n::t("preview.action.save_title"))
                 .clicked()
-        {
-            commands.push(PreviewCommand::UpdatePin);
-        }
-        if ui
-            .add_enabled(!view.busy, egui::Button::new(i18n::t("preview.action.pin")))
-            .on_hover_text(i18n::t("preview.action.pin_title"))
-            .clicked()
-        {
-            commands.push(PreviewCommand::Pin);
-        }
-        if ui
-            .add_enabled(
-                !view.busy,
-                egui::Button::new(i18n::t("preview.action.save")),
+            {
+                commands.push(PreviewCommand::Save);
+            }
+            if ui
+                .add_enabled(!view.busy, |ui: &mut Ui| {
+                    design::action(ui, "pin", &i18n::t("preview.action.pin"), false)
+                })
+                .on_hover_text(i18n::t("preview.action.pin_title"))
+                .clicked()
+            {
+                commands.push(PreviewCommand::Pin);
+            }
+            ui.separator();
+            if design::action(
+                ui,
+                "down",
+                &quality_label(view.export.quality),
+                view.quality_open,
             )
-            .on_hover_text(i18n::t("preview.action.save_title"))
-            .clicked()
-        {
-            commands.push(PreviewCommand::Save);
-        }
-        if ui
-            .button(quality_label(view.export.quality))
             .on_hover_text(i18n::t("preview.quality.group"))
             .clicked()
-        {
-            view.quality_open = !view.quality_open;
-            view.dirty = true;
-        }
-        if ui
-            .add_enabled(
-                !view.busy,
-                egui::Button::new(RichText::new(i18n::t("preview.action.copy")).strong()),
-            )
-            .on_hover_text(i18n::t("preview.action.copy_title"))
-            .clicked()
-        {
-            commands.push(PreviewCommand::Copy);
-        }
-        if ui
-            .button(i18n::t("preview.close"))
-            .on_hover_text(i18n::t("preview.close"))
-            .clicked()
-        {
-            *close = true;
-        }
+            {
+                view.quality_open = !view.quality_open;
+                view.dirty = true;
+            }
+            if wide {
+                ui.label(
+                    RichText::new(i18n::t("preview.quality.label"))
+                        .size(13.0)
+                        .weak(),
+                );
+            }
+            if view.writeback.is_some()
+                && ui
+                    .add_enabled(
+                        !view.busy,
+                        egui::Button::new(i18n::t("preview.action.update_pin")),
+                    )
+                    .on_hover_text(i18n::t("preview.action.update_pin_title"))
+                    .clicked()
+            {
+                commands.push(PreviewCommand::UpdatePin);
+            }
+            if view.mode == CaptureMode::LongCapture
+                && view.long_capture
+                && ui
+                    .add_enabled(
+                        !view.busy,
+                        egui::Button::new(i18n::t("preview.action.again")),
+                    )
+                    .on_hover_text(i18n::t("preview.action.again_title"))
+                    .clicked()
+            {
+                commands.push(PreviewCommand::CaptureAgain);
+            }
+        });
     });
     if view.quality_open {
         ui.horizontal_wrapped(|ui| {
@@ -1140,10 +1141,15 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
     // 永远停在识别中。
     if ocr_enabled
         && ui
-            .add_enabled(
-                !view.busy,
-                egui::Button::new(i18n::t("preview.action.ocr")).selected(view.ocr.open),
-            )
+            .add_enabled(!view.busy, |ui: &mut Ui| {
+                crate::ui::design::nav(
+                    ui,
+                    "ocr",
+                    &i18n::t("preview.action.ocr"),
+                    view.ocr.open,
+                    32.0,
+                )
+            })
             .on_hover_text(i18n::t("preview.action.ocr_title"))
             .clicked()
     {
@@ -1158,10 +1164,9 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
     }
     if qr_enabled
         && ui
-            .add_enabled(
-                !view.busy,
-                egui::Button::new(i18n::t("preview.action.qr")).selected(view.qr.open),
-            )
+            .add_enabled(!view.busy, |ui: &mut Ui| {
+                crate::ui::design::nav(ui, "qr", &i18n::t("preview.action.qr"), view.qr.open, 32.0)
+            })
             .on_hover_text(i18n::t("preview.action.qr_title"))
             .clicked()
     {
@@ -1177,10 +1182,15 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
     // 录制内容不支持旋转/裁剪（旧版 recordingContent 语义）。
     let recording = view.mode == CaptureMode::Recording;
     let crop_response = ui
-        .add_enabled(
-            !view.busy && !recording,
-            egui::Button::new(i18n::t("preview.action.crop")).selected(view.crop.is_some()),
-        )
+        .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
+            crate::ui::design::nav(
+                ui,
+                "crop",
+                &i18n::t("preview.action.crop"),
+                view.crop.is_some(),
+                32.0,
+            )
+        })
         .on_hover_text(if recording {
             i18n::t("preview.action.recording_disabled")
         } else {
@@ -1194,10 +1204,15 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
         }
     }
     if ui
-        .add_enabled(
-            !view.busy && !recording,
-            egui::Button::new(i18n::t("preview.action.rotate_left")),
-        )
+        .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
+            crate::ui::design::nav(
+                ui,
+                "left",
+                &i18n::t("preview.action.rotate_left"),
+                false,
+                32.0,
+            )
+        })
         .on_hover_text(if recording {
             i18n::t("preview.action.recording_disabled")
         } else {
@@ -1208,10 +1223,15 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
         commands.push(PreviewCommand::RotateLeft);
     }
     if ui
-        .add_enabled(
-            !view.busy && !recording,
-            egui::Button::new(i18n::t("preview.action.rotate_right")),
-        )
+        .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
+            crate::ui::design::nav(
+                ui,
+                "right",
+                &i18n::t("preview.action.rotate_right"),
+                false,
+                32.0,
+            )
+        })
         .on_hover_text(if recording {
             i18n::t("preview.action.recording_disabled")
         } else {
@@ -1221,27 +1241,11 @@ fn rail_body(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewComm
     {
         commands.push(PreviewCommand::RotateRight);
     }
-    if ui
-        .add_enabled(!view.busy, egui::Button::new(i18n::t("preview.tool.undo")))
-        .clicked()
-    {
-        if !view.editor.undo() && view.transform_can_undo {
-            commands.push(PreviewCommand::UndoTransform);
-        }
-        view.dirty = true;
-    }
-    if ui
-        .add_enabled(!view.busy, egui::Button::new(i18n::t("preview.tool.redo")))
-        .clicked()
-    {
-        if !view.editor.redo() && view.transform_can_redo {
-            commands.push(PreviewCommand::RedoTransform);
-        }
-        view.dirty = true;
-    }
 }
 
 fn context_bar(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand>) {
+    ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
+    ui.spacing_mut().item_spacing.x = 4.0;
     ui.horizontal_wrapped(|ui| {
         // 变换/识别进行中不接受样式或标注历史编辑，避免中途状态被结果覆盖。
         let style_changed = ui
@@ -1251,10 +1255,16 @@ fn context_bar(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCo
             view.style_touched = true;
             view.dirty = true;
         }
-        ui.separator();
         let enabled = view.export.apply_beautify;
         if ui
-            .add(egui::Button::new(i18n::t("preview.beautify.toggle")).selected(enabled))
+            .add(|ui: &mut Ui| {
+                let label = i18n::t("preview.beautify.toggle");
+                if ui.available_size_before_wrap().x < 205.0 && !enabled {
+                    design::icon_button(ui, "magic", &label)
+                } else {
+                    design::action(ui, "magic", &label, enabled)
+                }
+            })
             .on_hover_text(i18n::t("preview.beautify.toggle_title"))
             .clicked()
         {
@@ -1275,7 +1285,7 @@ fn context_bar(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCo
                     ui.painter().circle_stroke(
                         rect.center(),
                         7.5,
-                        Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                        Stroke::new(1.5, ui.visuals().text_color()),
                     );
                 }
                 let label = i18n::t(label_key);
@@ -1290,13 +1300,16 @@ fn context_bar(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCo
                 }
             }
         }
+        // Keep the three edit actions together when styles take up the whole row.
+        if ui.available_size_before_wrap().x < 3.0 * 30.0 + 2.0 * ui.spacing().item_spacing.x {
+            ui.end_row();
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let delete_enabled = !view.busy && view.editor.selected_index().is_some();
             if ui
-                .add_enabled(
-                    delete_enabled,
-                    egui::Button::new(i18n::t("preview.tool.delete")),
-                )
+                .add_enabled(delete_enabled, |ui: &mut Ui| {
+                    design::icon_button(ui, "trash", &i18n::t("preview.tool.delete"))
+                })
                 .on_hover_text(i18n::t("preview.tool.delete_title"))
                 .clicked()
                 && view.editor.delete_selected()
@@ -1304,17 +1317,25 @@ fn context_bar(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCo
                 view.dirty = true;
             }
             if ui
-                .add_enabled(!view.busy, egui::Button::new(i18n::t("preview.tool.redo")))
+                .add_enabled(!view.busy, |ui: &mut Ui| {
+                    design::icon_button(ui, "redo", &i18n::t("preview.tool.redo"))
+                })
                 .clicked()
             {
-                view.editor.redo();
+                if !view.editor.redo() && view.transform_can_redo {
+                    commands.push(PreviewCommand::RedoTransform);
+                }
                 view.dirty = true;
             }
             if ui
-                .add_enabled(!view.busy, egui::Button::new(i18n::t("preview.tool.undo")))
+                .add_enabled(!view.busy, |ui: &mut Ui| {
+                    design::icon_button(ui, "undo", &i18n::t("preview.tool.undo"))
+                })
                 .clicked()
             {
-                view.editor.undo();
+                if !view.editor.undo() && view.transform_can_undo {
+                    commands.push(PreviewCommand::UndoTransform);
+                }
                 view.dirty = true;
             }
         });
@@ -1322,52 +1343,34 @@ fn context_bar(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCo
 }
 
 fn status_bar(ui: &mut Ui, view: &mut PreviewView, _commands: &mut Vec<PreviewCommand>) {
-    ui.horizontal_wrapped(|ui| {
-        if view.size.0 > 0 {
-            ui.label(i18n::tp(
-                "preview.zoom.dimensions",
-                &[
-                    ("width", &view.size.0.to_string()),
-                    ("height", &view.size.1.to_string()),
-                ],
-            ));
-        }
-        ui.separator();
-        for (keys, label) in [
-            (command_shortcuts::COPY, "preview.shortcuts.copy"),
-            (command_shortcuts::SAVE, "preview.shortcuts.save"),
-            (command_shortcuts::PIN, "preview.shortcuts.pin"),
-            (command_shortcuts::CROP, "preview.shortcuts.crop"),
-        ] {
-            ui.label(format!("{keys} {}", i18n::t(label)));
-        }
+    ui.horizontal(|ui| {
+        let room = (ui.available_width() - 208.0).max(60.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(room, 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.5));
+                note_ui(ui, view);
+            },
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
             let rect = if view.canvas_rect.width() > 0.0 {
                 view.canvas_rect
             } else {
                 ui.ctx().content_rect()
             };
-            let percent = view.zoom_percent(rect);
-            if ui
-                .button(i18n::t("preview.zoom.in"))
-                .on_hover_text(i18n::t("preview.zoom.in"))
-                .clicked()
-            {
+            if design::icon_button(ui, "plus", &i18n::t("preview.zoom.in")).clicked() {
                 view.zoom_step(rect, true, None);
             }
-            if ui
-                .button(i18n::t("preview.zoom.out"))
-                .on_hover_text(i18n::t("preview.zoom.out"))
-                .clicked()
-            {
-                view.zoom_step(rect, false, None);
-            }
+            let percent = view.zoom_percent(rect);
+            let label = if view.is_fit() {
+                format!("{}  {percent:.0}%", i18n::t("preview.zoom.fit"))
+            } else {
+                format!("{percent:.0}%")
+            };
             let toggle = ui
-                .button(if view.is_fit() {
-                    i18n::t("preview.zoom.fit")
-                } else {
-                    format!("{percent:.0}%")
-                })
+                .add(egui::Button::new(RichText::new(label).size(12.5)).frame(false))
                 .on_hover_text(i18n::t("preview.zoom.toggle_title"));
             toggle.widget_info(|| {
                 egui::WidgetInfo::labeled(
@@ -1378,6 +1381,9 @@ fn status_bar(ui: &mut Ui, view: &mut PreviewView, _commands: &mut Vec<PreviewCo
             });
             if toggle.clicked() {
                 view.toggle_fit(rect);
+            }
+            if design::icon_button(ui, "minus", &i18n::t("preview.zoom.out")).clicked() {
+                view.zoom_step(rect, false, None);
             }
         });
     });
@@ -1428,7 +1434,18 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     }
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(0x0d, 0x11, 0x18));
+    if view.load_error.is_none() && view.loaded && !view.export.apply_beautify {
+        let transform = view.frame_view(rect);
+        let bounds = Rect::from_min_size(transform.origin, view.image_size() * transform.scale);
+        ui.painter().with_clip_rect(rect).add(
+            egui::epaint::RectShape::filled(
+                bounds.translate(Vec2::new(0.0, 4.0)),
+                2,
+                Color32::from_black_alpha(40),
+            )
+            .with_blur_width(16.0),
+        );
+    }
 
     if view.load_error.is_some() || !view.loaded {
         painter.text(
@@ -1438,7 +1455,7 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
                 .clone()
                 .unwrap_or_else(|| i18n::t("preview.note.loading")),
             egui::FontId::proportional(14.0),
-            Color32::from_gray(200),
+            ui.visuals().weak_text_color(),
         );
         if ui
             .put(

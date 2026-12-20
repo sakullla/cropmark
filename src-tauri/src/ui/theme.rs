@@ -1,8 +1,7 @@
 //! 原生窗口主题。
 //!
 //! 沿用设置中的 `system | light | dark` 与五种强调色，首帧就用最终配色，
-//! 不经过 WebView。色值对齐 `src/styles/app.css` 的冷雾Neutral/工作室钴蓝
-//! 令牌；强调色只负责选中、主操作与焦点。
+//! 侧栏、分组与工具栏共用一组明暗层级。
 
 use egui::{Color32, CornerRadius, Stroke, Visuals};
 
@@ -105,13 +104,13 @@ impl Accent {
     fn colors(self, dark: bool) -> (Color32, Color32, Color32) {
         match (self, dark) {
             (Self::Cobalt, false) => (
-                rgb(0x31, 0x54, 0xe8),
-                rgb(0xea, 0xef, 0xff),
+                rgb(0x09, 0x74, 0xe6),
+                rgb(0xe7, 0xf2, 0xff),
                 rgb(0xff, 0xff, 0xff),
             ),
             (Self::Cobalt, true) => (
-                rgb(0x7c, 0xa4, 0xff),
-                rgb(0x1b, 0x2a, 0x52),
+                rgb(0x69, 0xb2, 0xff),
+                rgb(0x21, 0x3e, 0x5e),
                 rgb(0x07, 0x12, 0x2b),
             ),
             (Self::Iris, false) => (
@@ -186,7 +185,29 @@ impl Theme {
 
     /// 把主题写入 egui 上下文；窗口首帧之前调用即可避免闪色。
     pub fn apply(self, context: &egui::Context, system_dark: bool) {
-        context.set_visuals(self.palette(system_dark).visuals());
+        let palette = self.palette(system_dark);
+        context.set_theme(if palette.is_dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+        context.global_style_mut(|style| {
+            style.visuals = palette.visuals();
+            for (kind, size) in [
+                (egui::TextStyle::Heading, 21.0),
+                (egui::TextStyle::Body, 14.0),
+                (egui::TextStyle::Button, 14.0),
+                (egui::TextStyle::Small, 12.0),
+            ] {
+                style
+                    .text_styles
+                    .insert(kind, egui::FontId::proportional(size));
+            }
+            style.spacing.button_padding = egui::vec2(9.0, 5.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.interact_size.y = 28.0;
+            style.animation_time = 0.16;
+        });
     }
 }
 
@@ -210,23 +231,23 @@ impl Palette {
         let (accent, accent_soft, on_accent) = accent.colors(dark);
         let (bg, panel, card, ink, muted, line, hover) = if dark {
             (
-                rgb(0x0e, 0x10, 0x16),
-                rgb(0x14, 0x17, 0x20),
-                rgb(0x1a, 0x1e, 0x28),
-                rgb(0xf0, 0xf3, 0xf9),
-                rgb(0x9a, 0xa4, 0xb5),
-                rgb(0x2a, 0x31, 0x3f),
-                rgb(0x21, 0x27, 0x36),
+                rgb(0x20, 0x21, 0x25),
+                rgb(0x27, 0x28, 0x2d),
+                rgb(0x30, 0x31, 0x36),
+                rgb(0xf5, 0xf5, 0xf7),
+                rgb(0xb2, 0xb3, 0xbb),
+                rgb(0x40, 0x41, 0x47),
+                rgb(0x39, 0x3b, 0x41),
             )
         } else {
             (
-                rgb(0xf4, 0xf5, 0xf8),
-                rgb(0xf9, 0xfa, 0xfc),
+                rgb(0xf7, 0xf8, 0xfa),
+                rgb(0xef, 0xf1, 0xf5),
                 rgb(0xff, 0xff, 0xff),
-                rgb(0x11, 0x14, 0x1c),
-                rgb(0x5a, 0x63, 0x72),
-                rgb(0xe3, 0xe6, 0xee),
-                rgb(0xef, 0xf1, 0xf6),
+                rgb(0x22, 0x23, 0x29),
+                rgb(0x68, 0x6a, 0x73),
+                rgb(0xe5, 0xe6, 0xea),
+                rgb(0xeb, 0xed, 0xf2),
             )
         };
         Self {
@@ -251,7 +272,7 @@ impl Palette {
             Visuals::light()
         };
         visuals.dark_mode = self.is_dark;
-        visuals.override_text_color = Some(self.ink);
+        visuals.override_text_color = None;
         visuals.weak_text_color = Some(self.muted);
         visuals.panel_fill = self.panel;
         visuals.window_fill = self.card;
@@ -267,7 +288,7 @@ impl Palette {
         visuals.widgets.noninteractive.bg_fill = self.panel;
         visuals.widgets.noninteractive.weak_bg_fill = self.panel;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.line);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.muted);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.ink);
 
         visuals.widgets.inactive.weak_bg_fill = self.card;
         visuals.widgets.inactive.bg_fill = self.line;
@@ -282,9 +303,18 @@ impl Palette {
         visuals.widgets.active.weak_bg_fill = self.accent_soft;
         visuals.widgets.active.bg_fill = self.accent;
         visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.accent);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.on_accent);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.ink);
 
         visuals.widgets.open = visuals.widgets.hovered;
+        for widget in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.corner_radius = CornerRadius::same(7);
+            widget.expansion = 0.0;
+        }
         visuals
     }
 }
@@ -340,7 +370,7 @@ mod tests {
         }
         assert_eq!(
             Accent::Cobalt.accent_color(false),
-            Color32::from_rgb(0x31, 0x54, 0xe8)
+            Color32::from_rgb(0x09, 0x74, 0xe6)
         );
         assert_eq!(
             Accent::Jade.accent_color(true),
@@ -367,7 +397,9 @@ mod tests {
         let visuals = palette.visuals();
         assert_eq!(visuals.panel_fill, palette.panel);
         assert_eq!(visuals.selection.bg_fill, palette.accent);
-        assert_eq!(visuals.override_text_color, Some(palette.ink));
+        assert_eq!(visuals.text_color(), palette.ink);
+        assert_eq!(visuals.strong_text_color(), palette.ink);
+        assert_eq!(visuals.selection.stroke.color, palette.on_accent);
         assert!(visuals.dark_mode);
     }
 }

@@ -165,15 +165,14 @@ pub fn qr_panel_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
         return QrOutcome::None;
     }
     let mut outcome = QrOutcome::None;
-    ui.horizontal(|ui| {
-        ui.heading(i18n::t("preview.qr_panel.title"));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(i18n::t("preview.qr_panel.close")).clicked() {
-                outcome = QrOutcome::Close;
-            }
-        });
-    });
-
+    if super::design::result_header(
+        ui,
+        "qr",
+        i18n::t("preview.qr_panel.title"),
+        i18n::t("preview.qr_panel.close"),
+    ) {
+        outcome = QrOutcome::Close;
+    }
     match panel.state {
         QrState::Running => {
             ui.spinner();
@@ -181,7 +180,9 @@ pub fn qr_panel_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
             return outcome;
         }
         QrState::Idle => {
-            if ui.button(i18n::t("preview.ocr_panel.retry")).clicked() {
+            if super::design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true)
+                .clicked()
+            {
                 outcome = QrOutcome::Retry;
             }
             ui.label(i18n::t("preview.note.qr_hint"));
@@ -192,7 +193,7 @@ pub fn qr_panel_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
 
     if let Some(message) = panel.failure.clone() {
         ui.label(RichText::new(message).color(ui.visuals().error_fg_color));
-        if ui.button(i18n::t("preview.ocr_panel.retry")).clicked() {
+        if super::design::action(ui, "right", &i18n::t("preview.ocr_panel.retry"), true).clicked() {
             outcome = QrOutcome::Retry;
         }
         return outcome;
@@ -208,7 +209,9 @@ pub fn qr_panel_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
             {
                 outcome = QrOutcome::Copy(code.text.clone());
             }
-            if ui.button(i18n::t("preview.action.copy_all")).clicked() {
+            if super::design::action(ui, "copy", &i18n::t("preview.action.copy_all"), true)
+                .clicked()
+            {
                 let text = panel
                     .codes
                     .iter()
@@ -221,18 +224,18 @@ pub fn qr_panel_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
             }
         });
     }
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .max_height((ui.available_height() - 8.0).max(80.0))
-        .show(ui, |ui| {
-            let codes = panel.codes.clone();
-            for (index, code) in codes.iter().enumerate() {
-                let selected = panel.selected == index;
-                if ui.selectable_label(selected, &code.text).clicked() {
-                    panel.select(index);
-                }
+    super::design::results(ui, |ui| {
+        let codes = panel.codes.clone();
+        for (index, code) in codes.iter().enumerate() {
+            let selected = panel.selected == index;
+            if ui
+                .selectable_label(selected && codes.len() > 1, &code.text)
+                .clicked()
+            {
+                panel.select(index);
             }
-        });
+        }
+    });
 
     outcome
 }

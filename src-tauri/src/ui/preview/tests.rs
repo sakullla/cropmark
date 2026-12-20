@@ -918,3 +918,42 @@ impl PreviewView {
         clone
     }
 }
+
+#[test]
+fn fit_keeps_beautify_padding_and_shadow_inside_canvas() {
+    let mut view = view_with(vec![]);
+    view.export.apply_beautify = true;
+    view.export.beautify.padding = 120;
+    view.export.beautify.shadow = true;
+    let layout = crate::beautify::layout(view.size.0, view.size.1, &view.export.beautify);
+    let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(360.0, 220.0));
+    let scale = view.frame_view(canvas).scale;
+    assert!(scale > 0.0 && scale * (layout.output_width as f32) < canvas.width());
+    assert!(scale * (layout.output_height as f32) < canvas.height());
+    view.zoom = ZoomMode::Manual(1.0);
+    assert_eq!(view.frame_view(canvas).scale, 1.0);
+}
+
+#[test]
+fn compact_toolbar_keeps_beautify_and_history_actions_separate() {
+    let mut harness = harness(view_with(Vec::new()));
+    harness.set_size(Vec2::new(640.0, 480.0));
+    for enabled in [false, true] {
+        harness.state_mut().0.export.apply_beautify = enabled;
+        harness.run();
+        let button = |key: &str| harness.get_by_label(&i18n::t(key)).rect();
+        let toggle = button("preview.beautify.toggle");
+        for key in [
+            "preview.tool.undo",
+            "preview.tool.redo",
+            "preview.tool.delete",
+        ] {
+            let action = button(key);
+            assert!(action.right() <= 640.0);
+            assert!(
+                !action.intersects(toggle),
+                "{key} overlaps the beautify control"
+            );
+        }
+    }
+}

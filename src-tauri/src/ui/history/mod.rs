@@ -15,7 +15,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use egui::{Align, Button, Id, Key, Layout, RichText, Sense, TextEdit, Ui, Vec2};
+use crate::ui::design;
+use egui::{Align, Id, Key, Layout, RichText, Sense, TextEdit, Ui, Vec2};
 
 use crate::capture::buffer::{decode_png, Frame};
 use crate::history::{
@@ -26,9 +27,6 @@ use crate::settings::StoredSettings;
 
 /// 结果反馈与旧壳共享的自动隐藏时长（ADR-2）。
 const STATUS_HIDE: Duration = Duration::from_millis(3_600);
-/// 缩略图纹理缓存上限；与设置允许的最大历史保留条数（200）对齐。
-const THUMB_CACHE_LIMIT: usize = 200;
-const THUMB_SIZE: Vec2 = Vec2::new(96.0, 72.0);
 
 /// 时间范围筛选。`All` 不筛选。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -226,8 +224,11 @@ impl IoService {
     fn poll(&mut self) -> Vec<IoResponse> {
         let mut responses = Vec::new();
         while let Ok(response) = self.responses.try_recv() {
-            if matches!(response, IoResponse::Loaded(_)) {
-                self.loading = false;
+            match &response {
+                IoResponse::Loaded(_) => self.loading = false,
+                IoResponse::Thumb { id, .. } => {
+                    self.requested_thumbs.remove(id);
+                }
             }
             responses.push(response);
         }
@@ -350,6 +351,8 @@ impl HistoryView {
 
     pub fn apply_payload(&mut self, payload: HistoryListPayload) {
         self.entries = payload.entries;
+        let current: HashSet<_> = self.entries.iter().map(|entry| entry.id.as_str()).collect();
+        self.thumbs.retain(|id, _| current.contains(id.as_str()));
         self.notice = payload.notice;
         self.pending_undo = payload.pending_undo;
         self.tools_enabled = payload.tools_enabled;
@@ -361,7 +364,7 @@ impl HistoryView {
             self.entries
                 .iter()
                 .find(|entry| &entry.id == id)
-                .is_none_or(|entry| entry.note != *draft)
+                .is_some_and(|entry| entry.note != *draft)
         });
         if self
             .selected
@@ -441,20 +444,13 @@ impl HistoryView {
                         Ok(texture) => ThumbSlot::Ready(texture),
                         Err(()) => ThumbSlot::Missing,
                     };
-                    self.insert_thumb(id, slot);
+                    if let Some(pending) = self.thumbs.get_mut(&id) {
+                        *pending = slot;
+                    }
                 }
             }
         }
         self.dirty = true;
-    }
-
-    fn insert_thumb(&mut self, id: String, slot: ThumbSlot) {
-        if self.thumbs.len() >= THUMB_CACHE_LIMIT && !self.thumbs.contains_key(&id) {
-            if let Some(oldest) = self.thumbs.keys().next().cloned() {
-                self.thumbs.remove(&oldest);
-            }
-        }
-        self.thumbs.insert(id, slot);
     }
 
     fn ensure_thumbnail(&mut self, entry: &HistoryEntryView) {
@@ -560,85 +556,94 @@ fn mode_label_key(mode: &str) -> Option<&'static str> {
     }
 }
 
-fn count_text(key: &str, count: usize) -> String {
-    i18n::tp(key, &[("count", &count.to_string())])
-}
-
-fn heading(ui: &mut Ui, key: &str) {
-    ui.add_space(6.0);
-    ui.label(RichText::new(i18n::t(key)).small().strong().weak());
-}
-
-fn filter_button(ui: &mut Ui, selected: &mut bool, text: &str) -> egui::Response {
-    let response = ui.add(Button::new(text).selected(*selected));
-    if response.clicked() {
-        *selected = !*selected;
-    }
-    response
-}
-
 fn sidebar(ui: &mut Ui, view: &mut HistoryView) {
-    ui.add_space(10.0);
-    ui.label(RichText::new("Cropmark").heading());
-    ui.label(RichText::new(i18n::t("history.title")).strong());
-    ui.add_space(8.0);
-
-    if view.tools_enabled {
-        ui.label(RichText::new(count_text("history.count", view.entries.len())).weak());
-        ui.add_space(4.0);
-
-        let mut all = view.time_range == TimeRange::All
-            && view.mode_filter == ModeFilter::All
-            && !view.favorites_only;
-        if filter_button(ui, &mut all, &i18n::t("history.filter.all")).clicked() {
-            view.time_range = TimeRange::All;
-            view.mode_filter = ModeFilter::All;
-            view.favorites_only = false;
-        }
-        let favorite_count = view.entries.iter().filter(|entry| entry.favorite).count();
-        let favorites_label = i18n::t("history.filter.favorites");
-        filter_button(ui, &mut view.favorites_only, &favorites_label);
-        ui.label(RichText::new(format!("({favorite_count})")).small().weak());
-
-        heading(ui, "history.filter.time_label");
-        for range in [
-            TimeRange::Today,
-            TimeRange::SevenDays,
-            TimeRange::ThirtyDays,
-        ] {
-            let mut selected = view.time_range == range;
-            if filter_button(ui, &mut selected, &i18n::t(range.key())).clicked() {
-                view.time_range = if selected { range } else { TimeRange::All };
+    design::sidebar_wash(ui);
+    ui.horizontal(|ui| {
+        ui.add_space(5.0);
+        design::brand(ui);
+    });
+    ui.add_space(12.0);
+    let height = (ui.available_height() - 46.0).max(50.0);
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        .show(ui, |ui| {
+            if !view.tools_enabled {
+                return;
             }
-        }
-
-        heading(ui, "history.filter.mode_label");
-        for mode in [
-            ModeFilter::Region,
-            ModeFilter::Window,
-            ModeFilter::Fullscreen,
-            ModeFilter::Long,
-        ] {
-            let mut selected = view.mode_filter == mode;
-            if filter_button(ui, &mut selected, &i18n::t(mode.key())).clicked() {
-                view.mode_filter = if selected { mode } else { ModeFilter::All };
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let all = !view.filters_active();
+            if design::nav(ui, "history", &i18n::t("history.filter.all"), all, 36.0).clicked() {
+                clear_filters(view);
             }
-        }
-        ui.separator();
-    }
-
-    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-        ui.add_space(8.0);
-        ui.add_enabled_ui(!view.entries.is_empty(), |ui| {
-            if ui.button(i18n::t("history.clear")).clicked() {
-                view.confirm = Some(Confirm {
-                    kind: ConfirmKind::Clear,
-                    id: None,
-                });
-                view.confirm_focus = true;
+            let count = view.entries.iter().filter(|entry| entry.favorite).count();
+            let favorites = design::nav(
+                ui,
+                "star",
+                &i18n::t("history.filter.favorites"),
+                view.favorites_only,
+                36.0,
+            );
+            ui.painter().text(
+                favorites.rect.right_center() - egui::vec2(12.0, 0.0),
+                egui::Align2::RIGHT_CENTER,
+                count.to_string(),
+                egui::FontId::proportional(12.0),
+                ui.visuals().weak_text_color(),
+            );
+            if favorites.clicked() {
+                view.favorites_only = !view.favorites_only;
                 view.dirty = true;
             }
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(i18n::t("history.filter.time_label"))
+                    .small()
+                    .weak(),
+            );
+            for range in [
+                TimeRange::Today,
+                TimeRange::SevenDays,
+                TimeRange::ThirtyDays,
+            ] {
+                let selected = view.time_range == range;
+                if design::nav(ui, "", &i18n::t(range.key()), selected, 32.0).clicked() {
+                    view.time_range = if selected { TimeRange::All } else { range };
+                    view.dirty = true;
+                }
+            }
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(i18n::t("history.filter.mode_label"))
+                    .small()
+                    .weak(),
+            );
+            for (mode, icon) in [
+                (ModeFilter::Region, "capture"),
+                (ModeFilter::Window, "window"),
+                (ModeFilter::Fullscreen, "full"),
+                (ModeFilter::Long, "long"),
+            ] {
+                let selected = view.mode_filter == mode;
+                if design::nav(ui, icon, &i18n::t(mode.key()), selected, 34.0).clicked() {
+                    view.mode_filter = if selected { ModeFilter::All } else { mode };
+                    view.dirty = true;
+                }
+            }
         });
+    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+        if ui
+            .add_enabled(!view.entries.is_empty(), |ui: &mut Ui| {
+                design::action(ui, "trash", &i18n::t("history.clear"), false)
+            })
+            .clicked()
+        {
+            view.confirm = Some(Confirm {
+                kind: ConfirmKind::Clear,
+                id: None,
+            });
+            view.confirm_focus = true;
+            view.dirty = true;
+        }
     });
 }
 
@@ -667,14 +672,41 @@ pub fn history_ui(ui: &mut Ui, view: &mut HistoryView) -> HistoryOutcome {
     let mut close = handle_keys(ui, view, &now);
 
     egui::Panel::left("cropmark-history-sidebar")
-        .exact_size(220.0)
+        .exact_size(if ui.available_width() < 790.0 {
+            180.0
+        } else {
+            212.0
+        })
+        .frame(
+            egui::Frame::new()
+                .fill(ui.visuals().window_fill)
+                .inner_margin(egui::Margin::symmetric(14, 20)),
+        )
         .resizable(false)
         .show(ui, |ui| sidebar(ui, view));
 
-    egui::CentralPanel::default().show(ui, |ui| {
-        content(ui, view, now, &mut commands, &mut close);
-    });
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .inner_margin(egui::Margin::symmetric(24, 22)),
+        )
+        .show(ui, |ui| {
+            content(ui, view, now, &mut commands, &mut close);
+        });
 
+    // Index reloads keep the old list on screen. Poll even when no spinner is visible.
+    if view
+        .io
+        .as_ref()
+        .is_some_and(|io| io.loading || !io.requested_thumbs.is_empty())
+    {
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+    if let Some(deadline) = view.status.as_ref().and_then(|status| status.until) {
+        ui.ctx()
+            .request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+    }
     view.focused = ui.ctx().memory(|memory| memory.focused());
 
     if close {
@@ -780,15 +812,28 @@ fn content(
     }
 
     if visible.is_empty() {
-        ui.add_space(24.0);
+        ui.add_space(((ui.available_height() - 218.0) * 0.44).max(0.0));
         ui.vertical_centered(|ui| {
+            if ui.available_height() > 215.0 {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(200.0, 144.0), Sense::hover());
+                crate::ui::design::paint(
+                    ui,
+                    "landscape",
+                    rect.center(),
+                    rect.size(),
+                    egui::Color32::WHITE,
+                );
+                ui.add_space(8.0);
+            }
             if view.entries.is_empty() {
-                ui.label(i18n::t("history.empty"));
+                ui.label(
+                    RichText::new(i18n::t("history.empty"))
+                        .size(19.0)
+                        .variation("wght", 625.0),
+                );
+                ui.label(RichText::new(i18n::t("history.empty_hint")).weak());
             } else {
                 ui.label(i18n::t("history.filter.empty"));
-                if ui.button(i18n::t("history.filter.clear")).clicked() {
-                    clear_filters(view);
-                }
             }
         });
         return;
@@ -817,56 +862,66 @@ fn content(
 }
 
 fn toolbar(ui: &mut Ui, view: &mut HistoryView, now: u64, close: &mut bool) {
-    ui.horizontal(|ui| {
-        ui.heading(i18n::t("history.title"));
-        ui.add_space(8.0);
-        if view.tools_enabled {
-            let search_id = Id::unique("cropmark-history-search");
-            let search = ui.add(
-                TextEdit::singleline(&mut view.note_query)
-                    .id(search_id)
-                    .hint_text(i18n::t("history.filter.note_placeholder"))
-                    .desired_width(220.0),
-            );
-            ui.ctx().accesskit_node_builder(search.id, |node| {
-                node.set_label(i18n::t("history.filter.note_label"));
-            });
-            if view.focus_search {
-                ui.memory_mut(|memory| memory.request_focus(search_id));
-                view.focus_search = false;
-            }
-            if search.changed() {
-                view.dirty = true;
-            }
+    let count = if view.tools_enabled && view.filters_active() {
+        i18n::tp(
+            "history.count_filtered",
+            &[
+                ("count", &view.visible_entries(now).len().to_string()),
+                ("total", &view.entries.len().to_string()),
+            ],
+        )
+    } else {
+        i18n::tp(
+            "history.count",
+            &[("count", &view.entries.len().to_string())],
+        )
+    };
+    let narrow = ui.available_width() < 465.0;
+    let search = |ui: &mut Ui, view: &mut HistoryView| {
+        let search = design::search(
+            ui,
+            Id::unique("cropmark-history-search"),
+            &mut view.note_query,
+            i18n::t("history.filter.note_placeholder"),
+            i18n::t("history.filter.note_label"),
+        );
+        if view.focus_search {
+            search.request_focus();
+            view.focus_search = false;
         }
-
+        if search.changed() {
+            view.dirty = true;
+        }
+    };
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(i18n::t("history.title"))
+                .size(25.0)
+                .variation("wght", 625.0),
+        );
+        ui.label(RichText::new(count).size(13.0).weak());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if design::icon_button(ui, "close", &i18n::t("history.close")).clicked() {
+                *close = true;
+            }
+            if view.tools_enabled && !narrow {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width().min(245.0), 32.0),
+                    Layout::top_down(Align::Min),
+                    |ui| search(ui, view),
+                );
+            }
+        });
+    });
+    if view.tools_enabled {
+        if narrow {
+            search(ui, view);
+        }
         if view.filters_active() && ui.button(i18n::t("history.filter.clear")).clicked() {
             clear_filters(view);
         }
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button(i18n::t("history.close")).clicked() {
-                *close = true;
-            }
-            let visible = view.visible_entries(now);
-            let text = if view.tools_enabled && view.filters_active() {
-                i18n::tp(
-                    "history.count_filtered",
-                    &[
-                        ("count", &visible.len().to_string()),
-                        ("total", &view.entries.len().to_string()),
-                    ],
-                )
-            } else {
-                i18n::tp(
-                    "history.count",
-                    &[("count", &view.entries.len().to_string())],
-                )
-            };
-            ui.label(RichText::new(text).weak());
-        });
-    });
-    ui.separator();
+    }
+    ui.add_space(8.0);
 }
 
 fn clear_filters(view: &mut HistoryView) {
@@ -959,24 +1014,32 @@ fn entry_row(
 ) {
     ui.push_id(("cropmark-history-row", entry.id.as_str()), |ui| {
         let selected = view.selected.as_deref() == Some(entry.id.as_str());
-        egui::Frame::group(ui.style())
+        let row = design::sheet(ui)
+            .inner_margin(egui::Margin::symmetric(15, 12))
             .fill(if selected {
-                ui.visuals().selection.bg_fill.linear_multiply(0.18)
+                ui.visuals().widgets.active.weak_bg_fill
             } else {
-                ui.visuals().faint_bg_color
+                ui.visuals().window_fill
             })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     thumbnail(ui, view, entry, commands);
+                    ui.add_space(3.0);
                     ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 5.0;
                         let formatted = time::format_millis(entry.created_at, now, i18n::current());
-                        let reedit = !entry.image_missing;
-                        let mut time_text = ui.label(RichText::new(formatted.label).strong());
-                        if reedit {
-                            time_text = time_text.on_hover_text(&formatted.title);
-                        }
-                        let _ = time_text;
-
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(formatted.label)
+                                    .size(15.0)
+                                    .variation("wght", 610.0),
+                            )
+                            .on_hover_text(&formatted.title);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                favorite_button(ui, entry, commands)
+                            });
+                        });
                         let mut detail = vec![i18n::tp(
                             "preview.zoom.dimensions",
                             &[
@@ -989,10 +1052,7 @@ fn entry_row(
                                 detail.push(i18n::t(key));
                             }
                         }
-                        let detail = ui.label(RichText::new(detail.join(" · ")).weak());
-                        if reedit {
-                            detail.on_hover_text(i18n::t("history.reedit"));
-                        }
+                        ui.label(RichText::new(detail.join(" · ")).size(13.0).weak());
                         if entry.image_missing {
                             ui.colored_label(
                                 ui.visuals().error_fg_color,
@@ -1003,51 +1063,47 @@ fn entry_row(
                             note_editor(ui, view, entry, commands);
                         }
                         ui.horizontal_wrapped(|ui| {
-                            favorite_button(ui, entry, commands);
-                            let reedit = ui.add_enabled(
-                                !entry.image_missing,
-                                Button::new(i18n::t("history.reedit")).small(),
-                            );
-                            if reedit.clicked() {
-                                commands.push(HistoryCommand::Reedit {
-                                    id: entry.id.clone(),
-                                });
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (icon, key, command) in [
+                                (
+                                    "copy",
+                                    "history.copy",
+                                    HistoryCommand::Copy {
+                                        id: entry.id.clone(),
+                                    },
+                                ),
+                                (
+                                    "edit",
+                                    "history.reedit",
+                                    HistoryCommand::Reedit {
+                                        id: entry.id.clone(),
+                                    },
+                                ),
+                                (
+                                    "save",
+                                    "preview.action.save",
+                                    HistoryCommand::Save {
+                                        id: entry.id.clone(),
+                                    },
+                                ),
+                                (
+                                    "pin",
+                                    "history.pin",
+                                    HistoryCommand::Pin {
+                                        id: entry.id.clone(),
+                                    },
+                                ),
+                            ] {
+                                let response = ui
+                                    .add_enabled(!entry.image_missing, |ui: &mut Ui| {
+                                        design::icon_button(ui, icon, &i18n::t(key))
+                                    });
+                                if response.clicked() {
+                                    commands.push(command);
+                                }
                             }
-                            if ui
-                                .add_enabled(
-                                    !entry.image_missing,
-                                    Button::new(i18n::t("history.copy")).small(),
-                                )
-                                .clicked()
-                            {
-                                commands.push(HistoryCommand::Copy {
-                                    id: entry.id.clone(),
-                                });
-                            }
-                            if ui
-                                .add_enabled(
-                                    !entry.image_missing,
-                                    Button::new(i18n::t("preview.action.save")).small(),
-                                )
-                                .clicked()
-                            {
-                                commands.push(HistoryCommand::Save {
-                                    id: entry.id.clone(),
-                                });
-                            }
-                            if ui
-                                .add_enabled(
-                                    !entry.image_missing,
-                                    Button::new(i18n::t("history.pin")).small(),
-                                )
-                                .clicked()
-                            {
-                                commands.push(HistoryCommand::Pin {
-                                    id: entry.id.clone(),
-                                });
-                            }
-                            if ui
-                                .add(Button::new(i18n::t("history.delete")).small())
+                            ui.separator();
+                            if design::icon_button(ui, "trash", &i18n::t("history.delete"))
                                 .clicked()
                             {
                                 view.confirm = Some(Confirm {
@@ -1061,6 +1117,12 @@ fn entry_row(
                     });
                 });
             });
+        if selected
+            && !ui.ctx().text_edit_focused()
+            && ui.input(|i| i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::ArrowDown))
+        {
+            row.response.scroll_to_me(None);
+        }
     });
 }
 
@@ -1070,7 +1132,16 @@ fn favorite_button(ui: &mut Ui, entry: &HistoryEntryView, commands: &mut Vec<His
     } else {
         i18n::t("history.favorite")
     };
-    let response = ui.add(Button::new(label).small().selected(entry.favorite));
+    let response = design::icon_button(ui, "star", &label);
+    if entry.favorite {
+        design::paint(
+            ui,
+            "star",
+            response.rect.center(),
+            Vec2::splat(18.0),
+            egui::Color32::from_rgb(244, 161, 26),
+        );
+    }
     if response.clicked() {
         commands.push(HistoryCommand::SetFavorite {
             id: entry.id.clone(),
@@ -1086,14 +1157,20 @@ fn thumbnail(
     commands: &mut Vec<HistoryCommand>,
 ) {
     let slot = view.thumbs.get(&entry.id).cloned();
+    let width = (ui.available_width() * 0.30).clamp(90.0, 178.0);
+    let thumb_size = Vec2::new(width, 118.0);
     ui.allocate_ui_with_layout(
-        THUMB_SIZE,
+        thumb_size,
         Layout::centered_and_justified(egui::Direction::TopDown),
         |ui| match slot {
             Some(ThumbSlot::Ready(texture)) => {
                 let response = ui.add(
                     egui::Image::from_texture(&texture)
-                        .fit_to_exact_size(THUMB_SIZE)
+                        .fit_to_exact_size(
+                            texture.resolution_vec2()
+                                * (thumb_size / texture.resolution_vec2()).min_elem(),
+                        )
+                        .corner_radius(6)
                         .sense(Sense::click()),
                 );
                 ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -1136,7 +1213,7 @@ fn note_editor(
     commands: &mut Vec<HistoryCommand>,
 ) {
     let id = Id::unique(("cropmark-history-note", entry.id.as_str()));
-    let label = ui.label(RichText::new(i18n::t("history.note_label")).small().weak());
+
     let mut draft = view
         .note_drafts
         .get(&entry.id)
@@ -1146,10 +1223,15 @@ fn note_editor(
         TextEdit::singleline(&mut draft)
             .id(id)
             .hint_text(i18n::t("history.note_placeholder"))
+            .font(egui::FontId::proportional(13.0))
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::symmetric(0, 4))
             .char_limit(NOTE_MAX_CHARS)
             .desired_width(f32::INFINITY),
     );
-    let _ = response.clone().labelled_by(label.id);
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_label(i18n::t("history.note_label"))
+    });
 
     let enter = response.has_focus() && ui.input(|input| input.key_pressed(Key::Enter));
     if enter {

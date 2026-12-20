@@ -1682,7 +1682,7 @@ fn clear_workspace_snap_notice(app: &CaptureHost, expected: Option<u64>) {
 /// - 录屏模式:只保留「录屏」确认路径,避免选区内标注的屏幕坐标与录制区域
 ///   错位(与长截图同构);
 /// - 普通区域模式:长截图和录屏都由设置开关门控,默认关闭。
-fn region_tools_from_settings(
+pub(crate) fn region_tools_from_settings(
     tools: crate::settings::RegionTools,
 ) -> super::selection::ToolToggles {
     super::selection::ToolToggles {

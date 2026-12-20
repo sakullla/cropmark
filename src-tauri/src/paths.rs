@@ -160,6 +160,11 @@ mod tests {
         assert!(paths.log_dir.is_absolute());
         assert!(paths.config_dir.ends_with(APP_IDENTIFIER));
         assert!(paths.data_dir.ends_with(APP_IDENTIFIER));
+        #[cfg(target_os = "macos")]
         assert!(paths.log_dir.ends_with(APP_IDENTIFIER));
+        #[cfg(not(target_os = "macos"))]
+        assert!(paths
+            .log_dir
+            .ends_with(Path::new(APP_IDENTIFIER).join("logs")));
     }
 }

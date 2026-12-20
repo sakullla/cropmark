@@ -19,6 +19,16 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if args.first().is_some_and(|arg| arg == "--render-ui") {
+        return match ui::runtime::render_ui(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cropmark: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let options = match NativeOptions::from_args(args) {
         Ok(options) => options,
         Err(error) => {

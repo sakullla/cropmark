@@ -1248,13 +1248,7 @@ impl SelectionEngine {
                 CursorHint::Crosshair
             }
             EngineState::Selected => {
-                // chrome 优先:放大镜面板(箭头)→ 统一横条/「更多」按钮(手型)
-                // → 选区几何;工具激活时选区内部为绘制十字。
-                if self.flags.magnifier
-                    && composer::magnifier_hit(self.cursor, self.size(), self.scale, x, y)
-                {
-                    return CursorHint::Arrow;
-                }
+                // 选区确定后隐藏放大镜，工具、菜单和标注区域直接命中。
                 // 与 on_left_down 一致:面板在横条之上,先判面板。
                 if self.hit_more_panel(x, y).is_some() {
                     return CursorHint::Pointer;
@@ -1300,7 +1294,11 @@ impl SelectionEngine {
             selection: self.selection,
             cursor: self.cursor,
             cursor_valid: self.cursor_valid,
-            flags: self.flags,
+            flags: FeatureFlags {
+                magnifier: self.flags.magnifier
+                    && !(self.tool.is_some() && self.selection.is_some()),
+                ..self.flags
+            },
             toolbar_visible: self.toolbar_visible(),
             menu_open: self.state == EngineState::Menu,
             menu_anchor: self.menu_anchor,
@@ -2012,6 +2010,7 @@ impl SelectionEngine {
             .find(|(action, _)| *action == SelectionAction::More)?;
         let panel = composer::more_panel(
             self.metrics(),
+            self.selection,
             more_rect,
             Some(toolbar.panel),
             self.size(),
@@ -2762,6 +2761,9 @@ impl SelectionEngine {
     }
 
     fn hit_style(&self, x: i32, y: i32) -> Option<composer::StyleChip> {
+        if self.more_open || self.state == EngineState::Menu {
+            return None;
+        }
         let tool = self.tool?;
         let selection = self.selection?;
         let toolbar = self.unified_toolbar()?;
@@ -4594,10 +4596,13 @@ mod tests {
                 shift: false,
             });
             let toolbar = engine.unified_toolbar().unwrap();
-            assert!(toolbar
-                .buttons
-                .iter()
-                .all(|(_, rect)| rect.width == engine.metrics().bar_button));
+            assert!(toolbar.buttons.iter().all(|(action, rect)| rect.width
+                == engine.metrics().bar_button
+                    * if *action == SelectionAction::Copy {
+                        2
+                    } else {
+                        1
+                    }));
             let strip = composer::style_strip(
                 engine.metrics(),
                 toolbar.panel,
@@ -4784,11 +4789,11 @@ mod tests {
                 assert!(!actions.contains(action), "{action:?} 不应同时在主行和菜单");
             }
         }
-        // 面板整体在屏幕内、底部对齐「更多」按钮。
+        // 空间充足时面板在工具条下方，右侧对齐「更多」按钮。
         assert!(panel.y >= 0 && panel.right() <= 1600);
         let toolbar = engine.unified_toolbar().unwrap();
         let (_, more_rect) = toolbar.buttons.last().copied().unwrap();
-        assert_eq!(panel.bottom(), more_rect.y);
+        assert!(panel.y > more_rect.bottom() && panel.bottom() <= 900);
         assert_eq!(panel.right(), more_rect.right());
 
         // 平台无文本输入通道:主行不含文字工具。
@@ -5826,10 +5831,10 @@ mod tests {
     /// (面板绘制在横条之上,命中顺序与绘制顺序一致),而不是底下的横条按钮。
     #[test]
     fn more_panel_wins_hit_test_overlapping_toolbar_button() {
-        let mut engine = inline_engine(1920, 220);
+        let mut engine = inline_engine(1920, 125);
         // 选区几乎占满屏幕:下缘放不下,横条按最小重叠翻上缘并被钳到 y=0。
         // 屏高不足以把「更多」面板下移到横条之下,重叠保留,命中必须让面板获胜。
-        drag_selection(&mut engine, (0, 20), (1910, 210));
+        drag_selection(&mut engine, (0, 20), (1910, 115));
         let toolbar = engine.unified_toolbar().expect("toolbar");
         assert_eq!(toolbar.panel.y, 0, "横条应被钳到屏幕顶缘");
         open_more_panel(&mut engine);

@@ -92,6 +92,28 @@ fn preview(path: &str) -> RecordingPreviewInfo {
 }
 
 #[test]
+fn control_resize_only_requests_changes() {
+    let settings = RecordingSettings::default();
+    let mut harness = make_harness(RecordView::new(settings));
+    harness.run();
+    let compact = harness.state_mut().0.take_size_request().unwrap();
+    harness.run();
+    assert_eq!(harness.state_mut().0.take_size_request(), None);
+    harness
+        .state_mut()
+        .0
+        .sync(None, vec![pending("one")], false, settings);
+    let expanded = harness.state_mut().0.take_size_request().unwrap();
+    assert!(expanded.y > compact.y);
+    harness.run();
+    assert_eq!(harness.state_mut().0.take_size_request(), None);
+    let view = &mut harness.state_mut().0;
+    view.set_expanded(false);
+    view.sync(None, vec![pending("one")], false, settings);
+    assert_eq!(view.take_size_request(), Some(compact));
+}
+
+#[test]
 fn recording_phase_pauses_and_stops() {
     let settings = RecordingSettings::default();
     let mut view = RecordView::new(settings);

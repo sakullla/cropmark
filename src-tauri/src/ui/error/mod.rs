@@ -4,7 +4,7 @@
 //! 指引）、关闭动作；不再出现空白或只有错误码的文案。窗口可关闭并按 Esc，
 //! 首次显示把焦点放到关闭按钮上，语言切换后按词条模板重新解析。
 
-use egui::{Align, CentralPanel, Color32, Frame, Key, Layout, Margin, RichText, Sense, Ui, Vec2};
+use egui::{Align, CentralPanel, Frame, Key, Layout, Margin, RichText, Sense, Ui, Vec2};
 
 use crate::capture::error::{permission_hint_key, CaptureError, CaptureErrorKind};
 use crate::i18n;
@@ -94,7 +94,11 @@ impl ErrorView {
         let mut outcome = ErrorOutcome::None;
 
         CentralPanel::default()
-            .frame(Frame::new().inner_margin(Margin::symmetric(16, 14)))
+            .frame(
+                Frame::new()
+                    .fill(root.visuals().window_fill)
+                    .inner_margin(Margin::symmetric(24, 22)),
+            )
             .show(root, |ui| {
                 ui.horizontal(|ui| {
                     alert_icon(ui);
@@ -102,26 +106,26 @@ impl ErrorView {
                 });
                 ui.add_space(8.0);
 
-                let footer = 34.0;
+                let footer = 54.0;
                 let body_height = (ui.available_height() - footer).max(60.0);
                 egui::ScrollArea::vertical()
                     .max_height(body_height)
-                    .auto_shrink([false, true])
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(RichText::new(message).size(13.0));
+                        ui.label(RichText::new(message).size(15.0).strong());
                         if let Some(hint) = hint {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(hint)
                                     .size(13.0)
-                                    .color(ui.visuals().text_color()),
+                                    .color(ui.visuals().weak_text_color()),
                             );
                         }
                     });
 
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let response = ui.button(i18n::t("error.close"));
+                    let response = ui.add(super::design::primary(ui, i18n::t("error.close")));
                     if self.focus_pending {
                         self.focus_pending = false;
                         response.request_focus();
@@ -140,18 +144,11 @@ impl ErrorView {
 }
 
 fn alert_icon(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-    let center = rect.center();
-    let accent = ui.visuals().selection.bg_fill;
-    let painter = ui.painter();
-    painter.circle_filled(center, 10.0, accent);
-    painter.text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        "!",
-        egui::FontId::proportional(14.0),
-        Color32::WHITE,
-    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+    let color = ui.visuals().error_fg_color;
+    ui.painter()
+        .circle_filled(rect.center(), 19.0, color.gamma_multiply(0.1));
+    super::design::paint(ui, "alert", rect.center(), Vec2::splat(24.0), color);
 }
 
 /// 只有键名形态（无空白、全 ASCII、含 `.`/`_`/`:`）的文本不直接展示给用户。

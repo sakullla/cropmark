@@ -5,6 +5,7 @@
 //! legacy Tauri 宿主通过 `UiHost`/`UiDispatcher` 共享窗口键与主线程派发语义，
 //! 不链接这里的 winit 窗口实现。
 
+mod design;
 pub mod dispatch;
 pub mod fonts;
 pub mod guide;

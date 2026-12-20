@@ -77,6 +77,7 @@ struct FileLogger {
 impl log::Log for FileLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
         metadata.level() <= max_level()
+            && (metadata.level() <= log::Level::Info || metadata.target().starts_with("cropmark"))
     }
 
     fn log(&self, record: &log::Record<'_>) {

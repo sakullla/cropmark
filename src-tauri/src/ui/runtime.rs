@@ -4,6 +4,10 @@
 //! wgpu surface，但共享同一个 adapter/device/queue。关闭/唤出由
 //! [`WindowManager`] 决定，后台线程通过 [`MainThreadDispatch`] 投递命令。
 
+mod offscreen;
+pub use offscreen::render_ui;
+use offscreen::Offscreen;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -26,11 +30,9 @@ use crate::updates::UpdateStatus;
 
 use super::dispatch::{MainThreadDispatch, NativeEvent, NativeUi, UiCommand, UiDispatcher};
 use super::history::HistoryCommand;
-use super::manager::{CloseAction, OpenAction, WindowManager};
+use super::manager::{CloseAction, OpenAction, WindowManager, WindowStatus};
 use super::pin::PinCommand;
-use super::preview::{
-    PreviewCommand, PreviewInput, PreviewView, TransformDirection,
-};
+use super::preview::{PreviewCommand, PreviewInput, PreviewView, TransformDirection};
 use super::settings::SettingsCommand;
 use super::theme::{Theme, ThemeMode};
 use super::toast::{work_area, TOAST_MARGIN};
@@ -48,9 +50,12 @@ cropmark — Cropmark 截图工具
 
 用法:
   cropmark [--window <label>]... [--demo] [--no-windows] [--exit-when-empty]
+  cropmark --render-ui <settings|guide|history|preview|record-control|region|region-pick|region-drag|region-style|region-menu|pin|pin-menu|ocr|qr|scroll|capture-delay|capture-error|toast> <文件.png>
+           [--theme light|dark] [--language zh-CN|en] [--scale 1.5] [--size 960x640]
+           [--section capture|shortcuts|recording|history|export|general|about]
 
 选项:
-  --window <label>      打开指定窗口，可重复：settings、preview、history、guide、
+  --window <label>      仅打开指定窗口，可重复：settings、preview、history、guide、
                         scroll、record-control、record-overlay、toast、
                         capture-delay、capture-error、pin-<n>
   --demo                打开设置、历史与使用帮助三个窗口
@@ -59,21 +64,12 @@ cropmark — Cropmark 截图工具
   -h, --help            显示本帮助
 ";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NativeOptions {
-    /// 启动时依次创建（或唤出）的窗口。
-    pub initial_windows: Vec<WindowKey>,
+    /// None 遵循平台启动规则，Some 仅打开指定窗口（空列表即 --no-windows）。
+    pub initial_windows: Option<Vec<WindowKey>>,
     /// 最后一个窗口销毁后退出；正式常驻应用保持 false。
     pub exit_when_empty: bool,
-}
-
-impl Default for NativeOptions {
-    fn default() -> Self {
-        Self {
-            initial_windows: vec![WindowKey::Settings],
-            exit_when_empty: false,
-        }
-    }
 }
 
 impl NativeOptions {
@@ -83,10 +79,13 @@ impl NativeOptions {
         while let Some(argument) = args.next() {
             match argument.as_str() {
                 "--demo" => {
-                    options.initial_windows =
-                        vec![WindowKey::Settings, WindowKey::History, WindowKey::Guide];
+                    options.initial_windows = Some(vec![
+                        WindowKey::Settings,
+                        WindowKey::History,
+                        WindowKey::Guide,
+                    ]);
                 }
-                "--no-windows" => options.initial_windows.clear(),
+                "--no-windows" => options.initial_windows = Some(Vec::new()),
                 "--exit-when-empty" => options.exit_when_empty = true,
                 "--window" | "-w" => {
                     let label = args
@@ -95,8 +94,9 @@ impl NativeOptions {
                     let key = WindowKey::from_label(&label).ok_or_else(|| {
                         format!("未知窗口 label `{label}`；可用值见 `cropmark --help`")
                     })?;
-                    if !options.initial_windows.contains(&key) {
-                        options.initial_windows.push(key);
+                    let windows = options.initial_windows.get_or_insert_with(Vec::new);
+                    if !windows.contains(&key) {
+                        windows.push(key);
                     }
                 }
                 other => return Err(format!("未知参数 `{other}`；使用 `--help` 查看用法")),
@@ -184,14 +184,27 @@ struct StartupPlan {
     tray_feedback: bool,
 }
 
-fn startup_plan(tray_available: bool, initial_windows: &[WindowKey]) -> StartupPlan {
+fn startup_plan(
+    tray_available: bool,
+    initial_windows: Option<&[WindowKey]>,
+    onboarding_pending: bool,
+    open_settings_on_launch: bool,
+) -> StartupPlan {
     let mut windows = Vec::new();
     if !tray_available {
         windows.push(WindowKey::Settings);
     }
-    for key in initial_windows {
-        if !windows.contains(key) {
-            windows.push(*key);
+    if let Some(requested) = initial_windows {
+        for key in requested {
+            if !windows.contains(key) {
+                windows.push(*key);
+            }
+        }
+    } else if tray_available {
+        if onboarding_pending {
+            windows.push(WindowKey::Guide);
+        } else if open_settings_on_launch {
+            windows.push(WindowKey::Settings);
         }
     }
     StartupPlan {
@@ -210,26 +223,11 @@ impl From<winit::error::EventLoopError> for NativeError {
 pub fn run(options: NativeOptions) -> Result<(), NativeError> {
     // R15/R18:从进程入口附近开始计时，就绪日志用同一 Instant 计量。
     let startup_started = Instant::now();
-    let paths = crate::paths::AppPaths::platform();
-    // settings-guide 发现：native 入口必须自己安装日志/崩溃记录，不能依赖
-    // 已删除的旧壳。日志目录与 0.3.48 相同，升级后能继续找到旧记录。
-    crate::logging::install_native(&paths.log_dir);
-    let stored = crate::settings::load_from_path(&paths.settings_file()).sanitized();
-    crate::i18n::set_language(crate::i18n::resolve_setting(&stored.language));
-
+    crate::capture::platform::enable_per_monitor_v2();
     let event_loop = EventLoop::<NativeEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let dispatcher = Arc::new(MainThreadDispatch::new(proxy.clone()));
-    let context = crate::context::install(paths, stored.clone());
-    let _ = crate::context::set_ui(Box::new(NativeUi::new(dispatcher.clone())));
-
-    // 托盘/Dock 动作统一回到主线程；菜单事件来源不同，命令模型相同。
-    let menu_proxy = proxy.clone();
-    menu::install_handler(Arc::new(move |command| {
-        let _ = menu_proxy.send_event(NativeEvent::Menu(command));
-    }));
-
     // R1:单实例闸门先于任何窗口/热键创建。已有实例时转发后直接退出。
     let launch_dispatch = dispatcher.clone();
     let handler = crate::single_instance::settings_handler(move || {
@@ -240,10 +238,26 @@ pub fn run(options: NativeOptions) -> Result<(), NativeError> {
             Ok(crate::single_instance::Acquire::Primary(primary)) => Some(primary),
             Ok(crate::single_instance::Acquire::Forwarded) => return Ok(()),
             Err(error) => {
-                log::warn!("single instance unavailable: {error}");
+                eprintln!("Cropmark: single instance unavailable: {error}");
                 None
             }
         };
+
+    let paths = crate::paths::AppPaths::platform();
+    // settings-guide 发现：native 入口必须自己安装日志/崩溃记录，不能依赖
+    // 已删除的旧壳。日志目录与 0.3.48 相同，升级后能继续找到旧记录。
+    crate::logging::install_native(&paths.log_dir);
+    let stored = crate::settings::load_from_path(&paths.settings_file()).sanitized();
+    crate::i18n::set_language(crate::i18n::resolve_setting(&stored.language));
+
+    let context = crate::context::install(paths, stored.clone());
+    let _ = crate::context::set_ui(Box::new(NativeUi::new(dispatcher.clone())));
+
+    // 托盘/Dock 动作统一回到主线程；菜单事件来源不同，命令模型相同。
+    let menu_proxy = proxy.clone();
+    menu::install_handler(Arc::new(move |command| {
+        let _ = menu_proxy.send_event(NativeEvent::Menu(command));
+    }));
 
     // 后台事件总线 → winit 用户事件。线程在事件循环退出后因发送失败自然结束。
     let events = context.events.subscribe();
@@ -272,6 +286,7 @@ pub fn run(options: NativeOptions) -> Result<(), NativeError> {
 struct NativeApp {
     proxy: EventLoopProxy<NativeEvent>,
     manager: WindowManager,
+    hotkeys: hotkeys::NativeHotkeys,
     renderers: BTreeMap<WindowKey, WindowRenderer>,
     views: BTreeMap<WindowKey, WindowView>,
     window_keys: HashMap<WindowId, WindowKey>,
@@ -322,7 +337,11 @@ impl NativeApp {
         if let Some(path) = report.system_cjk.as_ref() {
             log::info!("native UI system CJK fallback: {}", path.display());
         }
+        let hotkey_proxy = proxy.clone();
         Self {
+            hotkeys: hotkeys::NativeHotkeys::new(move |id| {
+                let _ = hotkey_proxy.send_event(NativeEvent::Hotkey(id));
+            }),
             proxy,
             manager: WindowManager::new(),
             renderers: BTreeMap::new(),
@@ -457,18 +476,8 @@ impl NativeApp {
         }
     }
 
-    fn apply_hotkeys(&mut self) {        let proxy = self.proxy.clone();
-        let dispatcher: Arc<dyn Fn(HotkeyTarget) + Send + Sync> = Arc::new(move |target| {
-            let command = match target {
-                HotkeyTarget::Capture(mode) => MenuCommand::Capture {
-                    mode,
-                    delay: crate::system::menu::DelayChoice::Configured,
-                },
-                HotkeyTarget::ClipboardPin => MenuCommand::ClipboardPin,
-            };
-            let _ = proxy.send_event(NativeEvent::Menu(command));
-        });
-        let errors = hotkeys::apply_to_native(&self.settings.hotkeys, dispatcher);
+    fn apply_hotkeys(&mut self) {
+        let errors = self.hotkeys.apply(&self.settings.hotkeys);
         // 注册失败进入设置窗口（OS 占用/权限），不再只写日志。
         if let Some(view) = self
             .views
@@ -596,7 +605,13 @@ impl NativeApp {
         key: WindowKey,
     ) -> Result<(), NativeError> {
         match self.manager.request_open(key) {
-            OpenAction::Create(_) => self.create_window(event_loop, key),
+            OpenAction::Create(_) => {
+                let result = self.create_window(event_loop, key);
+                if result.is_err() {
+                    self.manager.closed(key);
+                }
+                result
+            }
             OpenAction::Reveal(_) => {
                 self.reveal_window(event_loop, key);
                 Ok(())
@@ -716,7 +731,7 @@ impl NativeApp {
         if key == WindowKey::RecordOverlay {
             place_record_overlay(&window);
             self.sync_record_border(key);
-            let _ = window.set_cursor_hittest(!self.record_interactive);
+            let _ = window.set_cursor_hittest(self.record_interactive);
         }
         self.manager.created(key);
         if key == WindowKey::Toast {
@@ -729,6 +744,9 @@ impl NativeApp {
             center_on_current_monitor(&window);
         }
         window.set_visible(true);
+        if key == WindowKey::Scroll {
+            restore_scroll_focus(&window);
+        }
         crate::host::set_native_window_visible(key, true);
         if spec.focus_on_create {
             window.focus_window();
@@ -1050,6 +1068,7 @@ impl NativeApp {
             }
             if key == WindowKey::Scroll {
                 place_scroll_control(&window);
+                restore_scroll_focus(&window);
                 self.sync_scroll_view(key);
             }
             if key == WindowKey::RecordControl {
@@ -1059,7 +1078,7 @@ impl NativeApp {
             if key == WindowKey::RecordOverlay {
                 place_record_overlay(&window);
                 self.sync_record_border(key);
-                let _ = window.set_cursor_hittest(!self.record_interactive);
+                let _ = window.set_cursor_hittest(self.record_interactive);
             }
             return;
         }
@@ -1117,6 +1136,10 @@ impl NativeApp {
     }
 
     fn destroy_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
+        #[cfg(target_os = "macos")]
+        if key == WindowKey::Scroll {
+            crate::capture::native_overlay::disarm_scroll_focus_restore();
+        }
         crate::host::set_native_window_visible(key, false);
         self.renderers.remove(&key);
         self.views.remove(&key);
@@ -1206,6 +1229,9 @@ impl NativeApp {
         view.sync(status, pending, interactive, settings);
         if let Some(output) = parked {
             view.set_preview(crate::ui::record::preview_info(&output));
+        } else {
+            // 新录制已将上一段移入待保存列表，释放旧播放器和预览状态。
+            view.clear_preview();
         }
     }
 
@@ -1229,8 +1255,7 @@ impl NativeApp {
         else {
             return;
         };
-        self.record_interactive = false;
-        self.record_paused_for_draw = false;
+        self.reset_record_annotation();
         match phase {
             RecordingPhase::Finished => match recording.stop() {
                 Ok(output) => {
@@ -1444,12 +1469,11 @@ impl NativeApp {
     }
 
     fn record_begin(&mut self) {
-        self.record_interactive = false;
-        self.record_paused_for_draw = false;
-        let result = crate::capture::session::with_recording(
-            &crate::capture::CaptureHost,
-            |recording| recording.begin(),
-        );
+        self.reset_record_annotation();
+        let result =
+            crate::capture::session::with_recording(&crate::capture::CaptureHost, |recording| {
+                recording.begin()
+            });
         match result {
             Some(Ok(_)) => self.record_clear_notice(),
             Some(Err(error)) => self.record_note(error.user_message(), true),
@@ -1485,12 +1509,11 @@ impl NativeApp {
     }
 
     fn record_stop(&mut self, event_loop: &ActiveEventLoop) {
-        self.record_interactive = false;
-        self.record_paused_for_draw = false;
-        let phase = crate::capture::session::with_recording(
-            &crate::capture::CaptureHost,
-            |recording| recording.status().phase,
-        );
+        self.reset_record_annotation();
+        let phase =
+            crate::capture::session::with_recording(&crate::capture::CaptureHost, |recording| {
+                recording.status().phase
+            });
         if matches!(
             phase,
             Some(crate::record::RecordingPhase::Ready)
@@ -1524,6 +1547,12 @@ impl NativeApp {
         crate::capture::stop_recording_core(crate::capture::CaptureHost);
     }
 
+    fn reset_record_annotation(&mut self) {
+        // 即将收尾时不再恢复因绘制而暂停的录制。
+        self.record_paused_for_draw = false;
+        self.set_record_annotating(false);
+    }
+
     fn set_record_annotating(&mut self, interactive: bool) {
         if self.record_interactive == interactive {
             return;
@@ -1549,9 +1578,8 @@ impl NativeApp {
             );
             self.record_paused_for_draw = false;
         }
-        let hittest = !interactive;
         if let Some(renderer) = self.renderers.get(&WindowKey::RecordOverlay) {
-            let _ = renderer.window().set_cursor_hittest(hittest);
+            let _ = renderer.window().set_cursor_hittest(interactive);
             renderer.window().request_redraw();
         }
         if let Some(view) = self
@@ -1659,6 +1687,9 @@ impl NativeApp {
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
+        if self.manager.status(key) != Some(WindowStatus::Created) {
+            return;
+        }
         match key {
             WindowKey::Scroll => self.sync_scroll_view(key),
             WindowKey::RecordControl => self.sync_record_view(key),
@@ -1670,22 +1701,20 @@ impl NativeApp {
         };
         let theme = self.theme;
         let system_dark = self.system_dark;
-        let settings = self.settings.clone();
         let Some(renderer) = self.renderers.get_mut(&key) else {
             return;
         };
         let view = self
             .views
             .entry(key)
-            .or_insert_with(|| WindowView::new(key, &settings, theme));
-        let mut outcome = renderer.render(gpu, theme, system_dark, |root| {
+            .or_insert_with(|| WindowView::new(key, &self.settings, theme));
+        // 同步进来的快照本帧就会绘制，不能让它再触发下一帧轮询。
+        view.take_dirty();
+        let outcome = renderer.render(gpu, theme, system_dark, |root| {
             views::window_ui(root, key, view)
         });
         let toast_size = view.toast().and_then(|toast| toast.take_size_request());
         let record_size = view.record().and_then(|record| record.take_size_request());
-        let dirty = view.take_dirty();
-        let repaint_delay = outcome.repaint_delay.take();
-        let repaint = dirty || outcome.repaint;
 
         if let Some(request) = outcome.request {
             match request {
@@ -1766,41 +1795,22 @@ impl NativeApp {
             }
         }
 
-        match repaint_delay {
-            Some(delay) if delay.is_zero() => {
-                self.repaint_deadlines.remove(&key);
-                if let Some(renderer) = self.renderers.get(&key) {
+        if self.manager.status(key) == Some(WindowStatus::Created)
+            && schedule_repaint(
+                &mut self.repaint_deadlines,
+                key,
+                Instant::now(),
+                outcome.repaint_delay,
+            )
+        {
+            self.request_redraw(key);
+        }
+        // 命令可能改变其他视图。只重绘有改动的可见窗口，隐藏窗口在唤回时刷新。
+        for (target, view) in &mut self.views {
+            if view.take_dirty() && self.manager.status(*target) == Some(WindowStatus::Created) {
+                if let Some(renderer) = self.renderers.get(target) {
                     renderer.window().request_redraw();
                 }
-            }
-            Some(delay) => {
-                let deadline = Instant::now() + delay;
-                self.repaint_deadlines
-                    .entry(key)
-                    .and_modify(|current| *current = (*current).min(deadline))
-                    .or_insert(deadline);
-            }
-            None => {
-                self.repaint_deadlines.remove(&key);
-            }
-        }
-
-        if repaint {
-            // 立即重绘时保留本帧登记的 delayed deadline：视图可能只在这一帧
-            // 调用一次 `request_repaint_after`（自动隐藏、tooltip 等），删掉会
-            // 让事件循环睡过截止时间。下一帧若不再需要，会按 None 自然清除。
-            if let Some(renderer) = self.renderers.get(&key) {
-                renderer.window().request_redraw();
-            }
-        } else {
-            // 处理请求时可能修改了其它视图（设置保存后同步、帮助热键），
-            // 这些视图的 repaint 标记在本帧绘制之后才置位。
-            let mut dirty = false;
-            for view in self.views.values_mut() {
-                dirty |= view.take_dirty();
-            }
-            if dirty {
-                self.request_all_redraw();
             }
         }
         if key == WindowKey::Settings {
@@ -3027,9 +3037,7 @@ impl NativeApp {
             MenuCommand::RecordingStart => {
                 crate::capture::dispatch_recording_core(crate::capture::CaptureHost);
             }
-            MenuCommand::RecordingStop => {
-                crate::capture::stop_recording_core(crate::capture::CaptureHost);
-            }
+            MenuCommand::RecordingStop => self.record_stop(event_loop),
             MenuCommand::CheckUpdates => self.start_update_check(),
             MenuCommand::DownloadUpdate => self.start_update_action(),
             MenuCommand::ExitClickThrough => {
@@ -3070,6 +3078,18 @@ impl NativeApp {
             }
             UiCommand::Event(event) => self.handle_app_event(event_loop, event),
             UiCommand::PinRetained => self.pin_retained(event_loop),
+            UiCommand::PinLevel { key, on_top } => {
+                let level = if on_top {
+                    WindowLevel::AlwaysOnTop
+                } else {
+                    WindowLevel::Normal
+                };
+                for (target, renderer) in &self.renderers {
+                    if matches!(target, WindowKey::Pin(_)) && key.is_none_or(|key| key == *target) {
+                        renderer.window().set_window_level(level);
+                    }
+                }
+            }
             UiCommand::Quit => event_loop.exit(),
         }
     }
@@ -3336,7 +3356,9 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         }
         self.resumed = true;
         // 上次 Windows 更新留给 NSIS 的临时目录（以及异常退出残留）在启动时清理。
-        crate::updater::sweep_stale_downloads();
+        std::thread::spawn(crate::updater::sweep_stale_downloads);
+        crate::history::sweep_on_startup();
+        crate::record::sweep_stale_temp_files_on_startup();
         #[cfg(target_os = "macos")]
         crate::dock::install_native();
         self.install_tray(event_loop);
@@ -3352,7 +3374,15 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         crate::front::native_demote();
         // 托盘不可用的反馈先于空窗口早退：无托盘时必须留下设置入口与可见
         // 通知，`--no-windows` 不能把这些一并压掉。
-        let plan = startup_plan(self.tray.is_some(), &self.options.initial_windows);
+        let plan = startup_plan(
+            self.tray.is_some(),
+            self.options.initial_windows.as_deref(),
+            crate::settings::should_auto_open_onboarding(self.settings.onboarding_done),
+            crate::front::should_open_settings_on_launch(
+                cfg!(target_os = "macos"),
+                crate::front::launched_at_login(),
+            ),
+        );
         if plan.tray_feedback {
             // 设置页常驻提示之外，再显示一次可见通知（不是只有日志）。
             self.handle_app_event(event_loop, AppEvent::Toast(tray::unavailable_message()));
@@ -3373,14 +3403,6 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 log::error!("open initial window {} failed: {error}", key.label());
             }
         }
-        // 首次未完成引导时自动打开一次帮助；关闭后由 finish_onboarding 记录。
-        if crate::settings::should_auto_open_onboarding(self.settings.onboarding_done)
-            && !self.manager.is_open(WindowKey::Guide)
-        {
-            if let Err(error) = self.open_window(event_loop, WindowKey::Guide) {
-                log::warn!("open onboarding guide failed: {error}");
-            }
-        }
         if failures > 0 && self.renderers.is_empty() {
             event_loop.exit();
         }
@@ -3397,6 +3419,26 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             return;
         };
 
+        if let WindowEvent::KeyboardInput { event: input, .. } = &event {
+            if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay)
+                && input.state.is_pressed()
+                && !input.repeat
+                && !self
+                    .views
+                    .get_mut(&WindowKey::RecordControl)
+                    .and_then(WindowView::record)
+                    .is_some_and(|view| view.confirming_discard())
+            {
+                let phase = session::with_recording(&crate::capture::CaptureHost, |recording| {
+                    recording.status().phase
+                });
+                if let Some(command) = record_shortcut(&input.logical_key, phase) {
+                    self.handle_record_commands(event_loop, vec![command]);
+                    return;
+                }
+            }
+        }
+
         if let Some(renderer) = self.renderers.get_mut(&key) {
             let response = renderer.on_window_event(&event);
             if response.repaint {
@@ -3405,7 +3447,25 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         }
 
         match event {
-            WindowEvent::CloseRequested => self.close_window(event_loop, key),
+            // 系统关闭不同于会话结束后宿主发来的 Close。这里要先通知核心取消。
+            WindowEvent::CloseRequested => {
+                match key {
+                    WindowKey::CaptureDelay => super::delay::request_cancel(),
+                    WindowKey::Scroll => {
+                        crate::capture::scroll::handle_window_destroyed(
+                            &crate::capture::CaptureHost,
+                        );
+                    }
+                    WindowKey::RecordControl | WindowKey::RecordOverlay
+                        if session::recording_active(&crate::capture::CaptureHost) =>
+                    {
+                        self.record_stop(event_loop);
+                        return;
+                    }
+                    _ => {}
+                }
+                self.close_window(event_loop, key);
+            }
             WindowEvent::Focused(true) if key == WindowKey::History => {
                 if let Some(view) = self
                     .views
@@ -3496,6 +3556,9 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
             }
             WindowEvent::Destroyed => {
+                if key == WindowKey::Scroll {
+                    crate::capture::scroll::handle_window_destroyed(&crate::capture::CaptureHost);
+                }
                 crate::host::set_native_window_visible(key, false);
                 self.renderers.remove(&key);
                 self.views.remove(&key);
@@ -3528,6 +3591,19 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         match event {
             NativeEvent::Command(command) => self.handle_command(event_loop, command),
             NativeEvent::Menu(command) => self.handle_menu_command(event_loop, command),
+            NativeEvent::Hotkey(id) => {
+                let Some(target) = self.hotkeys.target(id) else {
+                    return;
+                };
+                let command = match target {
+                    HotkeyTarget::Capture(mode) => MenuCommand::Capture {
+                        mode,
+                        delay: crate::system::menu::DelayChoice::Configured,
+                    },
+                    HotkeyTarget::ClipboardPin => MenuCommand::ClipboardPin,
+                };
+                self.handle_menu_command(event_loop, command);
+            }
             NativeEvent::AccessKit(event) => {
                 let Some(key) = self.window_keys.get(&event.window_id).copied() else {
                     return;
@@ -3610,11 +3686,13 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        hotkeys::unregister_active();
+        self.hotkeys.unregister_active();
+        crate::capture::scroll::shutdown(&crate::capture::CaptureHost);
         self.tray = None;
         // 退出前同步落盘贴图（防抖窗口内的几何/变换不丢），但不删除存储：
         // 下次启动由「重启后恢复」决定是否恢复。
         crate::pin::native_shutdown();
+        crate::history::sweep_pending(&crate::history::history_dir());
         for key in self.manager.close_all() {
             log::info!("native window released at exit: {}", key.label());
         }
@@ -3638,11 +3716,11 @@ struct GpuShared {
 impl GpuShared {
     fn new(
         instance: wgpu::Instance,
-        surface: &wgpu::Surface<'static>,
+        surface: Option<&wgpu::Surface<'static>>,
     ) -> Result<Self, NativeError> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(surface),
+            compatible_surface: surface,
             ..Default::default()
         }))
         .map_err(|error| NativeError(format!("没有可用的 GPU adapter: {error}")))?;
@@ -3666,7 +3744,8 @@ struct WindowRenderer {
     input: egui_winit::State,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    renderer: egui_wgpu::Renderer,
+    offscreen: Offscreen,
+    blitter: wgpu::util::TextureBlitter,
     /// 透明窗口（录制边框）清屏为透明；其余窗口仍用主题背景，避免读屏/截图
     /// 在普通窗口上看到桌面。
     transparent: bool,
@@ -3674,8 +3753,31 @@ struct WindowRenderer {
 
 struct RenderOutcome {
     request: Option<ViewRequest>,
-    repaint: bool,
     repaint_delay: Option<Duration>,
+}
+
+/// egui 的 has_requested_repaint 也包含延时请求。只有零延时需要立即唤醒，
+/// 中途的输入帧不能把已经约好的计时器推迟。
+fn schedule_repaint(
+    deadlines: &mut BTreeMap<WindowKey, Instant>,
+    key: WindowKey,
+    now: Instant,
+    delay: Option<Duration>,
+) -> bool {
+    let Some(delay) = delay else {
+        deadlines.remove(&key);
+        return false;
+    };
+    if delay.is_zero() {
+        return true;
+    }
+    if let Some(deadline) = now.checked_add(delay) {
+        deadlines
+            .entry(key)
+            .and_modify(|existing| *existing = (*existing).min(deadline))
+            .or_insert(deadline);
+    }
+    false
 }
 
 struct RenderInit<'a> {
@@ -3694,7 +3796,7 @@ impl WindowRenderer {
     ) -> Result<(Self, GpuShared), NativeError> {
         let instance = wgpu::Instance::default();
         let surface = create_surface(&instance, &window)?;
-        let gpu = GpuShared::new(instance, &surface)?;
+        let gpu = GpuShared::new(instance, Some(&surface))?;
         let renderer = Self::build(&gpu, surface, window, init, transparent)?;
         Ok((renderer, gpu))
     }
@@ -3720,10 +3822,17 @@ impl WindowRenderer {
         let mut config = surface
             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| NativeError("窗口 surface 不支持任何格式".into()))?;
+        // Match the PNG path and egui's gamma-space blending on surfaces that
+        // support both views. This avoids dark seams on translucent rounded edges.
+        let capabilities = surface.get_capabilities(&gpu.adapter);
+        let unorm = config.format.remove_srgb_suffix();
+        if capabilities.formats.contains(&unorm) {
+            config.format = unorm;
+        }
         config.present_mode = wgpu::PresentMode::Fifo;
         config.desired_maximum_frame_latency = 2;
         config.alpha_mode = if transparent {
-            let supported = surface.get_capabilities(&gpu.adapter).alpha_modes;
+            let supported = capabilities.alpha_modes;
             if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
                 wgpu::CompositeAlphaMode::PreMultiplied
             } else {
@@ -3749,11 +3858,8 @@ impl WindowRenderer {
         );
         input.init_accesskit(init.event_loop, &window, init.proxy.clone());
 
-        let renderer = egui_wgpu::Renderer::new(
-            &gpu.device,
-            config.format,
-            egui_wgpu::RendererOptions::default(),
-        );
+        let offscreen = Offscreen::new(gpu, config.width, config.height, config.format.is_srgb());
+        let blitter = wgpu::util::TextureBlitter::new(&gpu.device, config.format);
 
         Ok(Self {
             window,
@@ -3761,7 +3867,8 @@ impl WindowRenderer {
             input,
             surface,
             config,
-            renderer,
+            offscreen,
+            blitter,
             transparent,
         })
     }
@@ -3789,6 +3896,7 @@ impl WindowRenderer {
         if self.config.width == size.width && self.config.height == size.height {
             return;
         }
+        self.offscreen.resize(gpu, size.width, size.height);
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&gpu.device, &self.config);
@@ -3803,58 +3911,58 @@ impl WindowRenderer {
     ) -> RenderOutcome {
         let raw_input = self.input.take_egui_input(&self.window);
         let mut request = None;
-        let full_output = self.context.run_ui(raw_input, |root| {
+        let mut full_output = self.context.run_ui(raw_input, |root| {
             request = draw(root);
         });
         let egui::FullOutput {
             platform_output,
-            mut textures_delta,
-            shapes,
-            pixels_per_point,
             viewport_output,
             ..
-        } = full_output;
+        } = &mut full_output;
+        // 每个原生窗口都有独立的 ROOT。贴图拖动等命令必须交给对应的 winit 窗口。
         let repaint_delay = viewport_output
-            .get(&ViewportId::ROOT)
-            .map(|output| output.repaint_delay)
+            .remove(&ViewportId::ROOT)
+            .map(|output| {
+                if !output.commands.is_empty() {
+                    egui_winit::process_viewport_commands(
+                        &self.context,
+                        &mut egui::ViewportInfo::default(),
+                        output.commands,
+                        &self.window,
+                        &mut Vec::new(),
+                    );
+                }
+                output.repaint_delay
+            })
             .filter(|delay| *delay < Duration::MAX);
         self.input
-            .handle_platform_output(&self.window, platform_output);
-        let clipped = self.context.tessellate(shapes, pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.config.width, self.config.height],
-            pixels_per_point,
-        };
-        for (id, deltas) in textures_delta.set.drain() {
-            for delta in deltas {
-                self.renderer
-                    .update_texture(&gpu.device, &gpu.queue, id, &delta);
-            }
-        }
+            .handle_platform_output(&self.window, std::mem::take(platform_output));
 
-        let palette = theme.palette(system_dark);
         let clear = if self.transparent {
-            egui::Rgba::TRANSPARENT
+            egui::Color32::TRANSPARENT
         } else {
-            egui::Rgba::from(palette.bg)
+            theme.palette(system_dark).bg
         };
+        // 先合成完整帧。窗口暂时不可呈现时，纹理上传和回收仍然完成。
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&gpu.device, &self.config);
+                self.offscreen
+                    .draw(gpu, &self.context, full_output, clear, None);
                 return RenderOutcome {
                     request,
-                    repaint: true,
-                    repaint_delay,
+                    repaint_delay: Some(Duration::ZERO),
                 };
             }
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
             | wgpu::CurrentSurfaceTexture::Validation => {
+                self.offscreen
+                    .draw(gpu, &self.context, full_output, clear, None);
                 return RenderOutcome {
                     request,
-                    repaint: false,
                     repaint_delay,
                 };
             }
@@ -3862,50 +3970,17 @@ impl WindowRenderer {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("cropmark-ui"),
-            });
-        let user_command_buffers =
-            self.renderer
-                .update_buffers(&gpu.device, &gpu.queue, &mut encoder, &clipped, &screen);
-        {
-            let attachment = Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: clear.r() as f64,
-                        g: clear.g() as f64,
-                        b: clear.b() as f64,
-                        a: clear.a() as f64,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            });
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("cropmark-ui"),
-                color_attachments: &[attachment],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            self.renderer
-                .render(&mut pass.forget_lifetime(), &clipped, &screen);
-        }
-        gpu.queue
-            .submit(user_command_buffers.into_iter().chain([encoder.finish()]));
+        self.offscreen.draw(
+            gpu,
+            &self.context,
+            full_output,
+            clear,
+            Some((&self.blitter, &view)),
+        );
         gpu.queue.present(frame);
-        for id in textures_delta.free.drain() {
-            self.renderer.free_texture(&id);
-        }
 
         RenderOutcome {
             request,
-            repaint: self.context.has_requested_repaint(),
             repaint_delay,
         }
     }
@@ -3958,6 +4033,25 @@ fn place_toast_bottom_right(window: &Window, event_loop: &ActiveEventLoop) {
     window.set_outer_position(LogicalPosition::new(x, y));
 }
 
+fn record_shortcut(
+    key: &winit::keyboard::Key,
+    phase: Option<crate::record::RecordingPhase>,
+) -> Option<super::record::RecordCommand> {
+    use super::record::RecordCommand;
+    use crate::record::RecordingPhase::*;
+    use winit::keyboard::{Key, NamedKey};
+
+    match (key, phase?) {
+        (Key::Named(NamedKey::Space), Ready) => Some(RecordCommand::Start),
+        (Key::Named(NamedKey::Space), Recording) => Some(RecordCommand::Pause),
+        (Key::Named(NamedKey::Space), Paused) => Some(RecordCommand::Resume),
+        (Key::Named(NamedKey::Escape), Ready | Countdown | Recording | Paused) => {
+            Some(RecordCommand::Stop)
+        }
+        _ => None,
+    }
+}
+
 /// 把录制边框窗口摆到确认区域上（逻辑坐标，左上原点）。
 fn place_record_overlay(window: &Window) {
     let Some((x, y, width, height)) = crate::ui::record::overlay_bounds() else {
@@ -3972,12 +4066,42 @@ fn place_scroll_control(window: &Window) {
     let Some(placement) = crate::ui::scroll::placement() else {
         return;
     };
-    window.set_outer_position(LogicalPosition::new(placement.logical_x, placement.logical_y));
+    window.set_outer_position(winit::dpi::PhysicalPosition::new(
+        placement.physical_x,
+        placement.physical_y,
+    ));
     let _ = window.request_inner_size(LogicalSize::new(
         placement.width.max(1.0),
         placement.height.max(1.0),
     ));
 }
+
+/// 控制条显示后将键盘焦点交还给截取目标，让滚轮继续作用于原窗口。
+#[cfg(any(windows, target_os = "macos"))]
+fn restore_scroll_focus(window: &Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    #[cfg(windows)]
+    if let RawWindowHandle::Win32(raw) = handle.as_raw() {
+        let hwnd = windows::Win32::Foundation::HWND(raw.hwnd.get() as *mut _);
+        crate::capture::native_overlay::show_scroll_control_unfocused(hwnd);
+    }
+    #[cfg(target_os = "macos")]
+    if let RawWindowHandle::AppKit(raw) = handle.as_raw() {
+        // SAFETY: 在主线程读取 winit 持有的 NSView，控制窗关闭前解除还焦。
+        let view = unsafe { &*raw.ns_view.as_ptr().cast::<objc2_app_kit::NSView>() };
+        if let Some(ns_window) = view.window() {
+            let ptr = objc2::rc::Retained::as_ptr(&ns_window).cast_mut().cast();
+            crate::capture::native_overlay::show_scroll_control_unfocused(ptr);
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn restore_scroll_focus(_window: &Window) {}
 
 /// 录屏控制条优先停在录制区域下方，放不下时换到上方，并钳在显示器内。
 fn place_record_control(window: &Window) {
@@ -4025,8 +4149,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recording_shortcuts_follow_the_current_phase() {
+        use crate::record::RecordingPhase::*;
+        use crate::ui::record::RecordCommand;
+        use winit::keyboard::{Key, NamedKey};
+
+        let space = Key::Named(NamedKey::Space);
+        let escape = Key::Named(NamedKey::Escape);
+        assert_eq!(
+            record_shortcut(&space, Some(Ready)),
+            Some(RecordCommand::Start)
+        );
+        assert_eq!(
+            record_shortcut(&space, Some(Recording)),
+            Some(RecordCommand::Pause)
+        );
+        assert_eq!(
+            record_shortcut(&space, Some(Paused)),
+            Some(RecordCommand::Resume)
+        );
+        assert_eq!(record_shortcut(&space, Some(Countdown)), None);
+        for phase in [Ready, Countdown, Recording, Paused] {
+            assert_eq!(
+                record_shortcut(&escape, Some(phase)),
+                Some(RecordCommand::Stop)
+            );
+        }
+        assert_eq!(record_shortcut(&escape, Some(Finished)), None);
+        assert_eq!(record_shortcut(&space, None), None);
+    }
+
+    #[test]
+    fn delayed_repaint_keeps_earliest_deadline_without_spinning() {
+        let mut deadlines = BTreeMap::new();
+        let now = Instant::now();
+        let key = WindowKey::RecordControl;
+        let poll = Duration::from_millis(100);
+        assert!(!schedule_repaint(&mut deadlines, key, now, Some(poll)));
+        assert!(schedule_repaint(
+            &mut deadlines,
+            key,
+            now,
+            Some(Duration::ZERO)
+        ));
+        assert!(!schedule_repaint(
+            &mut deadlines,
+            key,
+            now + poll / 2,
+            Some(poll)
+        ));
+        assert_eq!(deadlines[&key], now + poll);
+        assert!(!schedule_repaint(&mut deadlines, key, now, None));
+        assert!(deadlines.is_empty());
+    }
+
+    #[test]
+    fn default_launch_obeys_tray_onboarding_and_platform_policy() {
+        let options = NativeOptions::from_args([]).unwrap();
+        assert_eq!(options.initial_windows, None);
+        let plan = |tray, first, manual_mac| {
+            startup_plan(tray, options.initial_windows.as_deref(), first, manual_mac).windows
+        };
+        assert!(plan(true, false, false).is_empty());
+        assert_eq!(plan(true, true, true), [WindowKey::Guide]);
+        assert_eq!(plan(true, true, false), [WindowKey::Guide]);
+        assert_eq!(plan(true, false, true), [WindowKey::Settings]);
+        assert_eq!(plan(false, true, false), [WindowKey::Settings]);
+    }
+
+    #[test]
     fn honors_repeated_window_args_and_demo() {
         let options = NativeOptions::from_args([
+            "--window".to_string(),
+            "history".to_string(),
             "--window".to_string(),
             "history".to_string(),
             "--window".to_string(),
@@ -4036,14 +4231,18 @@ mod tests {
         .unwrap();
         assert_eq!(
             options.initial_windows,
-            vec![WindowKey::Settings, WindowKey::History, WindowKey::Pin(2)]
+            Some(vec![WindowKey::History, WindowKey::Pin(2)])
         );
         assert!(options.exit_when_empty);
 
         let demo = NativeOptions::from_args(["--demo".to_string()]).unwrap();
         assert_eq!(
             demo.initial_windows,
-            vec![WindowKey::Settings, WindowKey::History, WindowKey::Guide]
+            Some(vec![
+                WindowKey::Settings,
+                WindowKey::History,
+                WindowKey::Guide
+            ])
         );
     }
 
@@ -4058,22 +4257,22 @@ mod tests {
     fn no_windows_wins_when_last() {
         let options =
             NativeOptions::from_args(["--demo".to_string(), "--no-windows".to_string()]).unwrap();
-        assert!(options.initial_windows.is_empty());
+        assert_eq!(options.initial_windows, Some(Vec::new()));
     }
 
     #[test]
     fn tray_unavailable_opens_feedback_even_with_no_windows() {
         let options = NativeOptions::from_args(["--no-windows".to_string()]).unwrap();
-        assert!(options.initial_windows.is_empty());
+        assert_eq!(options.initial_windows, Some(Vec::new()));
 
         // 无托盘 + --no-windows：必须打开设置（退出入口）并显示可见通知，
         // 不能没有任何窗口/反馈就常驻。
-        let unavailable = startup_plan(false, &options.initial_windows);
+        let unavailable = startup_plan(false, options.initial_windows.as_deref(), true, true);
         assert!(unavailable.tray_feedback);
         assert_eq!(unavailable.windows, vec![WindowKey::Settings]);
 
         // 托盘正常时 --no-windows 仍然完全不建窗口。
-        let idle = startup_plan(true, &options.initial_windows);
+        let idle = startup_plan(true, options.initial_windows.as_deref(), true, true);
         assert!(!idle.tray_feedback);
         assert!(idle.windows.is_empty());
     }
@@ -4087,7 +4286,7 @@ mod tests {
             "history".to_string(),
         ])
         .unwrap();
-        let plan = startup_plan(false, &options.initial_windows);
+        let plan = startup_plan(false, options.initial_windows.as_deref(), true, true);
         assert!(plan.tray_feedback);
         // 设置已由降级路径排在最前，随后才是指定窗口，且不重复。
         assert_eq!(plan.windows, vec![WindowKey::Settings, WindowKey::History]);

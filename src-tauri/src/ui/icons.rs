@@ -4,55 +4,88 @@
 //! 需要的像素尺寸用 resvg 渲染成白色蒙版，绘制时用 `Image::tint(accent)` 着色，
 //! 因此同一个尺寸的纹理可被所有强调色复用。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Icon {
-    Settings,
-    History,
-    Guide,
-    Capture,
-    Close,
-    Alert,
+macro_rules! icon_set {
+    ($($icon:ident => $slug:literal,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum Icon { $($icon,)* }
+
+        impl Icon {
+            pub const ALL: [Self; [$(stringify!($icon)),*].len()]=[$(Self::$icon,)*];
+            pub fn slug(self)->&'static str {match self {$(Self::$icon=>$slug,)*}}
+            pub fn from_slug(slug:&str)->Option<Self>{match slug {$($slug=>Some(Self::$icon),)*_=>None}}
+            pub fn source(self)->&'static str {
+                match self {$(Self::$icon=>include_str!(concat!("../../../assets/icons/",$slug,".svg")),)*}
+            }
+        }
+    };
 }
 
+macro_rules! icon_tiles {
+    ($($name:literal,)*) => {
+        pub(crate) fn tile_source(name:&str)->Option<&'static str>{
+            match name {$($name=>Some(include_str!(concat!("../../../assets/icons/",$name,".svg"))),)*_=>None}
+        }
+    };
+}
+
+include!("icons/generated.rs");
+
+type CoverageCache = Mutex<HashMap<(Icon, u32), Arc<[u8]>>>;
+
 impl Icon {
-    pub const ALL: [Self; 6] = [
-        Self::Settings,
-        Self::History,
-        Self::Guide,
-        Self::Capture,
-        Self::Close,
-        Self::Alert,
-    ];
-
-    pub fn slug(self) -> &'static str {
-        match self {
-            Self::Settings => "settings",
-            Self::History => "history",
-            Self::Guide => "guide",
-            Self::Capture => "capture",
-            Self::Close => "close",
-            Self::Alert => "alert",
+    pub(crate) fn coverage(self, size: u32) -> Arc<[u8]> {
+        static CACHE: OnceLock<CoverageCache> = OnceLock::new();
+        let size = size.clamp(1, 128);
+        let mut cache = CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .expect("icon cache");
+        if let Some(mask) = cache.get(&(self, size)) {
+            return mask.clone();
         }
+        const SUB: usize = 4;
+        let n = size as usize;
+        let image = render_icon(self, size * SUB as u32).expect("bundled SVG");
+        let mut mask = vec![0u8; n * n];
+        for (i, alpha) in mask.iter_mut().enumerate() {
+            let (x, y) = (i % n, i / n);
+            // Mirror the first quadrant of the optically symmetric ellipse.
+            let (x, y) = if self == Self::Ellipse {
+                (x.min(n - x - 1), y.min(n - y - 1))
+            } else {
+                (x, y)
+            };
+            let mut sum = 0usize;
+            for dy in 0..SUB {
+                let start = ((y * SUB + dy) * n + x) * SUB * 4;
+                for dx in 0..SUB {
+                    sum += image.pixels[start + dx * 4 + 3] as usize;
+                }
+            }
+            *alpha = ((sum + SUB * SUB / 2) / (SUB * SUB)) as u8;
+        }
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        let mask: Arc<[u8]> = mask.into();
+        cache.insert((self, size), mask.clone());
+        mask
     }
 
-    pub fn from_slug(slug: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|icon| icon.slug() == slug)
-    }
-
-    pub fn source(self) -> &'static str {
-        match self {
-            Self::Settings => include_str!("../../assets/icons/settings.svg"),
-            Self::History => include_str!("../../assets/icons/history.svg"),
-            Self::Guide => include_str!("../../assets/icons/guide.svg"),
-            Self::Capture => include_str!("../../assets/icons/capture.svg"),
-            Self::Close => include_str!("../../assets/icons/close.svg"),
-            Self::Alert => include_str!("../../assets/icons/alert.svg"),
-        }
+    pub(crate) fn image(self, size: u32) -> ColorImage {
+        let size = size.clamp(1, 128);
+        let pixels = self
+            .coverage(size)
+            .iter()
+            .map(|&a| egui::Color32::from_white_alpha(a))
+            .collect();
+        ColorImage::new([size as usize; 2], pixels)
     }
 }
 
@@ -133,17 +166,12 @@ impl IconCache {
         icon: Icon,
         size: u32,
     ) -> Result<TextureHandle, IconError> {
-        let size = size.max(1);
+        let size = size.clamp(1, 128);
         let key = (icon, size);
         if let Some(handle) = self.textures.get(&key) {
             return Ok(handle.clone());
         }
-        let rendered = render_icon(icon, size)?;
-        if rendered.visible_pixels == 0 {
-            return Err(IconError(format!("icon {} rendered empty", icon.slug())));
-        }
-        let image =
-            ColorImage::from_rgba_premultiplied([size as usize, size as usize], &rendered.pixels);
+        let image = icon.image(size);
         let handle = context.load_texture(
             format!("cropmark-icon-{}-{size}", icon.slug()),
             image,
@@ -174,6 +202,22 @@ mod tests {
             assert_eq!(rendered.size, 32);
             assert_eq!(rendered.pixels.len(), 32 * 32 * 4);
             assert!(rendered.visible_pixels > 0, "{icon:?}");
+        }
+    }
+
+    #[test]
+    fn editor_and_selection_masks_match_at_fractional_dpi() {
+        for icon in [Icon::Copy, Icon::Ocr, Icon::Arrow, Icon::Eyedropper] {
+            for size in [20, 25, 30, 35, 40] {
+                let image = icon.image(size);
+                let mask = icon.coverage(size);
+                assert_eq!(image.resolution(), [size as usize; 2]);
+                assert!(image
+                    .pixels()
+                    .iter()
+                    .map(|pixel| pixel.a())
+                    .eq(mask.iter().copied()));
+            }
         }
     }
 

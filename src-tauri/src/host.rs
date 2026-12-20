@@ -266,15 +266,30 @@ pub fn forget_last_region() {
 }
 
 pub fn finish_pin_edit() {
-    // native 贴图再标注由 UI 线程在预览关闭时收尾；后台抓取入口不直接改窗口。
+    // 新会话会覆盖回写目标，投递前先取出来源贴图。
+    if let Some(key @ WindowKey::Pin(_)) =
+        crate::capture::session::writeback_target(&crate::capture::CaptureHost)
+            .and_then(|label| WindowKey::from_label(&label))
+    {
+        dispatch_ui(UiCommand::PinLevel {
+            key: Some(key),
+            on_top: true,
+        });
+    }
 }
 
 pub fn lower_pins() {
-    // native 贴图窗口层级由 `ui::pin` 维护。
+    dispatch_ui(UiCommand::PinLevel {
+        key: None,
+        on_top: false,
+    });
 }
 
 pub fn restore_pins() {
-    // native 贴图窗口层级由 `ui::pin` 维护。
+    dispatch_ui(UiCommand::PinLevel {
+        key: None,
+        on_top: true,
+    });
 }
 
 pub fn pin_retained() {
@@ -460,8 +475,8 @@ fn remember_quiet_export(
 
 pub fn open_scroll_control(placement: &ScrollControlPlacement) -> Result<(), CaptureError> {
     crate::ui::scroll::set_placement(crate::ui::scroll::ScrollPlacement {
-        logical_x: placement.logical_x,
-        logical_y: placement.logical_y,
+        physical_x: placement.physical_x,
+        physical_y: placement.physical_y,
         width: placement.width,
         height: placement.height,
     });
@@ -481,8 +496,6 @@ pub fn emit_scroll_status(_status: &crate::capture::scroll::ScrollStatus) {
 pub struct ScrollControlPlacement {
     pub physical_x: f64,
     pub physical_y: f64,
-    pub logical_x: f64,
-    pub logical_y: f64,
     pub width: f64,
     pub height: f64,
 }

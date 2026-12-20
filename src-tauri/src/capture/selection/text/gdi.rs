@@ -78,7 +78,7 @@ impl Gdi {
                 // SAFETY: 参数均为常量或有效像素高度。字体族缺失时 GDI 自动映射。
                 let font = unsafe {
                     CreateFontW(
-                        height,
+                        -height,
                         0,
                         0,
                         0,

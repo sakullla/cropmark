@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="144" viewBox="0 0 200 144">
+  <defs>
+    <linearGradient id="photo" x2=".35" y2="1">
+      <stop stop-color="#819ee8"/><stop offset=".58" stop-color="#c8dcfa"/><stop offset="1" stop-color="#fff3e3"/>
+    </linearGradient>
+    <linearGradient id="ridge" x2=".2" y2="1">
+      <stop stop-color="#759ce9"/><stop offset="1" stop-color="#3b68c2"/>
+    </linearGradient>
+    <linearGradient id="dusk" x2="0" y2="1">
+      <stop stop-color="#d2bffa"/><stop offset=".53" stop-color="#ffcab1"/><stop offset="1" stop-color="#ef8e91"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="118" height="78" rx="7"/></clipPath>
+    <filter id="shadow" x="-30%" width="160%" y="-30%" height="180%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+  </defs>
+  <g transform="translate(48 29) rotate(11 59 39)">
+    <rect x="-5" width="128" height="88" rx="12" fill="#273253" opacity=".20" filter="url(#shadow)"/>
+    <rect x="-5" y="-5" width="128" height="88" rx="12" fill="#fff"/>
+    <g clip-path="url(#frame)">
+      <rect width="118" height="78" fill="url(#dusk)"/>
+      <path d="M0 70Q70 54 118 37V78H0" fill="#be869f"/>
+    </g>
+  </g>
+  <g transform="translate(34 37) rotate(-8 59 39)">
+    <rect x="-5" y="1" width="128" height="88" rx="12" fill="#283358" opacity=".23" filter="url(#shadow)"/>
+    <rect x="-5" y="-5" width="128" height="88" rx="12" fill="white"/>
+    <g clip-path="url(#frame)">
+      <rect width="118" height="78" fill="url(#photo)"/>
+      <circle cx="84" cy="25" r="10" fill="#fff9ea"/>
+      <path d="M0 42Q10 34 26 46C59 76 85 31 118 37V78H0" fill="#9cbbf4"/>
+      <path d="M0 29C28 32 43 56 78 59L118 70V78H0" fill="#739ae3"/>
+      <path d="M0 71C40 52 60 78 118 46V78H0" fill="url(#ridge)"/>
+    </g>
+  </g>
+</svg>

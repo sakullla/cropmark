@@ -1,8 +1,7 @@
 //! 主线程派发与 `UiHost` 适配。
 //!
 //! 后台线程不能直接操作窗口；它们通过 [`UiDispatcher`] 投递命令，native 宿主
-//! 把命令转成 winit `UserEvent`，legacy 宿主继续使用 `TauriUi::run_on_ui`。
-//! 两条路径共享同一组窗口键与命令，不共享具体窗口实现。
+//! 把命令转成 winit `UserEvent`。
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -29,6 +28,11 @@ pub enum UiCommand {
     Event(AppEvent),
     /// 静默抓取后的「贴图」动作：在 UI 线程读取保留帧并打开贴图窗口。
     PinRetained,
+    /// None 调整全部贴图，Some 仅恢复再标注的来源贴图。
+    PinLevel {
+        key: Option<WindowKey>,
+        on_top: bool,
+    },
     Quit,
 }
 
@@ -41,6 +45,11 @@ impl fmt::Debug for UiCommand {
             Self::Focus(key) => formatter.debug_tuple("Focus").field(key).finish(),
             Self::Task(_) => formatter.write_str("Task(..)"),
             Self::Event(event) => formatter.debug_tuple("Event").field(event).finish(),
+            Self::PinLevel { key, on_top } => formatter
+                .debug_struct("PinLevel")
+                .field("key", key)
+                .field("on_top", on_top)
+                .finish(),
             Self::PinRetained => formatter.write_str("PinRetained"),
             Self::Quit => formatter.write_str("Quit"),
         }
@@ -50,8 +59,9 @@ impl fmt::Debug for UiCommand {
 /// winit 事件循环收到的原生事件。
 pub enum NativeEvent {
     Command(UiCommand),
-    /// 托盘/Dock/热键产生的宿主无关菜单动作。
+    /// 托盘/Dock 产生的宿主无关菜单动作。
     Menu(MenuCommand),
+    Hotkey(u32),
     AccessKit(egui_winit::accesskit_winit::Event),
     RedrawAll,
 }
@@ -60,6 +70,7 @@ impl fmt::Debug for NativeEvent {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Command(command) => formatter.debug_tuple("Command").field(command).finish(),
+            Self::Hotkey(id) => formatter.debug_tuple("Hotkey").field(id).finish(),
             Self::Menu(command) => formatter.debug_tuple("Menu").field(command).finish(),
             Self::AccessKit(event) => formatter
                 .debug_tuple("AccessKit")

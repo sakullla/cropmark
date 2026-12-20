@@ -17,6 +17,7 @@ use crate::autostart::AutostartState;
 use crate::hotkeys::{self, HotkeyErrors, Hotkeys};
 use crate::i18n;
 use crate::settings::StoredSettings;
+use crate::ui::design;
 
 pub use logs::{log_display, open_log_directory, open_url};
 
@@ -304,7 +305,7 @@ impl SettingsView {
         self.dirty = true;
     }
 
-    /// 运行时把 [`crate::hotkeys::apply_with`] 的注册结果推进视图。
+    /// 运行时把 [`crate::hotkeys::NativeHotkeys::apply`] 的注册结果推进视图。
     /// `hotkeys` 是本次注册读取的快照：草稿未修改时显示 OS 注册失败，
     /// 修改后先按草稿的计划错误展示，保存并重新注册后再更新。
     pub fn set_hotkey_errors(&mut self, hotkeys: Hotkeys, errors: HotkeyErrors) {
@@ -413,7 +414,10 @@ impl SettingsView {
             self.capture_hotkey(ui);
             return;
         }
-        if ui.input(|input| input.modifiers.command && input.key_pressed(Key::F)) {
+        // In compact mode the toolbar is drawn before the search box.
+        let first_tab = ui.memory(|m| m.focused().is_none())
+            && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Tab));
+        if first_tab || ui.input(|input| input.modifiers.command && input.key_pressed(Key::F)) {
             self.focus_search = true;
         }
         if !ui.input(|input| input.key_pressed(Key::Escape)) {
@@ -534,30 +538,83 @@ pub fn settings_ui(ui: &mut Ui, view: &mut SettingsView) -> SettingsOutcome {
     // 热键错误按当前语言重新解析（计划错误 + 最近一次 OS 注册失败）。
     view.refresh_hotkey_errors();
 
-    egui::Panel::left("cropmark-settings-nav")
-        .exact_size(238.0)
-        .resizable(false)
-        .show(ui, |ui| sidebar(ui, view));
-    egui::CentralPanel::default().show(ui, |ui| content(ui, view));
+    let compact = ui.available_width() < 810.0;
+    if compact {
+        egui::Panel::top("cropmark-settings-tools")
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(ui, |ui| {
+                design::sidebar_wash(ui);
+                let mut nav = Vec::new();
+                ui.columns(Section::ALL.len(), |cells| {
+                    for (cell, section) in cells.iter_mut().zip(Section::ALL) {
+                        let response = design::tile(
+                            cell,
+                            &format!("tile-{}", section.icon()),
+                            &section.label(),
+                            section == view.section && view.search.is_empty(),
+                            true,
+                        );
+                        select_section(view, section, &response);
+                        nav.push((section, response));
+                    }
+                });
+                navigate_sections(ui, view, &nav);
+            });
+    } else {
+        egui::Panel::left("cropmark-settings-nav")
+            .exact_size(212.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(egui::Margin::symmetric(13, 24)),
+            )
+            .show(ui, |ui| sidebar(ui, view));
+    }
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .inner_margin(egui::Margin::symmetric(
+                    if compact { 22 } else { 34 },
+                    if compact { 14 } else { 25 },
+                )),
+        )
+        .show(ui, |ui| content(ui, view, compact));
 
     view.finish()
 }
 
-fn sidebar(ui: &mut Ui, view: &mut SettingsView) {
-    ui.add_space(10.0);
-    ui.label(RichText::new("Cropmark").heading());
-    ui.add_space(10.0);
-
+impl Section {
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Capture => "capture",
+            Self::Shortcuts => "keyboard",
+            Self::Recording => "video",
+            Self::History => "history",
+            Self::Export => "export",
+            Self::General => "general",
+            Self::About => "about",
+        }
+    }
+}
+fn select_section(view: &mut SettingsView, section: Section, response: &egui::Response) {
+    if response.clicked() {
+        view.section = section;
+        view.search.clear();
+        view.dirty = true;
+        response.request_focus();
+    }
+}
+fn search_box(ui: &mut Ui, view: &mut SettingsView) {
     let search_id = Id::unique("cropmark-settings-search");
-    let search = ui.add(
-        egui::TextEdit::singleline(&mut view.search)
-            .id(search_id)
-            .hint_text(i18n::t("settings.search.placeholder"))
-            .desired_width(f32::INFINITY),
-    );
-    ui.ctx().accesskit_node_builder(search.id, |node| {
-        node.set_label(i18n::t("settings.search.placeholder"));
-    });
+    let label = i18n::t("settings.search.placeholder");
+    let search = design::search(ui, search_id, &mut view.search, label.clone(), label);
     if search.changed() {
         view.dirty = true;
     }
@@ -565,37 +622,64 @@ fn sidebar(ui: &mut Ui, view: &mut SettingsView) {
         ui.memory_mut(|memory| memory.request_focus(search_id));
         view.focus_search = false;
     }
-    ui.add_space(8.0);
-
-    let mut nav: Vec<(Section, egui::Response)> = Vec::new();
+}
+fn sidebar(ui: &mut Ui, view: &mut SettingsView) {
+    design::sidebar_wash(ui);
+    ui.horizontal(|ui| {
+        ui.add_space(5.0);
+        design::brand(ui);
+    });
+    ui.add_space(13.0);
+    search_box(ui, view);
+    ui.add_space(13.0);
+    let row_height = if ui.available_height() < 405.0 {
+        35.0
+    } else {
+        41.0
+    };
+    ui.spacing_mut().item_spacing.y = 3.0;
+    let mut nav = Vec::new();
     for section in Section::ALL {
         if matches!(section, Section::History | Section::General) {
-            ui.separator();
+            ui.add_space(13.0);
         }
-        let response = ui.selectable_label(view.section == section, section.label());
-        if response.clicked() {
-            view.section = section;
-            view.search.clear();
-            view.dirty = true;
-            response.request_focus();
-        }
+        let response = design::preference(
+            ui,
+            section.icon(),
+            &section.label(),
+            view.section == section && view.search.is_empty(),
+            row_height,
+        );
+        select_section(view, section, &response);
         nav.push((section, response));
     }
     navigate_sections(ui, view, &nav);
 
-    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(format!("v{}", crate::updates::current_version()))
-                .small()
-                .weak(),
-        );
-        ui.label(
-            RichText::new(i18n::t("settings.nav.footer_status"))
-                .small()
-                .weak(),
-        );
-    });
+    if view.tray_available && ui.available_height() > 34.0 {
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                let (dot, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(10.0), egui::Sense::hover());
+                let color = egui::Color32::from_rgb(40, 177, 116);
+                ui.painter().circle_filled(dot.center(), 3.5, color);
+                ui.label(
+                    RichText::new(i18n::t("settings.nav.footer_status"))
+                        .small()
+                        .weak(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.available_width() > 52.0 {
+                        ui.label(
+                            RichText::new(format!("v{}", crate::updates::current_version()))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                });
+            });
+        });
+    }
 }
 
 fn navigate_sections(ui: &Ui, view: &mut SettingsView, nav: &[(Section, egui::Response)]) {
@@ -622,18 +706,54 @@ fn navigate_sections(ui: &Ui, view: &mut SettingsView, nav: &[(Section, egui::Re
     view.section = nav[next].0;
     view.search.clear();
     view.dirty = true;
+    // We already moved within the group. Prevent a second, spatial focus move at end_pass.
+    ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
     nav[next].1.request_focus();
 }
 
-fn content(ui: &mut Ui, view: &mut SettingsView) {
+fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool) {
+    let searching = !view.search.trim().is_empty();
     ui.horizontal(|ui| {
+        let title = if searching {
+            i18n::t("settings.search.placeholder")
+        } else {
+            view.section.label()
+        };
+        ui.label(
+            RichText::new(title)
+                .size(25.0)
+                .strong()
+                .variation("wght", 625.0),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button(i18n::t("settings.close")).clicked() {
+            if design::icon_button(ui, "close", &i18n::t("settings.close")).clicked() {
                 view.close_requested = true;
+            }
+            if compact {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(190.0, 32.0),
+                    Layout::top_down(Align::Min),
+                    |ui| search_box(ui, view),
+                );
+            } else if design::icon_button(ui, "help", &i18n::t("guide.title")).clicked() {
+                view.commands
+                    .push(SettingsCommand::Open(crate::ui::WindowKey::Guide));
+            }
+            if let Some(until) = view.saved_until {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    view.saved_until = None;
+                } else {
+                    ui.colored_label(ui.visuals().hyperlink_color, i18n::t("settings.saved"));
+                    ui.ctx().request_repaint_after(remaining);
+                }
             }
         });
     });
-
+    if !searching && !compact && view.section != Section::Capture {
+        ui.label(RichText::new(i18n::t(view.section.lead_key())).weak());
+    }
+    ui.add_space(10.0);
     if let Some(error) = view.error.clone() {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
@@ -642,18 +762,12 @@ fn content(ui: &mut Ui, view: &mut SettingsView) {
         ui.colored_label(ui.visuals().warn_fg_color, i18n::t("tray.unavailable"));
         ui.add_space(4.0);
     }
-    if let Some(until) = view.saved_until {
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            view.saved_until = None;
-        } else {
-            ui.colored_label(ui.visuals().hyperlink_color, i18n::t("settings.saved"));
-            ui.ctx().request_repaint_after(remaining);
-        }
-    }
-
     egui::ScrollArea::vertical()
-        .id_salt("cropmark-settings-scroll")
+        .id_salt((
+            "cropmark-settings-scroll",
+            view.section.label_key(),
+            searching,
+        ))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let query = view.search.trim().to_lowercase();

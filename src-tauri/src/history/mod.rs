@@ -322,6 +322,18 @@ fn schedule_pending_expiry(dir: PathBuf, batch_id: String, deadline: u64) {
     });
 }
 
+/// 在后台清理旧进程残留。若本次运行已经暂存过删除，旧批已被替换，
+/// 此时不能提前终结用户刚得到的撤销机会。
+pub fn sweep_on_startup() {
+    let dir = history_dir();
+    std::thread::spawn(move || {
+        let _guard = lock_store();
+        if PENDING_SEQ.load(Ordering::Relaxed) == 0 {
+            finalize_pending_locked(&dir);
+        }
+    });
+}
+
 /// 启动/退出兜底(R6):终结异常退出遗留的 pending-delete,条目与文件最终
 /// 删除,重启后不复活。启动侧由后台线程调用,不在启动路径同步做历史 IO。
 pub fn sweep_pending(dir: &Path) {
@@ -387,8 +399,13 @@ fn trim_entries(entries: &mut Vec<HistoryEntry>, limit: u32) -> Vec<HistoryEntry
 }
 
 fn remove_entry_files(dir: &Path, entry: &HistoryEntry) {
-    let _ = fs::remove_file(dir.join(&entry.file_name));
-    let _ = fs::remove_file(dir.join(&entry.thumb_name));
+    // 旧索引或删除标记损坏时，清理范围仍然限于历史目录内的图片。
+    for name in [&entry.file_name, &entry.thumb_name] {
+        let path = Path::new(name);
+        if path.file_name() == Some(path.as_os_str()) && name.ends_with(".png") {
+            let _ = fs::remove_file(dir.join(path));
+        }
+    }
 }
 
 /// 写入一条记录:PNG 与缩略图都编码完成后才进入索引临界区;索引写入失败
@@ -960,6 +977,19 @@ mod tests {
         assert!(!dir.join(&entry.thumb_name).exists());
         assert!(!dir.join(PENDING_FILE).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_does_not_follow_invalid_image_names() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("history");
+        let mut entry = record(&dir, &solid(8, 8, [1, 1, 1, 255]), 20, 1).unwrap();
+        let outside = root.path().join("keep.png");
+        fs::write(&outside, b"keep").unwrap();
+        entry.file_name = "../keep.png".into();
+        entry.thumb_name = outside.to_string_lossy().into_owned();
+        remove_entry_files(&dir, &entry);
+        assert!(outside.is_file());
     }
 
     #[test]

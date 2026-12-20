@@ -160,6 +160,10 @@ fn io_service_loads_index_thumbnails_and_applies_retention() {
     assert_eq!(id, newest);
     let thumb = thumb.expect("thumbnail decodes");
     assert_eq!((thumb.width, thumb.height), (8, 8));
+    // A removed item may return through Undo after its texture was evicted.
+    assert!(io.requested_thumbs.is_empty());
+    io.request_thumb(dir.clone(), newest.clone());
+    assert_eq!(wait_for_thumb(&mut io).0, newest);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

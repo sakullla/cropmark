@@ -857,8 +857,7 @@ impl VideoView {
             } else {
                 i18n::t("record.bar.resume")
             };
-            if ui
-                .button(label)
+            if super::design::action(ui, if playing { "pause" } else { "play" }, &label, true)
                 .on_hover_text(i18n::t("record.bar.toggle_title"))
                 .clicked()
             {
@@ -876,7 +875,14 @@ impl VideoView {
         }
         let mut progress = self.playback.progress();
         let slider = egui::Slider::new(&mut progress, 0.0..=1.0).show_value(false);
-        if ui.add(slider).changed() {
+        if ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = ui.available_width();
+                ui.add(slider)
+            })
+            .inner
+            .changed()
+        {
             self.playback.seek(progress);
         }
         if let Some(error) = self.playback.error() {

@@ -705,7 +705,11 @@ pub fn migrate_chrome_defaults(stored: &mut StoredSettings) -> bool {
 pub fn load_from_path(path: &std::path::Path) -> StoredSettings {
     match fs::read_to_string(path) {
         Ok(text) => {
-            let mut stored: StoredSettings = serde_json::from_str(&text).unwrap_or_default();
+            let Ok(mut stored) = serde_json::from_str::<StoredSettings>(&text) else {
+                // Never apply a migration to fallback values and overwrite the original.
+                log::warn!("could not parse settings, using defaults for this session");
+                return StoredSettings::default();
+            };
             stored.recording = stored.recording.sanitized();
             if migrate_chrome_defaults(&mut stored) {
                 let _ = save_to_path(path, &stored);
@@ -713,10 +717,12 @@ pub fn load_from_path(path: &std::path::Path) -> StoredSettings {
             stored
         }
         Err(_) => {
-            let mut stored = StoredSettings::default();
-            stored.language = default_language_setting();
-            stored.theme = default_theme_setting();
-            stored.accent = default_accent_setting();
+            let mut stored = StoredSettings {
+                language: default_language_setting(),
+                theme: default_theme_setting(),
+                accent: default_accent_setting(),
+                ..StoredSettings::default()
+            };
             migrate_chrome_defaults(&mut stored);
             stored
         }
@@ -724,11 +730,31 @@ pub fn load_from_path(path: &std::path::Path) -> StoredSettings {
 }
 
 pub fn save_to_path(path: &std::path::Path, settings: &StoredSettings) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // Keep an unreadable legacy config recoverable even if onboarding saves immediately.
+    match fs::read(path) {
+        Ok(bytes) if serde_json::from_slice::<StoredSettings>(&bytes).is_err() => {
+            let mut backup = tempfile::Builder::new()
+                .prefix("settings-recovery-")
+                .suffix(".json")
+                .tempfile_in(parent)
+                .map_err(|e| e.to_string())?;
+            backup.write_all(&bytes).map_err(|e| e.to_string())?;
+            backup.keep().map_err(|e| e.to_string())?;
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
     }
-    let text = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
-    fs::write(path, text).map_err(|error| error.to_string())
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+    file.write_all(&bytes).map_err(|e| e.to_string())?;
+    file.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 全新配置且尚未看过引导时自动打开一次。关闭窗口后 `done` 为 true。
@@ -769,6 +795,26 @@ mod tests {
     use super::*;
     use crate::autostart;
     use std::fs;
+
+    #[test]
+    fn unreadable_config_survives_migration_and_first_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = b"{invalid";
+        fs::write(&path, original).unwrap();
+        let loaded = load_from_path(&path);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        save_to_path(&path, &loaded).unwrap();
+        save_to_path(&path, &loaded).unwrap();
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|p| p != &path)
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), original);
+    }
 
     #[test]
     fn missing_file_loads_default_hotkeys_and_not_autostart() {

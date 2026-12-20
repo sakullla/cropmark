@@ -150,7 +150,11 @@ impl DelayView {
         let active = self.is_active();
 
         CentralPanel::default()
-            .frame(Frame::new().inner_margin(Margin::symmetric(12, 8)))
+            .frame(
+                Frame::new()
+                    .fill(root.visuals().window_fill)
+                    .inner_margin(Margin::symmetric(14, 10)),
+            )
             .show(root, |ui| {
                 ui.horizontal(|ui| {
                     if active {
@@ -158,7 +162,15 @@ impl DelayView {
                     }
                     paint_heading(ui, &visual);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(crate::i18n::t("delay.cancel")).clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(crate::i18n::t("delay.cancel")).size(12.0),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
                             outcome = DelayOutcome::Cancel;
                         }
                     });
@@ -215,9 +227,9 @@ fn paint_heading(ui: &mut Ui, text: &str) {
 }
 
 fn progress_ring(ui: &mut Ui, progress: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
     let center = rect.center();
-    let radius = 11.0;
+    let radius = 14.0;
     ui.painter().circle_stroke(
         center,
         radius,
@@ -236,11 +248,7 @@ fn progress_ring(ui: &mut Ui, progress: f32) {
         ui.painter()
             .add(Shape::line(points, Stroke::new(3.0, accent)));
     }
-    ui.painter().circle_filled(
-        center,
-        2.0,
-        ui.visuals().widgets.noninteractive.fg_stroke.color,
-    );
+    super::design::paint(ui, "timer", center, Vec2::splat(17.0), accent);
 }
 
 /// 仅暴露给读屏的状态节点：视觉上不重复绘制，AccessKit 里是 polite live status。

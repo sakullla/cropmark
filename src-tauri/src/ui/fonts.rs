@@ -3,7 +3,7 @@
 //! 拉丁字形随包分发（Inter，OFL，见 `assets/fonts/OFL.txt`），三平台字面一致；
 //! 中文使用随包分发的 Noto Sans SC 子集（OFL），覆盖现有 i18n catalog 与命令
 //! 名称中的全部字符，保证 CI/无中文字体系统也能稳定渲染。`CROPMARK_CJK_FONT`
-//! 可追加一个系统字体（`.ttf`/`.otf`/`.ttc`，face index 0）作为更广的兜底。
+//! 可指定备注、路径等动态文本的回退字体。默认自动查找系统中文字体。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,8 +25,7 @@ pub struct FontCandidate {
     pub face_index: u32,
 }
 
-/// 平台常见中文字体，供 `CROPMARK_CJK_FONT` 之外的显式扩展或诊断使用。
-/// 不默认加载：系统 CJK 字体通常 10–25 MB，随包子集已覆盖当前 UI。
+/// 本机回退字体按优先级排列，始终排在随包子集之后。
 pub fn platform_cjk_candidates() -> &'static [FontCandidate] {
     #[cfg(target_os = "macos")]
     {
@@ -84,7 +83,7 @@ pub struct FontReport {
 #[derive(Debug, Clone)]
 struct LoadedFont {
     path: PathBuf,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     face_index: u32,
 }
 
@@ -113,10 +112,12 @@ fn font_definitions_with(system: Option<LoadedFont>) -> (FontDefinitions, FontRe
         .push(LATIN_FAMILY.to_owned());
     report.latin_registered = true;
 
-    definitions.font_data.insert(
-        CJK_FAMILY.to_owned(),
-        Arc::new(FontData::from_static(BUNDLED_CJK)),
-    );
+    // The bundled subset defaults to Thin. Keep the axis available for headings.
+    let mut cjk = FontData::from_static(BUNDLED_CJK);
+    cjk.tweak.coords.push("wght", 425.0);
+    definitions
+        .font_data
+        .insert(CJK_FAMILY.to_owned(), Arc::new(cjk));
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         definitions
             .families
@@ -129,10 +130,7 @@ fn font_definitions_with(system: Option<LoadedFont>) -> (FontDefinitions, FontRe
     if let Some(loaded) = system {
         definitions.font_data.insert(
             SYSTEM_CJK_FAMILY.to_owned(),
-            Arc::new(FontData::from_blob(
-                Arc::new(loaded.bytes),
-                loaded.face_index,
-            )),
+            Arc::new(FontData::from_blob(loaded.bytes, loaded.face_index)),
         );
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             definitions
@@ -145,7 +143,9 @@ fn font_definitions_with(system: Option<LoadedFont>) -> (FontDefinitions, FontRe
     }
 
     if let Ok(path) = std::env::var(CJK_FONT_ENV) {
-        if report.system_cjk.is_none() && !path.trim().is_empty() {
+        if !path.trim().is_empty()
+            && report.system_cjk.as_deref() != Some(std::path::Path::new(&path))
+        {
             report.warnings.push(format!(
                 "{CJK_FONT_ENV}={path} was not readable; bundled CJK subset is still active"
             ));
@@ -163,22 +163,29 @@ pub fn install(context: &egui::Context) -> FontReport {
     report
 }
 
+fn read_font(path: PathBuf, face_index: u32) -> Option<LoadedFont> {
+    let bytes = std::fs::read(&path).ok()?;
+    ab_glyph::FontRef::try_from_slice_and_index(&bytes, face_index).ok()?;
+    Some(LoadedFont {
+        path,
+        bytes: Arc::new(bytes),
+        face_index,
+    })
+}
+
 fn load_system_cjk() -> Option<LoadedFont> {
-    let path = std::env::var_os(CJK_FONT_ENV).map(PathBuf::from)?;
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(LoadedFont {
-            path,
-            bytes,
-            face_index: 0,
-        }),
-        Err(error) => {
-            log::warn!(
-                "CROPMARK_CJK_FONT cannot be read ({}): {error}",
-                path.display()
-            );
-            None
-        }
+    if let Some(font) = std::env::var_os(CJK_FONT_ENV).and_then(|path| read_font(path.into(), 0)) {
+        return Some(font);
     }
+    // A collection can exceed 20 MB. Share its backing storage across contexts.
+    static SYSTEM: std::sync::OnceLock<Option<LoadedFont>> = std::sync::OnceLock::new();
+    SYSTEM
+        .get_or_init(|| {
+            platform_cjk_candidates()
+                .iter()
+                .find_map(|candidate| read_font(candidate.path.into(), candidate.face_index))
+        })
+        .clone()
 }
 
 #[cfg(test)]
@@ -240,7 +247,7 @@ mod tests {
     fn explicit_system_font_is_appended_after_bundled_subset() {
         let loaded = LoadedFont {
             path: PathBuf::from("/tmp/cjk.ttc"),
-            bytes: BUNDLED_CJK.to_vec(),
+            bytes: Arc::new(BUNDLED_CJK.to_vec()),
             face_index: 0,
         };
         let (definitions, report) = font_definitions_with(Some(loaded));
@@ -254,6 +261,30 @@ mod tests {
             Some(SYSTEM_CJK_FAMILY)
         );
         assert!(definitions.font_data.contains_key(SYSTEM_CJK_FAMILY));
+    }
+
+    #[test]
+    fn local_fallback_uses_the_first_valid_collection_face() {
+        let Some(candidate) = platform_cjk_candidates()
+            .iter()
+            .find(|candidate| std::path::Path::new(candidate.path).is_file())
+        else {
+            return;
+        };
+        let Some(font) = read_font(candidate.path.into(), candidate.face_index) else {
+            return;
+        };
+        let face =
+            ab_glyph::FontRef::try_from_slice_and_index(&font.bytes, font.face_index).unwrap();
+        if face.glyph_id('湖').0 == 0 {
+            return;
+        }
+        let ctx = egui::Context::default();
+        ctx.set_fonts(font_definitions_with(Some(font)).0);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            assert!(ui.fonts_mut(|fonts| fonts.has_glyph(&egui::FontId::proportional(14.0), '湖')));
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

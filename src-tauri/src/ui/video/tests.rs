@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::capture::buffer::Frame;
 use crate::record::encoder::open;
@@ -112,7 +112,7 @@ fn playback_progress_and_seek_follow_the_timeline() {
     let mut playback = VideoPlayback::open(&path).expect("playback");
     assert!(playback.is_playing());
     assert_eq!(playback.duration_ms(), 300);
-    let started = Instant::now();
+    let started = playback.last_update;
     playback.advance(started + Duration::from_millis(120));
     assert_eq!(playback.position_ms(), 120);
     assert_eq!(playback.progress(), 0.4);
