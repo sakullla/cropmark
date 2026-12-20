@@ -5,34 +5,42 @@
 //! 缩放、剪贴板、导出与再标注由 `ui::runtime` 执行，视图不直接接触 winit 或
 //! 文件系统，因此可以用 `egui_kittest` 无头验证工具条、菜单与禁用状态。
 //!
-//! 与旧 WebView 版一致：画面铺满窗口、工具条浮在右上、右键/菜单键打开操作
-//! 菜单、滚轮以光标为中心缩放、Esc 或双击关闭、编组后移动/缩放/关闭联动。
+//! 纯净画面优先：自适应双层细描边保证亮/暗图在任意壁纸下边界清晰；鼠标移入
+//! 渐显半透明胶囊工具条（窄贴图自动收拢），移出隐去；滚轮缩放或透明度变更时
+//! 短暂浮现胶囊浮标；右键/菜单键打开分组清晰的操作菜单；Esc 或双击关闭。
 
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Color32, CursorIcon, Id, Key, Modifiers, Order, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Margin, Modifiers, Order,
+    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use crate::capture::buffer::Frame;
+use crate::capture::buffer::Frame as CaptureFrame;
 use crate::i18n;
 use crate::pin::{PinCopyKind, PinOptions, PinState};
+
+use super::design::{self, BadgeTone};
+use super::theme::Palette;
 
 #[cfg(test)]
 mod tests;
 
 /// 结果提示自动隐藏时长，与设置/历史/覆盖层共享（ADR-2）。
 const NOTICE_HIDE: Duration = Duration::from_millis(3_600);
+/// 缩放/透明度临时胶囊浮标自动隐藏时长。
+const BADGE_HIDE: Duration = Duration::from_millis(1_200);
+/// 临时胶囊浮标末尾淡出时长。
+const BADGE_FADE: Duration = Duration::from_millis(200);
 /// 工具条/提示与窗口边缘的留白。
-const EDGE_MARGIN: f32 = 6.0;
+const EDGE_MARGIN: f32 = 8.0;
 /// 右下角缩放手柄边长。
 const RESIZE_HANDLE: f32 = 14.0;
-/// 贴图最小窗口尺寸；比这更小既看不清内容也点不中工具条。
-const MIN_PIN_SIZE: (f64, f64) = (80.0, 60.0);
 /// 滚轮累计阈值与空闲清零时间：一格滚轮（±100）恰好一步缩放。
 const WHEEL_STEP: f32 = 100.0;
 const WHEEL_IDLE: Duration = Duration::from_millis(250);
+/// 与 `crate::pin::ZOOM_STEP` 对齐的单步缩放倍率，用于即时浮标预估。
+const ZOOM_STEP_FACTOR: f64 = 1.1;
 /// 透明度档位，与旧壳 1 → 0.75 → 0.5 → 0.25 循环一致。
 pub const OPACITY_STEPS: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
 
@@ -83,6 +91,13 @@ pub struct PinNotice {
     pub until: Option<Instant>,
 }
 
+/// 滚轮缩放与透明度变更时的短暂胶囊浮标。
+#[derive(Debug, Clone)]
+struct PinBadge {
+    text: String,
+    until: Instant,
+}
+
 /// 一张贴图窗口的展示状态。真实状态由运行时光标处从核心快照灌入。
 pub struct PinView {
     pub state: PinState,
@@ -94,7 +109,11 @@ pub struct PinView {
     pub notice: Option<PinNotice>,
     pub focused: Option<Id>,
     texture: Option<egui::TextureHandle>,
-    pending_frame: Option<Frame>,
+    pending_frame: Option<CaptureFrame>,
+    badge: Option<PinBadge>,
+    hover_pinned: bool,
+    toolbar_visible: bool,
+    toolbar_focused: bool,
     wheel: f32,
     wheel_at: Option<Instant>,
     dirty: bool,
@@ -112,6 +131,10 @@ impl PinView {
             focused: None,
             texture: None,
             pending_frame: None,
+            badge: None,
+            hover_pinned: false,
+            toolbar_visible: false,
+            toolbar_focused: false,
             wheel: 0.0,
             wheel_at: None,
             dirty: true,
@@ -144,9 +167,21 @@ impl PinView {
         &self.state
     }
 
-    /// 核心状态变化（旋转/缩放/编组/穿透）后同步显示。
+    /// 核心状态变化（旋转/缩放/编组/穿透）后同步显示，并在缩放或透明度变化时触发临时浮标。
     pub fn set_state(&mut self, state: PinState) {
+        let initialized = self.state.logical_width > 1.0 || self.state.logical_height > 1.0;
+        let old_zoom = self.zoom_percent().round() as i32;
+        let old_opacity = (self.state.opacity * 100.0).round() as i32;
         self.state = state;
+        if initialized {
+            let new_opacity = (self.state.opacity * 100.0).round() as i32;
+            let new_zoom = self.zoom_percent().round() as i32;
+            if new_opacity != old_opacity {
+                self.show_opacity_badge(self.state.opacity);
+            } else if new_zoom != old_zoom {
+                self.show_zoom_badge(new_zoom);
+            }
+        }
         self.dirty = true;
     }
 
@@ -160,8 +195,25 @@ impl PinView {
         self.dirty = true;
     }
 
+    /// 供离屏样图或测试固定工具条悬停显隐状态。
+    #[allow(dead_code)]
+    pub fn set_hover_pinned(&mut self, pinned: bool) {
+        self.hover_pinned = pinned;
+        self.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub fn toolbar_visible(&self) -> bool {
+        self.toolbar_visible
+    }
+
+    #[cfg(test)]
+    pub fn badge_text(&self) -> Option<&str> {
+        self.badge.as_ref().map(|badge| badge.text.as_str())
+    }
+
     /// 换图：下一次绘制时上传为纹理。旋转/翻转/透明度/回写都走这里。
-    pub fn set_frame(&mut self, frame: Frame) {
+    pub fn set_frame(&mut self, frame: CaptureFrame) {
         self.pending_frame = Some(frame);
         self.dirty = true;
     }
@@ -186,6 +238,27 @@ impl PinView {
 
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
+    }
+
+    fn show_zoom_badge(&mut self, percent: i32) {
+        let clamped = percent.clamp(
+            (crate::pin::MIN_ZOOM * 100.0).round() as i32,
+            (crate::pin::MAX_ZOOM * 100.0).round() as i32,
+        );
+        self.badge = Some(PinBadge {
+            text: i18n::tp("pin.badge.zoom", &[("percent", &clamped.to_string())]),
+            until: Instant::now() + BADGE_HIDE,
+        });
+        self.dirty = true;
+    }
+
+    fn show_opacity_badge(&mut self, opacity: f32) {
+        let percent = (opacity * 100.0).round().clamp(1.0, 100.0) as i32;
+        self.badge = Some(PinBadge {
+            text: i18n::tp("pin.badge.opacity", &[("percent", &percent.to_string())]),
+            until: Instant::now() + BADGE_HIDE,
+        });
+        self.dirty = true;
     }
 
     fn upload_pending(&mut self, ctx: &egui::Context) {
@@ -214,9 +287,21 @@ impl PinView {
     fn is_default_zoom(&self) -> bool {
         (self.zoom_percent() - 100.0).abs() < 1.0
     }
+
+    fn click_through_blocked(&self) -> bool {
+        !self.options.enhance
+            || !self.options.click_through_supported
+            || !self.options.tray_available
+    }
+
+    fn click_through_disabled_reason(&self) -> Option<String> {
+        self.options.click_through_reason.clone().or_else(|| {
+            (!self.options.tray_available).then(|| i18n::t("pin.click_through.no_tray"))
+        })
+    }
 }
 
-/// 画一整个贴图窗口：全窗口画布 + 右上工具条 + 右键菜单 + 底部提示。
+/// 画一整个贴图窗口：全窗口画布 + 双层细描边 + 悬停胶囊工具条 + 右键菜单 + 临时浮标。
 pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
     view.upload_pending(root.ctx());
     let mut commands = Vec::new();
@@ -234,6 +319,7 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
         commands.push(PinCommand::Rotate);
     }
     if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Num0)) {
+        view.show_zoom_badge(100);
         commands.push(PinCommand::ResetZoom);
     }
     if root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::F10)) {
@@ -254,8 +340,9 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
     let mut menu_rect = Rect::NOTHING;
 
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE)
+        .frame(Frame::NONE)
         .show(root, |ui| {
+            let palette = Palette::from_ui(ui);
             let rect = ui.max_rect();
             // 右下角缩放手柄：无边框窗口在 macOS 上没有系统缩放手势，这里
             // 提供一个跨平台一致的拖拽入口。
@@ -276,20 +363,7 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                     Color32::WHITE,
                 );
             }
-            ui.painter().rect_stroke(
-                rect,
-                0.0,
-                Stroke::new(
-                    1.0,
-                    ui.visuals()
-                        .widgets
-                        .noninteractive
-                        .bg_stroke
-                        .color
-                        .gamma_multiply(0.8),
-                ),
-                StrokeKind::Inside,
-            );
+            paint_pin_border(ui, rect, palette, &view.state);
 
             // 拖动窗口：等 egui 判定为拖动后再交给系统移动循环。按下即
             // `StartDrag` 会在 Windows/macOS 吞掉 release 事件，双击关闭
@@ -320,19 +394,31 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
             if handle_response.dragged() {
                 let delta = ui.input(|input| input.pointer.delta());
                 if delta.length_sq() > 0.0 {
+                    // 严守动态 MIN_ZOOM 最小尺寸，避免小贴图被强制撑大破坏 1:1 语义。
+                    let min_w = (view.state.logical_width * crate::pin::MIN_ZOOM)
+                        .floor()
+                        .max(1.0) as f32;
+                    let min_h = (view.state.logical_height * crate::pin::MIN_ZOOM)
+                        .floor()
+                        .max(1.0) as f32;
+                    let target_w = ((view.state.window_width + f64::from(delta.x)) as f32)
+                        .max(min_w);
+                    let target_h = ((view.state.window_height + f64::from(delta.y)) as f32)
+                        .max(min_h);
+                    let next_pct = (f64::from(target_w)
+                        / view.state.logical_width.max(f64::EPSILON)
+                        * 100.0)
+                        .round() as i32;
+                    view.show_zoom_badge(next_pct);
                     commands.push(PinCommand::Resize {
-                        size: Vec2::new(
-                            ((view.state.window_width + f64::from(delta.x)) as f32)
-                                .max(MIN_PIN_SIZE.0 as f32),
-                            ((view.state.window_height + f64::from(delta.y)) as f32)
-                                .max(MIN_PIN_SIZE.1 as f32),
-                        ),
+                        size: Vec2::new(target_w, target_h),
                     });
                 }
             }
 
             // 滚轮缩放：光标所在点保持不动，按累计阈值每 100 点走一步。
-            if let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) {
+            let pointer_hover = ui.input(|input| input.pointer.hover_pos());
+            if let Some(pointer) = pointer_hover {
                 if rect.contains(pointer) && !view.menu_open {
                     if view
                         .wheel_at
@@ -345,9 +431,17 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                     if delta != 0.0 {
                         view.wheel += delta;
                         view.wheel_at = Some(Instant::now());
+                        let mut projected_zoom = view.zoom_percent() / 100.0;
                         while view.wheel.abs() >= WHEEL_STEP {
                             let zoom_in = view.wheel < 0.0;
                             view.wheel -= view.wheel.signum() * WHEEL_STEP;
+                            projected_zoom = if zoom_in {
+                                projected_zoom * ZOOM_STEP_FACTOR
+                            } else {
+                                projected_zoom / ZOOM_STEP_FACTOR
+                            }
+                            .clamp(crate::pin::MIN_ZOOM, crate::pin::MAX_ZOOM);
+                            view.show_zoom_badge((projected_zoom * 100.0).round() as i32);
                             commands.push(PinCommand::Zoom {
                                 zoom_in,
                                 anchor: pointer - rect.min,
@@ -357,12 +451,32 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                 }
             }
 
-            if !view.menu_open {
-                toolbar_rect = toolbar_ui(ui, view, &mut commands);
+            // 悬停渐显/移出隐去的胶囊工具条；键盘聚焦工具条时保持可见。
+            let pointer_inside = pointer_hover.is_some_and(|pos| rect.contains(pos));
+            let want_toolbar =
+                !view.menu_open && (pointer_inside || view.hover_pinned || view.toolbar_focused);
+            let toolbar_alpha = ui.ctx().animate_bool_with_time(
+                Id::unique(("pin-toolbar-alpha", view.state.label.as_str())),
+                want_toolbar,
+                0.14,
+            );
+            view.toolbar_visible = toolbar_alpha > 0.01 && rect.height() >= 42.0;
+
+            if toolbar_alpha > 0.01 && rect.width() >= 48.0 && rect.height() >= 42.0 {
+                paint_resize_cue(ui, rect, palette, toolbar_alpha);
+                let (tb_rect, tb_focused) = toolbar_ui(ui, view, toolbar_alpha, &mut commands);
+                toolbar_rect = tb_rect;
+                view.toolbar_focused = tb_focused;
+            } else {
+                view.toolbar_focused = false;
             }
+
+            state_badges_ui(ui, view, toolbar_alpha);
+
             if view.menu_open {
                 menu_rect = menu_ui(ui, view, &mut commands);
             }
+            badge_ui(ui, view);
             notice_ui(ui, view);
             view.focused = ui.ctx().memory(|memory| memory.focused());
         });
@@ -402,42 +516,155 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
     }
 }
 
-fn toolbar_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> Rect {
+/// 自适应双层细描边：外层半透明暗线 + 内层半透明亮线（编组/穿透时用语义色区分），
+/// 保证亮/暗贴图在任意壁纸下都有清晰边界。
+fn paint_pin_border(ui: &Ui, rect: Rect, palette: Palette, state: &PinState) {
+    let outer = if state.click_through {
+        palette.warning.gamma_multiply(0.9)
+    } else if state.grouped {
+        palette.accent.gamma_multiply(0.9)
+    } else {
+        Color32::from_black_alpha(if palette.is_dark { 150 } else { 115 })
+    };
+    ui.painter()
+        .rect_stroke(rect, 0.0, Stroke::new(1.0, outer), StrokeKind::Inside);
+    if rect.width() > 3.0 && rect.height() > 3.0 {
+        let inner = if state.click_through {
+            palette.warning_soft.gamma_multiply(0.75)
+        } else if state.grouped {
+            palette.accent_soft.gamma_multiply(0.75)
+        } else {
+            Color32::from_white_alpha(if palette.is_dark { 75 } else { 115 })
+        };
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            0.0,
+            Stroke::new(1.0, inner),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+/// 悬停时在右下角绘制克制的缩放手柄斜线提示。
+fn paint_resize_cue(ui: &Ui, rect: Rect, palette: Palette, alpha: f32) {
+    let color = palette.ink.gamma_multiply(0.45 * alpha);
+    let shadow = Color32::from_black_alpha((90.0 * alpha).round() as u8);
+    for offset in [4.0f32, 8.0] {
+        let p1 = Pos2::new(rect.right() - offset - 3.0, rect.bottom() - 3.0);
+        let p2 = Pos2::new(rect.right() - 3.0, rect.bottom() - offset - 3.0);
+        ui.painter().line_segment(
+            [p1 + Vec2::splat(0.7), p2 + Vec2::splat(0.7)],
+            Stroke::new(1.2, shadow),
+        );
+        ui.painter().line_segment([p1, p2], Stroke::new(1.2, color));
+    }
+}
+
+/// 左上角状态标识：点击穿透始终可见（穿透窗收不到悬停），编组在悬停或菜单打开时可见。
+fn state_badges_ui(ui: &mut Ui, view: &PinView, toolbar_alpha: f32) {
+    let show_click_through = view.state.click_through;
+    let show_grouped = view.state.grouped && (toolbar_alpha > 0.01 || view.menu_open);
+    if !show_click_through && !show_grouped {
+        return;
+    }
     let screen = ui.ctx().content_rect();
-    let max_width = (screen.width() - EDGE_MARGIN * 2.0).max(64.0);
+    if screen.width() < 96.0 || screen.height() < 48.0 {
+        return;
+    }
+    egui::Area::new(Id::unique(("pin-state-badges", view.state.label.as_str())))
+        .anchor(Align2::LEFT_TOP, Vec2::new(EDGE_MARGIN, EDGE_MARGIN))
+        .order(Order::Foreground)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if show_click_through {
+                    design::status_badge(
+                        ui,
+                        &i18n::t("pin.badge.click_through"),
+                        BadgeTone::Warning,
+                    );
+                }
+                if show_grouped {
+                    let alpha = if view.menu_open { 1.0 } else { toolbar_alpha };
+                    ui.multiply_opacity(alpha);
+                    design::status_badge(ui, &i18n::t("pin.badge.grouped"), BadgeTone::Accent);
+                }
+            });
+        });
+}
+
+fn toolbar_ui(
+    ui: &mut Ui,
+    view: &mut PinView,
+    alpha: f32,
+    commands: &mut Vec<PinCommand>,
+) -> (Rect, bool) {
+    let screen = ui.ctx().content_rect();
+    let max_width = (screen.width() - EDGE_MARGIN * 2.0).max(36.0);
+    let palette = Palette::from_ui(ui);
     let mut rect = Rect::NOTHING;
+    let mut any_focused = false;
+    let mut track = |response: &egui::Response| {
+        if response.has_focus() {
+            any_focused = true;
+        }
+    };
     egui::Area::new(Id::unique(("pin-toolbar", view.state.label.as_str())))
         .anchor(Align2::RIGHT_TOP, Vec2::new(-EDGE_MARGIN, EDGE_MARGIN))
         .order(Order::Foreground)
         .show(ui.ctx(), |ui| {
-            super::design::sheet(ui).inner_margin(4).show(ui, |ui| {
+            ui.multiply_opacity(alpha);
+            let capsule = Frame::new()
+                .fill(palette.elevated.gamma_multiply(0.94))
+                .stroke(Stroke::new(1.0, palette.line_strong))
+                .corner_radius(CornerRadius::same(18))
+                .shadow(palette.floating_shadow())
+                .inner_margin(Margin::symmetric(6, 4));
+            capsule.show(ui, |ui| {
                 ui.set_max_width(max_width);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::splat(2.0);
-                    let tool = |ui: &mut Ui, icon: &str, key: &str, tip: &str| {
-                        super::design::icon_button_with_tip(ui, icon, &i18n::t(key), &i18n::t(tip))
-                            .clicked()
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                    let copy_tip = if view.state.copy_kind == PinCopyKind::Text {
+                        "pin.toolbar.copy_text_title"
+                    } else {
+                        "pin.toolbar.copy_title"
                     };
-                    if max_width >= 248.0 {
-                        let copy_tip = if view.state.copy_kind == PinCopyKind::Text {
-                            "pin.toolbar.copy_text_title"
-                        } else {
-                            "pin.toolbar.copy_title"
-                        };
-                        if tool(ui, "copy", "pin.toolbar.copy", copy_tip) {
+
+                    if max_width >= 260.0 {
+                        let copy = design::icon_button_with_tip(
+                            ui,
+                            "copy",
+                            &i18n::t("pin.toolbar.copy"),
+                            &i18n::t(copy_tip),
+                        );
+                        track(&copy);
+                        if copy.clicked() {
                             commands.push(PinCommand::Copy);
                         }
-                        if tool(ui, "save", "pin.toolbar.save", "pin.toolbar.save_title") {
+
+                        let save = design::icon_button_with_tip(
+                            ui,
+                            "save",
+                            &i18n::t("pin.toolbar.save"),
+                            &i18n::t("pin.toolbar.save_title"),
+                        );
+                        track(&save);
+                        if save.clicked() {
                             commands.push(PinCommand::Save);
                         }
-                        if tool(
+
+                        let annotate = design::icon_button_with_tip(
                             ui,
-                            "right",
-                            "pin.toolbar.rotate",
-                            "pin.toolbar.rotate_title",
-                        ) {
-                            commands.push(PinCommand::Rotate);
+                            "edit",
+                            &i18n::t("pin.toolbar.annotate"),
+                            &i18n::t("pin.toolbar.annotate_title"),
+                        );
+                        track(&annotate);
+                        if annotate.clicked() {
+                            commands.push(PinCommand::Annotate);
                         }
+
                         let percent = (view.state.opacity * 100.0).round() as i32;
                         let next = next_opacity(view.state.opacity);
                         let opacity_tip = i18n::tp(
@@ -447,63 +674,98 @@ fn toolbar_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -
                                 ("next", &((next * 100.0).round() as i32).to_string()),
                             ],
                         );
-                        if ui
+                        let opacity = ui
                             .add(
-                                egui::Button::new(RichText::new(format!("{percent}%")).size(12.5))
-                                    .frame(false),
+                                egui::Button::new(
+                                    RichText::new(format!("{percent}%"))
+                                        .size(12.0)
+                                        .color(palette.ink),
+                                )
+                                .fill(palette.panel)
+                                .stroke(Stroke::new(1.0, palette.line))
+                                .corner_radius(CornerRadius::same(12))
+                                .min_size(Vec2::new(40.0, 26.0)),
                             )
-                            .on_hover_text(opacity_tip)
-                            .clicked()
-                        {
+                            .on_hover_text(opacity_tip);
+                        track(&opacity);
+                        if opacity.clicked() {
+                            view.show_opacity_badge(next);
                             commands.push(PinCommand::SetOpacity(next));
                         }
-                        if tool(
+
+                        let blocked = view.click_through_blocked();
+                        let reason = view.click_through_disabled_reason();
+                        let mut ct = ui
+                            .add_enabled_ui(!blocked, |ui| {
+                                design::icon_button_with_tip(
+                                    ui,
+                                    "cursor",
+                                    &i18n::t("pin.toolbar.click_through"),
+                                    &i18n::t("pin.toolbar.click_through_title"),
+                                )
+                            })
+                            .inner;
+                        if let Some(reason) = reason.as_deref() {
+                            ct = ct.on_disabled_hover_text(reason);
+                        }
+                        track(&ct);
+                        if ct.clicked() {
+                            commands.push(PinCommand::SetClickThrough(!view.state.click_through));
+                        }
+                    } else if max_width >= 144.0 {
+                        let copy = design::icon_button_with_tip(
                             ui,
-                            "edit",
-                            "pin.toolbar.annotate",
-                            "pin.toolbar.annotate_title",
-                        ) {
-                            commands.push(PinCommand::Annotate);
+                            "copy",
+                            &i18n::t("pin.toolbar.copy"),
+                            &i18n::t(copy_tip),
+                        );
+                        track(&copy);
+                        if copy.clicked() {
+                            commands.push(PinCommand::Copy);
                         }
                     }
-                    if super::design::icon_button_with_tip(
+
+                    let more = design::icon_button_with_tip(
                         ui,
                         "more",
-                        &menu_button_text(),
+                        &i18n::t("pin.toolbar.more"),
                         &i18n::t("pin.menu_label"),
-                    )
-                    .clicked()
-                    {
+                    );
+                    track(&more);
+                    if more.clicked() {
                         view.open_menu();
                         view.menu_pos = None;
                     }
-                    let close_tip = i18n::t(if view.state.grouped {
-                        "pin.toolbar.close_group_title"
-                    } else {
-                        "pin.toolbar.close_title"
-                    });
-                    if super::design::icon_button_with_tip(
-                        ui,
-                        "close",
-                        &i18n::t("pin.toolbar.close"),
-                        &close_tip,
-                    )
-                    .clicked()
-                    {
-                        commands.push(PinCommand::Close);
+
+                    if max_width >= 84.0 {
+                        let close_tip = i18n::t(if view.state.grouped {
+                            "pin.toolbar.close_group_title"
+                        } else {
+                            "pin.toolbar.close_title"
+                        });
+                        let close = design::icon_button_with_tip(
+                            ui,
+                            "close",
+                            &i18n::t("pin.toolbar.close"),
+                            &close_tip,
+                        );
+                        track(&close);
+                        if close.clicked() {
+                            commands.push(PinCommand::Close);
+                        }
                     }
                 });
             });
             rect = ui.min_rect();
         });
-    rect
+    (rect, any_focused)
 }
 
 fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> Rect {
     let screen = ui.ctx().content_rect();
     let columns = screen.height() < 340.0 && screen.width() >= 300.0;
     let width = (screen.width() - EDGE_MARGIN * 2.0 - 14.0)
-        .clamp(70.0, if columns { 430.0 } else { 220.0 });
+        .clamp(70.0, if columns { 430.0 } else { 228.0 });
     let position = view.menu_pos.unwrap_or_else(|| {
         Pos2::new(
             screen.right() - width - 14.0 - EDGE_MARGIN,
@@ -517,23 +779,27 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
         .order(Order::Foreground)
         .fixed_pos(position)
         .show(ui.ctx(), |ui| {
-            super::design::sheet(ui).inner_margin(6).show(ui, |ui| {
+            design::floating_island(ui).inner_margin(6).show(ui, |ui| {
                 ui.set_width(width);
-                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
                 egui::ScrollArea::vertical()
                     .max_height((screen.height() - EDGE_MARGIN * 2.0 - 14.0).max(40.0))
                     .show(ui, |ui| {
                         if columns {
                             ui.columns(2, |cols| {
-                                image_actions(&mut cols[0], view, commands);
-                                pin_actions(&mut cols[1], view, commands);
+                                output_actions(&mut cols[0], view, commands, 23.0);
+                                cols[0].separator();
+                                transform_actions(&mut cols[0], view, commands, 23.0);
+                                window_actions(&mut cols[1], view, commands, 23.0);
+                                opacity_choices(&mut cols[1], view, commands);
                             });
-                            opacity_choices(ui, view, commands);
                         } else {
-                            image_actions(ui, view, commands);
+                            output_actions(ui, view, commands, 26.0);
+                            ui.separator();
+                            transform_actions(ui, view, commands, 26.0);
                             opacity_choices(ui, view, commands);
                             ui.separator();
-                            pin_actions(ui, view, commands);
+                            window_actions(ui, view, commands, 26.0);
                         }
                     });
             });
@@ -543,18 +809,30 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
     let overflow_x = (rect.right() - screen.right() + EDGE_MARGIN).max(0.0);
     let overflow_y = (rect.bottom() - screen.bottom() + EDGE_MARGIN).max(0.0);
     if overflow_x > 0.0 || overflow_y > 0.0 {
-        view.menu_pos = Some(Pos2::new(position.x - overflow_x, position.y - overflow_y));
+        view.menu_pos = Some(Pos2::new(
+            (position.x - overflow_x).max(screen.left() + EDGE_MARGIN),
+            (position.y - overflow_y).max(screen.top() + EDGE_MARGIN),
+        ));
         view.dirty = true;
     }
     // 选中任意菜单项后关闭菜单；命令由运行时执行。
     if commands.len() > before {
+        if commands.iter().any(|cmd| matches!(cmd, PinCommand::ResetZoom)) {
+            view.show_zoom_badge(100);
+        }
         view.menu_open = false;
         view.dirty = true;
     }
     rect
 }
 
-fn image_actions(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) {
+/// 分组 1：输出与再标注（复制、保存、标注）。
+fn output_actions(
+    ui: &mut Ui,
+    view: &PinView,
+    commands: &mut Vec<PinCommand>,
+    row_height: f32,
+) {
     let copy_text = view.state.copy_kind == PinCopyKind::Text;
     menu_button(
         ui,
@@ -565,6 +843,7 @@ fn image_actions(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>
         }),
         true,
         None,
+        row_height,
         PinCommand::Copy,
         commands,
     );
@@ -573,14 +852,34 @@ fn image_actions(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>
         &i18n::t("pin.menu.save"),
         true,
         None,
+        row_height,
         PinCommand::Save,
         commands,
     );
     menu_button(
         ui,
+        &i18n::t("pin.menu.annotate"),
+        true,
+        None,
+        row_height,
+        PinCommand::Annotate,
+        commands,
+    );
+}
+
+/// 分组 2：变换与缩放（旋转、水平/垂直翻转、重置缩放）。
+fn transform_actions(
+    ui: &mut Ui,
+    view: &PinView,
+    commands: &mut Vec<PinCommand>,
+    row_height: f32,
+) {
+    menu_button(
+        ui,
         &i18n::t("pin.menu.rotate"),
         true,
         None,
+        row_height,
         PinCommand::Rotate,
         commands,
     );
@@ -589,6 +888,7 @@ fn image_actions(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>
         &i18n::t("pin.menu.flip_h"),
         true,
         None,
+        row_height,
         PinCommand::FlipHorizontal,
         commands,
     );
@@ -597,47 +897,65 @@ fn image_actions(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>
         &i18n::t("pin.menu.flip_v"),
         true,
         None,
+        row_height,
         PinCommand::FlipVertical,
+        commands,
+    );
+    menu_button(
+        ui,
+        &i18n::t("pin.menu.reset"),
+        !view.is_default_zoom(),
+        None,
+        row_height,
+        PinCommand::ResetZoom,
         commands,
     );
 }
 
+/// 分组 3：透明度档位胶囊。
 fn opacity_choices(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) {
     ui.separator();
     if ui.ctx().content_rect().height() >= 340.0 {
-        ui.label(RichText::new(i18n::t("pin.menu.opacity")).small().weak());
+        ui.label(
+            RichText::new(i18n::t("pin.menu.opacity"))
+                .small()
+                .color(Palette::from_ui(ui).muted),
+        );
     }
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
         for step in OPACITY_STEPS {
             let percent = (step * 100.0).round() as i32;
             let current = (view.state.opacity - step).abs() < 0.001;
-            let response = ui.selectable_label(current, format!("{percent}%"));
+            let response = design::pill_filter(ui, &format!("{percent}%"), current, None);
             if response.clicked() {
+                view.show_opacity_badge(step);
                 close_and_push(view, commands, PinCommand::SetOpacity(step));
             }
         }
     });
 }
 
-fn pin_actions(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) {
-    let click_through_blocked = !view.options.enhance
-        || !view.options.click_through_supported
-        || !view.options.tray_available;
+/// 分组 4：窗口行为与编组（穿透、编组/取消编组、关闭）。
+fn window_actions(
+    ui: &mut Ui,
+    view: &PinView,
+    commands: &mut Vec<PinCommand>,
+    row_height: f32,
+) {
+    let click_through_blocked = view.click_through_blocked();
     let click_through_label = i18n::t(if view.state.click_through {
         "pin.menu.click_through_off"
     } else {
         "pin.menu.click_through"
     });
-    let reason =
-        view.options.click_through_reason.clone().or_else(|| {
-            (!view.options.tray_available).then(|| i18n::t("pin.click_through.no_tray"))
-        });
+    let reason = view.click_through_disabled_reason();
     menu_button(
         ui,
         &click_through_label,
         !click_through_blocked,
         reason.as_deref(),
+        row_height,
         PinCommand::SetClickThrough(!view.state.click_through),
         commands,
     );
@@ -648,6 +966,7 @@ fn pin_actions(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) 
             &i18n::t("pin.menu.ungroup"),
             true,
             None,
+            row_height,
             PinCommand::Ungroup,
             commands,
         );
@@ -658,33 +977,26 @@ fn pin_actions(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) 
             &i18n::t("pin.menu.group"),
             view.pin_count >= 2,
             reason.as_deref(),
+            row_height,
             PinCommand::GroupAll,
             commands,
         );
     }
 
-    menu_button(
-        ui,
-        &i18n::t("pin.menu.annotate"),
-        true,
-        None,
-        PinCommand::Annotate,
-        commands,
-    );
-    menu_button(
-        ui,
-        &i18n::t("pin.menu.reset"),
-        !view.is_default_zoom(),
-        None,
-        PinCommand::ResetZoom,
-        commands,
-    );
     let close_label = i18n::t(if view.state.grouped {
         "pin.menu.close_group"
     } else {
         "pin.menu.close"
     });
-    menu_button(ui, &close_label, true, None, PinCommand::Close, commands);
+    menu_button(
+        ui,
+        &close_label,
+        true,
+        None,
+        row_height,
+        PinCommand::Close,
+        commands,
+    );
 }
 
 fn menu_button(
@@ -692,6 +1004,7 @@ fn menu_button(
     label: &str,
     enabled: bool,
     disabled_reason: Option<&str>,
+    row_height: f32,
     command: PinCommand,
     commands: &mut Vec<PinCommand>,
 ) {
@@ -709,9 +1022,7 @@ fn menu_button(
         _ => unreachable!("not a menu action"),
     };
     let mut response = ui
-        .add_enabled_ui(enabled, |ui| {
-            super::design::nav(ui, icon, label, false, 26.0)
-        })
+        .add_enabled_ui(enabled, |ui| design::nav(ui, icon, label, false, row_height))
         .inner;
     if let Some(reason) = disabled_reason {
         response = response.on_disabled_hover_text(reason);
@@ -729,6 +1040,56 @@ fn close_and_push(view: &mut PinView, commands: &mut Vec<PinCommand>, command: P
     commands.push(command);
 }
 
+/// 滚轮缩放与透明度变更时的短暂胶囊浮标（自动渐隐消失）。
+fn badge_ui(ui: &mut Ui, view: &mut PinView) {
+    let now = Instant::now();
+    let Some(badge) = view.badge.as_ref() else {
+        return;
+    };
+    if now >= badge.until {
+        view.badge = None;
+        view.dirty = true;
+        return;
+    }
+    let remaining = badge.until.saturating_duration_since(now);
+    let alpha = if remaining < BADGE_FADE {
+        (remaining.as_secs_f32() / BADGE_FADE.as_secs_f32()).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let repaint = if remaining <= BADGE_FADE {
+        Duration::from_millis(16).min(remaining)
+    } else {
+        remaining.saturating_sub(BADGE_FADE)
+    };
+    ui.ctx()
+        .request_repaint_after(repaint.max(Duration::from_millis(1)));
+
+    let palette = Palette::from_ui(ui);
+    let text = badge.text.clone();
+    egui::Area::new(Id::unique(("pin-hud-badge", view.state.label.as_str())))
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(Order::Foreground)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            ui.multiply_opacity(alpha);
+            Frame::new()
+                .fill(palette.elevated.gamma_multiply(0.92))
+                .stroke(Stroke::new(1.0, palette.line_strong))
+                .corner_radius(CornerRadius::same(16))
+                .shadow(palette.floating_shadow())
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(text)
+                            .font(FontId::monospace(13.0))
+                            .strong()
+                            .color(palette.ink),
+                    );
+                });
+        });
+}
+
 fn notice_ui(ui: &mut Ui, view: &mut PinView) {
     let now = Instant::now();
     if let Some(notice) = view.notice.as_ref() {
@@ -743,20 +1104,32 @@ fn notice_ui(ui: &mut Ui, view: &mut PinView) {
         return;
     };
     let screen = ui.ctx().content_rect();
+    let palette = Palette::from_ui(ui);
     let text_color = if notice.is_error {
-        ui.visuals().error_fg_color
+        palette.danger
     } else {
-        ui.visuals().text_color()
+        palette.ink
+    };
+    let border_color = if notice.is_error {
+        palette.danger.gamma_multiply(0.5)
+    } else {
+        palette.line_strong
     };
     egui::Area::new(Id::unique(("pin-notice", view.state.label.as_str())))
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -EDGE_MARGIN))
         .order(Order::Foreground)
         .interactable(false)
         .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_max_width((screen.width() - EDGE_MARGIN * 4.0).max(96.0));
-                ui.label(RichText::new(&notice.text).small().color(text_color));
-            });
+            Frame::new()
+                .fill(palette.elevated.gamma_multiply(0.94))
+                .stroke(Stroke::new(1.0, border_color))
+                .corner_radius(CornerRadius::same(12))
+                .shadow(palette.floating_shadow())
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_max_width((screen.width() - EDGE_MARGIN * 4.0).max(96.0));
+                    ui.label(RichText::new(&notice.text).small().color(text_color));
+                });
         });
 }
 
@@ -767,14 +1140,5 @@ fn next_opacity(current: f32) -> f32 {
     match index {
         Some(index) => OPACITY_STEPS[(index + 1) % OPACITY_STEPS.len()],
         None => OPACITY_STEPS[0],
-    }
-}
-
-/// 菜单入口按钮的短文案。词条目录没有单独按钮名，按当前语言回退。
-fn menu_button_text() -> String {
-    if matches!(i18n::current(), crate::i18n::Language::ZhCn) {
-        "菜单".to_owned()
-    } else {
-        "Menu".to_owned()
     }
 }

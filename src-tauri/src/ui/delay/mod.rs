@@ -11,9 +11,12 @@ use std::time::{Duration, Instant};
 
 use egui::accesskit::{Live, Role};
 use egui::{
-    Align, CentralPanel, Frame, Key, Layout, Margin, RichText, Sense, Shape, Stroke, Ui, Vec2,
-    WidgetInfo,
+    Align, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, RichText, Sense, Shape, Stroke,
+    Ui, Vec2, WidgetInfo,
 };
+
+use super::design;
+use super::theme::Palette;
 
 /// 与旧实现一致：小于 1s 的延时按 1s 处理，避免首帧立刻归零。
 pub const DELAY_MIN: Duration = Duration::from_millis(1000);
@@ -143,6 +146,7 @@ impl DelayView {
             return DelayOutcome::Cancel;
         }
 
+        let palette = Palette::from_ui(root);
         let mut outcome = self.outcome(now);
         let visual = self.visual_text(now);
         let status = self.status_text(now);
@@ -152,22 +156,36 @@ impl DelayView {
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(root.visuals().window_fill)
-                    .inner_margin(Margin::symmetric(14, 10)),
+                    .fill(palette.elevated)
+                    .stroke(Stroke::new(1.0, palette.line_strong))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::symmetric(14, 12)),
             )
             .show(root, |ui| {
-                ui.horizontal(|ui| {
-                    if active {
-                        progress_ring(ui, progress);
-                    }
-                    paint_heading(ui, &visual);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    progress_ring(ui, palette, if active { progress } else { 0.0 });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        paint_heading(ui, palette, &visual);
+                        ui.label(
+                            RichText::new(crate::i18n::t("delay.hint"))
+                                .size(11.5)
+                                .color(palette.muted),
+                        );
+                    });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(crate::i18n::t("delay.cancel")).size(12.0),
+                                    RichText::new(crate::i18n::t("delay.cancel"))
+                                        .size(12.0)
+                                        .color(palette.ink),
                                 )
-                                .frame(false),
+                                .fill(palette.panel)
+                                .stroke(Stroke::new(1.0, palette.line))
+                                .corner_radius(CornerRadius::same(12))
+                                .min_size(Vec2::new(52.0, 28.0)),
                             )
                             .clicked()
                         {
@@ -175,12 +193,6 @@ impl DelayView {
                         }
                     });
                 });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(crate::i18n::t("delay.hint"))
-                        .size(11.5)
-                        .color(ui.visuals().weak_text_color()),
-                );
                 status_node(ui, &status);
             });
 
@@ -196,17 +208,12 @@ impl DelayView {
             return outcome;
         }
 
-        // 下一秒边界；不足 1s 时直接等到 deadline，避免额外一帧空转。
-        let millis = self.remaining(now).as_millis() as u64;
-        let to_next = if millis == 0 {
-            Duration::ZERO
-        } else if millis % 1000 == 0 {
-            Duration::from_millis(1000)
-        } else {
-            Duration::from_millis(millis % 1000)
-        };
-        root.ctx()
-            .request_repaint_after(to_next.max(Duration::from_millis(1)));
+        // 顺滑推进环形进度，同时在剩余时间不足一个步长时精确对齐 deadline。
+        let remaining = self.remaining(now);
+        let next = remaining
+            .min(Duration::from_millis(50))
+            .max(Duration::from_millis(1));
+        root.ctx().request_repaint_after(next);
         outcome
     }
 }
@@ -216,39 +223,38 @@ fn ui_escape(ui: &Ui) -> bool {
 }
 
 /// 视觉倒计时只绘制文本，不进 AccessKit 树；读屏只读一次性的 Status 节点。
-fn paint_heading(ui: &mut Ui, text: &str) {
-    let font = egui::FontId::proportional(18.0);
-    let color = ui.visuals().text_color();
+fn paint_heading(ui: &mut Ui, palette: Palette, text: &str) {
+    let font = egui::FontId::proportional(17.5);
     let galley = ui
         .painter()
-        .layout(text.to_owned(), font, color, f32::INFINITY);
+        .layout(text.to_owned(), font, palette.ink, f32::INFINITY);
     let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
-    ui.painter().galley(rect.min, galley, color);
+    ui.painter().galley(rect.min, galley, palette.ink);
 }
 
-fn progress_ring(ui: &mut Ui, progress: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+fn progress_ring(ui: &mut Ui, palette: Palette, progress: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
     let center = rect.center();
-    let radius = 14.0;
-    ui.painter().circle_stroke(
-        center,
-        radius,
-        Stroke::new(3.0, ui.visuals().widgets.inactive.bg_stroke.color),
-    );
-    let accent = ui.visuals().selection.bg_fill;
-    let start = -std::f32::consts::FRAC_PI_2;
-    let sweep = std::f32::consts::TAU * progress.clamp(0.0, 1.0);
-    let points: Vec<egui::Pos2> = (0..=48)
-        .map(|index| {
-            let angle = start + sweep * index as f32 / 48.0;
-            center + Vec2::angled(angle) * radius
-        })
-        .collect();
-    if points.len() > 1 {
+    let radius = 16.0;
+    ui.painter()
+        .circle_filled(center, radius, palette.accent_soft.gamma_multiply(0.45));
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(3.0, palette.line));
+    let clamped = progress.clamp(0.0, 1.0);
+    if clamped > 0.0 {
+        let start = -std::f32::consts::FRAC_PI_2;
+        let sweep = std::f32::consts::TAU * clamped;
+        let steps = 64usize;
+        let points: Vec<egui::Pos2> = (0..=steps)
+            .map(|index| {
+                let angle = start + sweep * index as f32 / steps as f32;
+                center + Vec2::angled(angle) * radius
+            })
+            .collect();
         ui.painter()
-            .add(Shape::line(points, Stroke::new(3.0, accent)));
+            .add(Shape::line(points, Stroke::new(3.0, palette.accent)));
     }
-    super::design::paint(ui, "timer", center, Vec2::splat(17.0), accent);
+    design::paint(ui, "timer", center, Vec2::splat(17.0), palette.accent);
 }
 
 /// 仅暴露给读屏的状态节点：视觉上不重复绘制，AccessKit 里是 polite live status。
@@ -446,5 +452,40 @@ mod tests {
         assert!(pending_cancel());
         assert!(take_cancel());
         assert!(!take_cancel());
+    }
+
+    #[test]
+    fn delay_card_does_not_steal_focus_and_supports_light_and_dark_themes() {
+        use crate::ui::theme::{Accent, Theme, ThemeMode};
+
+        let start = Instant::now();
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(DELAY_WIDTH, DELAY_HEIGHT))
+                .with_context_setup(|context| {
+                    context.set_fonts(test_fonts());
+                })
+                .build_ui_state(
+                    move |ui, state: &mut State| {
+                        Theme::with(mode, Accent::Iris).apply(ui.ctx(), mode == ThemeMode::Dark);
+                        let outcome = state.view.ui(ui, state.now);
+                        if outcome != DelayOutcome::None {
+                            state.outcomes.push(outcome);
+                        }
+                    },
+                    State {
+                        view: DelayView::new(),
+                        now: start,
+                        outcomes: Vec::new(),
+                    },
+                );
+            harness.state_mut().view.begin(3000, start);
+            harness.run();
+            harness.check_accessibility();
+            assert!(
+                harness.ctx.memory(|memory| memory.focused().is_none()),
+                "delay countdown must not steal keyboard focus"
+            );
+        }
     }
 }

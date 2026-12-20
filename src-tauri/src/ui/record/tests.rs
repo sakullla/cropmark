@@ -1,7 +1,8 @@
 use egui_kittest::{kittest::Queryable, Harness};
 
-use super::border::{border_color, border_rects, border_ui, BorderView};
+use super::border::{border_color, border_color_for, border_rects, border_ui, BorderView};
 use super::*;
+use crate::ui::theme::{Accent, Palette};
 
 type TestState = (RecordView, Vec<RecordCommand>);
 
@@ -368,14 +369,79 @@ fn border_rects_cover_all_four_edges_and_stay_inside() {
 
 #[test]
 fn border_color_marks_phase_and_annotation_mode() {
+    for dark in [false, true] {
+        let palette = Palette::new(Accent::Cobalt, dark);
+        assert_eq!(
+            border_color_for(palette, Some(RecordingPhase::Paused), false),
+            palette.warning
+        );
+        assert_eq!(
+            border_color_for(palette, Some(RecordingPhase::Recording), false),
+            palette.danger
+        );
+        assert_eq!(
+            border_color_for(palette, Some(RecordingPhase::Recording), true),
+            palette.accent
+        );
+        assert_eq!(
+            border_color_for(palette, Some(RecordingPhase::Ready), false),
+            palette.accent
+        );
+    }
+    let dark_cobalt = Palette::new(Accent::Cobalt, true);
     assert_eq!(
         border_color(Some(RecordingPhase::Paused), false),
-        egui::Color32::from_rgb(240, 178, 64)
+        dark_cobalt.warning
     );
     assert_eq!(
         border_color(Some(RecordingPhase::Recording), true),
-        egui::Color32::from_rgb(255, 120, 80)
+        dark_cobalt.accent
     );
+}
+
+#[test]
+fn paused_and_idle_states_stop_hundred_ms_polling() {
+    let settings = RecordingSettings::default();
+    let mut view = RecordView::new(settings);
+    assert_eq!(repaint_interval(&view), None);
+
+    view.sync(
+        Some(status(RecordingPhase::Recording)),
+        Vec::new(),
+        false,
+        settings,
+    );
+    assert_eq!(
+        repaint_interval(&view),
+        Some(Duration::from_millis(100)),
+        "active recording needs periodic elapsed/pulse updates"
+    );
+
+    view.sync(
+        Some(status(RecordingPhase::Countdown)),
+        Vec::new(),
+        false,
+        settings,
+    );
+    assert_eq!(
+        repaint_interval(&view),
+        Some(Duration::from_millis(100)),
+        "countdown needs periodic remaining updates"
+    );
+
+    for static_phase in [
+        RecordingPhase::Paused,
+        RecordingPhase::Ready,
+        RecordingPhase::Finished,
+        RecordingPhase::Failed,
+    ] {
+        view.sync(Some(status(static_phase)), Vec::new(), false, settings);
+        assert_eq!(
+            repaint_interval(&view),
+            None,
+            "{static_phase:?} must not poll every 100ms"
+        );
+    }
 }
 
 fn seeded_annotation() -> crate::annotate::Annotation {

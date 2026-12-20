@@ -4,10 +4,16 @@
 //! 指引）、关闭动作；不再出现空白或只有错误码的文案。窗口可关闭并按 Esc，
 //! 首次显示把焦点放到关闭按钮上，语言切换后按词条模板重新解析。
 
-use egui::{Align, CentralPanel, Frame, Key, Layout, Margin, RichText, Sense, Ui, Vec2};
+use egui::{
+    Align, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, RichText, Sense, Stroke, Ui,
+    Vec2,
+};
 
 use crate::capture::error::{permission_hint_key, CaptureError, CaptureErrorKind};
 use crate::i18n;
+
+use super::design;
+use super::theme::Palette;
 
 pub const ERROR_WIDTH: f32 = 420.0;
 pub const ERROR_HEIGHT: f32 = 268.0;
@@ -88,6 +94,7 @@ impl ErrorView {
     }
 
     pub fn ui(&mut self, root: &mut Ui) -> ErrorOutcome {
+        let palette = Palette::from_ui(root);
         let title = self.title();
         let message = self.message();
         let hint = self.hint();
@@ -96,36 +103,53 @@ impl ErrorView {
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(root.visuals().window_fill)
-                    .inner_margin(Margin::symmetric(24, 22)),
+                    .fill(palette.elevated)
+                    .stroke(Stroke::new(1.0, palette.line_strong))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(22, 20)),
             )
             .show(root, |ui| {
                 ui.horizontal(|ui| {
-                    alert_icon(ui);
-                    ui.heading(title);
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    alert_icon(ui, palette);
+                    ui.heading(
+                        RichText::new(title)
+                            .strong()
+                            .variation("wght", 625.0)
+                            .color(palette.ink),
+                    );
                 });
-                ui.add_space(8.0);
+                ui.add_space(12.0);
 
-                let footer = 54.0;
+                let footer = 52.0;
                 let body_height = (ui.available_height() - footer).max(60.0);
                 egui::ScrollArea::vertical()
                     .max_height(body_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(RichText::new(message).size(15.0).strong());
+                        ui.label(
+                            RichText::new(message)
+                                .size(14.5)
+                                .strong()
+                                .color(palette.ink),
+                        );
                         if let Some(hint) = hint {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(hint)
-                                    .size(13.0)
-                                    .color(ui.visuals().weak_text_color()),
-                            );
+                            ui.add_space(10.0);
+                            Frame::new()
+                                .fill(palette.panel)
+                                .stroke(Stroke::new(1.0, palette.line))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(RichText::new(hint).size(12.5).color(palette.muted));
+                                });
                         }
                     });
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let response = ui.add(super::design::primary(ui, i18n::t("error.close")));
+                    let response = ui.add(design::primary(ui, i18n::t("error.close")));
                     if self.focus_pending {
                         self.focus_pending = false;
                         response.request_focus();
@@ -143,12 +167,15 @@ impl ErrorView {
     }
 }
 
-fn alert_icon(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-    let color = ui.visuals().error_fg_color;
-    ui.painter()
-        .circle_filled(rect.center(), 19.0, color.gamma_multiply(0.1));
-    super::design::paint(ui, "alert", rect.center(), Vec2::splat(24.0), color);
+fn alert_icon(ui: &mut Ui, palette: Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+    ui.painter().circle(
+        rect.center(),
+        19.5,
+        palette.danger_soft,
+        Stroke::new(1.0, palette.danger.gamma_multiply(0.32)),
+    );
+    design::paint(ui, "alert", rect.center(), Vec2::splat(22.0), palette.danger);
 }
 
 /// 只有键名形态（无空白、全 ASCII、含 `.`/`_`/`:`）的文本不直接展示给用户。
@@ -295,5 +322,38 @@ mod tests {
         ));
         assert!(view.hint().is_some());
         assert!(!view.message().trim().is_empty());
+    }
+
+    #[test]
+    fn error_card_renders_accessibly_in_light_and_dark_themes() {
+        use crate::ui::theme::{Accent, Theme, ThemeMode};
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(ERROR_WIDTH, ERROR_HEIGHT))
+                .with_context_setup(|context| {
+                    context.set_fonts(test_fonts());
+                })
+                .build_ui_state(
+                    move |ui, state: &mut State| {
+                        Theme::with(mode, Accent::Amber).apply(ui.ctx(), mode == ThemeMode::Dark);
+                        let outcome = state.view.ui(ui);
+                        if outcome != ErrorOutcome::None {
+                            state.outcomes.push(outcome);
+                        }
+                    },
+                    State {
+                        view: ErrorView::new(),
+                        outcomes: Vec::new(),
+                    },
+                );
+            harness
+                .state_mut()
+                .view
+                .show(CaptureError::permission("error.capture.no_permission", ""));
+            harness.run();
+            harness.check_accessibility();
+            assert!(harness.ctx.memory(|memory| memory.focused().is_some()));
+        }
     }
 }

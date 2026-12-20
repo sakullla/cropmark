@@ -203,3 +203,27 @@ fn progress_uses_the_same_stitch_cap_as_the_core() {
     )));
     assert_eq!(view.progress(), Some(1.0));
 }
+
+#[test]
+fn scroll_window_never_steals_keyboard_focus_and_passes_accessibility() {
+    let mut view = ScrollView::new();
+    view.apply_status(Some(status(
+        "running",
+        CaptureAxis::Vertical,
+        800,
+        1600,
+        800,
+        true,
+    )));
+    let mut harness = harness(view);
+    harness.run();
+    harness.check_accessibility();
+    assert_eq!(
+        harness.state().0.focused,
+        None,
+        "scroll control window must never steal focus from the target scroll area"
+    );
+    assert!(harness
+        .query_by_label(&i18n::t("scroll.axis.locked"))
+        .is_some());
+}

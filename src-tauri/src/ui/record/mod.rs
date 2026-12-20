@@ -15,9 +15,9 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use egui::{Id, RichText, Ui, Vec2};
+use egui::{CornerRadius, FontId, Frame, Id, Margin, RichText, Stroke, Ui, Vec2};
 
 use crate::i18n;
 use crate::record::hud::{
@@ -31,7 +31,8 @@ use crate::record::{
 };
 use crate::settings::RecordingSettings;
 
-use super::design;
+use super::design::{self, BadgeTone};
+use super::theme::Palette;
 use super::video::{format_time, VideoView};
 
 /// native 宿主暂存的停止预览：保存/丢弃前只留在临时文件里。
@@ -572,42 +573,86 @@ pub fn expand_label(expanded: bool) -> String {
     }
 }
 
-/// 画控制条。返回用户动作；不修改核心状态。
+/// 控制条的重绘调度周期：仅在活跃录制/倒计时或预览播放/后台解码时轮询，
+/// 暂停态与静态待机态返回 `None`，彻底停止 100ms 空转轮询。
+pub(crate) fn repaint_interval(view: &RecordView) -> Option<Duration> {
+    if let Some(video) = view
+        .preview
+        .as_ref()
+        .and_then(|preview| preview.video.as_ref())
+    {
+        if video.playback().is_playing() {
+            return Some(Duration::from_millis(33));
+        }
+        if video.playback().is_decoding() {
+            return Some(Duration::from_millis(16));
+        }
+    }
+    match view.phase() {
+        Some(RecordingPhase::Recording) | Some(RecordingPhase::Countdown) => {
+            Some(Duration::from_millis(100))
+        }
+        _ => None,
+    }
+}
+
+/// 画紧凑脉冲胶囊控制条与播放器预览卡。返回用户动作；不修改核心状态。
 pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
     let mut commands = Vec::new();
     let mut close = false;
     let now = Instant::now();
+    let palette = Palette::from_ui(ui);
     let (format, fps) = view.format_and_fps();
     let status = view.status.clone();
     let phase = status.as_ref().map(|status| status.phase);
 
-    egui::Frame::default()
-        .fill(ui.visuals().window_fill)
-        .stroke(ui.visuals().window_stroke)
-        .inner_margin(egui::Margin::symmetric(12, 3))
+    Frame::new()
+        .fill(palette.elevated)
+        .stroke(Stroke::new(1.0, palette.line_strong))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
             ui.set_min_height(ui.available_height());
-            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
-                let indicator = match phase {
-                    Some(RecordingPhase::Recording) => egui::Color32::from_rgb(235, 63, 80),
-                    Some(RecordingPhase::Paused) => egui::Color32::from_rgb(234, 155, 26),
-                    _ => ui.visuals().hyperlink_color,
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (indicator, tone, pulse) = match phase {
+                    Some(RecordingPhase::Recording) => (palette.danger, BadgeTone::Danger, true),
+                    Some(RecordingPhase::Paused) => (palette.warning, BadgeTone::Warning, false),
+                    Some(RecordingPhase::Failed) => (palette.danger, BadgeTone::Danger, false),
+                    Some(RecordingPhase::Finished) => (palette.success, BadgeTone::Success, false),
+                    Some(RecordingPhase::Ready) | Some(RecordingPhase::Countdown) => {
+                        (palette.accent, BadgeTone::Accent, false)
+                    }
+                    None if view.preview.is_some() => (palette.success, BadgeTone::Success, false),
+                    None => (palette.accent, BadgeTone::Neutral, false),
                 };
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(r.center(), 8.0, indicator.gamma_multiply(0.16));
-                ui.painter().circle_filled(r.center(), 4.5, indicator);
+                let pulse_factor = if pulse {
+                    let t = ui.input(|i| i.time) as f32;
+                    0.55 + 0.45 * (t * 4.5).sin()
+                } else {
+                    0.35
+                };
+                let halo_radius = 6.5 + 2.0 * pulse_factor;
+                ui.painter().circle_filled(
+                    r.center(),
+                    halo_radius,
+                    indicator.gamma_multiply(0.14 + 0.14 * pulse_factor),
+                );
+                ui.painter().circle_filled(r.center(), 4.2, indicator);
+
                 let elapsed = status.as_ref().map(|status| status.elapsed_ms).unwrap_or(0);
                 let limit = MAX_RECORDING_MS;
                 ui.label(
                     RichText::new(format!("{} / {}", format_time(elapsed), format_time(limit)))
-                        .size(15.0)
-                        .variation("wght", 620.0),
+                        .font(FontId::monospace(14.0))
+                        .strong()
+                        .color(palette.ink),
                 )
                 .on_hover_text(i18n::t("record.bar.time_title"));
                 if let Some(label) = view.phase_label() {
-                    ui.label(RichText::new(label).small());
+                    design::status_badge(ui, &label, tone);
                 }
                 ui.label(
                     RichText::new(format!(
@@ -616,7 +661,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                         i18n::tp("record.bar.fps", &[("fps", &fps.to_string())])
                     ))
                     .small()
-                    .color(ui.visuals().weak_text_color()),
+                    .color(palette.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let expand = expand_label(view.expanded);
@@ -639,18 +684,25 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
             let idle_error = view.idle_error();
 
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if recording
-                    && design::action(ui, "pause", &i18n::t("record.bar.pause"), false).clicked()
+                    && design::action(ui, "pause", &i18n::t("record.bar.pause"), false)
+                        .on_hover_text(i18n::t("record.bar.pause_title"))
+                        .clicked()
                 {
                     commands.push(RecordCommand::Pause);
                 }
                 if paused
-                    && design::action(ui, "play", &i18n::t("record.bar.resume"), false).clicked()
+                    && design::action(ui, "play", &i18n::t("record.bar.resume"), false)
+                        .on_hover_text(i18n::t("record.bar.resume_title"))
+                        .clicked()
                 {
                     commands.push(RecordCommand::Resume);
                 }
                 if matches!(phase, Some(RecordingPhase::Ready))
-                    && ui.button(i18n::t("record.bar.start_ready")).clicked()
+                    && ui
+                        .add(design::primary(ui, i18n::t("record.bar.start_ready")))
+                        .clicked()
                 {
                     commands.push(RecordCommand::Start);
                 }
@@ -661,19 +713,24 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                         i18n::t("record.bar.stop")
                     };
                     let stop = if cancelling {
-                        egui::Button::new(label)
+                        egui::Button::new(RichText::new(label).color(palette.ink))
+                            .fill(palette.panel)
+                            .stroke(Stroke::new(1.0, palette.line))
                     } else {
+                        let on_danger = Palette::on_accent_for(palette.danger, palette.is_dark);
                         egui::Button::new(
                             RichText::new(label)
-                                .color(egui::Color32::WHITE)
-                                .variation("wght", 550.0),
+                                .strong()
+                                .variation("wght", 600.0)
+                                .color(on_danger),
                         )
-                        .fill(egui::Color32::from_rgb(194, 43, 64))
-                        .stroke(egui::Stroke::NONE)
+                        .fill(palette.danger)
+                        .stroke(Stroke::NONE)
                     };
                     let button = ui.add_enabled(
                         status.is_some(),
-                        stop.min_size(egui::vec2(106.0, 31.0)).corner_radius(9),
+                        stop.min_size(egui::vec2(104.0, 30.0))
+                            .corner_radius(CornerRadius::same(15)),
                     );
                     if button
                         .on_hover_text(if cancelling {
@@ -688,17 +745,43 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                 }
                 if reviewing {
                     if ui
-                        .add(super::design::primary(ui, i18n::t("record.bar.save")))
+                        .add(design::primary(ui, i18n::t("record.bar.save")))
+                        .on_hover_text(i18n::t("record.bar.save_title"))
                         .clicked()
                     {
                         commands.push(RecordCommand::SavePreview);
                     }
-                    if ui.button(i18n::t("record.pending.discard")).clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(i18n::t("record.pending.discard"))
+                                    .color(palette.danger),
+                            )
+                            .fill(palette.danger_soft)
+                            .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
+                            .corner_radius(CornerRadius::same(9))
+                            .min_size(egui::vec2(72.0, 32.0)),
+                        )
+                        .clicked()
+                    {
                         view.confirm = Some(DiscardTarget::Preview);
                         view.dirty = true;
                     }
                 }
-                if (failed || idle_error) && ui.button(i18n::t("record.bar.close")).clicked() {
+                if (failed || idle_error)
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(i18n::t("record.bar.close")).color(palette.ink),
+                            )
+                            .fill(palette.panel)
+                            .stroke(Stroke::new(1.0, palette.line))
+                            .corner_radius(CornerRadius::same(9))
+                            .min_size(egui::vec2(72.0, 30.0)),
+                        )
+                        .on_hover_text(i18n::t("record.bar.failed_close_title"))
+                        .clicked()
+                {
                     close = true;
                 }
                 if matches!(
@@ -710,7 +793,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                     } else {
                         i18n::t("record.bar.draw")
                     };
-                    if design::action(ui, "edit", &draw, false)
+                    if design::action(ui, "edit", &draw, view.interactive)
                         .on_hover_text(if view.interactive {
                             i18n::t("record.bar.draw_done_title")
                         } else {
@@ -724,77 +807,111 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
             });
 
             if let Some((text, error)) = view.notice_line() {
-                let color = if error {
-                    ui.visuals().error_fg_color
-                } else {
-                    ui.visuals().weak_text_color()
-                };
+                let color = if error { palette.danger } else { palette.muted };
                 ui.add(egui::Label::new(RichText::new(&text).small().color(color)).truncate())
                     .on_hover_text(text);
             }
 
             if view.expanded {
+                ui.add_space(2.0);
                 ui.separator();
                 if !view.pending.is_empty() {
-                    ui.label(
-                        RichText::new(i18n::tp(
-                            "record.pending.title",
-                            &[("count", &view.pending.len().to_string())],
-                        ))
-                        .strong(),
-                    );
-                    let mut retry = None;
-                    for pending in view.pending.clone() {
-                        ui.horizontal(|ui| {
+                    Frame::new()
+                        .fill(palette.card)
+                        .stroke(Stroke::new(1.0, palette.line))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
                             ui.label(
-                                RichText::new(&pending.file_name)
-                                    .small()
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {} · {}×{}",
-                                    pending.format.label(),
-                                    format_time(pending.duration_ms),
-                                    pending.width,
-                                    pending.height
+                                RichText::new(i18n::tp(
+                                    "record.pending.title",
+                                    &[("count", &view.pending.len().to_string())],
                                 ))
-                                .small(),
+                                .strong()
+                                .color(palette.ink),
                             );
-                            if ui.button(i18n::t("record.pending.retry")).clicked() {
-                                retry = Some(pending.temp_path.clone());
+                            let mut retry = None;
+                            for pending in view.pending.clone() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&pending.file_name)
+                                            .small()
+                                            .color(palette.ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {} · {}×{}",
+                                            pending.format.label(),
+                                            format_time(pending.duration_ms),
+                                            pending.width,
+                                            pending.height
+                                        ))
+                                        .small()
+                                        .color(palette.muted),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .button(i18n::t("record.pending.discard"))
+                                                .clicked()
+                                            {
+                                                view.confirm = Some(DiscardTarget::Pending(
+                                                    pending.temp_path.clone(),
+                                                ));
+                                                view.dirty = true;
+                                            }
+                                            if ui.button(i18n::t("record.pending.retry")).clicked()
+                                            {
+                                                retry = Some(pending.temp_path.clone());
+                                            }
+                                        },
+                                    );
+                                });
                             }
-                            if ui.button(i18n::t("record.pending.discard")).clicked() {
-                                view.confirm =
-                                    Some(DiscardTarget::Pending(pending.temp_path.clone()));
-                                view.dirty = true;
+                            if let Some(path) = retry {
+                                commands.push(RecordCommand::RetrySave(path));
                             }
                         });
-                    }
-                    if let Some(path) = retry {
-                        commands.push(RecordCommand::RetrySave(path));
-                    }
                 }
 
                 if let Some(preview) = view.preview.as_mut() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {} · {}×{}",
-                                preview.info.format.label(),
-                                format_time(preview.info.duration_ms),
-                                preview.info.width,
-                                preview.info.height
-                            ))
-                            .small()
-                            .color(ui.visuals().weak_text_color()),
-                        );
-                    });
-                    if let Some(video) = preview.video.as_mut() {
-                        video.ui(ui, now);
-                    } else if let Some(error) = preview.error.as_deref() {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    }
+                    Frame::new()
+                        .fill(palette.card)
+                        .stroke(Stroke::new(1.0, palette.line))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(i18n::t("record.preview.title"))
+                                        .strong()
+                                        .color(palette.ink),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {} · {}×{}",
+                                                preview.info.format.label(),
+                                                format_time(preview.info.duration_ms),
+                                                preview.info.width,
+                                                preview.info.height
+                                            ))
+                                            .small()
+                                            .color(palette.muted),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            if let Some(video) = preview.video.as_mut() {
+                                video.ui(ui, now);
+                            } else if let Some(error) = preview.error.as_deref() {
+                                ui.label(RichText::new(error).small().color(palette.danger));
+                            }
+                        });
                 }
             }
         });
@@ -807,10 +924,24 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
         let modal = egui::Modal::new(Id::unique("cropmark-record-discard")).show(ui.ctx(), |ui| {
             ui.set_width(280.0);
             ui.heading(title);
-            ui.label(i18n::t("record.pending.discard_confirm_title"));
+            ui.label(
+                RichText::new(i18n::t("record.pending.discard_confirm_title"))
+                    .color(palette.muted),
+            );
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
+                let on_danger = Palette::on_accent_for(palette.danger, palette.is_dark);
                 if ui
-                    .button(i18n::t("record.pending.discard_confirm"))
+                    .add(
+                        egui::Button::new(
+                            RichText::new(i18n::t("record.pending.discard_confirm"))
+                                .strong()
+                                .color(on_danger),
+                        )
+                        .fill(palette.danger)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8)),
+                    )
                     .clicked()
                 {
                     match target.clone() {
@@ -835,18 +966,8 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
     }
 
     view.focused = ui.ctx().memory(|memory| memory.focused());
-    if view.status.is_some() || view.preview.is_some() {
-        let preview_playing = view
-            .preview
-            .as_ref()
-            .and_then(|preview| preview.video.as_ref())
-            .is_some_and(|video| video.playback().is_playing());
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(if preview_playing {
-                33
-            } else {
-                100
-            }));
+    if let Some(interval) = repaint_interval(view) {
+        ui.ctx().request_repaint_after(interval);
     }
     if close {
         return RecordOutcome::Close;

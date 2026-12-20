@@ -17,9 +17,12 @@ use std::time::{Duration, Instant};
 
 use egui::accesskit::{Live, Role};
 use egui::{
-    Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Margin, Rect, Sense, Stroke, Ui,
-    Vec2, WidgetInfo,
+    Align2, CentralPanel, CornerRadius, FontId, Frame, Margin, Rect, Sense, Stroke, Ui, Vec2,
+    WidgetInfo,
 };
+
+use super::design;
+use super::theme::Palette;
 
 /// 与旧 Rust 侧一致的结果提示停留时长。
 pub const TOAST_DURATION: Duration = Duration::from_millis(1800);
@@ -31,11 +34,16 @@ pub const TOAST_MARGIN: f32 = 32.0;
 /// CSS `-webkit-line-clamp: 3`。
 pub const TOAST_MAX_LINES: usize = 3;
 
-const TOAST_BG: Color32 = Color32::from_rgb(0x14, 0x17, 0x20);
-const TOAST_INK: Color32 = Color32::from_rgb(0xee, 0xf1, 0xf7);
-const TOAST_LINE: Color32 = Color32::from_rgb(0x32, 0x38, 0x46);
-/// `Frame::inner_margin(Margin::symmetric(12, 4))` 的上下留白。
+/// `Frame::inner_margin(Margin::symmetric(14, 4))` 的上下留白。
 const TOAST_FRAME_V_MARGIN: f32 = 4.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastTone {
+    Success,
+    Warning,
+    Danger,
+    Info,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastOutcome {
@@ -86,6 +94,10 @@ impl ToastView {
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    pub fn tone(&self) -> ToastTone {
+        classify_tone(&self.message)
     }
 
     pub fn is_visible(&self) -> bool {
@@ -175,20 +187,55 @@ impl ToastView {
             return ToastOutcome::Hide;
         }
 
+        let palette = Palette::from_ui(root);
+        let tone = self.tone();
+        let (icon, icon_fg, icon_bg, border) = match tone {
+            ToastTone::Success => (
+                "check",
+                palette.success,
+                palette.success_soft,
+                palette.line_strong,
+            ),
+            ToastTone::Warning => (
+                "alert",
+                palette.warning,
+                palette.warning_soft,
+                palette.warning.gamma_multiply(0.45),
+            ),
+            ToastTone::Danger => (
+                "alert",
+                palette.danger,
+                palette.danger_soft,
+                palette.danger.gamma_multiply(0.5),
+            ),
+            ToastTone::Info => (
+                "about",
+                palette.accent,
+                palette.accent_soft,
+                palette.line_strong,
+            ),
+        };
+
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(TOAST_BG)
-                    .stroke(Stroke::new(1.0, TOAST_LINE))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(12, 4)),
+                    .fill(palette.elevated)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(14, TOAST_FRAME_V_MARGIN as i8)),
             )
             .show(root, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                    super::design::paint(ui, "brand", mark.center(), mark.size(), Color32::WHITE);
-                    ui.add_space(4.0);
-                    self.message_ui(ui, now);
+                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                    ui.painter().circle(
+                        mark.center(),
+                        13.5,
+                        icon_bg,
+                        Stroke::new(1.0, icon_fg.gamma_multiply(0.28)),
+                    );
+                    design::paint(ui, icon, mark.center(), Vec2::splat(16.0), icon_fg);
+                    ui.add_space(6.0);
+                    self.message_ui(ui, palette, now);
                 });
             });
 
@@ -205,12 +252,12 @@ impl ToastView {
         ToastOutcome::None
     }
 
-    fn message_ui(&mut self, ui: &mut Ui, now: Instant) {
+    fn message_ui(&mut self, ui: &mut Ui, palette: Palette, now: Instant) {
         let width = ui.available_width().max(1.0);
         let font = FontId::proportional(12.5);
         let galley = ui
             .painter()
-            .layout(self.message.clone(), font.clone(), TOAST_INK, width);
+            .layout(self.message.clone(), font.clone(), palette.ink, width);
         let row_height = galley
             .rows
             .first()
@@ -255,7 +302,7 @@ impl ToastView {
             node.set_label(self.message.clone());
         });
         let painter = ui.painter().with_clip_rect(rect);
-        painter.galley(rect.min, galley, TOAST_INK);
+        painter.galley(rect.min, galley, palette.ink);
         if truncated && !expanded {
             // CSS 用省略号明示截断；鼠标停留时窗口向上展开显示全文。
             painter.text(
@@ -263,7 +310,7 @@ impl ToastView {
                 Align2::RIGHT_BOTTOM,
                 "…",
                 font,
-                TOAST_INK,
+                palette.muted,
             );
         }
 
@@ -282,6 +329,56 @@ impl ToastView {
             self.pending_size = Some(size);
         }
     }
+}
+
+fn classify_tone(message: &str) -> ToastTone {
+    let lower = message.to_ascii_lowercase();
+    if message.contains("失败")
+        || message.contains("错误")
+        || message.contains("过期")
+        || message.contains("无法读取")
+        || message.contains("无法写入")
+        || message.contains("无法打开")
+        || lower.contains("failed")
+        || lower.contains("error")
+        || lower.contains("expired")
+        || lower.contains("could not")
+    {
+        return ToastTone::Danger;
+    }
+    if message.contains("上限")
+        || message.contains("丢弃")
+        || message.contains("取消")
+        || message.contains("没有滚动")
+        || message.contains("截断")
+        || message.contains("等待")
+        || message.contains("进行中")
+        || message.contains("为空")
+        || message.contains("不含指针")
+        || lower.contains("limit")
+        || lower.contains("discarded")
+        || lower.contains("cancelled")
+        || lower.contains("no scroll")
+        || lower.contains("truncated")
+        || lower.contains("waiting")
+        || lower.contains("in progress")
+        || lower.contains("empty")
+        || lower.contains("cannot capture")
+    {
+        return ToastTone::Warning;
+    }
+    if message.contains("已保存")
+        || message.contains("已复制")
+        || message.contains("完成")
+        || message.contains("已开始")
+        || lower.contains("saved")
+        || lower.contains("copied")
+        || lower.contains("completed")
+        || lower.contains("started")
+    {
+        return ToastTone::Success;
+    }
+    ToastTone::Info
 }
 
 fn ui_request_repaint_after(ui: &Ui, delay: Duration) {
@@ -455,5 +552,51 @@ mod tests {
         harness.run();
         harness.check_accessibility();
         assert!(harness.query_by_label("已保存").is_some());
+    }
+
+    #[test]
+    fn toast_adapts_to_light_and_dark_themes_and_classifies_semantic_tones() {
+        use crate::ui::theme::{Accent, Theme, ThemeMode};
+
+        assert_eq!(classify_tone("已复制到剪贴板。"), ToastTone::Success);
+        assert_eq!(classify_tone("Saved capture.png."), ToastTone::Success);
+        assert_eq!(classify_tone("复制失败，请重试。"), ToastTone::Danger);
+        assert_eq!(classify_tone("Copy failed. Try again."), ToastTone::Danger);
+        assert_eq!(
+            classify_tone("录制已达 30 分钟上限，已自动停止。"),
+            ToastTone::Warning
+        );
+        assert_eq!(classify_tone("Ready"), ToastTone::Info);
+
+        let start = Instant::now();
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(TOAST_WIDTH, TOAST_HEIGHT))
+                .with_context_setup(|context| {
+                    context.set_fonts(test_fonts());
+                })
+                .build_ui_state(
+                    move |ui, state: &mut State| {
+                        Theme::with(mode, Accent::Jade).apply(ui.ctx(), mode == ThemeMode::Dark);
+                        let outcome = state.view.ui(ui, state.now);
+                        if outcome != ToastOutcome::None {
+                            state.outcomes.push(outcome);
+                        }
+                    },
+                    State {
+                        view: ToastView::new(),
+                        now: start,
+                        outcomes: Vec::new(),
+                    },
+                );
+            harness.state_mut().view.show("已复制到剪贴板。", start);
+            harness.run();
+            harness.check_accessibility();
+            assert_eq!(harness.state().view.tone(), ToastTone::Success);
+            assert_eq!(
+                Palette::from_ctx(&harness.ctx).is_dark,
+                mode == ThemeMode::Dark
+            );
+        }
     }
 }

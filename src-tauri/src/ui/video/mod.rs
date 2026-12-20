@@ -11,13 +11,19 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
+use egui::{CornerRadius, FontId, Frame as EguiFrame, Margin, RichText, Stroke};
 use image_webp::WebPDecoder;
 use openh264::formats::YUVSource;
 
 use crate::capture::buffer::Frame;
 use crate::i18n;
+
+use super::design::{self, BadgeTone};
+use super::theme::Palette;
 
 #[cfg(test)]
 mod tests;
@@ -90,6 +96,7 @@ pub struct VideoClip {
     height: u32,
     frame_count: usize,
     duration_ms: u64,
+    first_frame: Option<Frame>,
     source: Source,
 }
 
@@ -215,6 +222,25 @@ impl VideoClip {
         }
     }
 
+    fn meta(&self) -> ClipMeta {
+        let gif_starts = match &self.source {
+            Source::Gif(gif) => gif.starts.clone(),
+            Source::Webp(_) | Source::Mp4(_) => Vec::new(),
+        };
+        ClipMeta {
+            format: self.format,
+            width: self.width,
+            height: self.height,
+            frame_count: self.frame_count(),
+            duration_ms: self.duration_ms,
+            gif_starts,
+        }
+    }
+
+    fn take_first_frame(&mut self) -> Option<Frame> {
+        self.first_frame.take()
+    }
+
     fn open_gif(path: &Path) -> Result<Self, VideoError> {
         let (width, height, delays) = scan_gif(path)?;
         let mut starts = Vec::with_capacity(delays.len());
@@ -245,6 +271,7 @@ impl VideoClip {
             height: first.height,
             frame_count: source.delays.len().max(1),
             duration_ms: duration_ms.max(1),
+            first_frame: Some(first),
             source: Source::Gif(source),
         })
     }
@@ -278,6 +305,7 @@ impl VideoClip {
             height: first.height,
             frame_count: frames,
             duration_ms: duration_ms.max(1),
+            first_frame: Some(first),
             source: Source::Webp(source),
         })
     }
@@ -335,13 +363,15 @@ impl VideoClip {
             height,
             frame_count: sample_count as usize,
             duration_ms,
+            first_frame: None,
             source: Source::Mp4(source),
         };
         // 首帧必须可解，否则直接给出可读失败提示。
         let first = clip.frame(0)?;
         if let Source::Mp4(source) = &mut clip.source {
-            source.last = Some(first);
+            source.last = Some(first.clone());
         }
+        clip.first_frame = Some(first);
         Ok(clip)
     }
 }
@@ -663,38 +693,222 @@ fn find_start_code(bytes: &[u8]) -> Option<usize> {
         .or_else(|| bytes.windows(3).position(|window| window == [0, 0, 1]))
 }
 
+#[derive(Debug, Clone)]
+struct ClipMeta {
+    format: VideoFormat,
+    width: u32,
+    height: u32,
+    frame_count: usize,
+    duration_ms: u64,
+    gif_starts: Vec<u64>,
+}
+
+impl ClipMeta {
+    fn index_at(&self, position_ms: u64) -> usize {
+        if self.frame_count <= 1 {
+            return 0;
+        }
+        if !self.gif_starts.is_empty() {
+            let index = self
+                .gif_starts
+                .partition_point(|start| *start <= position_ms)
+                .saturating_sub(1);
+            return index.min(self.gif_starts.len().saturating_sub(1));
+        }
+        let count = self.frame_count as u64;
+        let per = (self.duration_ms / count.max(1)).max(1);
+        ((position_ms / per) as usize).min(self.frame_count - 1)
+    }
+}
+
+struct WorkerState {
+    pending_index: Option<usize>,
+    shutdown: bool,
+}
+
+struct DecodedFrame {
+    index: usize,
+    result: Result<Frame, VideoError>,
+    #[cfg(test)]
+    thread_id: std::thread::ThreadId,
+}
+
+/// 后台解码线程：最新请求覆盖旧请求，避免快速拖动进度条时积压解码队列；
+/// 销毁时同步退出并关闭底层文件句柄，避免 Windows 删除临时文件受阻。
+struct AsyncVideoDecoder {
+    shared: Arc<(Mutex<WorkerState>, Condvar)>,
+    receiver: mpsc::Receiver<DecodedFrame>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AsyncVideoDecoder {
+    fn spawn(mut clip: VideoClip) -> Self {
+        let shared = Arc::new((
+            Mutex::new(WorkerState {
+                pending_index: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let (sender, receiver) = mpsc::channel();
+        let runner = move || {
+            let (lock, cvar) = &*worker_shared;
+            loop {
+                let index = {
+                    let mut state = lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    while !state.shutdown && state.pending_index.is_none() {
+                        state = cvar
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    if state.shutdown {
+                        break;
+                    }
+                    state.pending_index.take().expect("pending index checked")
+                };
+                let result = clip.frame(index);
+                let message = DecodedFrame {
+                    index,
+                    result,
+                    #[cfg(test)]
+                    thread_id: std::thread::current().id(),
+                };
+                if sender.send(message).is_err() {
+                    break;
+                }
+            }
+        };
+        let handle = std::thread::Builder::new()
+            .name("cropmark-video-decode".into())
+            .spawn(runner)
+            .ok();
+        Self {
+            shared,
+            receiver,
+            handle,
+        }
+    }
+
+    fn request(&self, index: usize) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pending_index = Some(index);
+        cvar.notify_one();
+    }
+
+    fn poll_latest(&self) -> Option<DecodedFrame> {
+        let mut latest = None;
+        while let Ok(frame) = self.receiver.try_recv() {
+            latest = Some(frame);
+        }
+        latest
+    }
+}
+
+impl Drop for AsyncVideoDecoder {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.shutdown = true;
+            state.pending_index = None;
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+enum DecoderBackend {
+    Sync(Box<VideoClip>),
+    Async(AsyncVideoDecoder),
+}
+
 /// 播放状态：时间轴、播放/暂停、当前帧解码。窗口层负责纹理上传。
 pub struct VideoPlayback {
-    clip: VideoClip,
+    meta: ClipMeta,
+    backend: DecoderBackend,
     position_ms: u64,
     playing: bool,
     frame_index: Option<usize>,
+    requested_index: Option<usize>,
     frame: Option<Frame>,
     error: Option<String>,
     last_update: Instant,
     /// 循环播放：录制预览反复播放直到保存/丢弃。
     looping: bool,
+    #[cfg(test)]
+    last_decode_thread: Option<std::thread::ThreadId>,
 }
 
 impl VideoPlayback {
+    /// 同步打开与解码（确定性测试与无头校验路径）。
     pub fn open(path: &Path) -> Result<Self, VideoError> {
-        let clip = VideoClip::open(path)?;
+        let mut clip = VideoClip::open(path)?;
+        let meta = clip.meta();
+        let first = clip.take_first_frame();
         let mut playback = Self {
-            clip,
+            meta,
+            backend: DecoderBackend::Sync(Box::new(clip)),
             position_ms: 0,
             playing: true,
-            frame_index: None,
-            frame: None,
+            frame_index: first.as_ref().map(|_| 0),
+            requested_index: Some(0),
+            frame: first,
             error: None,
             last_update: Instant::now(),
             looping: true,
+            #[cfg(test)]
+            last_decode_thread: None,
         };
-        playback.load_frame(0);
+        if playback.frame.is_none() {
+            playback.request_frame(0);
+        }
+        Ok(playback)
+    }
+
+    /// 异步打开：首帧立即可用，后续帧解码全部在后台解码线程执行，不阻塞 UI。
+    pub fn open_async(path: &Path) -> Result<Self, VideoError> {
+        let mut clip = VideoClip::open(path)?;
+        let meta = clip.meta();
+        let first = clip.take_first_frame();
+        // MP4 的 OpenH264 解码器在后台线程首次需要时再初始化，避免跨线程转移或重复持有。
+        if let Source::Mp4(source) = &mut clip.source {
+            source.decoder = None;
+            source.next = 0;
+        }
+        let worker = AsyncVideoDecoder::spawn(clip);
+        let has_first = first.is_some();
+        let mut playback = Self {
+            meta,
+            backend: DecoderBackend::Async(worker),
+            position_ms: 0,
+            playing: true,
+            frame_index: has_first.then_some(0),
+            requested_index: Some(0),
+            frame: first,
+            error: None,
+            last_update: Instant::now(),
+            looping: true,
+            #[cfg(test)]
+            last_decode_thread: None,
+        };
+        if !has_first {
+            playback.request_frame(0);
+        }
         Ok(playback)
     }
 
     pub fn duration_ms(&self) -> u64 {
-        self.clip.duration_ms()
+        self.meta.duration_ms
     }
 
     pub fn position_ms(&self) -> u64 {
@@ -703,14 +917,22 @@ impl VideoPlayback {
 
     /// 0.0–1.0；无时长时回 0。
     pub fn progress(&self) -> f32 {
-        if self.clip.duration_ms() == 0 {
+        if self.meta.duration_ms == 0 {
             return 0.0;
         }
-        (self.position_ms as f32 / self.clip.duration_ms() as f32).clamp(0.0, 1.0)
+        (self.position_ms as f32 / self.meta.duration_ms as f32).clamp(0.0, 1.0)
     }
 
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+
+    /// 后台解码线程是否仍有尚未送达的目标帧。
+    pub fn is_decoding(&self) -> bool {
+        self.error.is_none()
+            && self
+                .requested_index
+                .is_some_and(|requested| self.frame_index != Some(requested))
     }
 
     pub fn set_playing(&mut self, playing: bool) {
@@ -731,25 +953,54 @@ impl VideoPlayback {
     }
 
     pub fn width(&self) -> u32 {
-        self.clip.width()
+        self.meta.width
     }
 
     pub fn height(&self) -> u32 {
-        self.clip.height()
+        self.meta.height
     }
 
     pub fn format(&self) -> VideoFormat {
-        self.clip.format()
+        self.meta.format
+    }
+
+    /// 收取后台解码线程已完成的最新帧；非阻塞。
+    pub fn poll_decoded(&mut self) -> bool {
+        let decoded = match &self.backend {
+            DecoderBackend::Sync(_) => None,
+            DecoderBackend::Async(worker) => worker.poll_latest(),
+        };
+        let Some(decoded) = decoded else {
+            return false;
+        };
+        #[cfg(test)]
+        {
+            self.last_decode_thread = Some(decoded.thread_id);
+        }
+        match decoded.result {
+            Ok(frame) => {
+                self.frame = Some(frame);
+                self.frame_index = Some(decoded.index);
+                self.error = None;
+            }
+            Err(error) => {
+                self.error = Some(error.message());
+                self.playing = false;
+                self.requested_index = None;
+            }
+        }
+        true
     }
 
     /// 推进时间轴；到末尾循环回 0。`now` 由视图传入，便于测试注入。
     pub fn advance(&mut self, now: Instant) {
+        self.poll_decoded();
         let elapsed = now.saturating_duration_since(self.last_update);
         self.last_update = now;
         if !self.playing || self.error.is_some() {
             return;
         }
-        let duration = self.clip.duration_ms().max(1);
+        let duration = self.meta.duration_ms.max(1);
         self.position_ms = self.position_ms.saturating_add(elapsed.as_millis() as u64);
         if self.position_ms >= duration {
             self.position_ms = if self.looping {
@@ -759,40 +1010,47 @@ impl VideoPlayback {
             };
             self.playing = self.looping;
         }
-        let index = self.clip.index_at(self.position_ms);
-        if self.frame_index != Some(index) {
-            self.load_frame(index);
+        let index = self.meta.index_at(self.position_ms);
+        if self.requested_index != Some(index) && self.frame_index != Some(index) {
+            self.request_frame(index);
         }
     }
 
     /// 跳到 0.0–1.0 的进度位置；暂停时只换帧。
     pub fn seek(&mut self, fraction: f32) {
         let fraction = fraction.clamp(0.0, 1.0);
-        self.position_ms = (f64::from(fraction) * self.clip.duration_ms() as f64).round() as u64;
-        let index = self.clip.index_at(self.position_ms);
-        self.load_frame(index);
+        self.position_ms = (f64::from(fraction) * self.meta.duration_ms as f64).round() as u64;
+        let index = self.meta.index_at(self.position_ms);
+        self.request_frame(index);
         self.last_update = Instant::now();
     }
 
-    fn load_frame(&mut self, index: usize) {
+    fn request_frame(&mut self, index: usize) {
         if self.frame_index == Some(index) && self.frame.is_some() {
+            self.requested_index = Some(index);
             return;
         }
-        match self.clip.frame(index) {
-            Ok(frame) => {
-                self.frame = Some(frame);
-                self.frame_index = Some(index);
-                self.error = None;
-            }
-            Err(error) => {
-                self.error = Some(error.message());
-                self.playing = false;
+        self.requested_index = Some(index);
+        match &mut self.backend {
+            DecoderBackend::Sync(clip) => match clip.frame(index) {
+                Ok(frame) => {
+                    self.frame = Some(frame);
+                    self.frame_index = Some(index);
+                    self.error = None;
+                }
+                Err(error) => {
+                    self.error = Some(error.message());
+                    self.playing = false;
+                }
+            },
+            DecoderBackend::Async(worker) => {
+                worker.request(index);
             }
         }
     }
 }
 
-/// 预览窗口里的播放面板：画面、播放/暂停、进度条与时间。
+/// 预览窗口里的播放面板：后台解码画面、播放/暂停、进度条与时间。
 pub struct VideoView {
     playback: VideoPlayback,
     texture: Option<egui::TextureHandle>,
@@ -803,7 +1061,7 @@ pub struct VideoView {
 impl VideoView {
     pub fn open(path: &Path, label: impl Into<String>) -> Result<Self, VideoError> {
         Ok(Self {
-            playback: VideoPlayback::open(path)?,
+            playback: VideoPlayback::open_async(path)?,
             texture: None,
             texture_index: None,
             label: label.into(),
@@ -818,38 +1076,79 @@ impl VideoView {
         &mut self.playback
     }
 
-    /// 播放层每帧调用：推进、换纹理、画进度。返回是否仍需要连续重绘。
+    /// 播放层每帧调用：收取后台解码帧、推进时间轴、画播放器卡片。返回是否仍需连续重绘。
     pub fn ui(&mut self, ui: &mut egui::Ui, now: Instant) -> bool {
         self.playback.advance(now);
-        let index = self.playback.frame_index.unwrap_or(0);
-        if self.texture_index != Some(index) {
-            self.upload(ui.ctx());
-            self.texture_index = Some(index);
+        if let Some(index) = self.playback.frame_index {
+            if self.texture_index != Some(index) {
+                self.upload(ui.ctx(), index);
+                self.texture_index = Some(index);
+            }
         }
+        let palette = Palette::from_ui(ui);
         let size = ui.available_size();
-        if let Some(texture) = &self.texture {
-            let controls = 64.0;
-            let image_height = (size.y - controls).max(80.0);
-            let frame = self.playback.frame();
-            let (width, height) = frame
-                .map(|frame| (frame.width as f32, frame.height as f32))
-                .unwrap_or((1.0, 1.0));
-            let scale = (size.x / width).min(image_height / height).max(0.01);
-            let desired = egui::vec2(width * scale, height * scale);
-            ui.allocate_ui(egui::vec2(size.x, image_height), |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.add(
-                        egui::Image::from_texture(texture)
-                            .fit_to_exact_size(desired)
-                            .sense(egui::Sense::click()),
-                    );
+        let controls = 72.0;
+        let image_height = (size.y - controls).clamp(96.0, 176.0);
+        let mut toggle = false;
+
+        EguiFrame::new()
+            .fill(palette.bg)
+            .stroke(Stroke::new(1.0, palette.line))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                let stage_w = ui.available_width().max(64.0);
+                ui.allocate_ui(egui::vec2(stage_w, image_height), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        if let Some(texture) = &self.texture {
+                            let (width, height) = self
+                                .playback
+                                .frame()
+                                .map(|frame| (frame.width as f32, frame.height as f32))
+                                .unwrap_or((
+                                    self.playback.width().max(1) as f32,
+                                    self.playback.height().max(1) as f32,
+                                ));
+                            let scale = (stage_w / width).min(image_height / height).max(0.01);
+                            let desired = egui::vec2(width * scale, height * scale);
+                            let image = ui.add(
+                                egui::Image::from_texture(texture)
+                                    .fit_to_exact_size(desired)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .sense(egui::Sense::click()),
+                            );
+                            if image.clicked() {
+                                toggle = true;
+                            }
+                        } else if let Some(error) = self.playback.error() {
+                            ui.label(RichText::new(error).small().color(palette.danger));
+                        } else {
+                            ui.label(
+                                RichText::new(i18n::t("record.preview.loading"))
+                                    .small()
+                                    .color(palette.muted),
+                            );
+                        }
+                    });
                 });
             });
-        } else if let Some(error) = self.playback.error() {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+
+        ui.add_space(4.0);
+        let mut progress = self.playback.progress();
+        let slider = egui::Slider::new(&mut progress, 0.0..=1.0).show_value(false);
+        let slider_response = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = ui.available_width();
+                ui.add(slider)
+            })
+            .inner;
+        ui.ctx().accesskit_node_builder(slider_response.id, |node| {
+            node.set_label(i18n::t("record.bar.time_title"));
+        });
+        if slider_response.changed() {
+            self.playback.seek(progress);
         }
 
-        let mut toggle = false;
         ui.horizontal(|ui| {
             let playing = self.playback.is_playing();
             let label = if playing {
@@ -857,41 +1156,36 @@ impl VideoView {
             } else {
                 i18n::t("record.bar.resume")
             };
-            if super::design::action(ui, if playing { "pause" } else { "play" }, &label, true)
+            if design::action(ui, if playing { "pause" } else { "play" }, &label, true)
                 .on_hover_text(i18n::t("record.bar.toggle_title"))
                 .clicked()
             {
                 toggle = true;
             }
-            ui.label(format!(
-                "{} · {} / {}",
-                self.label,
-                format_time(self.playback.position_ms()),
-                format_time(self.playback.duration_ms())
-            ));
+            ui.label(
+                RichText::new(format!(
+                    "{} / {}",
+                    format_time(self.playback.position_ms()),
+                    format_time(self.playback.duration_ms())
+                ))
+                .font(FontId::monospace(12.5))
+                .color(palette.ink),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                design::status_badge(ui, &self.label, BadgeTone::Accent);
+            });
         });
+
         if toggle {
             self.playback.toggle_playing();
         }
-        let mut progress = self.playback.progress();
-        let slider = egui::Slider::new(&mut progress, 0.0..=1.0).show_value(false);
-        if ui
-            .scope(|ui| {
-                ui.spacing_mut().slider_width = ui.available_width();
-                ui.add(slider)
-            })
-            .inner
-            .changed()
-        {
-            self.playback.seek(progress);
-        }
         if let Some(error) = self.playback.error() {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.label(RichText::new(error).small().color(palette.danger));
         }
-        self.playback.is_playing()
+        self.playback.is_playing() || self.playback.is_decoding()
     }
 
-    fn upload(&mut self, ctx: &egui::Context) {
+    fn upload(&mut self, ctx: &egui::Context, index: usize) {
         let Some(frame) = self.playback.frame() else {
             return;
         };
@@ -904,7 +1198,7 @@ impl VideoView {
             &frame.rgba,
         );
         let handle = ctx.load_texture(
-            format!("record-preview-{}", self.texture_index.unwrap_or(0)),
+            format!("record-preview-{index}"),
             image,
             egui::TextureOptions::LINEAR,
         );

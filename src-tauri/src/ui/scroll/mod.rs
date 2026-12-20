@@ -5,12 +5,15 @@
 //! [`ScrollCommand`]。视图不直接调用命令函数，因此可以用 `egui_kittest`
 //! 无头覆盖方向单选、开始/回退/完成/取消、状态、进度与错误文案。
 
-use egui::{Id, RichText, Ui};
+use egui::{CornerRadius, FontId, Frame, Id, Margin, RichText, Stroke, Ui, Vec2};
 
 use std::sync::{Mutex, MutexGuard};
 
 use crate::capture::scroll::{self, CaptureAxis, ScrollStatus};
 use crate::i18n;
+
+use super::design::{self, BadgeTone};
+use super::theme::Palette;
 
 #[cfg(test)]
 mod tests;
@@ -206,9 +209,10 @@ impl ScrollView {
     }
 }
 
-/// 画控制卡。返回用户动作；不修改核心状态。
+/// 画精简状态胶囊控制卡。返回用户动作；不修改核心状态且不抢占键盘焦点。
 pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
     let mut commands = Vec::new();
+    let palette = Palette::from_ui(ui);
     let locked = view.locked();
     let finishing = view.finishing();
     let ready = view
@@ -217,8 +221,7 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
         .is_some_and(|status| status.state == "ready");
     let can_undo = view.status.as_ref().is_some_and(|status| status.can_undo);
 
-    use super::design;
-    ui.spacing_mut().item_spacing.y = 7.0;
+    ui.spacing_mut().item_spacing.y = 8.0;
     ui.horizontal(|ui| {
         design::panel_title(ui, "long", i18n::t("scroll.title"));
         if let Some(status) = &view.status {
@@ -229,35 +232,37 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                     } else {
                         "scroll.appended"
                     };
-                    ui.label(
-                        RichText::new(i18n::tp(key, &[("count", &status.appended.to_string())]))
-                            .size(13.0)
-                            .color(ui.visuals().hyperlink_color),
+                    design::status_badge(
+                        ui,
+                        &i18n::tp(key, &[("count", &status.appended.to_string())]),
+                        BadgeTone::Accent,
                     );
                 } else {
-                    ui.label(
-                        RichText::new(format!("{} × {}", status.width, status.height))
-                            .small()
-                            .weak(),
+                    design::status_badge(
+                        ui,
+                        &format!("{} × {}", status.width, status.height),
+                        BadgeTone::Neutral,
                     );
                 }
             });
         }
     });
-    let height = (ui.available_height() - 40.0).max(40.0);
+
+    let height = (ui.available_height() - 42.0).max(40.0);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .max_height(height)
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 7.0;
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 for (axis, key) in [
                     (CaptureAxis::Vertical, "scroll.axis.vertical"),
                     (CaptureAxis::Horizontal, "scroll.axis.horizontal"),
                 ] {
                     let response = ui
                         .add_enabled_ui(!locked && !finishing, |ui| {
-                            design::choice(ui, &i18n::t(key), axis == view.axis, None)
+                            design::pill_filter(ui, &i18n::t(key), axis == view.axis, None)
                         })
                         .inner;
                     if response.clicked() && axis != view.axis {
@@ -267,65 +272,151 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                     }
                 }
                 if locked {
-                    ui.label(RichText::new(i18n::t("scroll.axis.locked")).weak().small());
+                    design::status_badge(ui, &i18n::t("scroll.axis.locked"), BadgeTone::Neutral);
                 }
             });
-            let (status_text, attention) = view.status_text();
-            if !status_text.is_empty() {
-                let color = if attention {
-                    ui.visuals().error_fg_color
-                } else {
-                    ui.visuals().text_color()
-                };
-                ui.label(RichText::new(status_text).color(color));
-            }
-            if let Some(progress) = view.progress() {
-                if view
-                    .status
-                    .as_ref()
-                    .is_some_and(|status| status.appended > 0)
-                    || finishing
-                {
-                    ui.add(
-                        egui::ProgressBar::new(progress)
-                            .desired_width(ui.available_width())
-                            .desired_height(5.0)
-                            .animate(false),
-                    );
-                }
-            }
-            if let Some(notice) = view.notice.as_ref() {
-                let color = if notice.is_error {
-                    ui.visuals().error_fg_color
-                } else {
-                    ui.visuals().weak_text_color()
-                };
-                ui.label(RichText::new(&notice.text).small().color(color));
-            }
 
-            if let Some(status) = &view.status {
-                if view.notice.is_none() && !attention && !finishing {
-                    let hint = if view.axis == CaptureAxis::Horizontal {
-                        "scroll.hint.horizontal"
-                    } else {
-                        "scroll.hint"
-                    };
-                    ui.label(RichText::new(i18n::t(hint)).small().weak())
-                        .on_hover_text(i18n::tp(
-                            "scroll.watching",
-                            &[
-                                ("width", &status.width.to_string()),
-                                ("height", &status.height.to_string()),
-                            ],
-                        ));
-                }
+            let (status_text, attention) = view.status_text();
+            let state_name = view
+                .status
+                .as_ref()
+                .map(|status| status.state.as_str())
+                .unwrap_or("");
+            let is_failed = state_name == "failed"
+                || view.notice.as_ref().is_some_and(|notice| notice.is_error);
+            let dot_color = if is_failed {
+                palette.danger
+            } else if attention {
+                palette.warning
+            } else if state_name == "limit" {
+                palette.success
+            } else {
+                palette.accent
+            };
+            let card_border = if is_failed {
+                palette.danger.gamma_multiply(0.45)
+            } else if attention {
+                palette.warning.gamma_multiply(0.45)
+            } else {
+                palette.line
+            };
+
+            Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, card_border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    if !status_text.is_empty() {
+                        let color = if state_name == "failed" {
+                            palette.danger
+                        } else if attention {
+                            palette.warning
+                        } else {
+                            palette.ink
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                5.0,
+                                dot_color.gamma_multiply(0.22),
+                            );
+                            ui.painter().circle_filled(dot.center(), 3.0, dot_color);
+                            ui.label(RichText::new(status_text).color(color));
+                        });
+                    }
+
+                    if let Some(progress) = view.progress() {
+                        if let Some(status) = view.status.as_ref() {
+                            if status.appended > 0 || finishing {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} × {}",
+                                            status.width, status.height
+                                        ))
+                                        .font(FontId::monospace(11.5))
+                                        .color(palette.muted),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}%",
+                                                    (progress * 100.0).round() as u32
+                                                ))
+                                                .font(FontId::monospace(11.5))
+                                                .color(palette.muted),
+                                            );
+                                        },
+                                    );
+                                });
+                                let bar_w = ui.available_width().max(24.0);
+                                let (bar_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(bar_w, 6.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    bar_rect,
+                                    CornerRadius::same(3),
+                                    palette.card,
+                                );
+                                let fill_w = (bar_rect.width() * progress).clamp(0.0, bar_rect.width());
+                                if fill_w > 0.5 {
+                                    let fill_rect = egui::Rect::from_min_size(
+                                        bar_rect.min,
+                                        Vec2::new(fill_w, bar_rect.height()),
+                                    );
+                                    ui.painter().rect_filled(
+                                        fill_rect,
+                                        CornerRadius::same(3),
+                                        palette.accent,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(notice) = view.notice.as_ref() {
+                        let color = if notice.is_error {
+                            palette.danger
+                        } else {
+                            palette.muted
+                        };
+                        ui.label(RichText::new(&notice.text).small().color(color));
+                    } else if let Some(status) = &view.status {
+                        if !attention && !finishing {
+                            let hint = if view.axis == CaptureAxis::Horizontal {
+                                "scroll.hint.horizontal"
+                            } else {
+                                "scroll.hint"
+                            };
+                            ui.label(RichText::new(i18n::t(hint)).small().color(palette.muted))
+                                .on_hover_text(i18n::tp(
+                                    "scroll.watching",
+                                    &[
+                                        ("width", &status.width.to_string()),
+                                        ("height", &status.height.to_string()),
+                                    ],
+                                ));
+                        }
+                    }
+                });
+
+            if view.status.is_some() {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
             }
         });
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 6.0;
         let undo = ui
             .add_enabled_ui(can_undo && !finishing, |ui| {
                 design::icon_button(ui, "undo", &i18n::t("scroll.undo"))
@@ -351,7 +442,11 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
             }
             let cancel = ui.add_enabled(
                 !finishing,
-                egui::Button::new(i18n::t("scroll.cancel")).frame(false),
+                egui::Button::new(RichText::new(i18n::t("scroll.cancel")).color(palette.ink))
+                    .fill(palette.panel)
+                    .stroke(Stroke::new(1.0, palette.line))
+                    .corner_radius(CornerRadius::same(9))
+                    .min_size(Vec2::new(56.0, 30.0)),
             );
             if cancel
                 .on_hover_text(i18n::t("scroll.cancel_title"))

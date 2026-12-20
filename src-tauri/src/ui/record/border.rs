@@ -5,12 +5,17 @@
 //! `HudRegion.scale` 转成录制帧物理像素，与 `annotation_inset` 的核对口径
 //! 一致。
 
-use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{
+    Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
+};
 
 use crate::annotate::{Annotation, Point};
 use crate::record::hud::HudRegion;
 use crate::record::RecordingPhase;
 
+use super::super::design;
+use super::super::theme::{Accent, Palette};
 use super::RecordCommand;
 
 /// 边框厚度（逻辑像素），与核心 `BORDER_LOGICAL` 对齐。
@@ -138,77 +143,129 @@ pub fn border_rects(size: Vec2, thickness: f32) -> [Rect; 4] {
     ]
 }
 
-pub fn border_color(phase: Option<RecordingPhase>, interactive: bool) -> Color32 {
+/// 按当前 [`Palette`] 语义色映射录制阶段与标注态边框颜色。
+pub fn border_color_for(
+    palette: Palette,
+    phase: Option<RecordingPhase>,
+    interactive: bool,
+) -> Color32 {
     match phase {
-        Some(RecordingPhase::Paused) => Color32::from_rgb(240, 178, 64),
-        Some(RecordingPhase::Failed) => Color32::from_rgb(220, 70, 70),
-        Some(RecordingPhase::Ready) | Some(RecordingPhase::Countdown) => {
-            Color32::from_rgb(64, 150, 230)
-        }
-        _ if interactive => Color32::from_rgb(255, 120, 80),
-        _ => Color32::from_rgb(235, 70, 70),
+        Some(RecordingPhase::Paused) => palette.warning,
+        Some(RecordingPhase::Failed) => palette.danger,
+        Some(RecordingPhase::Ready) | Some(RecordingPhase::Countdown) => palette.accent,
+        _ if interactive => palette.accent,
+        _ => palette.danger,
     }
+}
+
+pub fn border_color(phase: Option<RecordingPhase>, interactive: bool) -> Color32 {
+    border_color_for(Palette::new(Accent::Cobalt, true), phase, interactive)
 }
 
 /// 画录制边框与标注。返回需要运行时的动作。
 pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand>> {
     let _region = view.region.as_ref()?;
+    let palette = Palette::from_ui(ui);
     let mut commands = Vec::new();
     let mut annotations_changed = false;
     let rect = ui.max_rect();
-    let color = border_color(view.phase, view.interactive);
+    let color = border_color_for(palette, view.phase, view.interactive);
     for border in border_rects(rect.size(), BORDER_THICKNESS) {
         ui.painter()
             .rect_filled(border.translate(rect.min.to_vec2()), 0.0, color);
     }
+    // 外圈 1px 暗线提升亮背景下的轮廓可读性，严格落在 BORDER_THICKNESS 内不侵入画面。
+    ui.painter().rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, Color32::from_black_alpha(96)),
+        StrokeKind::Inside,
+    );
 
     if view.interactive {
+        let bar_w = (rect.width() - BORDER_THICKNESS * 2.0 - 8.0).clamp(180.0, 320.0);
+        let bar_h = (view.toolbar_height() - 4.0).max(28.0);
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(Rect::from_min_size(
-                Pos2::new(rect.center().x - 130.0, rect.min.y + BORDER_THICKNESS + 4.0),
-                Vec2::new(260.0, view.toolbar_height() - 6.0),
+                Pos2::new(rect.center().x - bar_w * 0.5, rect.min.y + BORDER_THICKNESS + 2.0),
+                Vec2::new(bar_w, bar_h),
             )),
             |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let rect_selected = view.tool == BorderTool::Rect;
-                        let arrow_selected = view.tool == BorderTool::Arrow;
-                        if ui
-                            .selectable_label(rect_selected, crate::i18n::t("selection.tool.rect"))
-                            .clicked()
-                        {
-                            view.tool = BorderTool::Rect;
-                            view.dirty = true;
-                        }
-                        if ui
-                            .selectable_label(
-                                arrow_selected,
-                                crate::i18n::t("selection.tool.arrow"),
+                design::floating_island(ui)
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let rect_selected = view.tool == BorderTool::Rect;
+                            let arrow_selected = view.tool == BorderTool::Arrow;
+                            if design::pill_filter(
+                                ui,
+                                &crate::i18n::t("selection.tool.rect"),
+                                rect_selected,
+                                None,
                             )
                             .clicked()
-                        {
-                            view.tool = BorderTool::Arrow;
-                            view.dirty = true;
-                        }
-                        if ui.button(crate::i18n::t("selection.tool.undo")).clicked() {
-                            view.annotations.pop();
-                            view.dirty = true;
-                            annotations_changed = true;
-                        }
-                        if ui.button(crate::i18n::t("record.bar.draw_done")).clicked() {
-                            let annotations = view.annotations.clone();
-                            view.set_interactive(false);
-                            commands.push(RecordCommand::SetAnnotations(annotations));
-                            commands.push(RecordCommand::Annotate(false));
-                        }
+                            {
+                                view.tool = BorderTool::Rect;
+                                view.dirty = true;
+                            }
+                            if design::pill_filter(
+                                ui,
+                                &crate::i18n::t("selection.tool.arrow"),
+                                arrow_selected,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                view.tool = BorderTool::Arrow;
+                                view.dirty = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(crate::i18n::t("selection.tool.undo"))
+                                            .small()
+                                            .color(palette.ink),
+                                    )
+                                    .fill(palette.panel)
+                                    .stroke(Stroke::new(1.0, palette.line))
+                                    .corner_radius(CornerRadius::same(12)),
+                                )
+                                .clicked()
+                            {
+                                view.annotations.pop();
+                                view.dirty = true;
+                                annotations_changed = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(crate::i18n::t("record.bar.draw_done"))
+                                            .small()
+                                            .strong()
+                                            .color(palette.on_accent),
+                                    )
+                                    .fill(palette.accent)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(12)),
+                                )
+                                .clicked()
+                            {
+                                let annotations = view.annotations.clone();
+                                view.set_interactive(false);
+                                commands.push(RecordCommand::SetAnnotations(annotations));
+                                commands.push(RecordCommand::Annotate(false));
+                            }
+                        });
                     });
-                });
             },
         );
     }
 
     // 绘制区与 native 捕获矩形对齐：顶部避开工具行，底部避开提示带，
     // 用户在这里画的标注一定会进入成片。
+    let hint_height = crate::record::native_chrome::HINT_HEIGHT_LOGICAL as f32;
     let annotation_rect = Rect::from_min_max(
         Pos2::new(
             rect.min.x + BORDER_THICKNESS,
@@ -216,8 +273,7 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
         ),
         Pos2::new(
             rect.max.x - BORDER_THICKNESS,
-            rect.max.y
-                - (crate::record::native_chrome::HINT_HEIGHT_LOGICAL as f32 + BORDER_THICKNESS),
+            rect.max.y - (hint_height + BORDER_THICKNESS),
         ),
     );
     let response = ui.allocate_rect(annotation_rect, Sense::drag());
@@ -248,20 +304,57 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
 
     // 已提交标注 + 正在拖动的草稿。
     for annotation in &view.annotations {
-        paint_annotation(ui, rect.min, view.region.as_ref(), annotation, false);
+        paint_annotation(
+            ui,
+            palette,
+            rect.min,
+            view.region.as_ref(),
+            annotation,
+            false,
+        );
     }
     if let Some(draft) = view.draft.as_ref() {
         if let Some(annotation) = draft_annotation(view, draft, rect.min) {
-            paint_annotation(ui, rect.min, view.region.as_ref(), &annotation, true);
+            paint_annotation(
+                ui,
+                palette,
+                rect.min,
+                view.region.as_ref(),
+                &annotation,
+                true,
+            );
         }
     }
     if view.interactive {
-        ui.painter().text(
-            Pos2::new(rect.center().x, rect.max.y - 22.0),
-            Align2::CENTER_CENTER,
-            crate::i18n::t("record.overlay.hint"),
+        // 底部胶囊提示严格落在保留的 HINT_HEIGHT_LOGICAL 带内，不侵入捕获矩形。
+        let hint_text = crate::i18n::t("record.overlay.hint");
+        let max_hint_w = (rect.width() - BORDER_THICKNESS * 2.0 - 16.0).max(80.0);
+        let galley = ui.painter().layout(
+            hint_text,
             FontId::proportional(12.0),
-            Color32::WHITE,
+            palette.ink,
+            (max_hint_w - 24.0).max(40.0),
+        );
+        let pill_size = Vec2::new(
+            (galley.size().x + 24.0).min(max_hint_w),
+            (galley.size().y + 10.0).min((hint_height - 4.0).max(20.0)),
+        );
+        let pill_center = Pos2::new(
+            rect.center().x,
+            rect.max.y - BORDER_THICKNESS - hint_height * 0.5,
+        );
+        let pill_rect = Rect::from_center_size(pill_center, pill_size);
+        ui.painter().rect(
+            pill_rect,
+            CornerRadius::same(12),
+            palette.elevated.gamma_multiply(0.92),
+            Stroke::new(1.0, palette.line_strong),
+            StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            pill_rect.center() - galley.size() * 0.5,
+            galley,
+            palette.ink,
         );
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
@@ -327,6 +420,7 @@ fn draft_annotation(view: &BorderView, draft: &Draft, origin: Pos2) -> Option<An
 
 fn paint_annotation(
     ui: &Ui,
+    palette: Palette,
     origin: Pos2,
     region: Option<&HudRegion>,
     annotation: &Annotation,
@@ -336,9 +430,9 @@ fn paint_annotation(
     let stroke = Stroke::new(
         if draft { 1.5 } else { 2.0 },
         if draft {
-            Color32::from_rgba_unmultiplied(229, 72, 77, 170)
+            palette.danger.gamma_multiply(0.68)
         } else {
-            Color32::from_rgb(229, 72, 77)
+            palette.danger
         },
     );
     let map = |point: &Point| {

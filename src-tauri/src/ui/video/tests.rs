@@ -145,3 +145,75 @@ fn time_format_uses_minutes_and_seconds() {
     assert_eq!(format_time(65_000), "01:05");
     assert_eq!(format_time(3_600_000), "60:00");
 }
+
+#[test]
+fn async_playback_decodes_frames_on_background_thread_and_releases_file_on_drop() {
+    let path = encode_clip(RecordFormat::Gif);
+    let caller_thread = std::thread::current().id();
+    {
+        let mut playback = VideoPlayback::open_async(&path).expect("async playback");
+        assert!(playback.frame().is_some(), "first frame is ready immediately");
+        playback.set_playing(false);
+        playback.seek(0.45);
+        assert!(playback.is_decoding(), "seek should enqueue off-thread decode");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while playback.is_decoding() && Instant::now() < deadline {
+            playback.poll_decoded();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !playback.is_decoding(),
+            "background decode worker should deliver target frame promptly"
+        );
+        assert_ne!(
+            playback.last_decode_thread,
+            Some(caller_thread),
+            "frame decoding must run on a dedicated background thread"
+        );
+        let [red, green, _] = center(playback.frame().expect("decoded frame"));
+        assert!(
+            green > red + 40,
+            "async seeked frame 1 should be green-dominant, got ({red},{green})"
+        );
+    }
+    // 后台线程在 Drop 时同步收尾释放文件句柄，删除临时文件必须成功。
+    std::fs::remove_file(&path).expect("temp file must be removable right after drop");
+}
+
+#[test]
+fn video_view_card_renders_controls_and_stops_repaint_when_paused() {
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    let path = encode_clip(RecordFormat::Gif);
+    let view = VideoView::open(&path, "GIF").expect("open video view");
+    let now = Instant::now();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(380.0, 220.0))
+        .with_context_setup(|ctx| {
+            ctx.set_fonts(crate::ui::fonts::font_definitions().0);
+        })
+        .build_ui_state(
+            |ui, state: &mut (VideoView, bool)| {
+                state.1 = state.0.ui(ui, now);
+            },
+            (view, true),
+        );
+    harness.run();
+    assert!(harness.state().1, "playing video should request repaints");
+    assert!(harness.query_by_label("GIF").is_some());
+
+    harness.get_by_label(&i18n::t("record.bar.pause")).click();
+    harness.run();
+    assert!(
+        !harness.state().0.playback().is_playing(),
+        "clicking pause should pause playback"
+    );
+    assert!(
+        !harness.state().1,
+        "paused idle video should not request continuous repaints"
+    );
+
+    drop(harness);
+    cleanup(&path);
+}
