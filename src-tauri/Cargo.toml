@@ -1,6 +1,6 @@
 [package]
 name = "cropmark"
-version = "0.4.6"
+version = "0.4.7"
 # 唯一二进制 `cropmark`：纯 Rust winit/egui/wgpu 应用，托盘常驻。
 default-run = "cropmark"
 description = "Cropmark screenshot tool"
