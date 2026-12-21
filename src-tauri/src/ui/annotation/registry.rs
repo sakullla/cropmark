@@ -421,8 +421,10 @@ pub fn tool_for_key(key: char) -> Option<(ToolId, Option<ToolMode>)> {
         .map(|definition| (definition.id, None))
 }
 
-/// 样式预设（颜色/线宽/字号/序号起点），与 TS 常量对齐。
-pub const STYLE_COLORS: [&str; 5] = ["#e11d48", "#2563eb", "#f59e0b", "#10b981", "#111827"];
+/// 样式预设（颜色/线宽/字号/序号起点），涵盖亮/暗背景常用高对比色（含紫与纯白）。
+pub const STYLE_COLORS: [&str; 7] = [
+    "#e11d48", "#2563eb", "#f59e0b", "#10b981", "#7c3aed", "#111827", "#ffffff",
+];
 pub const STYLE_WIDTHS: [f64; 3] = [2.0, 3.0, 5.0];
 pub const STYLE_TEXT_SIZES: [f64; 3] = [14.0, 22.0, 32.0];
 pub const MIN_NUMBER_START: u32 = 1;

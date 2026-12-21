@@ -466,3 +466,30 @@ fn pin_menu_at_640x360_exposes_close_pin_without_scrolling() {
     harness.run();
     assert_eq!(commands(&harness).last(), Some(&PinCommand::Close));
 }
+
+#[test]
+fn pin_power_shortcuts_flip_cycle_opacity_and_zoom() {
+    let mut harness = harness(state(), options());
+    harness.run();
+    harness.key_press(Key::H);
+    harness.run();
+    harness.key_press(Key::V);
+    harness.run();
+    harness.key_press(Key::O);
+    harness.run();
+    harness.key_press(Key::Plus);
+    harness.run();
+    harness.key_press(Key::Minus);
+    harness.run();
+
+    let cmds = commands(&harness);
+    assert!(cmds.contains(&PinCommand::FlipHorizontal));
+    assert!(cmds.contains(&PinCommand::FlipVertical));
+    assert!(cmds.contains(&PinCommand::SetOpacity(0.75)));
+    assert!(cmds
+        .iter()
+        .any(|cmd| matches!(cmd, PinCommand::Zoom { zoom_in: true, .. })));
+    assert!(cmds
+        .iter()
+        .any(|cmd| matches!(cmd, PinCommand::Zoom { zoom_in: false, .. })));
+}

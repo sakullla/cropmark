@@ -412,6 +412,74 @@ impl AnnotationEditor {
         true
     }
 
+    /// 键盘方向键微调选中图元位置（帧坐标），并推入单步撤销。
+    pub fn nudge_selected(&mut self, dx: f64, dy: f64) -> bool {
+        if (dx == 0.0 && dy == 0.0) || !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        self.commit_style_draft();
+        let Some(index) = self.selected else {
+            return false;
+        };
+        let Some(current) = self.ops.get(index) else {
+            self.selected = None;
+            return false;
+        };
+        let moved = translate_op(current, dx, dy);
+        if let Some((bx, by, bw, bh)) = bounds_of(&moved) {
+            // 防止图元被完全推到画布外不可见。
+            if bx + bw < 4.0 || by + bh < 4.0 || bx > self.frame.0 - 4.0 || by > self.frame.1 - 4.0
+            {
+                return false;
+            }
+        }
+        self.snapshot();
+        self.ops[index] = moved;
+        self.selected = Some(index);
+        self.dirty = true;
+        true
+    }
+
+    /// 复制一份选中图元并向右下偏移（Cmd/Ctrl+D），选中新副本并推入撤销历史。
+    pub fn duplicate_selected(&mut self) -> bool {
+        self.commit_style_draft();
+        let Some(index) = self.selected else {
+            return false;
+        };
+        let Some(source) = self.ops.get(index).cloned() else {
+            self.selected = None;
+            return false;
+        };
+        let offset = (16.0 * self.frame_scale).clamp(12.0, 48.0);
+        let mut copy = translate_op(&source, offset, offset);
+        if let Some((bx, by, bw, bh)) = bounds_of(&copy) {
+            let clamp_dx = if bx + bw > self.frame.0 {
+                (self.frame.0 - (bx + bw)).min(0.0)
+            } else {
+                0.0
+            };
+            let clamp_dy = if by + bh > self.frame.1 {
+                (self.frame.1 - (by + bh)).min(0.0)
+            } else {
+                0.0
+            };
+            if clamp_dx != 0.0 || clamp_dy != 0.0 {
+                copy = translate_op(&copy, clamp_dx, clamp_dy);
+            }
+        }
+        // 复制序号图元时自动递增编号，符合教程步骤标注习惯。
+        if let Annotation::Number { value, .. } = &mut copy {
+            let next = self.next_number;
+            self.next_number = next_number(self.next_number);
+            *value = next;
+        }
+        self.snapshot();
+        self.ops.push(copy);
+        self.selected = Some(self.ops.len() - 1);
+        self.dirty = true;
+        true
+    }
+
     /// 命中测试并删除（右键）：返回是否删除。
     pub fn delete_at(&mut self, x: f64, y: f64) -> bool {
         self.commit_style_draft();

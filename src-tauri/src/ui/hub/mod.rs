@@ -68,6 +68,7 @@ impl HubTab {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HubOutcome {
     None,
+    Capture(crate::hotkeys::CaptureMode),
     Settings(Vec<SettingsCommand>),
     History(Vec<HistoryCommand>),
     /// 用户在引导页点击完成按钮：持久化 `onboarding_done = true`。
@@ -242,6 +243,7 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
     let palette = Palette::from_ui(root);
     let compact = root.available_width() < COMPACT_BREAKPOINT;
     let mut quit_requested = false;
+    let mut capture_requested: Option<crate::hotkeys::CaptureMode> = None;
     let mut pending_tab: Option<HubTab> = None;
 
     if compact {
@@ -254,7 +256,13 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
                     .inner_margin(egui::Margin::symmetric(16, 10)),
             )
             .show(root, |ui| {
-                top_navigation(ui, view, &mut pending_tab, &mut quit_requested);
+                top_navigation(
+                    ui,
+                    view,
+                    &mut pending_tab,
+                    &mut capture_requested,
+                    &mut quit_requested,
+                );
             });
     } else {
         egui::Panel::left("cropmark-hub-sidebar")
@@ -266,7 +274,13 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
                     .inner_margin(egui::Margin::symmetric(14, 18)),
             )
             .show(root, |ui| {
-                sidebar_navigation(ui, view, &mut pending_tab, &mut quit_requested);
+                sidebar_navigation(
+                    ui,
+                    view,
+                    &mut pending_tab,
+                    &mut capture_requested,
+                    &mut quit_requested,
+                );
                 let rect = ui.max_rect();
                 let x = rect.right() + 14.0;
                 let full = ui.clip_rect();
@@ -328,6 +342,9 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
     if quit_requested {
         return HubOutcome::Quit;
     }
+    if let Some(mode) = capture_requested {
+        return HubOutcome::Capture(mode);
+    }
 
     if matches!(outcome, HubOutcome::None)
         && !had_keyboard_focus
@@ -344,6 +361,7 @@ fn sidebar_navigation(
     ui: &mut Ui,
     view: &HubView,
     pending_tab: &mut Option<HubTab>,
+    capture_requested: &mut Option<crate::hotkeys::CaptureMode>,
     quit_requested: &mut bool,
 ) {
     design::sidebar_wash(ui);
@@ -351,7 +369,67 @@ fn sidebar_navigation(
         ui.add_space(4.0);
         design::brand(ui);
     });
-    ui.add_space(18.0);
+    ui.add_space(14.0);
+
+    // 高频快捷截图主按钮（显示当前生效的区域截图热键提示），让主中心可直接起截。
+    let hotkey_hint = crate::ui::settings::display_accelerator(&view.settings_snapshot.hotkeys.region);
+    let capture_tip = format!("{} · {}", i18n::t("settings.mode.region"), hotkey_hint);
+    let capture_label = i18n::t("tray.capture");
+    let (btn_rect, btn_resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+    btn_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            capture_label.clone(),
+        )
+    });
+    let palette = Palette::from_ui(ui);
+    let hover_t = ui
+        .ctx()
+        .animate_bool(btn_resp.id.with("hub-capture-hover"), btn_resp.hovered());
+    let fill = palette
+        .accent
+        .lerp_to_gamma(palette.accent.gamma_multiply(0.88), hover_t);
+    ui.painter().rect(
+        btn_rect,
+        egui::CornerRadius::same(10),
+        fill,
+        if btn_resp.has_focus() {
+            Stroke::new(1.5, palette.ink)
+        } else {
+            Stroke::NONE
+        },
+        egui::StrokeKind::Inside,
+    );
+    let galley = ui.painter().layout_no_wrap(
+        capture_label,
+        egui::FontId::proportional(14.0),
+        palette.on_accent,
+    );
+    let content_w = 17.0 + 7.0 + galley.size().x;
+    let start_x = btn_rect.center().x - content_w * 0.5;
+    design::paint(
+        ui,
+        "capture",
+        egui::pos2(start_x + 8.5, btn_rect.center().y),
+        Vec2::splat(17.0),
+        palette.on_accent,
+    );
+    ui.painter().galley(
+        egui::pos2(start_x + 24.0, btn_rect.center().y - galley.size().y * 0.5),
+        galley,
+        palette.on_accent,
+    );
+    if btn_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(capture_tip)
+        .clicked()
+    {
+        *capture_requested = Some(crate::hotkeys::CaptureMode::Region);
+    }
+
+    ui.add_space(12.0);
 
     ui.spacing_mut().item_spacing.y = 4.0;
     for tab in HubTab::ALL {
@@ -361,7 +439,6 @@ fn sidebar_navigation(
         }
     }
 
-    let palette = Palette::from_ui(ui);
     ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
         if !view.tray_available {
@@ -402,6 +479,7 @@ fn top_navigation(
     ui: &mut Ui,
     view: &HubView,
     pending_tab: &mut Option<HubTab>,
+    capture_requested: &mut Option<crate::hotkeys::CaptureMode>,
     quit_requested: &mut bool,
 ) {
     let palette = Palette::from_ui(ui);
@@ -416,6 +494,15 @@ fn top_navigation(
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let hotkey_hint =
+                crate::ui::settings::display_accelerator(&view.settings_snapshot.hotkeys.region);
+            let capture_tip = format!("{} · {}", i18n::t("settings.mode.region"), hotkey_hint);
+            if design::action(ui, "capture", &i18n::t("tray.capture"), true)
+                .on_hover_text(capture_tip)
+                .clicked()
+            {
+                *capture_requested = Some(crate::hotkeys::CaptureMode::Region);
+            }
             if !view.tray_available {
                 let quit = egui::Button::new(
                     RichText::new(i18n::t("hub.quit"))
@@ -864,5 +951,19 @@ mod tests {
         harness.key_press(Key::Escape);
         harness.run();
         assert!(harness.state().1.contains(&HubOutcome::Close));
+    }
+
+    #[test]
+    fn quick_capture_button_in_sidebar_requests_region_capture() {
+        let mut harness = build_harness(test_hub(HubTab::History, true), [1080.0, 700.0]);
+        harness.run();
+        harness.get_by_label(&i18n::t("tray.capture")).click();
+        harness.run();
+        assert!(
+            harness
+                .state()
+                .1
+                .contains(&HubOutcome::Capture(crate::hotkeys::CaptureMode::Region))
+        );
     }
 }

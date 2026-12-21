@@ -936,6 +936,9 @@ struct MagLayout {
     swatch_gap: i32,
     hex_row_w: i32,
     hex_row_h: i32,
+    rgb_row_w: i32,
+    rgb_row_h: i32,
+    rgb_font: f32,
     hint_w: i32,
     hint_row_h: i32,
     font: f32,
@@ -976,8 +979,21 @@ fn mag_layout(scale: f32) -> MagLayout {
     };
     let hex_row_h = (text::line_height(font).ceil() as i32).max(swatch);
 
+    const RGB_SAMPLE: &str = "RGB 255, 255, 255";
+    let mut rgb_font = (11.0 * scale).round().clamp(9.0, 44.0);
+    let rgb_row_w = loop {
+        let measured = text::measure_ui_stable_width(RGB_SAMPLE, rgb_font)
+            .unwrap_or(rgb_font * 0.62 * RGB_SAMPLE.len() as f32);
+        let width = measured.ceil() as i32;
+        if width <= inner_max || rgb_font <= 8.5 {
+            break width;
+        }
+        rgb_font -= 0.5;
+    };
+    let rgb_row_h = text::line_height(rgb_font).ceil() as i32;
+
     let hint = i18n::t("selection.picker.copy_hint");
-    let mut hint_font = (11.0 * scale).round().clamp(9.0, 44.0);
+    let mut hint_font = (10.5 * scale).round().clamp(9.0, 42.0);
     let hint_w = loop {
         let measured = text::measure_ui_width(&hint, hint_font)
             .unwrap_or(hint_font * 0.75 * hint.chars().count() as f32);
@@ -1004,6 +1020,9 @@ fn mag_layout(scale: f32) -> MagLayout {
         swatch_gap,
         hex_row_w,
         hex_row_h,
+        rgb_row_w,
+        rgb_row_h,
+        rgb_font,
         hint_w,
         hint_row_h,
         font,
@@ -1015,12 +1034,18 @@ fn mag_layout(scale: f32) -> MagLayout {
 /// 放大镜取色卡面板矩形:光标右下角偏移,贴近屏幕边缘时翻转,整体钳制屏内。
 pub fn magnifier_rect(cursor: (i32, i32), screen: (u32, u32), scale: f32) -> IntRect {
     let layout = mag_layout(scale);
-    let content_w = layout.edge.max(layout.hex_row_w).max(layout.hint_w);
+    let content_w = layout
+        .edge
+        .max(layout.hex_row_w)
+        .max(layout.rgb_row_w)
+        .max(layout.hint_w);
     let width = (content_w + layout.pad * 2).min(layout.panel_max);
     let height = layout.pad * 2
         + layout.edge
         + layout.gap
         + layout.hex_row_h
+        + layout.row_gap
+        + layout.rgb_row_h
         + layout.row_gap
         + layout.hint_row_h;
     let mut x = cursor.0 + layout.offset;
@@ -4555,9 +4580,24 @@ impl Composer {
             self.palette.ink.to_array(),
         );
 
-        // 第二行:C 键复制提示(次要墨色)。
+        // 第二行:RGB 紧凑读数(供前端/设计直读)。
+        let rgb_line = format!("RGB {}, {}, {}", center[0], center[1], center[2]);
+        let rgb_y = footer_y + layout.hex_row_h + layout.row_gap;
+        let rgb_w = text::measure_ui_width(&rgb_line, layout.rgb_font).unwrap_or_default();
+        text::draw_ui_text(
+            rgba,
+            w,
+            h,
+            panel.center().0 as f32 - rgb_w * 0.5,
+            text::y_for_center((rgb_y + layout.rgb_row_h / 2) as f32, layout.rgb_font),
+            &rgb_line,
+            layout.rgb_font,
+            self.palette.ink.gamma_multiply(0.78).to_array(),
+        );
+
+        // 第三行:C 键复制提示(次要墨色)。
         let hint = i18n::t("selection.picker.copy_hint");
-        let hint_y = footer_y + layout.hex_row_h + layout.row_gap;
+        let hint_y = rgb_y + layout.rgb_row_h + layout.row_gap;
         let hint_actual_w = text::measure_ui_width(&hint, layout.hint_font).unwrap_or_default();
         text::draw_ui_text(
             rgba,

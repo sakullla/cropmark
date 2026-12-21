@@ -1019,8 +1019,9 @@ pub fn icon_button_with_tip(ui: &mut Ui, icon: &str, label: &str, tip: &str) -> 
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), label)
     });
+    let enabled = ui.is_enabled();
     let palette = Palette::from_ui(ui);
-    let active = response.hovered() || response.has_focus();
+    let active = enabled && (response.hovered() || response.has_focus());
     let active_t = ui
         .ctx()
         .animate_bool(response.id.with("icon-active"), active);
@@ -1037,7 +1038,7 @@ pub fn icon_button_with_tip(ui: &mut Ui, icon: &str, label: &str, tip: &str) -> 
             fill,
         );
     }
-    if response.has_focus() {
+    if enabled && response.has_focus() {
         ui.painter().rect_stroke(
             r,
             if icon == "close" { 12 } else { 8 },
@@ -1050,7 +1051,9 @@ pub fn icon_button_with_tip(ui: &mut Ui, icon: &str, label: &str, tip: &str) -> 
         icon,
         r.center(),
         Vec2::splat(if icon == "close" { 15.0 } else { 18.0 }),
-        if active {
+        if !enabled {
+            palette.muted.gamma_multiply(0.42)
+        } else if active {
             palette.accent
         } else if icon == "close" {
             palette.muted
@@ -1094,7 +1097,12 @@ pub fn search(ui: &mut Ui, id: Id, query: &mut String, hint: String, name: Strin
             .inner
         })
         .inner;
-    if focus && ui.input(|i| i.key_pressed(egui::Key::Escape)) && !query.is_empty() {
+    let ime_active = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+    if focus
+        && !ime_active
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        && !query.is_empty()
+    {
         query.clear();
         search.mark_changed();
     }

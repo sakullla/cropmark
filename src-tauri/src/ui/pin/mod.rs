@@ -308,7 +308,7 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
     let screen = root.ctx().content_rect();
     let mut opened_menu = false;
 
-    // 键盘快捷键：与工具条等价，Esc 先关菜单再关贴图。
+    // 键盘快捷键：与工具条/同类贴图神器（Snipaste/PixPin）对齐，Esc 先关菜单再关贴图。
     if root.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::C)) {
         commands.push(PinCommand::Copy);
     }
@@ -317,6 +317,35 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
     }
     if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::R)) {
         commands.push(PinCommand::Rotate);
+    }
+    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::H)) {
+        commands.push(PinCommand::FlipHorizontal);
+    }
+    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::V)) {
+        commands.push(PinCommand::FlipVertical);
+    }
+    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::O)) {
+        let next = next_opacity(view.state.opacity);
+        view.show_opacity_badge(next);
+        commands.push(PinCommand::SetOpacity(next));
+    }
+    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Plus))
+        || root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Equals))
+    {
+        let next = (view.zoom_percent() * ZOOM_STEP_FACTOR).round() as i32;
+        view.show_zoom_badge(next);
+        commands.push(PinCommand::Zoom {
+            zoom_in: true,
+            anchor: screen.size() * 0.5,
+        });
+    }
+    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Minus)) {
+        let next = (view.zoom_percent() / ZOOM_STEP_FACTOR).round() as i32;
+        view.show_zoom_badge(next);
+        commands.push(PinCommand::Zoom {
+            zoom_in: false,
+            anchor: screen.size() * 0.5,
+        });
     }
     if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Num0)) {
         view.show_zoom_badge(100);
@@ -416,7 +445,7 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                 }
             }
 
-            // 滚轮缩放：光标所在点保持不动，按累计阈值每 100 点走一步。
+            // 滚轮缩放（直接滚轮）与平滑透明度调节（Ctrl/Cmd + 滚轮，对齐 Snipaste/PixPin）。
             let pointer_hover = ui.input(|input| input.pointer.hover_pos());
             if let Some(pointer) = pointer_hover {
                 if rect.contains(pointer) && !view.menu_open {
@@ -428,24 +457,41 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                         view.wheel_at = None;
                     }
                     let delta = ui.input(|input| input.smooth_scroll_delta.y);
+                    let opacity_mod =
+                        ui.input(|input| input.modifiers.command || input.modifiers.ctrl);
                     if delta != 0.0 {
                         view.wheel += delta;
                         view.wheel_at = Some(Instant::now());
-                        let mut projected_zoom = view.zoom_percent() / 100.0;
-                        while view.wheel.abs() >= WHEEL_STEP {
-                            let zoom_in = view.wheel < 0.0;
-                            view.wheel -= view.wheel.signum() * WHEEL_STEP;
-                            projected_zoom = if zoom_in {
-                                projected_zoom * ZOOM_STEP_FACTOR
-                            } else {
-                                projected_zoom / ZOOM_STEP_FACTOR
+                        if opacity_mod {
+                            let mut projected_opacity = view.state.opacity;
+                            while view.wheel.abs() >= WHEEL_STEP {
+                                let increase = view.wheel > 0.0;
+                                view.wheel -= view.wheel.signum() * WHEEL_STEP;
+                                let step = if increase { 0.05 } else { -0.05 };
+                                projected_opacity = ((projected_opacity + step) * 20.0).round()
+                                    / 20.0;
+                                projected_opacity =
+                                    projected_opacity.clamp(crate::pin::MIN_OPACITY, 1.0);
+                                view.show_opacity_badge(projected_opacity);
+                                commands.push(PinCommand::SetOpacity(projected_opacity));
                             }
-                            .clamp(crate::pin::MIN_ZOOM, crate::pin::MAX_ZOOM);
-                            view.show_zoom_badge((projected_zoom * 100.0).round() as i32);
-                            commands.push(PinCommand::Zoom {
-                                zoom_in,
-                                anchor: pointer - rect.min,
-                            });
+                        } else {
+                            let mut projected_zoom = view.zoom_percent() / 100.0;
+                            while view.wheel.abs() >= WHEEL_STEP {
+                                let zoom_in = view.wheel < 0.0;
+                                view.wheel -= view.wheel.signum() * WHEEL_STEP;
+                                projected_zoom = if zoom_in {
+                                    projected_zoom * ZOOM_STEP_FACTOR
+                                } else {
+                                    projected_zoom / ZOOM_STEP_FACTOR
+                                }
+                                .clamp(crate::pin::MIN_ZOOM, crate::pin::MAX_ZOOM);
+                                view.show_zoom_badge((projected_zoom * 100.0).round() as i32);
+                                commands.push(PinCommand::Zoom {
+                                    zoom_in,
+                                    anchor: pointer - rect.min,
+                                });
+                            }
                         }
                     }
                 }
@@ -665,6 +711,28 @@ fn toolbar_ui(
                             commands.push(PinCommand::Annotate);
                         }
 
+                        if !view.is_default_zoom() && max_width >= 312.0 {
+                            let zoom_pct = view.zoom_percent().round() as i32;
+                            let zoom_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{zoom_pct}%"))
+                                            .font(FontId::monospace(11.5))
+                                            .color(palette.accent),
+                                    )
+                                    .fill(palette.accent_soft)
+                                    .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.35)))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .min_size(Vec2::new(42.0, 26.0)),
+                                )
+                                .on_hover_text(i18n::t("pin.menu.reset"));
+                            track(&zoom_btn);
+                            if zoom_btn.clicked() {
+                                view.show_zoom_badge(100);
+                                commands.push(PinCommand::ResetZoom);
+                            }
+                        }
+
                         let percent = (view.state.opacity * 100.0).round() as i32;
                         let next = next_opacity(view.state.opacity);
                         let opacity_tip = i18n::tp(
@@ -765,7 +833,7 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
     let screen = ui.ctx().content_rect();
     let columns = screen.height() < 420.0 && screen.width() >= 300.0;
     let width = (screen.width() - EDGE_MARGIN * 2.0 - 14.0)
-        .clamp(70.0, if columns { 430.0 } else { 228.0 });
+        .clamp(70.0, if columns { 476.0 } else { 244.0 });
     let position = view.menu_pos.unwrap_or_else(|| {
         Pos2::new(
             screen.right() - width - 14.0 - EDGE_MARGIN,
@@ -912,14 +980,15 @@ fn transform_actions(
     );
 }
 
-/// 分组 3：透明度档位胶囊。
+/// 分组 3：透明度档位胶囊（4 档紧凑单行排布，避免 25% 孤立折行）。
 fn opacity_choices(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) {
+    let palette = Palette::from_ui(ui);
     ui.separator();
     if ui.ctx().content_rect().height() >= 340.0 {
         ui.label(
             RichText::new(i18n::t("pin.menu.opacity"))
                 .small()
-                .color(Palette::from_ui(ui).muted),
+                .color(palette.muted),
         );
     }
     ui.horizontal_wrapped(|ui| {
@@ -927,7 +996,35 @@ fn opacity_choices(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinComman
         for step in OPACITY_STEPS {
             let percent = (step * 100.0).round() as i32;
             let current = (view.state.opacity - step).abs() < 0.001;
-            let response = design::pill_filter(ui, &format!("{percent}%"), current, None);
+            let label = format!("{percent}%");
+            let fg = if current { palette.accent } else { palette.ink };
+            let fill = if current {
+                palette.accent_soft
+            } else {
+                palette.card
+            };
+            let stroke = if current {
+                Stroke::new(1.0, palette.accent)
+            } else {
+                Stroke::new(1.0, palette.line)
+            };
+            let response = ui
+                .add(
+                    egui::Button::new(RichText::new(&label).size(12.0).color(fg))
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(12))
+                        .min_size(Vec2::new(44.0, 24.0)),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::accesskit::Role::RadioButton,
+                    ui.is_enabled(),
+                    current,
+                    label.clone(),
+                )
+            });
             if response.clicked() {
                 view.show_opacity_badge(step);
                 close_and_push(view, commands, PinCommand::SetOpacity(step));
@@ -1008,22 +1105,39 @@ fn menu_button(
     command: PinCommand,
     commands: &mut Vec<PinCommand>,
 ) {
-    let icon = match command {
-        PinCommand::Copy => "copy",
-        PinCommand::Save => "save",
-        PinCommand::Rotate => "right",
-        PinCommand::FlipHorizontal => "flip-x",
-        PinCommand::FlipVertical => "flip-y",
-        PinCommand::SetClickThrough(_) => "cursor",
-        PinCommand::GroupAll | PinCommand::Ungroup => "group",
-        PinCommand::Annotate => "edit",
-        PinCommand::ResetZoom => "magnifier",
-        PinCommand::Close => "close",
+    let (icon, shortcut) = match command {
+        PinCommand::Copy => ("copy", Some(if cfg!(target_os = "macos") { "⌘C" } else { "Ctrl+C" })),
+        PinCommand::Save => ("save", Some(if cfg!(target_os = "macos") { "⌘S" } else { "Ctrl+S" })),
+        PinCommand::Rotate => ("right", Some("R")),
+        PinCommand::FlipHorizontal => ("flip-x", Some("H")),
+        PinCommand::FlipVertical => ("flip-y", Some("V")),
+        PinCommand::SetClickThrough(_) => ("cursor", None),
+        PinCommand::GroupAll | PinCommand::Ungroup => ("group", None),
+        PinCommand::Annotate => ("edit", None),
+        PinCommand::ResetZoom => ("magnifier", Some("0")),
+        PinCommand::Close => ("close", Some("Esc")),
         _ => unreachable!("not a menu action"),
     };
+    let palette = Palette::from_ui(ui);
     let mut response = ui
         .add_enabled_ui(enabled, |ui| design::nav(ui, icon, label, false, row_height))
         .inner;
+    if let Some(hint) = shortcut {
+        if response.rect.width() >= 156.0 {
+            let color = if enabled {
+                palette.muted
+            } else {
+                palette.muted.gamma_multiply(0.45)
+            };
+            ui.painter().text(
+                Pos2::new(response.rect.right() - 10.0, response.rect.center().y),
+                Align2::RIGHT_CENTER,
+                hint,
+                FontId::monospace(11.0),
+                color,
+            );
+        }
+    }
     if let Some(reason) = disabled_reason {
         response = response.on_disabled_hover_text(reason);
     }

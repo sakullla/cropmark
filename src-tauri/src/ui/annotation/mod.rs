@@ -11,4 +11,6 @@ pub use editor::{
     bounds_of, AnnotationEditor, AnnotationStyle, PointerFlow, TextDraft, TextTarget,
 };
 pub use registry::{ToolId, ToolKind, ToolMode};
-pub use ui::{annotation_toolbar_ui, note_label, paint_annotations, style_panel_ui, FrameView};
+pub use ui::{
+    annotation_toolbar_ui, color, note_label, paint_annotations, style_panel_ui, FrameView,
+};

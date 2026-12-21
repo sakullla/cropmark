@@ -129,15 +129,30 @@ pub fn paint_annotation(
             let to = view.to_screen(to.x, to.y);
             let color = faint(color(hex), alpha);
             let width = stroke_width(*width, scale);
-            painter.line_segment([from, to], Stroke::new(width, color));
             let vector = to - from;
-            let length = vector.length().max(0.001);
+            let length = vector.length();
+            if length < 1.5 {
+                return;
+            }
             let direction = vector / length;
             let normal = Vec2::new(-direction.y, direction.x);
-            let head = (width * 4.0).max(10.0);
+            // 与 `annotate::raster::draw_arrow` 保持同一实心三角箭头比例，实现所见即所得。
+            let head = (14.0 * (width / 3.0)).clamp(10.0, 28.0);
             let base = to - direction * head;
-            painter.line_segment([to, base + normal * head * 0.55], Stroke::new(width, color));
-            painter.line_segment([to, base - normal * head * 0.55], Stroke::new(width, color));
+            let shaft_end = base + direction * (width * 0.5);
+            if length > head * 0.7 {
+                painter.line_segment([from, shaft_end], Stroke::new(width, color));
+            }
+            let spread = head * 0.42;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    to,
+                    base + normal * spread,
+                    base - normal * spread,
+                ],
+                color,
+                Stroke::NONE,
+            ));
         }
         Annotation::Line {
             from,
@@ -415,13 +430,28 @@ pub fn paint_annotation(
             let center = view.to_screen(*x, *y);
             let radius = (*size as f32 * scale * 0.5).clamp(7.0, 64.0);
             let tint = faint(color(hex), alpha);
+            let fg = if color(hex) == Color32::WHITE {
+                Color32::from_rgb(0x11, 0x18, 0x27)
+            } else {
+                Color32::WHITE
+            };
+            painter.circle_filled(
+                center + Vec2::new(0.0, 1.5),
+                radius + 0.5,
+                Color32::from_black_alpha(if preview { 36 } else { 64 }),
+            );
             painter.circle_filled(center, radius, tint);
+            painter.circle_stroke(
+                center,
+                radius,
+                Stroke::new(1.5, faint(fg, if preview { 140 } else { 220 })),
+            );
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
                 value.to_string(),
                 FontId::proportional((radius * 1.1).max(8.0)),
-                Color32::WHITE,
+                fg,
             );
         }
         Annotation::Highlighter {
@@ -545,11 +575,13 @@ fn color_swatch(
         tint.gamma_multiply(0.45)
     };
     painter.circle_filled(rect.center(), 7.5, display_tint);
-    painter.circle_stroke(
-        rect.center(),
-        7.5,
-        Stroke::new(0.75, palette.line_strong.gamma_multiply(0.6)),
-    );
+    let very_light = u16::from(tint.r()) + u16::from(tint.g()) + u16::from(tint.b()) >= 690;
+    let border_stroke = if very_light && !palette.is_dark {
+        Stroke::new(1.15, palette.line_strong)
+    } else {
+        Stroke::new(0.75, palette.line_strong.gamma_multiply(0.6))
+    };
+    painter.circle_stroke(rect.center(), 7.5, border_stroke);
     if selected || response.hovered() || response.has_focus() {
         let ring = if response.has_focus() {
             palette.accent

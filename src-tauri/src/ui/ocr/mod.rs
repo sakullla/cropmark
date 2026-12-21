@@ -573,6 +573,7 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
         .map(|span| span.text.trim().to_owned())
         .filter(|text| !text.is_empty());
     design::results(ui, |ui| {
+        let copy_tip = i18n::t("preview.action.copy");
         for line in &lines {
             let selected = panel
                 .current_fragment()
@@ -580,16 +581,31 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
                 || selected_span_text
                     .as_deref()
                     .is_some_and(|span_text| line.contains(span_text));
-            let response = ui.selectable_label(selected, line);
-            if response.clicked() {
-                if let Some(document) = panel.document.as_ref() {
-                    if let Some(span) = document.spans.iter().position(|span| {
-                        line.contains(span.text.trim()) && !span.text.trim().is_empty()
-                    }) {
-                        outcome = OcrOutcome::Select(span);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let text_w = (ui.available_width() - 32.0).max(80.0);
+                let response = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(text_w, 22.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| ui.selectable_label(selected, line),
+                    )
+                    .inner;
+                if response.clicked() {
+                    if let Some(document) = panel.document.as_ref() {
+                        if let Some(span) = document.spans.iter().position(|span| {
+                            line.contains(span.text.trim()) && !span.text.trim().is_empty()
+                        }) {
+                            outcome = OcrOutcome::Select(span);
+                        }
                     }
                 }
-            }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if design::icon_button_with_tip(ui, "copy", &copy_tip, &copy_tip).clicked() {
+                        outcome = OcrOutcome::CopyFragment(line.clone());
+                    }
+                });
+            });
         }
     });
     outcome

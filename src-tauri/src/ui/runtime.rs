@@ -2132,6 +2132,15 @@ impl NativeApp {
                     }
                 }
                 ViewRequest::Close(target) => self.close_window(event_loop, target),
+                ViewRequest::Capture(mode) => {
+                    self.handle_menu_command(
+                        event_loop,
+                        MenuCommand::Capture {
+                            mode,
+                            delay: crate::system::menu::DelayChoice::Configured,
+                        },
+                    );
+                }
                 ViewRequest::FinishOnboarding => {
                     let first_time = !self.settings.onboarding_done;
                     self.finish_onboarding();
@@ -4532,6 +4541,11 @@ impl WindowRenderer {
             Some(gpu.max_texture_side),
         );
         input.init_accesskit(init.event_loop, &window, init.proxy.clone());
+        let ime_proxy = init.proxy.clone();
+        crate::platform::macos_ime::register_window(
+            &window,
+            Box::new(move || wake_event_loop(&ime_proxy)),
+        );
 
         let offscreen = Offscreen::new(gpu, config.width, config.height, config.format.is_srgb());
         let blitter = wgpu::util::TextureBlitter::new(&gpu.device, config.format);
@@ -4556,8 +4570,36 @@ impl WindowRenderer {
         theme.apply(&self.context, system_dark);
     }
 
+    fn flush_macos_ime_commits(&mut self) -> bool {
+        let commits = crate::platform::macos_ime::take_commits(&self.window);
+        let had = !commits.is_empty();
+        for text in commits {
+            let ime_event = WindowEvent::Ime(winit::event::Ime::Commit(text));
+            let _ = self.input.on_window_event(&self.window, &ime_event);
+        }
+        had
+    }
+
     fn on_window_event(&mut self, event: &WindowEvent) -> egui_winit::EventResponse {
-        self.input.on_window_event(&self.window, event)
+        let flushed = self.flush_macos_ime_commits();
+        if let WindowEvent::KeyboardInput { event: key_ev, .. } = event {
+            if key_ev.state.is_pressed()
+                && crate::platform::macos_ime::consume_suppressed_keydown(&self.window)
+            {
+                return egui_winit::EventResponse {
+                    consumed: true,
+                    repaint: true,
+                };
+            }
+        }
+        if matches!(event, WindowEvent::Focused(true)) && self.input.allow_ime() {
+            crate::platform::macos_ime::activate_input_context(&self.window);
+        }
+        let mut response = self.input.on_window_event(&self.window, event);
+        if flushed {
+            response.repaint = true;
+        }
+        response
     }
 
     fn on_accesskit_action_request(&mut self, request: egui::accesskit::ActionRequest) {
@@ -4584,6 +4626,7 @@ impl WindowRenderer {
         system_dark: bool,
         mut draw: impl FnMut(&mut egui::Ui) -> Option<ViewRequest>,
     ) -> RenderOutcome {
+        let _ = self.flush_macos_ime_commits();
         let raw_input = self.input.take_egui_input(&self.window);
         let mut request = None;
         let mut full_output = self.context.run_ui(raw_input, |root| {
@@ -4612,6 +4655,7 @@ impl WindowRenderer {
             .filter(|delay| *delay < Duration::MAX);
         self.input
             .handle_platform_output(&self.window, std::mem::take(platform_output));
+        crate::platform::macos_ime::set_ime_allowed(&self.window, self.input.allow_ime());
 
         let clear = if self.transparent {
             egui::Color32::TRANSPARENT
@@ -4658,6 +4702,12 @@ impl WindowRenderer {
             request,
             repaint_delay,
         }
+    }
+}
+
+impl Drop for WindowRenderer {
+    fn drop(&mut self) {
+        crate::platform::macos_ime::unregister_window(&self.window);
     }
 }
 

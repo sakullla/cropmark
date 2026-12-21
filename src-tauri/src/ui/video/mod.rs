@@ -42,9 +42,14 @@ pub enum VideoError {
 impl VideoError {
     pub fn message(&self) -> String {
         let detail = match self {
-            Self::Unsupported(detail) | Self::Open(detail) | Self::Decode(detail) => detail,
+            Self::Unsupported(detail) | Self::Open(detail) | Self::Decode(detail) => detail.trim(),
         };
-        format!("{} ({detail})", i18n::t("record.preview.failed"))
+        let base = i18n::t("record.preview.failed");
+        if detail.is_empty() {
+            base
+        } else {
+            format!("{base} ({detail})")
+        }
     }
 
     fn open(error: impl std::fmt::Display) -> Self {

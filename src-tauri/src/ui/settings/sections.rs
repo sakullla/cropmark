@@ -210,7 +210,6 @@ pub(crate) fn labeled_row(
                 | "capture-multi-monitor"
                 | "capture-long"
                 | "capture-window-shadow"
-                | "capture-delay"
                 | "history-limit"
                 | "history-enabled"
                 | "recording-enabled"
@@ -222,11 +221,13 @@ pub(crate) fn labeled_row(
                 | "export-apply-beautify"
         );
         let controls = if compact {
-            if matches!(id, "capture-delay" | "history-limit") {
+            if id == "history-limit" {
                 94.0
             } else {
                 44.0
             }
+        } else if id == "capture-delay" {
+            286.0
         } else if id == "export-preset" {
             (width - 116.0).clamp(440.0, 550.0)
         } else {
@@ -423,6 +424,7 @@ impl SettingsView {
 
             if show_delay {
                 drew = true;
+                let mut preset_picked: Option<u32> = None;
                 let response = labeled_row(
                     ui,
                     "capture-delay",
@@ -430,8 +432,18 @@ impl SettingsView {
                     "settings.capture.delay_hint",
                     |ui, label| {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            for preset in [0u32, 3, 5, 10] {
+                                let selected =
+                                    self.delay_error.is_none() && capture.delay_seconds == preset;
+                                if design::pill_filter(ui, &format!("{preset}s"), selected, None)
+                                    .clicked()
+                                {
+                                    preset_picked = Some(preset);
+                                }
+                            }
                             let response = ui
-                                .add(TextEdit::singleline(&mut self.delay_draft).desired_width(50.0))
+                                .add(TextEdit::singleline(&mut self.delay_draft).desired_width(48.0))
                                 .labelled_by(label);
                             ui.label(i18n::t("settings.unit.seconds"));
                             response
@@ -439,7 +451,11 @@ impl SettingsView {
                         .inner
                     },
                 );
-                if response.lost_focus() {
+                if let Some(seconds) = preset_picked {
+                    self.delay_error = None;
+                    capture.delay_seconds = seconds;
+                    self.delay_draft = seconds.to_string();
+                } else if response.lost_focus() {
                     match self
                         .delay_draft
                         .trim()

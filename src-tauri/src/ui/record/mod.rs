@@ -807,9 +807,17 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
             });
 
             if let Some((text, error)) = view.notice_line() {
-                let color = if error { palette.danger } else { palette.muted };
-                ui.add(egui::Label::new(RichText::new(&text).small().color(color)).truncate())
-                    .on_hover_text(text);
+                let duplicated_in_preview = view.expanded
+                    && view
+                        .preview
+                        .as_ref()
+                        .and_then(|preview| preview.error.as_deref())
+                        == Some(text.as_str());
+                if !duplicated_in_preview {
+                    let color = if error { palette.danger } else { palette.muted };
+                    ui.add(egui::Label::new(RichText::new(&text).small().color(color)).truncate())
+                        .on_hover_text(text);
+                }
             }
 
             if view.expanded {

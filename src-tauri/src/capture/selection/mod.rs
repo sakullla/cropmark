@@ -1143,6 +1143,8 @@ pub struct SelectionEngine {
     pending_windows_load: bool,
     /// 跨平台双击判定记录：(上次点击时间戳 ms, 点击坐标, 目标窗口索引)。
     last_window_click: Option<(u64, (i32, i32), usize)>,
+    /// 区域选区内部最近一次原地点击（时间 ms + 光标坐标），用于支持选区内双击快捷复制。
+    last_region_click: Option<(u64, (i32, i32))>,
     /// 滚轮/Tab 重叠穿透时的光标锚点：在其微抖动死区内移动不立即弹回最上层窗口。
     window_cycle_anchor: Option<(i32, i32)>,
     /// 引擎创建时刻（用于跨平台双击间隔计时）。
@@ -1246,6 +1248,7 @@ impl SelectionEngine {
             windows_loaded: false,
             pending_windows_load: false,
             last_window_click: None,
+            last_region_click: None,
             window_cycle_anchor: None,
             created_at: Instant::now(),
             test_clock_ms: None,
@@ -2860,6 +2863,7 @@ impl SelectionEngine {
                     anchor_y: y,
                 };
                 self.selection = None;
+                self.last_region_click = None;
                 self.clear_annotations();
                 EngineOutcome::Redraw
             }
@@ -2918,6 +2922,7 @@ impl SelectionEngine {
                     anchor_y: y,
                 };
                 self.selection = None;
+                self.last_region_click = None;
                 self.clear_annotations();
                 EngineOutcome::Redraw
             }
@@ -2982,10 +2987,35 @@ impl SelectionEngine {
                 }
                 EngineOutcome::Redraw
             }
-            EngineState::Adjusting { .. }
-            | EngineState::AdjustingEdge { .. }
-            | EngineState::Moving { .. } => {
+            EngineState::Adjusting { .. } | EngineState::AdjustingEdge { .. } => {
+                self.last_region_click = None;
                 self.state = EngineState::Selected;
+                EngineOutcome::Redraw
+            }
+            EngineState::Moving {
+                origin,
+                grab_x,
+                grab_y,
+            } => {
+                self.state = EngineState::Selected;
+                let stationary = self.selection == Some(origin)
+                    && (self.cursor.0 - grab_x).abs() <= WINDOW_DOUBLE_CLICK_DIST
+                    && (self.cursor.1 - grab_y).abs() <= WINDOW_DOUBLE_CLICK_DIST;
+                if stationary && self.tool.is_none() && self.flags.toolbar_copy {
+                    let now = self.now_ms();
+                    let is_double = self.last_region_click.is_some_and(|(prev_ms, prev_pos)| {
+                        now.saturating_sub(prev_ms) <= WINDOW_DOUBLE_CLICK_MS
+                            && (self.cursor.0 - prev_pos.0).abs() <= WINDOW_DOUBLE_CLICK_DIST
+                            && (self.cursor.1 - prev_pos.1).abs() <= WINDOW_DOUBLE_CLICK_DIST
+                    });
+                    if is_double {
+                        self.last_region_click = None;
+                        return EngineOutcome::Action(SelectionAction::Copy);
+                    }
+                    self.last_region_click = Some((now, self.cursor));
+                } else {
+                    self.last_region_click = None;
+                }
                 EngineOutcome::Redraw
             }
             EngineState::Drawing { .. } => {

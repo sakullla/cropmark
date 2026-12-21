@@ -1058,21 +1058,40 @@ fn handle_keys(
         return close;
     }
 
-    // 选中条目且当前可见时支持 Ctrl/Cmd + C 快速复制。
-    if ui.input(|input| input.modifiers.command && input.key_pressed(Key::C)) {
-        if let Some(idx) = view.selected.as_deref().and_then(|selected_id| {
-            view.filtered_cache
-                .indices
-                .iter()
-                .copied()
-                .find(|&idx| view.entries[idx].id == selected_id)
-        }) {
-            let entry = &view.entries[idx];
-            if !entry.image_missing {
+    // 选中条目且当前可见时支持快捷键：Ctrl/Cmd+C 复制、Enter 再编辑、P 贴图、Delete/Backspace 删除。
+    if let Some(idx) = view.selected.as_deref().and_then(|selected_id| {
+        view.filtered_cache
+            .indices
+            .iter()
+            .copied()
+            .find(|&idx| view.entries[idx].id == selected_id)
+    }) {
+        let entry = &view.entries[idx];
+        if !entry.image_missing {
+            if ui.input(|input| input.modifiers.command && input.key_pressed(Key::C)) {
                 commands.push(HistoryCommand::Copy {
                     id: entry.id.clone(),
                 });
+            } else if ui.input(|input| input.modifiers.is_none() && input.key_pressed(Key::Enter)) {
+                commands.push(HistoryCommand::Reedit {
+                    id: entry.id.clone(),
+                });
+            } else if ui.input(|input| input.modifiers.is_none() && input.key_pressed(Key::P)) {
+                commands.push(HistoryCommand::Pin {
+                    id: entry.id.clone(),
+                });
             }
+        }
+        if ui.input(|input| {
+            input.modifiers.is_none()
+                && (input.key_pressed(Key::Delete) || input.key_pressed(Key::Backspace))
+        }) {
+            view.confirm = Some(Confirm {
+                kind: ConfirmKind::Delete,
+                id: Some(entry.id.clone()),
+            });
+            view.confirm_focus = true;
+            view.dirty = true;
         }
     }
 
@@ -2157,7 +2176,7 @@ fn detail_drawer(
             ui.set_width(ui.available_width());
             ui.set_height((ui.available_height()).max(100.0));
 
-            // 顶栏：标题 + 关闭详情抽屉
+            // 顶栏：标题 + 收藏/删除 + 关闭详情抽屉
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(i18n::t("history.detail.title"))
@@ -2167,11 +2186,21 @@ fn detail_drawer(
                         .color(palette.ink),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     if design::icon_button(ui, "close", &i18n::t("history.detail.close")).clicked()
                     {
                         view.selected = None;
                         view.dirty = true;
                     }
+                    if design::icon_button(ui, "trash", &i18n::t("history.delete")).clicked() {
+                        view.confirm = Some(Confirm {
+                            kind: ConfirmKind::Delete,
+                            id: Some(entry.id.clone()),
+                        });
+                        view.confirm_focus = true;
+                        view.dirty = true;
+                    }
+                    favorite_button(ui, &entry, commands);
                 });
             });
             ui.add_space(10.0);
@@ -2230,71 +2259,89 @@ fn detail_drawer(
 
                     ui.add_space(12.0);
 
-                    // 高频主动作 + 快捷按钮栏
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        if ui
-                            .add_enabled(!entry.image_missing, |ui: &mut Ui| {
-                                design::action(ui, "copy", &i18n::t("history.copy"), true)
-                            })
-                            .clicked()
-                        {
-                            commands.push(HistoryCommand::Copy {
-                                id: entry.id.clone(),
-                            });
-                        }
-                        if ui
-                            .add_enabled(!entry.image_missing, |ui: &mut Ui| {
-                                design::action(ui, "save", &i18n::t("history.detail.save"), false)
-                            })
-                            .clicked()
-                        {
-                            commands.push(HistoryCommand::Save {
-                                id: entry.id.clone(),
-                            });
-                        }
+                    // 2×2 清晰动作矩阵：复制 / 保存 + 再编辑 / 贴图
+                    let gap = 8.0;
+                    let col_w = ((ui.available_width() - gap) * 0.5).max(80.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 34.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_enabled(!entry.image_missing, |ui: &mut Ui| {
+                                        design::action(ui, "copy", &i18n::t("history.copy"), true)
+                                    })
+                                    .clicked()
+                                {
+                                    commands.push(HistoryCommand::Copy {
+                                        id: entry.id.clone(),
+                                    });
+                                }
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 34.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_enabled(!entry.image_missing, |ui: &mut Ui| {
+                                        design::action(
+                                            ui,
+                                            "save",
+                                            &i18n::t("history.detail.save"),
+                                            false,
+                                        )
+                                    })
+                                    .clicked()
+                                {
+                                    commands.push(HistoryCommand::Save {
+                                        id: entry.id.clone(),
+                                    });
+                                }
+                            },
+                        );
                     });
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        for (icon, key, cmd) in [
-                            (
-                                "edit",
-                                "history.reedit",
-                                HistoryCommand::Reedit {
-                                    id: entry.id.clone(),
-                                },
-                            ),
-                            (
-                                "pin",
-                                "history.pin",
-                                HistoryCommand::Pin {
-                                    id: entry.id.clone(),
-                                },
-                            ),
-                        ] {
-                            if ui
-                                .add_enabled(!entry.image_missing, |ui: &mut Ui| {
-                                    design::icon_button(ui, icon, &i18n::t(key))
-                                })
-                                .clicked()
-                            {
-                                commands.push(cmd);
-                            }
-                        }
-                        favorite_button(ui, &entry, commands);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if design::icon_button(ui, "trash", &i18n::t("history.delete"))
-                                .clicked()
-                            {
-                                view.confirm = Some(Confirm {
-                                    kind: ConfirmKind::Delete,
-                                    id: Some(entry.id.clone()),
-                                });
-                                view.confirm_focus = true;
-                                view.dirty = true;
-                            }
-                        });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 34.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_enabled(!entry.image_missing, |ui: &mut Ui| {
+                                        design::action(
+                                            ui,
+                                            "edit",
+                                            &i18n::t("history.reedit"),
+                                            false,
+                                        )
+                                    })
+                                    .clicked()
+                                {
+                                    commands.push(HistoryCommand::Reedit {
+                                        id: entry.id.clone(),
+                                    });
+                                }
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 34.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_enabled(!entry.image_missing, |ui: &mut Ui| {
+                                        design::action(ui, "pin", &i18n::t("history.pin"), false)
+                                    })
+                                    .clicked()
+                                {
+                                    commands.push(HistoryCommand::Pin {
+                                        id: entry.id.clone(),
+                                    });
+                                }
+                            },
+                        );
                     });
 
                     ui.add_space(12.0);

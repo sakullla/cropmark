@@ -1606,3 +1606,30 @@ fn text_editor_preserves_draft_across_ime_composition_frames_on_enter_escape_and
         other => panic!("expected text annotation, got {other:?}"),
     }
 }
+
+#[test]
+fn selected_annotation_supports_keyboard_nudge_and_duplicate() {
+    let view = view_with(vec![rect(40.0, 40.0, 80.0, 50.0)]);
+    let mut harness = harness(view);
+    harness.run();
+    assert!(harness.state_mut().0.editor.select_at(60.0, 60.0));
+    harness.run();
+
+    // 方向键微调 1px，Shift+方向键微调 10px。
+    harness.key_press(Key::ArrowRight);
+    harness.step();
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+    harness.step();
+    match &harness.state().0.editor.annotations()[0] {
+        Annotation::Rect { x, y, .. } => {
+            assert_eq!((*x, *y), (41.0, 50.0));
+        }
+        other => panic!("expected nudged rect, got {other:?}"),
+    }
+
+    // Cmd/Ctrl+D 复制选中图元并选中新副本。
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::D);
+    harness.step();
+    assert_eq!(harness.state().0.editor.annotations().len(), 2);
+    assert_eq!(harness.state().0.editor.selected_index(), Some(1));
+}

@@ -165,24 +165,6 @@ fn guide_body(ui: &mut Ui, view: &mut GuideView, embedded: bool) -> bool {
     let palette = Palette::from_ui(ui);
     let mut close = false;
 
-    // 柔和顶部光晕，完全派生自当前明暗表面与强调色，不含硬编码色块。
-    // 嵌入模式下严格裁剪至当前分配区域，避免覆盖宿主顶部导航或横幅。
-    let wash_top_left = palette.bg.lerp_to_gamma(palette.accent_soft, 0.72);
-    let wash_top_right = palette.bg.lerp_to_gamma(palette.panel, 0.85);
-    let mut wash = if embedded {
-        ui.max_rect().intersect(ui.clip_rect())
-    } else {
-        ui.clip_rect()
-    };
-    wash.max.y = (wash.top() + 220.0).min(wash.bottom());
-    if wash.is_positive() {
-        design::wash(
-            ui,
-            wash,
-            [wash_top_left, wash_top_right, palette.bg, palette.bg],
-        );
-    }
-
     if !embedded {
         let corner = ui.max_rect().right_top() - vec2(30.0, 0.0);
         ui.scope_builder(
@@ -195,29 +177,44 @@ fn guide_body(ui: &mut Ui, view: &mut GuideView, embedded: bool) -> bool {
         );
     }
 
+    let hero_fill = palette.card.lerp_to_gamma(palette.accent_soft, 0.36);
     egui::ScrollArea::vertical()
         .id_salt(("cropmark-guide-scroll", embedded))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(58.0), Sense::hover());
-                design::paint(ui, "brand", rect.center(), rect.size(), Color32::WHITE);
-                ui.label(
-                    RichText::new(i18n::t("guide.headline"))
-                        .size(25.0)
-                        .strong()
-                        .variation("wght", 625.0)
-                        .color(palette.ink),
-                );
-                ui.label(
-                    RichText::new(i18n::t("guide.lead"))
-                        .size(14.0)
-                        .color(palette.muted),
-                );
-                ui.add_space(2.0);
-                design::status_badge(ui, &i18n::t("guide.offline_badge"), BadgeTone::Accent);
-            });
+            Frame::new()
+                .fill(hero_fill)
+                .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.22)))
+                .corner_radius(CornerRadius::same(16))
+                .shadow(palette.card_shadow())
+                .inner_margin(egui::Margin::symmetric(24, 22))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(54.0), Sense::hover());
+                        design::paint(ui, "brand", rect.center(), rect.size(), Color32::WHITE);
+                        ui.label(
+                            RichText::new(i18n::t("guide.headline"))
+                                .size(24.0)
+                                .strong()
+                                .variation("wght", 625.0)
+                                .color(palette.ink),
+                        );
+                        ui.label(
+                            RichText::new(i18n::t("guide.lead"))
+                                .size(14.0)
+                                .color(palette.muted),
+                        );
+                        ui.add_space(2.0);
+                        design::status_badge(
+                            ui,
+                            &i18n::t("guide.offline_badge"),
+                            BadgeTone::Accent,
+                        );
+                    });
+                });
 
             ui.add_space(16.0);
             ui.label(

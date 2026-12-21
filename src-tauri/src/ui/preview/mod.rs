@@ -889,6 +889,13 @@ fn keyboard(
 
     // 文字输入中把 Ctrl+C / Ctrl+Z / Delete 留给输入框，不抢文本编辑语义；
     // 变换/识别进行中也拦截同步复制/保存/撤销，避免拿到半更新状态。
+    let copy_and_close =
+        !typing && !view.busy && root.input_mut(|input| input.consume_key(command, Key::Enter));
+    if copy_and_close {
+        commands.push(PreviewCommand::Copy);
+        *close = true;
+        return;
+    }
     let copy_pressed =
         !typing && !view.busy && root.input_mut(|input| input.consume_key(command, Key::C));
     if copy_pressed {
@@ -896,6 +903,11 @@ fn keyboard(
     }
     if !view.busy && root.input_mut(|input| input.consume_key(command, Key::S)) {
         commands.push(PreviewCommand::Save);
+    }
+    let duplicate_pressed =
+        !typing && !view.busy && root.input_mut(|input| input.consume_key(command, Key::D));
+    if duplicate_pressed && view.editor.duplicate_selected() {
+        view.dirty = true;
     }
     let redo_pressed = !typing
         && !view.busy
@@ -915,6 +927,34 @@ fn keyboard(
             || root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Backspace)));
     if delete_pressed && view.editor.delete_selected() {
         view.dirty = true;
+    }
+    if !typing && !view.busy && view.editor.selected_index().is_some() {
+        let shift = root.input(|input| input.modifiers.shift);
+        let step = if shift { 10.0 } else { 1.0 };
+        let nudge = if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowLeft))
+            || root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::ArrowLeft))
+        {
+            Some((-step, 0.0))
+        } else if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowRight))
+            || root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::ArrowRight))
+        {
+            Some((step, 0.0))
+        } else if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp))
+            || root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::ArrowUp))
+        {
+            Some((0.0, -step))
+        } else if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown))
+            || root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::ArrowDown))
+        {
+            Some((0.0, step))
+        } else {
+            None
+        };
+        if let Some((dx, dy)) = nudge {
+            if view.editor.nudge_selected(dx, dy) {
+                view.dirty = true;
+            }
+        }
     }
     if typing || view.busy {
         return;
@@ -1535,7 +1575,8 @@ fn beautify_inspector_body(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 12.0;
 
-            // 开启美化总开关
+            // 开启美化总开关（左侧主画布即为实时 GPU 预览，此处省略冗余占位图，
+            // 让全部 6 组预设、留白/圆角滑块与阴影开关在默认高度内一屏完整展示）。
             EguiFrame::new()
                 .fill(palette.panel)
                 .stroke(Stroke::new(1.0, palette.line))
@@ -1564,22 +1605,6 @@ fn beautify_inspector_body(
                         });
                     });
                 });
-
-            // 缩略预览（与主画布 GPU 实时渲染同源公式）
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                ui.label(
-                    RichText::new(i18n::t("preview.beautify.preview"))
-                        .size(12.5)
-                        .color(palette.muted),
-                );
-                let preview_w = ui.available_width().max(120.0);
-                design::live_beautify_preview(
-                    ui,
-                    &view.export.beautify,
-                    Vec2::new(preview_w, 104.0),
-                );
-            });
 
             // 6 渐变预设卡（3×2 网格）
             ui.vertical(|ui| {
@@ -1622,7 +1647,7 @@ fn beautify_inspector_body(
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 10.0;
 
-                    // 留白（内边距）滑块
+                    // 留白（内边距）滑块 + 快捷档位胶囊
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(i18n::t("preview.beautify.padding"))
@@ -1647,7 +1672,20 @@ fn beautify_inspector_body(
                     ui.ctx().accesskit_node_builder(padding_slider.id, |node| {
                         node.set_label(padding_label);
                     });
-                    if padding_slider.changed() {
+                    let mut padding_changed = padding_slider.changed();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        for preset_px in [0u32, 24, 48, 80] {
+                            let selected = padding == preset_px;
+                            if design::pill_filter(ui, &format!("{preset_px}"), selected, None)
+                                .clicked()
+                            {
+                                padding = preset_px;
+                                padding_changed = true;
+                            }
+                        }
+                    });
+                    if padding_changed {
                         view.export.beautify.padding = padding;
                         view.beautify_options_dirty = true;
                         if !view.export.apply_beautify {
@@ -2128,10 +2166,12 @@ fn floating_hud_pill(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
 
 fn floating_zoom_pill(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
     let palette = Palette::from_ui(ui);
-    let compact = canvas_rect.width() < 760.0
+    let narrow_badge = canvas_rect.width() < 760.0;
+    let needed_right_space = if narrow_badge { 118.0 } else { 176.0 };
+    let move_to_top = canvas_rect.width() < 560.0
         || (view.tool_island_rect.width() > 0.0
-            && view.tool_island_rect.right() + 185.0 > canvas_rect.right());
-    let (pivot, pos) = if compact {
+            && view.tool_island_rect.right() + needed_right_space > canvas_rect.right());
+    let (pivot, pos) = if move_to_top {
         (
             Align2::RIGHT_TOP,
             Pos2::new(canvas_rect.right() - 12.0, canvas_rect.top() + 10.0),
@@ -2163,7 +2203,7 @@ fn floating_zoom_pill(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
                             "preview.zoom.badge",
                             &[("percent", &percent.to_string())],
                         );
-                        let label = if view.is_fit() {
+                        let label = if view.is_fit() && !narrow_badge {
                             format!("{} {badge}", i18n::t("preview.zoom.fit"))
                         } else {
                             badge
@@ -2202,8 +2242,9 @@ fn annotation_island_actions(
     view: &mut PreviewView,
     commands: &mut Vec<PreviewCommand>,
 ) {
+    let undo_enabled = !view.busy && (view.editor.can_undo() || view.transform_can_undo);
     if ui
-        .add_enabled(!view.busy, |ui: &mut Ui| {
+        .add_enabled(undo_enabled, |ui: &mut Ui| {
             design::icon_button_with_tip(
                 ui,
                 "undo",
@@ -2218,8 +2259,9 @@ fn annotation_island_actions(
         }
         view.dirty = true;
     }
+    let redo_enabled = !view.busy && (view.editor.can_redo() || view.transform_can_redo);
     if ui
-        .add_enabled(!view.busy, |ui: &mut Ui| {
+        .add_enabled(redo_enabled, |ui: &mut Ui| {
             design::icon_button_with_tip(
                 ui,
                 "redo",
@@ -2650,35 +2692,77 @@ fn text_editor(ui: &mut Ui, view: &mut PreviewView, view_transform: FrameView, c
             }
         }
     }
+    let palette = Palette::from_ui(ui);
     let Some(draft) = view.editor.text.as_mut() else {
         return;
     };
-    let response = ui.put(
-        rect,
-        egui::TextEdit::multiline(&mut draft.text)
-            .id(id)
-            .font(egui::FontId::proportional(
-                (draft.size as f32 * scale).clamp(10.0, 64.0),
-            ))
-            .desired_width(rect.width())
-            .hint_text(i18n::t("preview.text_placeholder")),
-    );
+    let text_tint = super::annotation::color(&draft.color);
+    let response = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            EguiFrame::new()
+                .fill(palette.elevated.gamma_multiply(0.95))
+                .stroke(Stroke::new(1.5, palette.accent))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(palette.floating_shadow())
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.text)
+                            .id(id)
+                            .frame(EguiFrame::NONE)
+                            .text_color(text_tint)
+                            .font(egui::FontId::proportional(
+                                (draft.size as f32 * scale).clamp(12.0, 64.0),
+                            ))
+                            .desired_width((rect.width() - 16.0).max(120.0))
+                            .hint_text(i18n::t("preview.text_placeholder")),
+                    )
+                })
+                .inner
+        })
+        .inner;
     if focus_requested || (was_focused && !response.has_focus() && composing) {
         response.request_focus();
     }
+    let buttons_top = (rect.bottom() + 6.0).min((canvas.bottom() - 36.0).max(canvas.top() + 4.0));
     let buttons = Rect::from_min_size(
-        Pos2::new(rect.left(), rect.bottom() + 2.0),
-        Vec2::new(rect.width().min(180.0), 26.0),
+        Pos2::new(rect.left(), buttons_top),
+        Vec2::new(rect.width().max(180.0).min(canvas.width() - 16.0), 32.0),
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(buttons), |ui| {
-        ui.horizontal(|ui| {
-            if ui.button(i18n::t("preview.crop.confirm")).clicked() {
-                commit = true;
-            }
-            if ui.button(i18n::t("preview.crop.cancel")).clicked() {
-                cancel = true;
-            }
-        });
+        design::floating_island(ui)
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(egui::Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .add(
+                            design::primary(ui, i18n::t("preview.crop.confirm"))
+                                .min_size(Vec2::new(56.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        commit = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(i18n::t("preview.crop.cancel"))
+                                    .size(12.5)
+                                    .color(palette.ink),
+                            )
+                            .fill(palette.panel)
+                            .stroke(Stroke::new(1.0, palette.line))
+                            .corner_radius(7)
+                            .min_size(Vec2::new(52.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
     });
     let focused_now = response.has_focus();
     view.editor.text_focus = focused_now || focus_requested || (was_focused && composing);

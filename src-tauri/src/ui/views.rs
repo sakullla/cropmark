@@ -32,6 +32,7 @@ use super::window::WindowKey;
 pub enum ViewRequest {
     Open(WindowKey),
     Close(WindowKey),
+    Capture(crate::hotkeys::CaptureMode),
     FinishOnboarding,
     Quit,
     ApplyAppearance { mode: ThemeMode, accent: Accent },
@@ -385,6 +386,7 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
         }
         WindowView::Hub(hub) => match hub::hub_ui(root, hub) {
             HubOutcome::None => None,
+            HubOutcome::Capture(mode) => Some(ViewRequest::Capture(mode)),
             HubOutcome::Settings(commands) => Some(ViewRequest::Settings(commands)),
             HubOutcome::History(commands) => Some(ViewRequest::History(commands)),
             HubOutcome::FinishOnboarding => Some(ViewRequest::FinishOnboarding),
