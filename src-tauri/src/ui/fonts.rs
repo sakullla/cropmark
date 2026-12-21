@@ -548,6 +548,19 @@ pub(crate) fn bundled_cjk_font() -> Option<Arc<SharedFontVec>> {
         .clone()
 }
 
+/// 随包 `BUNDLED_LATIN`（Inter）字体实例，供 `annotate::raster` 与 `selection::text`
+/// 在系统无中文字体且退回 `BUNDLED_CJK` 子集时兜底渲染 ASCII/数字/拉丁字符。
+pub(crate) fn bundled_latin_font() -> Option<Arc<SharedFontVec>> {
+    static BUNDLED: OnceLock<Option<Arc<SharedFontVec>>> = OnceLock::new();
+    BUNDLED
+        .get_or_init(|| {
+            ab_glyph::FontVec::try_from_vec(BUNDLED_LATIN.to_vec())
+                .ok()
+                .map(|font| Arc::new(SharedFontVec(font)))
+        })
+        .clone()
+}
+
 /// 释放缓存的系统大字体字节；下次建窗或栅格化文字时按需重新读取。
 pub fn release_system_cjk() -> bool {
     let mut cache = SYSTEM_FONT

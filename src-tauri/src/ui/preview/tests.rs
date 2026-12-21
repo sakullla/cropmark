@@ -1574,10 +1574,11 @@ fn text_editor_preserves_draft_across_ime_composition_frames_on_enter_escape_and
     );
 
     // 同帧携带 ImeEvent::Commit + Key::Enter：写入汉字且本帧不关闭文本框，同时退出组合态。
+    // 使用随包 NotoSansSC-Subset.ttf 必含的「中文」，确保无系统中文字体的 Linux CI 不因缺字 panic。
     harness
         .input_mut()
         .events
-        .push(Event::Ime(ImeEvent::Commit("你好".into())));
+        .push(Event::Ime(ImeEvent::Commit("中文".into())));
     harness.input_mut().events.push(Event::Key {
         key: Key::Enter,
         physical_key: None,
@@ -1599,7 +1600,7 @@ fn text_editor_preserves_draft_across_ime_composition_frames_on_enter_escape_and
     assert_eq!(harness.state().0.editor.annotations().len(), 1);
     match &harness.state().0.editor.annotations()[0] {
         Annotation::Text { text, .. } => assert!(
-            text.contains("你好"),
+            text.contains("中文"),
             "committed text should preserve IME Chinese output, got {text:?}"
         ),
         other => panic!("expected text annotation, got {other:?}"),

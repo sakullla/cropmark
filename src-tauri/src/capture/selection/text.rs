@@ -15,20 +15,42 @@ pub(crate) fn ui_font() -> Option<crate::annotate::raster::UiFont> {
     crate::annotate::raster::ui_font()
 }
 
+fn fallback_latin_font() -> Option<crate::annotate::raster::UiFont> {
+    crate::annotate::raster::fallback_latin_font()
+}
+
 /// 测量单行文字宽度(物理像素);无字体时返回 None。
 pub fn measure_width(text: &str, size: f32) -> Option<f32> {
     let font = ui_font()?;
+    let fallback = fallback_latin_font();
+    let prefer_latin = crate::ui::fonts::system_cjk_font().is_none();
     let scale = PxScale::from(size.round());
     let scaled = font.as_scaled(scale);
+    let fb_scaled = fallback.as_ref().map(|f| f.as_scaled(scale));
     let mut width = 0.0f32;
-    let mut prev: Option<ab_glyph::GlyphId> = None;
+    let mut prev: Option<(bool, ab_glyph::GlyphId)> = None;
     for ch in text.chars() {
-        let glyph_id = font.glyph_id(ch);
-        if let Some(prev_id) = prev {
-            width += scaled.kern(prev_id, glyph_id);
+        let primary_id = font.glyph_id(ch);
+        let (use_fb, active_scaled, glyph_id) =
+            if let (Some(fb), Some(fbs)) = (fallback.as_ref(), fb_scaled.as_ref()) {
+                let fb_id = fb.glyph_id(ch);
+                if (prefer_latin && ch.is_ascii() && fb_id.0 != 0)
+                    || (primary_id.0 == 0 && fb_id.0 != 0)
+                {
+                    (true, fbs, fb_id)
+                } else {
+                    (false, &scaled, primary_id)
+                }
+            } else {
+                (false, &scaled, primary_id)
+            };
+        if let Some((prev_fb, prev_id)) = prev {
+            if prev_fb == use_fb {
+                width += active_scaled.kern(prev_id, glyph_id);
+            }
         }
-        width += scaled.h_advance(glyph_id);
-        prev = Some(glyph_id);
+        width += active_scaled.h_advance(glyph_id);
+        prev = Some((use_fb, glyph_id));
     }
     Some(width)
 }
@@ -37,31 +59,58 @@ pub fn measure_width(text: &str, size: f32) -> Option<f32> {
 /// 拖选时尺寸徽标、移动光标时放大镜色值不再因 `1` 比 `8` 窄而左右跳。
 pub fn measure_stable_width(text: &str, size: f32) -> Option<f32> {
     let font = ui_font()?;
+    let fallback = fallback_latin_font();
+    let prefer_latin = crate::ui::fonts::system_cjk_font().is_none();
     let scale = PxScale::from(size.round());
     let scaled = font.as_scaled(scale);
+    let fb_scaled = fallback.as_ref().map(|f| f.as_scaled(scale));
     let mut slot = 0.0f32;
     for ch in "0123456789ABCDEF".chars() {
-        slot = slot.max(scaled.h_advance(font.glyph_id(ch)));
+        let id = font.glyph_id(ch);
+        let adv = if let (Some(fb), Some(fbs)) = (fallback.as_ref(), fb_scaled.as_ref()) {
+            let fb_id = fb.glyph_id(ch);
+            if (prefer_latin && fb_id.0 != 0) || (id.0 == 0 && fb_id.0 != 0) {
+                fbs.h_advance(fb_id)
+            } else {
+                scaled.h_advance(id)
+            }
+        } else {
+            scaled.h_advance(id)
+        };
+        slot = slot.max(adv);
     }
     if slot <= 0.0 {
         return measure_width(text, size);
     }
     let mut width = 0.0f32;
-    let mut prev: Option<ab_glyph::GlyphId> = None;
+    let mut prev: Option<(bool, ab_glyph::GlyphId)> = None;
     for ch in text.chars() {
         let stable = ch.is_ascii_digit() || matches!(ch, 'A'..='F' | 'a'..='f');
-        let glyph_id = font.glyph_id(ch);
-        if let Some(prev_id) = prev {
-            if !stable {
-                width += scaled.kern(prev_id, glyph_id);
+        let primary_id = font.glyph_id(ch);
+        let (use_fb, active_scaled, glyph_id) =
+            if let (Some(fb), Some(fbs)) = (fallback.as_ref(), fb_scaled.as_ref()) {
+                let fb_id = fb.glyph_id(ch);
+                if (prefer_latin && ch.is_ascii() && fb_id.0 != 0)
+                    || (primary_id.0 == 0 && fb_id.0 != 0)
+                {
+                    (true, fbs, fb_id)
+                } else {
+                    (false, &scaled, primary_id)
+                }
+            } else {
+                (false, &scaled, primary_id)
+            };
+        if let Some((prev_fb, prev_id)) = prev {
+            if !stable && prev_fb == use_fb {
+                width += active_scaled.kern(prev_id, glyph_id);
             }
         }
         if stable {
             width += slot;
             prev = None;
         } else {
-            width += scaled.h_advance(glyph_id);
-            prev = Some(glyph_id);
+            width += active_scaled.h_advance(glyph_id);
+            prev = Some((use_fb, glyph_id));
         }
     }
     Some(width)
@@ -127,23 +176,41 @@ pub fn draw_text(
     let Some(font) = ui_font() else {
         return false;
     };
+    let fallback = fallback_latin_font();
+    let prefer_latin = crate::ui::fonts::system_cjk_font().is_none();
     let scale = PxScale::from(size.round());
     let scaled = font.as_scaled(scale);
+    let fb_scaled = fallback.as_ref().map(|f| f.as_scaled(scale));
     // 基线钉在整数像素上。落在半像素上时,汉字的横画会铺成两行灰边。
     let mut caret_x = x;
     let caret_y = (y + scaled.ascent()).round();
-    let mut prev: Option<ab_glyph::GlyphId> = None;
+    let mut prev: Option<(bool, ab_glyph::GlyphId)> = None;
     for ch in text.chars() {
         if ch == '\r' || ch == '\n' {
             continue;
         }
-        let glyph_id = font.glyph_id(ch);
-        if let Some(prev_id) = prev {
-            caret_x += scaled.kern(prev_id, glyph_id);
+        let primary_id = font.glyph_id(ch);
+        let (use_fb, active_font, active_scaled, glyph_id) =
+            if let (Some(fb), Some(fbs)) = (fallback.as_ref(), fb_scaled.as_ref()) {
+                let fb_id = fb.glyph_id(ch);
+                if (prefer_latin && ch.is_ascii() && fb_id.0 != 0)
+                    || (primary_id.0 == 0 && fb_id.0 != 0)
+                {
+                    (true, fb, fbs, fb_id)
+                } else {
+                    (false, &font, &scaled, primary_id)
+                }
+            } else {
+                (false, &font, &scaled, primary_id)
+            };
+        if let Some((prev_fb, prev_id)) = prev {
+            if prev_fb == use_fb {
+                caret_x += active_scaled.kern(prev_id, glyph_id);
+            }
         }
         let glyph =
             glyph_id.with_scale_and_position(scale, ab_glyph::point(caret_x.round(), caret_y));
-        if let Some(outlined) = font.outline_glyph(glyph) {
+        if let Some(outlined) = active_font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             outlined.draw(|px, py, cover| {
                 let gx = bounds.min.x as i32 + px as i32;
@@ -151,8 +218,8 @@ pub fn draw_text(
                 blend_pixel(rgba, width, height, gx, gy, color, cover);
             });
         }
-        caret_x += scaled.h_advance(glyph_id);
-        prev = Some(glyph_id);
+        caret_x += active_scaled.h_advance(glyph_id);
+        prev = Some((use_fb, glyph_id));
     }
     true
 }

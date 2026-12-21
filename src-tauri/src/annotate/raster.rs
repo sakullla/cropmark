@@ -1283,11 +1283,45 @@ fn draw_text(
     let Some(font) = ui_font() else {
         return Err(CaptureError::api("error.capture.text_font_missing"));
     };
+    let prefer_latin = crate::ui::fonts::system_cjk_font().is_none();
+    draw_text_with_fonts(
+        rgba,
+        width,
+        height,
+        x,
+        y,
+        text,
+        size,
+        color,
+        clip,
+        &font,
+        fallback_latin_font().as_ref(),
+        prefer_latin,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_with_fonts(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    text: &str,
+    size: f32,
+    color: [u8; 4],
+    clip: Option<(f32, f32, f32, f32)>,
+    primary: &UiFont,
+    fallback: Option<&UiFont>,
+    prefer_fallback_for_ascii: bool,
+) {
     let scale = PxScale::from(size);
-    let scaled = font.as_scaled(scale);
+    let primary_scaled = primary.as_scaled(scale);
+    let fallback_scaled = fallback.map(|font| font.as_scaled(scale));
     let mut caret_x = x;
-    let mut caret_y = y + scaled.ascent();
-    let mut prev: Option<GlyphId> = None;
+    let mut caret_y = y + primary_scaled.ascent();
+    let mut prev: Option<(bool, GlyphId)> = None;
     for ch in text.chars() {
         if ch == '\r' {
             continue;
@@ -1298,12 +1332,27 @@ fn draw_text(
             prev = None;
             continue;
         }
-        let glyph_id = font.glyph_id(ch);
-        if let Some(prev_id) = prev {
-            caret_x += scaled.kern(prev_id, glyph_id);
+        let primary_id = primary.glyph_id(ch);
+        let (use_fallback, active_font, active_scaled, glyph_id) =
+            if let (Some(fb), Some(fb_scaled)) = (fallback, fallback_scaled.as_ref()) {
+                let fb_id = fb.glyph_id(ch);
+                if (prefer_fallback_for_ascii && ch.is_ascii() && fb_id.0 != 0)
+                    || (primary_id.0 == 0 && fb_id.0 != 0)
+                {
+                    (true, fb, fb_scaled, fb_id)
+                } else {
+                    (false, primary, &primary_scaled, primary_id)
+                }
+            } else {
+                (false, primary, &primary_scaled, primary_id)
+            };
+        if let Some((prev_fb, prev_id)) = prev {
+            if prev_fb == use_fallback {
+                caret_x += active_scaled.kern(prev_id, glyph_id);
+            }
         }
         let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(caret_x, caret_y));
-        if let Some(outlined) = font.outline_glyph(glyph) {
+        if let Some(outlined) = active_font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             outlined.draw(|px, py, cover| {
                 let gx = bounds.min.x as i32 + px as i32;
@@ -1318,10 +1367,9 @@ fn draw_text(
                 blend_pixel(rgba, width, height, gx, gy, color, cover);
             });
         }
-        caret_x += scaled.h_advance(glyph_id);
-        prev = Some(glyph_id);
+        caret_x += active_scaled.h_advance(glyph_id);
+        prev = Some((use_fallback, glyph_id));
     }
-    Ok(())
 }
 
 /// 与 `crate::ui::fonts` 共享同一份 `Arc<SharedFontVec>` 系统字体实例的可回收句柄，
@@ -1405,6 +1453,10 @@ impl Font for UiFont {
 
 pub(crate) fn ui_font() -> Option<UiFont> {
     ui_font_with_fallback(crate::ui::fonts::system_cjk_font())
+}
+
+pub(crate) fn fallback_latin_font() -> Option<UiFont> {
+    crate::ui::fonts::bundled_latin_font().map(UiFont)
 }
 
 fn ui_font_with_fallback(system: Option<Arc<crate::ui::fonts::SharedFontVec>>) -> Option<UiFont> {
@@ -1581,6 +1633,33 @@ mod tests {
         let rendered = rasterize(&frame, &ops).unwrap();
         assert!(count_matching(&rendered, |px| px[2] > 180 && px[0] < 90) > 0);
         assert_eq!(count_matching(&rendered, |px| px[0] > 180 && px[1] < 90), 0);
+    }
+
+    #[test]
+    fn bundled_cjk_with_latin_fallback_paints_ascii_digits_and_cjk() {
+        let primary = ui_font_with_fallback(None).expect("bundled CJK fallback");
+        let fallback = fallback_latin_font().expect("bundled Latin fallback");
+        for (sample, min_blue) in [("Hi", 180u8), ("7", 180u8), ("中文", 80u8)] {
+            let mut frame = solid(96, 40, [0, 0, 0, 255], 1.0);
+            draw_text_with_fonts(
+                &mut frame.rgba,
+                frame.width,
+                frame.height,
+                6.0,
+                4.0,
+                sample,
+                22.0,
+                [37, 99, 235, 255],
+                None,
+                &primary,
+                Some(&fallback),
+                true,
+            );
+            assert!(
+                count_matching(&frame, |px| px[2] > min_blue && px[0] < 90) > 0,
+                "bundled CJK + Latin fallback must paint {sample:?}"
+            );
+        }
     }
 
     #[test]
