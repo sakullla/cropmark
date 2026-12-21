@@ -5402,10 +5402,8 @@ mod tests {
         assert_eq!(request.windows.len(), 1);
         // 平台窗口坐标换算到冻结帧坐标:窗口原点在屏 (100,50),帧内为 (0,0)。
         assert_eq!(request.windows[0].id, "w1");
-        assert_eq!(
-            (request.windows[0].rect.x, request.windows[0].rect.y),
-            (0, 0)
-        );
+        let rect = request.windows[0].rect.expect("in-monitor window rect");
+        assert_eq!((rect.x, rect.y), (0, 0));
     }
 
     #[test]

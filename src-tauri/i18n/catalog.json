@@ -3863,6 +3863,54 @@
     "zh-CN": "控件",
     "en": "Control"
   },
+  "selection.window.stack_hint": {
+    "zh-CN": "滚轮 / Tab",
+    "en": "Scroll / Tab"
+  },
+  "selection.window.locked": {
+    "zh-CN": "已锁定",
+    "en": "Locked"
+  },
+  "selection.window.shadow_on": {
+    "zh-CN": "阴影：开",
+    "en": "Shadow: On"
+  },
+  "selection.window.shadow_off": {
+    "zh-CN": "阴影：关",
+    "en": "Shadow: Off"
+  },
+  "selection.window.shadow_short_on": {
+    "zh-CN": "阴影开",
+    "en": "Shadow"
+  },
+  "selection.window.shadow_short_off": {
+    "zh-CN": "无阴影",
+    "en": "No shadow"
+  },
+  "selection.window.all_windows": {
+    "zh-CN": "全部窗口",
+    "en": "All windows"
+  },
+  "selection.window.switch_region": {
+    "zh-CN": "区域框选",
+    "en": "Region"
+  },
+  "selection.window.picker_placeholder": {
+    "zh-CN": "搜索应用名或窗口标题…",
+    "en": "Search app or window title…"
+  },
+  "selection.window.picker_empty": {
+    "zh-CN": "没有匹配的窗口",
+    "en": "No matching windows"
+  },
+  "selection.window.other_display": {
+    "zh-CN": "其它屏幕",
+    "en": "Other display"
+  },
+  "selection.window.preview": {
+    "zh-CN": "标注预览",
+    "en": "Annotate"
+  },
   "preview.inspector.beautify": {
     "zh-CN": "美化",
     "en": "Beautify"

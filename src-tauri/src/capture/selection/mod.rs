@@ -16,6 +16,8 @@ mod text;
 
 pub use snap_worker::SnapWorker;
 
+use std::time::Instant;
+
 use crate::annotate::{Annotation, Point, DEFAULT_COLOR};
 use crate::capture::geometry::{project_logical_rect_to_frame, MonitorGeom, PhysicalRect};
 use crate::capture::snap::{
@@ -35,6 +37,10 @@ pub const MIN_DRAW_SIZE: i32 = 3;
 /// 该值才放弃"点击确认高亮",阈值内的手抖仍按点击采纳高亮;与 Web 覆盖层
 /// `SNAP_DRAG_THRESHOLD` 语义一致。
 pub const SNAP_DRAG_THRESHOLD: i32 = 3;
+/// 窗口模式跨平台双击时间阈值（毫秒）。
+pub const WINDOW_DOUBLE_CLICK_MS: u64 = 380;
+/// 窗口模式跨平台双击位移阈值（物理像素）。
+pub const WINDOW_DOUBLE_CLICK_DIST: i32 = 6;
 
 /// 选区即时标注工具(R5 注册表):与预览编辑器 `TOOL_REGISTRY` 同源;
 /// 直线/画笔/模糊已并入箭头/荧光笔/马赛克,由 `ToolMode` 提供等效模式。
@@ -114,7 +120,9 @@ impl ToolMode {
 pub fn logical_key_from_evdev(code: u32) -> Option<LogicalKey> {
     match code {
         1 => Some(LogicalKey::Escape),
+        15 => Some(LogicalKey::Tab),
         28 => Some(LogicalKey::Enter),
+        57 => Some(LogicalKey::Space),
         103 => Some(LogicalKey::ArrowUp),
         105 => Some(LogicalKey::ArrowLeft),
         106 => Some(LogicalKey::ArrowRight),
@@ -472,6 +480,11 @@ pub struct FeatureFlags {
     /// 整帧工作区(Fullscreen):动作条直接列出取字/二维码,而不是只放
     /// 右键/「更多」菜单;由引擎在 `with_workspace` 中置位。
     pub workspace_bar: bool,
+    /// R6:是否允许按 `Space` 在区域空闲态与窗口悬停态之间双向互切；
+    /// 录屏与长截图模式禁用，默认开启。
+    pub allow_window_switch: bool,
+    /// R1/R2/R4:窗口截图默认阴影开关（初始由用户设置注入，运行中可按 `S` 切换）。
+    pub window_shadow: bool,
 }
 
 impl Default for FeatureFlags {
@@ -499,6 +512,8 @@ impl Default for FeatureFlags {
             record_format: None,
             recording_entry: false,
             workspace_bar: false,
+            allow_window_switch: true,
+            window_shadow: true,
         }
     }
 }
@@ -580,6 +595,16 @@ pub enum LogicalKey {
     Redo,
     /// 即时标注文本退格/删除(Backspace/Delete)。
     Delete,
+    /// 窗口模式重叠穿透(Tab / Shift+Tab)。
+    Tab,
+    /// R6:区域空闲态 ↔ 窗口悬停态无缝切换(Space)。
+    Space,
+    /// R5:打开/关闭跨屏窗口速搜抽屉(Cmd/Ctrl+K)。
+    WindowPicker,
+    /// R4/R5:快捷复制(Cmd/Ctrl+C)。
+    CopyAction,
+    /// R4/R5:快捷保存(Cmd/Ctrl+S)。
+    SaveAction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -745,14 +770,172 @@ impl WorkspaceMode {
     }
 }
 
-/// 工作区窗口候选:已换算到冻结帧物理像素坐标,保留窗口 id 供会话层
-/// 重新抓取,`title` 供壳显示(可选)。
+/// 窗口截图最终出口（R4 / R5）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowExit {
+    Preview,
+    Copy,
+    Save,
+    Pin,
+    Ocr,
+    Qr,
+}
+
+/// 窗口确认动作：携带目标窗口索引、出口类型与当前阴影开关状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowAction {
+    pub index: usize,
+    pub exit: WindowExit,
+    pub include_shadow: bool,
+}
+
+/// 窗口速搜抽屉关闭时的退回目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerReturn {
+    Hover,
+    Locked(usize),
+}
+
+/// 窗口速搜抽屉状态（R5）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowPickerState {
+    pub query: String,
+    pub composition: String,
+    pub selected: usize,
+    pub scroll: usize,
+    pub hovered_row: Option<usize>,
+    pub return_state: PickerReturn,
+}
+
+/// 窗口模式子状态（R3 / R4 / R5）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowSubState {
+    Hover,
+    Locked(usize),
+    Picker(WindowPickerState),
+}
+
+/// 窗口锁定态浮动动作条按钮（R4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowBarButton {
+    Copy,
+    Save,
+    Pin,
+    Preview,
+    Ocr,
+    Qr,
+    ShadowToggle,
+}
+
+/// 底部 Window HUD 可点击项（R3 / R5 / R6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowHudButton {
+    ShadowToggle,
+    AllWindows,
+    SwitchToRegion,
+    Cancel,
+}
+
+/// 窗口速搜抽屉底部快捷出口（R5）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPickerAction {
+    Copy,
+    Save,
+    Pin,
+    Preview,
+    ShadowToggle,
+    Close,
+}
+
+/// 窗口速搜抽屉只读渲染快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowPickerOverlay {
+    pub query: String,
+    pub composition: String,
+    pub filtered: Vec<usize>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub hovered_row: Option<usize>,
+}
+
+/// 合成器窗口模式只读视图（R3 / R4 / R5）。
+#[derive(Debug, Clone)]
+pub struct WindowOverlay<'a> {
+    pub windows: &'a [WorkspaceWindow],
+    pub focused: Option<usize>,
+    pub locked: bool,
+    pub overlap_stack: Option<(usize, usize)>,
+    pub shadow_enabled: bool,
+    pub allow_region_switch: bool,
+    pub picker: Option<WindowPickerOverlay>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowPressTarget {
+    Window(usize),
+    Bar(WindowBarButton),
+    Hud(WindowHudButton),
+    PickerRow(usize),
+    PickerAction(WindowPickerAction),
+    PickerOutside,
+}
+
+/// 工作区窗口候选:保留全部显示器上的窗口元数据（跨屏窗 `rect = None`）,
+/// 供聚光灯聚焦、信息胶囊与跨屏速搜抽屉共用。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceWindow {
     pub id: String,
+    pub app_name: String,
     pub title: String,
-    /// 帧坐标(非负,已裁进冻结帧)。
-    pub rect: PhysicalRect,
+    pub monitor_id: String,
+    pub monitor_label: String,
+    pub raw_width: u32,
+    pub raw_height: u32,
+    /// 当前冻结帧内物理像素坐标(非负,已裁进冻结帧)；跨屏窗口为 `None`。
+    pub rect: Option<PhysicalRect>,
+}
+
+impl WorkspaceWindow {
+    /// 主标签：优先应用名，缺失时回退窗口标题。
+    pub fn primary_label(&self) -> &str {
+        let app = self.app_name.trim();
+        if !app.is_empty() {
+            app
+        } else {
+            self.title.trim()
+        }
+    }
+
+    /// 次级标题：标题非空且不同于主标签时返回。
+    pub fn secondary_title(&self) -> Option<&str> {
+        let title = self.title.trim();
+        if title.is_empty() || title == self.primary_label() {
+            None
+        } else {
+            Some(title)
+        }
+    }
+
+    /// 可读显示尺寸：优先窗口原始物理尺寸，缺省回退帧内矩形尺寸。
+    pub fn dimensions(&self) -> (u32, u32) {
+        if self.raw_width > 0 && self.raw_height > 0 {
+            (self.raw_width, self.raw_height)
+        } else if let Some(rect) = self.rect {
+            (rect.width, rect.height)
+        } else {
+            (self.raw_width, self.raw_height)
+        }
+    }
+
+    /// 可读名称：优先标题，标题为空时回退应用名。
+    pub fn display_name(&self) -> &str {
+        let title = self.title.trim();
+        if !title.is_empty() {
+            title
+        } else {
+            self.app_name.trim()
+        }
+    }
 }
 
 /// 一次覆盖层会话的输入:工作区形态 + 窗口候选。
@@ -782,8 +965,8 @@ impl WorkspaceRequest {
     }
 
     /// 按目标显示器几何把平台窗口列表投影为帧内物理像素候选。
-    /// 若窗口携带顶原点逻辑坐标 `logical_bounds`（macOS CG 空间），先在统一逻辑空间求交
-    /// 再按目标显示器像素比换算，彻底消除异构 DPI 副屏错位；否则按物理像素原点相减裁剪。
+    /// 保留**全部显示器**上的窗口：与目标冻结帧相交的窗口填充 `rect: Some(...)`，
+    /// 跨屏窗口保留 `rect: None` 与 `app_name`/`monitor_label`，供速搜抽屉与跨屏抓取使用。
     pub fn from_listed_on_monitor(
         mode: WorkspaceMode,
         listed: &[ListedWindow],
@@ -817,21 +1000,22 @@ impl WorkspaceRequest {
                     })
                 }
             };
-            if let Some(rect) = rect {
-                windows.push(WorkspaceWindow {
-                    id: window.id.clone(),
-                    title: window.display_name().to_string(),
-                    rect,
-                });
-            }
+            windows.push(WorkspaceWindow {
+                id: window.id.clone(),
+                app_name: window.app_name.clone(),
+                title: window.title.clone(),
+                monitor_id: window.monitor_id.clone(),
+                monitor_label: window.monitor_label.clone(),
+                raw_width: window.width,
+                raw_height: window.height,
+                rect,
+            });
         }
         Self { mode, windows }
     }
 
     /// 把平台窗口列表(屏幕物理像素,z 序自顶向下)换算成帧坐标候选。
-    /// 调用方应先经 `windows_list::selectable_windows` 过滤本进程/隐藏窗口。
-    /// 完全在帧外的窗口丢弃;跨越帧边界的窗口按帧裁剪;顺序不变,首个命中
-    /// 即最上层窗口。
+    /// 保留全部显示器窗口：落在当前帧外的跨屏窗 `rect = None`，跨越帧边界的窗口按帧裁剪。
     pub fn from_listed(
         mode: WorkspaceMode,
         listed: &[ListedWindow],
@@ -850,18 +1034,25 @@ impl WorkspaceRequest {
             let top = top.max(0);
             let right = right.min(frame_w);
             let bottom = bottom.min(frame_h);
-            if right - left < 1 || bottom - top < 1 {
-                continue;
-            }
-            windows.push(WorkspaceWindow {
-                id: window.id.clone(),
-                title: window.display_name().to_string(),
-                rect: PhysicalRect {
+            let rect = if right - left < 1 || bottom - top < 1 {
+                None
+            } else {
+                Some(PhysicalRect {
                     x: left as u32,
                     y: top as u32,
                     width: (right - left) as u32,
                     height: (bottom - top) as u32,
-                },
+                })
+            };
+            windows.push(WorkspaceWindow {
+                id: window.id.clone(),
+                app_name: window.app_name.clone(),
+                title: window.title.clone(),
+                monitor_id: window.monitor_id.clone(),
+                monitor_label: window.monitor_label.clone(),
+                raw_width: window.width,
+                raw_height: window.height,
+                rect,
             });
         }
         Self { mode, windows }
@@ -932,12 +1123,30 @@ pub struct SelectionEngine {
     erase_color: Option<String>,
     /// 工作区形态(ADR-2);默认 Region,保持既有区域选择行为。
     workspace_mode: WorkspaceMode,
-    /// 工作区窗口候选(仅 Window 模式非空;帧坐标,z 序自顶向下)。
+    /// 工作区窗口候选(全显示器窗口，跨屏窗 `rect = None`，z 序自顶向下)。
     workspace_windows: Vec<WorkspaceWindow>,
-    /// 当前悬停/键盘选中的窗口索引(Window 模式)。
+    /// 当前悬停/键盘选中的窗口索引(Window 模式 Hover 态)。
     workspace_hovered: Option<usize>,
-    /// 按下时命中的窗口索引;松开仍在同一窗口才确认(Window 模式)。
-    workspace_press: Option<usize>,
+    /// 窗口模式子状态（Hover / Locked / Picker）。
+    window_sub_state: WindowSubState,
+    /// 窗口模式按下目标（松开仍在同一目标才触发）。
+    window_press: Option<WindowPressTarget>,
+    /// 窗口阴影开关当前状态（按 `S` 或点击按钮实时切换）。
+    window_shadow: bool,
+    /// 待壳层持久化回调的阴影开关变更。
+    pending_window_shadow_change: Option<bool>,
+    /// 窗口确认动作载荷（配合 `EngineOutcome::WindowSelected(index)` 供 T3 壳层读取出口与阴影）。
+    pending_window_action: Option<WindowAction>,
+    /// 窗口候选是否已加载（从 Region 按 Space 首次切入 Window 时触发懒加载）。
+    windows_loaded: bool,
+    /// 待壳层执行 `load_windows` 懒加载窗口列表的标记。
+    pending_windows_load: bool,
+    /// 跨平台双击判定记录：(上次点击时间戳 ms, 点击坐标, 目标窗口索引)。
+    last_window_click: Option<(u64, (i32, i32), usize)>,
+    /// 引擎创建时刻（用于跨平台双击间隔计时）。
+    created_at: Instant,
+    /// 测试可注入时钟（毫秒）；生产环境恒为 None。
+    test_clock_ms: Option<u64>,
     /// Fullscreen 工作区:整帧选区不可移动/缩放,也不绘制裁剪 chrome。
     workspace_fixed: bool,
 }
@@ -1027,18 +1236,33 @@ impl SelectionEngine {
             workspace_mode: WorkspaceMode::Region,
             workspace_windows: Vec::new(),
             workspace_hovered: None,
-            workspace_press: None,
+            window_sub_state: WindowSubState::Hover,
+            window_press: None,
+            window_shadow: flags.window_shadow,
+            pending_window_shadow_change: None,
+            pending_window_action: None,
+            windows_loaded: false,
+            pending_windows_load: false,
+            last_window_click: None,
+            created_at: Instant::now(),
+            test_clock_ms: None,
             workspace_fixed: false,
         }
     }
 
-    /// 配置工作区形态(ADR-2):Window 悬停/点击窗口,Fullscreen 整帧已定。
+    /// 配置工作区形态(ADR-2):Window 悬停/锁定/速搜窗口,Fullscreen 整帧已定。
     /// Region 保持既有行为;Shell 在构造后立即调用。
     pub fn with_workspace(mut self, request: WorkspaceRequest) -> Self {
         self.workspace_mode = request.mode;
+        self.windows_loaded =
+            request.mode == WorkspaceMode::Window || !request.windows.is_empty();
         self.workspace_windows = request.windows;
         self.workspace_hovered = None;
-        self.workspace_press = None;
+        self.window_sub_state = WindowSubState::Hover;
+        self.window_press = None;
+        self.pending_window_action = None;
+        self.pending_windows_load = false;
+        self.last_window_click = None;
         self.workspace_fixed = request.mode.is_fixed();
         if self.workspace_fixed {
             self.flags.workspace_bar = true;
@@ -1053,6 +1277,53 @@ impl SelectionEngine {
         self
     }
 
+    /// 注入初始窗口阴影开关状态（同时同步 `flags.window_shadow`）。
+    pub fn with_window_shadow(mut self, enabled: bool) -> Self {
+        self.window_shadow = enabled;
+        self.flags.window_shadow = enabled;
+        self
+    }
+
+    /// 当前窗口阴影开关状态。
+    pub fn window_shadow(&self) -> bool {
+        self.window_shadow
+    }
+
+    /// 取走阴影开关变动事件（供 T3 壳层调用持久化回调）。
+    pub fn take_window_shadow_change(&mut self) -> Option<bool> {
+        self.pending_window_shadow_change.take()
+    }
+
+    /// 取走按 Space 懒加载全屏窗口候选的请求（供 T3 壳层调用 `load_windows`）。
+    pub fn take_pending_windows_load(&mut self) -> bool {
+        std::mem::take(&mut self.pending_windows_load)
+    }
+
+    /// 注入按需懒加载得到的全显示器窗口候选并立即刷新当前悬停。
+    pub fn set_workspace_windows(&mut self, windows: Vec<WorkspaceWindow>) {
+        self.workspace_windows = windows;
+        self.windows_loaded = true;
+        self.pending_windows_load = false;
+        if self.workspace_mode == WorkspaceMode::Window {
+            match &mut self.window_sub_state {
+                WindowSubState::Hover => {
+                    self.refresh_workspace_hover();
+                }
+                WindowSubState::Locked(idx) => {
+                    if *idx >= self.workspace_windows.len() {
+                        self.window_sub_state = WindowSubState::Hover;
+                        self.refresh_workspace_hover();
+                    }
+                }
+                WindowSubState::Picker(picker) => {
+                    picker.selected = 0;
+                    picker.scroll = 0;
+                    picker.hovered_row = None;
+                }
+            }
+        }
+    }
+
     pub fn workspace_mode(&self) -> WorkspaceMode {
         self.workspace_mode
     }
@@ -1061,8 +1332,127 @@ impl SelectionEngine {
         &self.workspace_windows
     }
 
+    /// 当前聚光灯高亮窗口索引：Hover 取悬停窗、Locked 取锁定窗、Picker 取当前选中且在屏内窗。
     pub fn workspace_hovered(&self) -> Option<usize> {
-        self.workspace_hovered
+        if self.workspace_mode != WorkspaceMode::Window {
+            return None;
+        }
+        match &self.window_sub_state {
+            WindowSubState::Hover => self.workspace_hovered,
+            WindowSubState::Locked(idx) => (*idx < self.workspace_windows.len()).then_some(*idx),
+            WindowSubState::Picker(_) => self.picker_selected_window_index().filter(|idx| {
+                self.workspace_windows
+                    .get(*idx)
+                    .is_some_and(|w| w.rect.is_some())
+            }),
+        }
+    }
+
+    pub fn window_sub_state(&self) -> &WindowSubState {
+        &self.window_sub_state
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.workspace_mode == WorkspaceMode::Window
+            && matches!(self.window_sub_state, WindowSubState::Picker(_))
+    }
+
+    /// 统一文本输入门控（ADR-4 / R8）：选区文字标注或窗口速搜抽屉打开时返回 true。
+    pub fn accepts_text_input(&self) -> bool {
+        self.text_edit.is_some() || self.picker_open()
+    }
+
+    /// 读取最近一次窗口确认动作（出口类型 + 阴影状态）。
+    pub fn window_action(&self) -> Option<WindowAction> {
+        self.pending_window_action
+    }
+
+    /// 取走最近一次窗口确认动作。
+    pub fn take_window_action(&mut self) -> Option<WindowAction> {
+        self.pending_window_action.take()
+    }
+
+    /// 是否允许通过 `Space` 在区域空闲态与窗口悬停态之间双向互切（录屏/长截图禁用）。
+    pub fn can_switch_workspace_mode(&self) -> bool {
+        self.flags.allow_window_switch
+            && !self.flags.recording_entry
+            && !self.workspace_fixed
+            && self.workspace_mode != WorkspaceMode::Recording
+            && self.workspace_mode != WorkspaceMode::Fullscreen
+            && !(self.flags.long_capture
+                && !self.flags.toolbar_copy
+                && !self.flags.toolbar_save
+                && !self.flags.inline_annotation)
+    }
+
+    /// 窗口模式下当前光标处重叠窗口栈位置 `(1-based, total)`；非悬停态或无重叠时为 None。
+    pub fn overlap_stack_under_cursor(&self) -> Option<(usize, usize)> {
+        if self.workspace_mode != WorkspaceMode::Window
+            || !matches!(self.window_sub_state, WindowSubState::Hover)
+            || !self.cursor_valid
+        {
+            return None;
+        }
+        let under = self.on_screen_windows_at(self.cursor.0, self.cursor.1);
+        if under.len() <= 1 {
+            return None;
+        }
+        let hovered = self.workspace_hovered?;
+        let pos = under.iter().position(|&idx| idx == hovered)?;
+        Some((pos + 1, under.len()))
+    }
+
+    /// 速搜抽屉当前过滤后的窗口索引列表（保持 Z 序）。
+    pub fn picker_filtered_indices(&self) -> Vec<usize> {
+        let WindowSubState::Picker(picker) = &self.window_sub_state else {
+            return Vec::new();
+        };
+        Self::filter_windows(&self.workspace_windows, &picker.query)
+    }
+
+    /// 供 `Composer` 使用的窗口模式只读视图。
+    pub fn window_overlay(&self) -> Option<WindowOverlay<'_>> {
+        if self.workspace_mode != WorkspaceMode::Window {
+            return None;
+        }
+        let picker = match &self.window_sub_state {
+            WindowSubState::Picker(state) => {
+                let filtered = Self::filter_windows(&self.workspace_windows, &state.query);
+                let selected = if filtered.is_empty() {
+                    0
+                } else {
+                    state.selected.min(filtered.len() - 1)
+                };
+                Some(WindowPickerOverlay {
+                    query: state.query.clone(),
+                    composition: state.composition.clone(),
+                    filtered,
+                    selected,
+                    scroll: state.scroll,
+                    hovered_row: state.hovered_row,
+                })
+            }
+            _ => None,
+        };
+        Some(WindowOverlay {
+            windows: &self.workspace_windows,
+            focused: self.workspace_hovered(),
+            locked: matches!(self.window_sub_state, WindowSubState::Locked(_)),
+            overlap_stack: self.overlap_stack_under_cursor(),
+            shadow_enabled: self.window_shadow,
+            allow_region_switch: self.can_switch_workspace_mode(),
+            picker,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn set_test_clock_ms(&mut self, ms: u64) {
+        self.test_clock_ms = Some(ms);
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.test_clock_ms
+            .unwrap_or_else(|| self.created_at.elapsed().as_millis() as u64)
     }
 
     pub fn workspace_fixed(&self) -> bool {
@@ -1145,9 +1535,9 @@ impl SelectionEngine {
     pub fn snap_highlight(&self) -> Option<PhysicalRect> {
         if self.workspace_mode == WorkspaceMode::Window {
             return self
-                .workspace_hovered
+                .workspace_hovered()
                 .and_then(|index| self.workspace_windows.get(index))
-                .map(|window| window.rect);
+                .and_then(|window| window.rect);
         }
         if self.state != EngineState::Idle || !self.snap_enabled {
             return None;
@@ -1159,8 +1549,9 @@ impl SelectionEngine {
     pub fn snap_kind(&self) -> Option<SnapKind> {
         if self.workspace_mode == WorkspaceMode::Window {
             return self
-                .workspace_hovered
+                .workspace_hovered()
                 .and_then(|index| self.workspace_windows.get(index))
+                .filter(|window| window.rect.is_some())
                 .map(|_| SnapKind::Window);
         }
         if self.state != EngineState::Idle || !self.snap_enabled {
@@ -1206,12 +1597,24 @@ impl SelectionEngine {
         self.text_edit.as_ref()
     }
 
-    /// 文本光标左上角(引擎物理像素);无编辑会话时为 None。
+    /// 文本光标左上角(引擎物理像素);支持选区文字标注与窗口速搜抽屉搜索框，无编辑会话时为 None。
     pub fn text_caret(&self) -> Option<(i32, i32)> {
-        let edit = self.text_edit.as_ref()?;
-        let display = edit.display();
-        let width = text::measure_width(&display, self.resolved_text_size()).unwrap_or(0.0);
-        Some((edit.x + width.ceil() as i32, edit.y))
+        if let Some(edit) = self.text_edit.as_ref() {
+            let display = edit.display();
+            let width = text::measure_width(&display, self.resolved_text_size()).unwrap_or(0.0);
+            return Some((edit.x + width.ceil() as i32, edit.y));
+        }
+        if self.workspace_mode == WorkspaceMode::Window {
+            if let WindowSubState::Picker(picker) = &self.window_sub_state {
+                return Some(composer::window_picker_caret(
+                    self.metrics(),
+                    self.size(),
+                    &picker.query,
+                    &picker.composition,
+                ));
+            }
+        }
+        None
     }
 
     /// 生效字号:与预览 `textSize()` 同规则(基础档位 × max(DPI, 长边/1920),
@@ -1287,12 +1690,7 @@ impl SelectionEngine {
     /// 拖动手柄/边/移动期间保持对应提示。光标尚未有效时固定十字。
     pub fn cursor_for(&self, x: i32, y: i32) -> CursorHint {
         if self.workspace_mode == WorkspaceMode::Window {
-            // 窗口候选可点击;空白处保持十字以便自由移动。
-            return if self.workspace_window_at(x, y).is_some() {
-                CursorHint::Pointer
-            } else {
-                CursorHint::Crosshair
-            };
+            return self.window_cursor_for(x, y);
         }
         // R24:关闭光标提示后所有位置(手柄/边/内部/chrome/空白)固定十字,
         // 三种壳(Windows/macOS/X11)都从本函数取提示,无需各自分支。
@@ -1360,7 +1758,10 @@ impl SelectionEngine {
             cursor_valid: self.cursor_valid,
             flags: FeatureFlags {
                 magnifier: self.flags.magnifier
+                    && self.workspace_mode != WorkspaceMode::Window
                     && !(self.tool.is_some() && self.selection.is_some()),
+                window_shadow: self.window_shadow,
+                allow_window_switch: self.can_switch_workspace_mode(),
                 ..self.flags
             },
             toolbar_visible: self.toolbar_visible(),
@@ -1394,11 +1795,17 @@ impl SelectionEngine {
             }
             InputEvent::Key { key, shift } => self.on_key(key, shift),
             InputEvent::Text(text) => {
-                self.insert_text(&text);
+                if self.picker_open() {
+                    self.insert_picker_text(&text);
+                } else {
+                    self.insert_text(&text);
+                }
                 EngineOutcome::Redraw
             }
             InputEvent::Composition(text) => {
-                if let Some(edit) = self.text_edit.as_mut() {
+                if self.picker_open() {
+                    self.set_picker_composition(text);
+                } else if let Some(edit) = self.text_edit.as_mut() {
                     edit.preedit = text;
                 }
                 EngineOutcome::Redraw
@@ -1410,10 +1817,40 @@ impl SelectionEngine {
     /// 悬停态更新光标:移出当前高亮矩形时立刻清空,并只记录查询请求。
     /// 不调用 provider。拖动/选区中不发请求,避免过时结果盖住新手势。
     fn note_hover_cursor(&mut self, x: i32, y: i32) {
+        let prev_cursor = self.cursor;
+        let was_valid = self.cursor_valid;
         self.adopt_cursor(x, y);
-        self.refresh_workspace_hover();
+        if self.workspace_mode == WorkspaceMode::Window {
+            let moved = !was_valid || self.cursor != prev_cursor;
+            self.on_window_pointer_move(moved);
+            return;
+        }
         self.drop_highlight_if_cursor_left();
         self.queue_snap_request();
+    }
+
+    /// Window 工作区指针移动：悬停态仅在实际移动或光标移出当前高亮窗时更新最上层命中
+    /// （保护滚轮/Tab 穿透后原地点击锁定），速搜抽屉态同步悬停行。
+    fn on_window_pointer_move(&mut self, moved: bool) {
+        match &mut self.window_sub_state {
+            WindowSubState::Hover => {
+                let hovered_still_contains = self
+                    .workspace_hovered
+                    .and_then(|idx| self.workspace_windows.get(idx))
+                    .and_then(|w| w.rect)
+                    .is_some_and(|rect| IntRect::from(rect).contains(self.cursor.0, self.cursor.1));
+                if moved || !hovered_still_contains {
+                    self.refresh_workspace_hover();
+                }
+            }
+            WindowSubState::Locked(_) => {}
+            WindowSubState::Picker(_) => {
+                let hit = self.hit_picker_row(self.cursor.0, self.cursor.1);
+                if let WindowSubState::Picker(picker) = &mut self.window_sub_state {
+                    picker.hovered_row = hit;
+                }
+            }
+        }
     }
 
     /// Window 工作区:悬停到窗口时更新候选索引(顺序即 z 序,首个命中为
@@ -1426,43 +1863,753 @@ impl SelectionEngine {
     }
 
     fn workspace_window_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.workspace_windows.iter().position(|window| {
+            window
+                .rect
+                .is_some_and(|rect| IntRect::from(rect).contains(x, y))
+        })
+    }
+
+    fn on_screen_windows_at(&self, x: i32, y: i32) -> Vec<usize> {
         self.workspace_windows
             .iter()
-            .position(|window| IntRect::from(window.rect).contains(x, y))
+            .enumerate()
+            .filter(|(_, window)| {
+                window
+                    .rect
+                    .is_some_and(|rect| IntRect::from(rect).contains(x, y))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn all_on_screen_windows(&self) -> Vec<usize> {
+        self.workspace_windows
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| window.rect.is_some())
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// 光标处重叠窗口(自顶向下)的层级切换;返回是否变化。
-    fn cycle_workspace_hover(&mut self, delta: i32) -> bool {
-        if self.workspace_mode != WorkspaceMode::Window || delta == 0 {
+    /// `wrap = true` 用于 Tab / Shift+Tab 循环穿透；`wrap = false` 用于滚轮端点钳制。
+    fn cycle_workspace_hover(&mut self, delta: i32, wrap: bool) -> bool {
+        if self.workspace_mode != WorkspaceMode::Window
+            || !matches!(self.window_sub_state, WindowSubState::Hover)
+            || delta == 0
+        {
             return false;
         }
-        let under: Vec<usize> = self
-            .workspace_windows
-            .iter()
-            .enumerate()
-            .filter(|(_, window)| IntRect::from(window.rect).contains(self.cursor.0, self.cursor.1))
-            .map(|(index, _)| index)
-            .collect();
-        if under.len() <= 1 {
+        let mut candidates = self.on_screen_windows_at(self.cursor.0, self.cursor.1);
+        if candidates.len() <= 1 && wrap {
+            candidates = self.all_on_screen_windows();
+        }
+        if candidates.len() <= 1 {
+            if let Some(&only) = candidates.first() {
+                if self.workspace_hovered != Some(only) {
+                    self.workspace_hovered = Some(only);
+                    return true;
+                }
+            }
             return false;
         }
         let current = self
             .workspace_hovered
-            .and_then(|hovered| under.iter().position(|index| *index == hovered))
+            .and_then(|hovered| candidates.iter().position(|index| *index == hovered))
             .unwrap_or(0);
-        // 向上滚(delta > 0)= 父级/更上层窗口(索引变小);向下滚 = 更深。
-        let step = if delta > 0 { -1 } else { 1 };
-        let next = (current as i32 + step).clamp(0, under.len() as i32 - 1) as usize;
-        self.workspace_hovered = Some(under[next]);
-        true
+        // 向上滚(delta > 0) = 更上层窗口(索引变小);向下滚(delta < 0) = 更深层窗口(索引变大)。
+        let len = candidates.len();
+        let next = if wrap {
+            if delta > 0 {
+                (current + len - 1) % len
+            } else {
+                (current + 1) % len
+            }
+        } else {
+            let step = if delta > 0 { -1 } else { 1 };
+            (current as i32 + step).clamp(0, len as i32 - 1) as usize
+        };
+        let target = candidates[next];
+        let changed = self.workspace_hovered != Some(target);
+        self.workspace_hovered = Some(target);
+        changed
     }
 
-    /// 当前窗口候选的确认结果;无悬停窗口时为 None。
-    fn workspace_window_outcome(&self) -> Option<EngineOutcome> {
-        let index = self
-            .workspace_hovered
-            .filter(|index| self.workspace_windows.get(*index).is_some())?;
-        Some(EngineOutcome::WindowSelected(index))
+    /// 触发窗口最终出口动作：记录 `WindowAction` 并保持 `EngineOutcome::WindowSelected(index)` 兼容。
+    fn finish_window_action(&mut self, index: usize, exit: WindowExit) -> EngineOutcome {
+        if index >= self.workspace_windows.len() {
+            return EngineOutcome::Redraw;
+        }
+        self.pending_window_action = Some(WindowAction {
+            index,
+            exit,
+            include_shadow: self.window_shadow,
+        });
+        EngineOutcome::WindowSelected(index)
+    }
+
+    fn toggle_window_shadow(&mut self) -> EngineOutcome {
+        self.window_shadow = !self.window_shadow;
+        self.flags.window_shadow = self.window_shadow;
+        self.pending_window_shadow_change = Some(self.window_shadow);
+        EngineOutcome::Redraw
+    }
+
+    fn open_window_picker(&mut self, return_state: PickerReturn) {
+        self.window_press = None;
+        self.last_window_click = None;
+        self.window_sub_state = WindowSubState::Picker(WindowPickerState {
+            query: String::new(),
+            composition: String::new(),
+            selected: 0,
+            scroll: 0,
+            hovered_row: None,
+            return_state,
+        });
+    }
+
+    fn close_window_picker(&mut self) {
+        let return_state = match &self.window_sub_state {
+            WindowSubState::Picker(picker) => picker.return_state,
+            _ => return,
+        };
+        self.window_press = None;
+        self.window_sub_state = match return_state {
+            PickerReturn::Hover => {
+                self.refresh_workspace_hover();
+                WindowSubState::Hover
+            }
+            PickerReturn::Locked(idx) if idx < self.workspace_windows.len() => {
+                WindowSubState::Locked(idx)
+            }
+            PickerReturn::Locked(_) => {
+                self.refresh_workspace_hover();
+                WindowSubState::Hover
+            }
+        };
+    }
+
+    fn switch_region_to_window(&mut self) -> EngineOutcome {
+        if !self.can_switch_workspace_mode() {
+            return EngineOutcome::Redraw;
+        }
+        self.workspace_mode = WorkspaceMode::Window;
+        self.window_sub_state = WindowSubState::Hover;
+        self.window_press = None;
+        self.last_window_click = None;
+        self.clear_snap();
+        if !self.windows_loaded {
+            self.pending_windows_load = true;
+        }
+        self.refresh_workspace_hover();
+        EngineOutcome::Redraw
+    }
+
+    fn switch_window_to_region(&mut self) -> EngineOutcome {
+        if !self.can_switch_workspace_mode() {
+            return EngineOutcome::Redraw;
+        }
+        self.workspace_mode = WorkspaceMode::Region;
+        self.window_sub_state = WindowSubState::Hover;
+        self.workspace_hovered = None;
+        self.window_press = None;
+        self.last_window_click = None;
+        self.state = EngineState::Idle;
+        self.selection = None;
+        self.snap_cursor = None;
+        self.queue_snap_request();
+        EngineOutcome::Redraw
+    }
+
+    fn filter_windows(windows: &[WorkspaceWindow], query: &str) -> Vec<usize> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return (0..windows.len()).collect();
+        }
+        let tokens: Vec<String> = trimmed
+            .split_whitespace()
+            .map(|token| token.to_lowercase())
+            .collect();
+        windows
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| {
+                let haystack = format!(
+                    "{} {} {}",
+                    window.app_name, window.title, window.monitor_label
+                )
+                .to_lowercase();
+                tokens.iter().all(|token| haystack.contains(token.as_str()))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn picker_selected_window_index(&self) -> Option<usize> {
+        let WindowSubState::Picker(picker) = &self.window_sub_state else {
+            return None;
+        };
+        let filtered = Self::filter_windows(&self.workspace_windows, &picker.query);
+        if filtered.is_empty() {
+            return None;
+        }
+        Some(filtered[picker.selected.min(filtered.len() - 1)])
+    }
+
+    fn insert_picker_text(&mut self, text: &str) {
+        let filtered_text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if let WindowSubState::Picker(picker) = &mut self.window_sub_state {
+            picker.composition.clear();
+            if !filtered_text.is_empty() {
+                picker.query.push_str(&filtered_text);
+                picker.selected = 0;
+                picker.scroll = 0;
+                picker.hovered_row = None;
+            }
+        }
+    }
+
+    fn set_picker_composition(&mut self, composition: String) {
+        if let WindowSubState::Picker(picker) = &mut self.window_sub_state {
+            picker.composition = composition;
+        }
+    }
+
+    fn window_hud_layout(&self) -> composer::WindowHud {
+        composer::window_hud(
+            self.metrics(),
+            self.size(),
+            self.window_shadow,
+            self.can_switch_workspace_mode(),
+        )
+    }
+
+    fn window_action_bar_layout(&self, locked_idx: usize) -> Option<composer::WindowActionBar> {
+        let rect = self.workspace_windows.get(locked_idx)?.rect?;
+        let hud = self.window_hud_layout();
+        Some(composer::window_action_bar(
+            self.metrics(),
+            rect,
+            self.size(),
+            self.flags,
+            self.window_shadow,
+            Some(hud.panel),
+        ))
+    }
+
+    fn window_picker_layout(&self) -> Option<composer::WindowPickerLayout> {
+        let WindowSubState::Picker(picker) = &self.window_sub_state else {
+            return None;
+        };
+        let total = Self::filter_windows(&self.workspace_windows, &picker.query).len();
+        Some(composer::window_picker_layout(
+            self.metrics(),
+            self.size(),
+            total,
+            picker.scroll,
+            self.window_shadow,
+            self.flags,
+        ))
+    }
+
+    fn hit_window_hud(&self, x: i32, y: i32) -> Option<WindowHudButton> {
+        if self.picker_open() {
+            return None;
+        }
+        self.window_hud_layout()
+            .buttons
+            .into_iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|(button, _)| button)
+    }
+
+    fn hit_window_action_bar(&self, x: i32, y: i32) -> Option<WindowBarButton> {
+        let WindowSubState::Locked(idx) = self.window_sub_state else {
+            return None;
+        };
+        self.window_action_bar_layout(idx)?
+            .buttons
+            .into_iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|(button, _)| button)
+    }
+
+    fn hit_picker_row(&self, x: i32, y: i32) -> Option<usize> {
+        let layout = self.window_picker_layout()?;
+        layout
+            .rows
+            .into_iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|(filtered_pos, _)| filtered_pos)
+    }
+
+    fn hit_picker_action(&self, x: i32, y: i32) -> Option<WindowPickerAction> {
+        let layout = self.window_picker_layout()?;
+        if layout.close_rect.contains(x, y) {
+            return Some(WindowPickerAction::Close);
+        }
+        layout
+            .actions
+            .into_iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|(action, _)| action)
+    }
+
+    fn window_cursor_for(&self, x: i32, y: i32) -> CursorHint {
+        if self.picker_open() {
+            if self.hit_picker_action(x, y).is_some() || self.hit_picker_row(x, y).is_some() {
+                return CursorHint::Pointer;
+            }
+            return CursorHint::Arrow;
+        }
+        if self.hit_window_action_bar(x, y).is_some() || self.hit_window_hud(x, y).is_some() {
+            return CursorHint::Pointer;
+        }
+        if self.workspace_window_at(x, y).is_some() {
+            CursorHint::Pointer
+        } else {
+            CursorHint::Crosshair
+        }
+    }
+
+    fn is_window_double_click(&self, target_idx: usize, pos: (i32, i32), now_ms: u64) -> bool {
+        let Some((prev_ms, prev_pos, prev_idx)) = self.last_window_click else {
+            return false;
+        };
+        prev_idx == target_idx
+            && now_ms.saturating_sub(prev_ms) <= WINDOW_DOUBLE_CLICK_MS
+            && (pos.0 - prev_pos.0).abs() <= WINDOW_DOUBLE_CLICK_DIST
+            && (pos.1 - prev_pos.1).abs() <= WINDOW_DOUBLE_CLICK_DIST
+    }
+
+    fn window_on_left_down(&mut self) -> EngineOutcome {
+        let (x, y) = self.cursor;
+        match self.window_sub_state {
+            WindowSubState::Picker(_) => {
+                if let Some(action) = self.hit_picker_action(x, y) {
+                    self.window_press = Some(WindowPressTarget::PickerAction(action));
+                } else if let Some(row) = self.hit_picker_row(x, y) {
+                    self.window_press = Some(WindowPressTarget::PickerRow(row));
+                } else if let Some(layout) = self.window_picker_layout() {
+                    if !layout.panel.contains(x, y) {
+                        self.window_press = Some(WindowPressTarget::PickerOutside);
+                    } else {
+                        self.window_press = None;
+                    }
+                }
+                EngineOutcome::Redraw
+            }
+            WindowSubState::Locked(locked_idx) => {
+                if let Some(button) = self.hit_window_action_bar(x, y) {
+                    self.window_press = Some(WindowPressTarget::Bar(button));
+                    return EngineOutcome::Redraw;
+                }
+                if let Some(button) = self.hit_window_hud(x, y) {
+                    self.window_press = Some(WindowPressTarget::Hud(button));
+                    return EngineOutcome::Redraw;
+                }
+                // 优先支持对已锁定窗口原地双击（即使该窗原本在重叠栈下层）。
+                let now = self.now_ms();
+                let locked_contains = self
+                    .workspace_windows
+                    .get(locked_idx)
+                    .and_then(|w| w.rect)
+                    .is_some_and(|rect| IntRect::from(rect).contains(x, y));
+                if locked_contains && self.is_window_double_click(locked_idx, (x, y), now) {
+                    self.window_press = Some(WindowPressTarget::Window(locked_idx));
+                    return EngineOutcome::Redraw;
+                }
+                if let Some(idx) = self.workspace_window_at(x, y) {
+                    self.window_press = Some(WindowPressTarget::Window(idx));
+                } else {
+                    // 点击空白处：在 LeftUp 时解除锁定回到 Hover。
+                    self.window_press = None;
+                    self.window_sub_state = WindowSubState::Hover;
+                    self.last_window_click = None;
+                    self.refresh_workspace_hover();
+                }
+                EngineOutcome::Redraw
+            }
+            WindowSubState::Hover => {
+                if let Some(button) = self.hit_window_hud(x, y) {
+                    self.window_press = Some(WindowPressTarget::Hud(button));
+                    return EngineOutcome::Redraw;
+                }
+                // 若当前已通过滚轮/Tab 选中光标下某个重叠窗口，保留该选中窗而不跳回顶层。
+                let target = self
+                    .workspace_hovered
+                    .filter(|&idx| {
+                        self.workspace_windows
+                            .get(idx)
+                            .and_then(|w| w.rect)
+                            .is_some_and(|rect| IntRect::from(rect).contains(x, y))
+                    })
+                    .or_else(|| self.workspace_window_at(x, y));
+                self.workspace_hovered = target;
+                self.window_press = target.map(WindowPressTarget::Window);
+                EngineOutcome::Redraw
+            }
+        }
+    }
+
+    fn window_on_left_up(&mut self) -> EngineOutcome {
+        let (x, y) = self.cursor;
+        let Some(pressed) = self.window_press.take() else {
+            return EngineOutcome::Redraw;
+        };
+        match pressed {
+            WindowPressTarget::Hud(button) => {
+                if self.hit_window_hud(x, y) != Some(button) {
+                    return EngineOutcome::Redraw;
+                }
+                match button {
+                    WindowHudButton::ShadowToggle => self.toggle_window_shadow(),
+                    WindowHudButton::AllWindows => {
+                        let ret = match self.window_sub_state {
+                            WindowSubState::Locked(idx) => PickerReturn::Locked(idx),
+                            _ => PickerReturn::Hover,
+                        };
+                        self.open_window_picker(ret);
+                        EngineOutcome::Redraw
+                    }
+                    WindowHudButton::SwitchToRegion => self.switch_window_to_region(),
+                    WindowHudButton::Cancel => EngineOutcome::Cancelled,
+                }
+            }
+            WindowPressTarget::Bar(button) => {
+                let WindowSubState::Locked(locked_idx) = self.window_sub_state else {
+                    return EngineOutcome::Redraw;
+                };
+                if self.hit_window_action_bar(x, y) != Some(button) {
+                    return EngineOutcome::Redraw;
+                }
+                match button {
+                    WindowBarButton::Copy => self.finish_window_action(locked_idx, WindowExit::Copy),
+                    WindowBarButton::Save => self.finish_window_action(locked_idx, WindowExit::Save),
+                    WindowBarButton::Pin => self.finish_window_action(locked_idx, WindowExit::Pin),
+                    WindowBarButton::Preview => {
+                        self.finish_window_action(locked_idx, WindowExit::Preview)
+                    }
+                    WindowBarButton::Ocr => self.finish_window_action(locked_idx, WindowExit::Ocr),
+                    WindowBarButton::Qr => self.finish_window_action(locked_idx, WindowExit::Qr),
+                    WindowBarButton::ShadowToggle => self.toggle_window_shadow(),
+                }
+            }
+            WindowPressTarget::PickerOutside => {
+                if let Some(layout) = self.window_picker_layout() {
+                    if !layout.panel.contains(x, y) {
+                        self.close_window_picker();
+                    }
+                }
+                EngineOutcome::Redraw
+            }
+            WindowPressTarget::PickerAction(action) => {
+                if self.hit_picker_action(x, y) != Some(action) {
+                    return EngineOutcome::Redraw;
+                }
+                match action {
+                    WindowPickerAction::Close => {
+                        self.close_window_picker();
+                        EngineOutcome::Redraw
+                    }
+                    WindowPickerAction::ShadowToggle => self.toggle_window_shadow(),
+                    WindowPickerAction::Copy => self
+                        .picker_selected_window_index()
+                        .map(|idx| self.finish_window_action(idx, WindowExit::Copy))
+                        .unwrap_or(EngineOutcome::Redraw),
+                    WindowPickerAction::Save => self
+                        .picker_selected_window_index()
+                        .map(|idx| self.finish_window_action(idx, WindowExit::Save))
+                        .unwrap_or(EngineOutcome::Redraw),
+                    WindowPickerAction::Pin => self
+                        .picker_selected_window_index()
+                        .map(|idx| self.finish_window_action(idx, WindowExit::Pin))
+                        .unwrap_or(EngineOutcome::Redraw),
+                    WindowPickerAction::Preview => self
+                        .picker_selected_window_index()
+                        .map(|idx| self.finish_window_action(idx, WindowExit::Preview))
+                        .unwrap_or(EngineOutcome::Redraw),
+                }
+            }
+            WindowPressTarget::PickerRow(filtered_pos) => {
+                if self.hit_picker_row(x, y) != Some(filtered_pos) {
+                    return EngineOutcome::Redraw;
+                }
+                let filtered = self.picker_filtered_indices();
+                let Some(&win_idx) = filtered.get(filtered_pos) else {
+                    return EngineOutcome::Redraw;
+                };
+                let is_on_screen = self
+                    .workspace_windows
+                    .get(win_idx)
+                    .is_some_and(|w| w.rect.is_some());
+                if is_on_screen {
+                    // 同屏窗口：立即关闭抽屉并锁定该窗、弹出紧凑动作条。
+                    self.window_sub_state = WindowSubState::Locked(win_idx);
+                    self.workspace_hovered = Some(win_idx);
+                    self.last_window_click = Some((self.now_ms(), (x, y), win_idx));
+                    return EngineOutcome::Redraw;
+                }
+                // 跨屏窗口：单击选中并在底栏提供一键出口，双击直接抓取预览。
+                let now = self.now_ms();
+                if self.is_window_double_click(win_idx, (x, y), now) {
+                    self.last_window_click = None;
+                    return self.finish_window_action(win_idx, WindowExit::Preview);
+                }
+                if let WindowSubState::Picker(picker) = &mut self.window_sub_state {
+                    picker.selected = filtered_pos;
+                }
+                self.last_window_click = Some((now, (x, y), win_idx));
+                EngineOutcome::Redraw
+            }
+            WindowPressTarget::Window(idx) => {
+                let still_inside = self
+                    .workspace_windows
+                    .get(idx)
+                    .and_then(|w| w.rect)
+                    .is_some_and(|rect| IntRect::from(rect).contains(x, y));
+                if !still_inside {
+                    return EngineOutcome::Redraw;
+                }
+                let now = self.now_ms();
+                match self.window_sub_state {
+                    WindowSubState::Locked(locked_idx) if locked_idx == idx => {
+                        if self.is_window_double_click(idx, (x, y), now) {
+                            self.last_window_click = None;
+                            return self.finish_window_action(idx, WindowExit::Preview);
+                        }
+                        self.last_window_click = Some((now, (x, y), idx));
+                        EngineOutcome::Redraw
+                    }
+                    WindowSubState::Locked(_) | WindowSubState::Hover => {
+                        self.window_sub_state = WindowSubState::Locked(idx);
+                        self.workspace_hovered = Some(idx);
+                        self.last_window_click = Some((now, (x, y), idx));
+                        EngineOutcome::Redraw
+                    }
+                    WindowSubState::Picker(_) => EngineOutcome::Redraw,
+                }
+            }
+        }
+    }
+
+    fn window_on_right_down(&mut self) -> EngineOutcome {
+        let (x, y) = self.cursor;
+        match self.window_sub_state {
+            WindowSubState::Picker(_) => {
+                self.close_window_picker();
+                EngineOutcome::Redraw
+            }
+            WindowSubState::Locked(locked_idx) => {
+                let locked_contains = self
+                    .workspace_windows
+                    .get(locked_idx)
+                    .and_then(|w| w.rect)
+                    .is_some_and(|rect| IntRect::from(rect).contains(x, y));
+                let target = if locked_contains {
+                    Some(locked_idx)
+                } else {
+                    self.workspace_window_at(x, y).or(Some(locked_idx))
+                };
+                match target {
+                    Some(idx) => self.finish_window_action(idx, WindowExit::Copy),
+                    None => EngineOutcome::Redraw,
+                }
+            }
+            WindowSubState::Hover => {
+                let target = self
+                    .workspace_hovered
+                    .filter(|&idx| {
+                        self.workspace_windows
+                            .get(idx)
+                            .and_then(|w| w.rect)
+                            .is_some_and(|rect| IntRect::from(rect).contains(x, y))
+                    })
+                    .or_else(|| self.workspace_window_at(x, y));
+                match target {
+                    Some(idx) => self.finish_window_action(idx, WindowExit::Copy),
+                    None => EngineOutcome::Redraw,
+                }
+            }
+        }
+    }
+
+    fn window_on_wheel(&mut self, delta: i32) -> EngineOutcome {
+        if delta == 0 {
+            return EngineOutcome::Redraw;
+        }
+        match &self.window_sub_state {
+            WindowSubState::Hover => {
+                self.cycle_workspace_hover(delta, false);
+                EngineOutcome::Redraw
+            }
+            WindowSubState::Locked(_) => EngineOutcome::Redraw,
+            WindowSubState::Picker(_) => {
+                let Some(layout) = self.window_picker_layout() else {
+                    return EngineOutcome::Redraw;
+                };
+                let total = self.picker_filtered_indices().len();
+                let max_scroll = total.saturating_sub(layout.visible_rows.max(1));
+                if let WindowSubState::Picker(picker) = &mut self.window_sub_state {
+                    if delta > 0 {
+                        picker.scroll = picker.scroll.saturating_sub(1);
+                    } else {
+                        picker.scroll = (picker.scroll + 1).min(max_scroll);
+                    }
+                }
+                EngineOutcome::Redraw
+            }
+        }
+    }
+
+    fn adjust_picker_scroll(&mut self) {
+        let Some(layout) = self.window_picker_layout() else {
+            return;
+        };
+        let visible = layout.visible_rows.max(1);
+        let total = self.picker_filtered_indices().len();
+        let max_scroll = total.saturating_sub(visible);
+        if let WindowSubState::Picker(picker) = &mut self.window_sub_state {
+            if total == 0 {
+                picker.selected = 0;
+                picker.scroll = 0;
+                return;
+            }
+            picker.selected = picker.selected.min(total - 1);
+            if picker.selected < picker.scroll {
+                picker.scroll = picker.selected;
+            } else if picker.selected >= picker.scroll + visible {
+                picker.scroll = picker.selected + 1 - visible;
+            }
+            picker.scroll = picker.scroll.min(max_scroll);
+        }
+    }
+
+    fn window_on_key(&mut self, key: LogicalKey, shift: bool) -> EngineOutcome {
+        // 速搜抽屉：焦点隔离，单字母键与 Space 不得误触发外部快捷键。
+        if let WindowSubState::Picker(picker) = &mut self.window_sub_state {
+            if !picker.composition.is_empty() {
+                if key == LogicalKey::Escape {
+                    picker.composition.clear();
+                }
+                return EngineOutcome::Redraw;
+            }
+            match key {
+                LogicalKey::Escape | LogicalKey::WindowPicker => {
+                    self.close_window_picker();
+                    return EngineOutcome::Redraw;
+                }
+                LogicalKey::ArrowUp => {
+                    if let WindowSubState::Picker(picker) = &mut self.window_sub_state {
+                        picker.selected = picker.selected.saturating_sub(1);
+                    }
+                    self.adjust_picker_scroll();
+                    return EngineOutcome::Redraw;
+                }
+                LogicalKey::ArrowDown => {
+                    let total = self.picker_filtered_indices().len();
+                    if total > 0 {
+                        if let WindowSubState::Picker(picker) = &mut self.window_sub_state {
+                            picker.selected = (picker.selected + 1).min(total - 1);
+                        }
+                        self.adjust_picker_scroll();
+                    }
+                    return EngineOutcome::Redraw;
+                }
+                LogicalKey::Delete => {
+                    if let WindowSubState::Picker(picker) = &mut self.window_sub_state {
+                        picker.query.pop();
+                        picker.selected = 0;
+                        picker.scroll = 0;
+                        picker.hovered_row = None;
+                    }
+                    return EngineOutcome::Redraw;
+                }
+                LogicalKey::Enter => {
+                    return self
+                        .picker_selected_window_index()
+                        .map(|idx| self.finish_window_action(idx, WindowExit::Preview))
+                        .unwrap_or(EngineOutcome::Redraw);
+                }
+                LogicalKey::CopyAction => {
+                    return self
+                        .picker_selected_window_index()
+                        .map(|idx| self.finish_window_action(idx, WindowExit::Copy))
+                        .unwrap_or(EngineOutcome::Redraw);
+                }
+                LogicalKey::SaveAction => {
+                    return self
+                        .picker_selected_window_index()
+                        .map(|idx| self.finish_window_action(idx, WindowExit::Save))
+                        .unwrap_or(EngineOutcome::Redraw);
+                }
+                _ => return EngineOutcome::Redraw,
+            }
+        }
+
+        match self.window_sub_state {
+            WindowSubState::Locked(locked_idx) => match key {
+                LogicalKey::Escape => {
+                    self.window_sub_state = WindowSubState::Hover;
+                    self.last_window_click = None;
+                    self.refresh_workspace_hover();
+                    EngineOutcome::Redraw
+                }
+                LogicalKey::Enter => self.finish_window_action(locked_idx, WindowExit::Preview),
+                LogicalKey::CopyAction => self.finish_window_action(locked_idx, WindowExit::Copy),
+                LogicalKey::SaveAction => self.finish_window_action(locked_idx, WindowExit::Save),
+                LogicalKey::Mode(ToolMode::Pen) => {
+                    self.finish_window_action(locked_idx, WindowExit::Pin)
+                }
+                LogicalKey::Tool(AnnotationTool::Spotlight) => self.toggle_window_shadow(),
+                LogicalKey::WindowPicker => {
+                    self.open_window_picker(PickerReturn::Locked(locked_idx));
+                    EngineOutcome::Redraw
+                }
+                _ => EngineOutcome::Redraw,
+            },
+            WindowSubState::Hover => match key {
+                LogicalKey::Escape => EngineOutcome::Cancelled,
+                LogicalKey::Enter => self
+                    .workspace_hovered
+                    .map(|idx| self.finish_window_action(idx, WindowExit::Preview))
+                    .unwrap_or(EngineOutcome::Redraw),
+                LogicalKey::CopyAction => self
+                    .workspace_hovered
+                    .map(|idx| self.finish_window_action(idx, WindowExit::Copy))
+                    .unwrap_or(EngineOutcome::Redraw),
+                LogicalKey::SaveAction => self
+                    .workspace_hovered
+                    .map(|idx| self.finish_window_action(idx, WindowExit::Save))
+                    .unwrap_or(EngineOutcome::Redraw),
+                LogicalKey::Mode(ToolMode::Pen) => self
+                    .workspace_hovered
+                    .map(|idx| self.finish_window_action(idx, WindowExit::Pin))
+                    .unwrap_or(EngineOutcome::Redraw),
+                LogicalKey::Tab => {
+                    let delta = if shift { 1 } else { -1 };
+                    self.cycle_workspace_hover(delta, true);
+                    EngineOutcome::Redraw
+                }
+                LogicalKey::ArrowUp => {
+                    self.cycle_workspace_hover(1, false);
+                    EngineOutcome::Redraw
+                }
+                LogicalKey::ArrowDown => {
+                    self.cycle_workspace_hover(-1, false);
+                    EngineOutcome::Redraw
+                }
+                LogicalKey::Tool(AnnotationTool::Spotlight) => self.toggle_window_shadow(),
+                LogicalKey::WindowPicker => {
+                    self.open_window_picker(PickerReturn::Hover);
+                    EngineOutcome::Redraw
+                }
+                LogicalKey::Space => self.switch_window_to_region(),
+                _ => EngineOutcome::Redraw,
+            },
+            WindowSubState::Picker(_) => EngineOutcome::Redraw,
+        }
     }
 
     fn drop_highlight_if_cursor_left(&mut self) {
@@ -1507,8 +2654,7 @@ impl SelectionEngine {
             return EngineOutcome::Redraw;
         }
         if self.workspace_mode == WorkspaceMode::Window {
-            self.cycle_workspace_hover(delta);
-            return EngineOutcome::Redraw;
+            return self.window_on_wheel(delta);
         }
         if delta == 0 || self.state != EngineState::Idle || self.snap_stack.is_empty() {
             return EngineOutcome::Redraw;
@@ -1642,10 +2788,7 @@ impl SelectionEngine {
             self.commit_text_edit();
         }
         if self.workspace_mode == WorkspaceMode::Window {
-            // 窗口选择:按下记录窗口,松开仍在同一窗口才确认(拖动离开不误选)。
-            self.refresh_workspace_hover();
-            self.workspace_press = self.workspace_hovered;
-            return EngineOutcome::Redraw;
+            return self.window_on_left_down();
         }
         match self.state {
             EngineState::Idle => {
@@ -1744,14 +2887,7 @@ impl SelectionEngine {
 
     fn on_left_up(&mut self) -> EngineOutcome {
         if self.workspace_mode == WorkspaceMode::Window {
-            self.refresh_workspace_hover();
-            let pressed = self.workspace_press.take();
-            if pressed.is_some() && pressed == self.workspace_hovered {
-                return self
-                    .workspace_window_outcome()
-                    .unwrap_or(EngineOutcome::Redraw);
-            }
-            return EngineOutcome::Redraw;
+            return self.window_on_left_up();
         }
         match self.state {
             EngineState::Dragging { anchor_x, anchor_y } => {
@@ -1845,6 +2981,9 @@ impl SelectionEngine {
     }
 
     fn on_right_down(&mut self) -> EngineOutcome {
+        if self.workspace_mode == WorkspaceMode::Window {
+            return self.window_on_right_down();
+        }
         match self.state {
             EngineState::Selected => {
                 self.menu_anchor = self.cursor;
@@ -1892,23 +3031,24 @@ impl SelectionEngine {
             }
         }
         if self.workspace_mode == WorkspaceMode::Window {
-            return match key {
-                LogicalKey::Escape => EngineOutcome::Cancelled,
-                LogicalKey::Enter => self
-                    .workspace_window_outcome()
-                    .unwrap_or(EngineOutcome::Redraw),
-                LogicalKey::ArrowUp => {
-                    self.cycle_workspace_hover(1);
-                    EngineOutcome::Redraw
-                }
-                LogicalKey::ArrowDown => {
-                    self.cycle_workspace_hover(-1);
-                    EngineOutcome::Redraw
-                }
-                _ => EngineOutcome::Redraw,
-            };
+            return self.window_on_key(key, shift);
         }
         match key {
+            LogicalKey::Space => {
+                if self.workspace_mode == WorkspaceMode::Region
+                    && self.state == EngineState::Idle
+                    && self.selection.is_none()
+                    && self.text_edit.is_none()
+                    && self.can_switch_workspace_mode()
+                {
+                    return self.switch_region_to_window();
+                }
+                EngineOutcome::Redraw
+            }
+            LogicalKey::Tab
+            | LogicalKey::WindowPicker
+            | LogicalKey::CopyAction
+            | LogicalKey::SaveAction => EngineOutcome::Redraw,
             // Esc 分层(各层均保留选区与标注):文字编辑 → 「更多」面板 →
             // 工具选中 → 取消截图;菜单打开时 Esc 仍直接取消整个会话。
             LogicalKey::Escape => {
@@ -6129,6 +7269,8 @@ mod tests {
         };
         let mut on_secondary = listed_window("sec", "", 1540, -130, 800, 600);
         on_secondary.app_name = "Finder".into();
+        on_secondary.monitor_id = "display-2".into();
+        on_secondary.monitor_label = "Display 2".into();
         on_secondary.logical_bounds = Some(crate::capture::geometry::LogicalRect {
             x: 1540.0,
             y: -130.0,
@@ -6148,16 +7290,21 @@ mod tests {
             &primary,
             (2880, 1800),
         );
-        assert_eq!(request.windows.len(), 1);
-        assert_eq!(request.windows[0].id, "pri");
+        // 保留全部显示器窗口：副屏窗口 rect = None，主屏窗口按 CG 顶原点精准投影。
+        assert_eq!(request.windows.len(), 2);
+        assert_eq!(request.windows[0].id, "sec");
+        assert_eq!(request.windows[0].app_name, "Finder");
+        assert_eq!(request.windows[0].monitor_label, "Display 2");
+        assert_eq!(request.windows[0].rect, None);
+        assert_eq!(request.windows[1].id, "pri");
         assert_eq!(
-            request.windows[0].rect,
-            PhysicalRect {
+            request.windows[1].rect,
+            Some(PhysicalRect {
                 x: 200,
                 y: 100,
                 width: 1200,
                 height: 800,
-            }
+            })
         );
     }
 
@@ -6175,42 +7322,46 @@ mod tests {
             (300, 200),
         );
         assert_eq!(request.mode, WorkspaceMode::Window);
-        assert_eq!(request.windows.len(), 2);
+        // 全部窗口均保留，跨屏窗口 rect = None，越界窗口按帧右/下边界裁剪。
+        assert_eq!(request.windows.len(), 3);
         assert_eq!(request.windows[0].id, "front");
         assert_eq!(
             request.windows[0].rect,
-            PhysicalRect {
+            Some(PhysicalRect {
                 x: 0,
                 y: 0,
                 width: 200,
                 height: 100
-            }
+            })
         );
-        // 越界窗口按帧右/下边界裁剪,不产生负坐标。
-        assert_eq!(request.windows[1].id, "right");
+        assert_eq!(request.windows[1].id, "off-screen");
+        assert_eq!(request.windows[1].rect, None);
+        assert_eq!(request.windows[2].id, "right");
         assert_eq!(
-            request.windows[1].rect,
-            PhysicalRect {
+            request.windows[2].rect,
+            Some(PhysicalRect {
                 x: 250,
                 y: 150,
                 width: 50,
                 height: 50
-            }
+            })
         );
     }
 
     #[test]
-    fn window_workspace_selects_topmost_and_cycles_overlaps() {
+    fn window_workspace_selects_topmost_cycles_overlaps_and_locks_on_click() {
         let listed = vec![
             listed_window("top", "Top", 20, 20, 120, 80),
-            listed_window("under", "Under", 0, 0, 300, 200),
+            listed_window("under", "Under", 0, 0, 300, 180),
         ];
         let request =
-            WorkspaceRequest::from_listed(WorkspaceMode::Window, &listed, (0, 0), (320, 200));
+            WorkspaceRequest::from_listed(WorkspaceMode::Window, &listed, (0, 0), (800, 600));
         let mut engine =
-            SelectionEngine::new(320, 200, FeatureFlags::default()).with_workspace(request);
+            SelectionEngine::new(800, 600, FeatureFlags::default()).with_workspace(request);
+        engine.set_test_clock_ms(1000);
         engine.handle_event(InputEvent::PointerMove { x: 50, y: 40 });
         assert_eq!(engine.workspace_hovered(), Some(0));
+        assert_eq!(engine.overlap_stack_under_cursor(), Some((1, 2)));
         assert_eq!(
             engine.snap_highlight(),
             Some(PhysicalRect {
@@ -6220,18 +7371,70 @@ mod tests {
                 height: 80
             })
         );
-        // 滚轮向下进入更深的重叠窗口,向上回到最上层。
+        // 滚轮向下穿透到下层窗口，向上回到最上层；Tab / Shift+Tab 循环穿透。
         engine.handle_event(InputEvent::Wheel { delta: -1 });
         assert_eq!(engine.workspace_hovered(), Some(1));
+        assert_eq!(engine.overlap_stack_under_cursor(), Some((2, 2)));
         engine.handle_event(InputEvent::Wheel { delta: 1 });
         assert_eq!(engine.workspace_hovered(), Some(0));
-        // 点击确认最上层窗口。
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Tab,
+            shift: false,
+        });
+        assert_eq!(engine.workspace_hovered(), Some(1));
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Tab,
+            shift: true,
+        });
+        assert_eq!(engine.workspace_hovered(), Some(0));
+
+        // 滚轮切到下层窗口 1 后原地单击，应锁定窗口 1 而不是跳回顶层窗口 0！
+        engine.handle_event(InputEvent::Wheel { delta: -1 });
+        assert_eq!(engine.workspace_hovered(), Some(1));
         engine.handle_event(InputEvent::LeftDown { x: 50, y: 40 });
         assert_eq!(
             engine.handle_event(InputEvent::LeftUp { x: 50, y: 40 }),
-            EngineOutcome::WindowSelected(0)
+            EngineOutcome::Redraw
         );
-        // 回车同样确认当前悬停窗口。
+        assert_eq!(*engine.window_sub_state(), WindowSubState::Locked(1));
+
+        // 慢速（>380ms）再次点击窗口 1 的独占区保持锁定，不直接退出；
+        // 快速（<=380ms & <=6px）双击直进预览！
+        engine.set_test_clock_ms(1600);
+        engine.handle_event(InputEvent::LeftDown { x: 200, y: 120 });
+        assert_eq!(
+            engine.handle_event(InputEvent::LeftUp { x: 200, y: 120 }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(*engine.window_sub_state(), WindowSubState::Locked(1));
+
+        engine.set_test_clock_ms(1850);
+        engine.handle_event(InputEvent::LeftDown { x: 202, y: 122 });
+        assert_eq!(
+            engine.handle_event(InputEvent::LeftUp { x: 202, y: 122 }),
+            EngineOutcome::WindowSelected(1)
+        );
+        assert_eq!(
+            engine.take_window_action(),
+            Some(WindowAction {
+                index: 1,
+                exit: WindowExit::Preview,
+                include_shadow: true,
+            })
+        );
+
+        // 锁定态按 Esc 分层退回 Hover，再按 Esc 取消会话。
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Escape,
+                shift: false
+            }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(*engine.window_sub_state(), WindowSubState::Hover);
+
+        // Hover 态按 Enter 直接进入预览，右键直接快速复制。
+        engine.handle_event(InputEvent::PointerMove { x: 50, y: 40 });
         assert_eq!(
             engine.handle_event(InputEvent::Key {
                 key: LogicalKey::Enter,
@@ -6240,12 +7443,370 @@ mod tests {
             EngineOutcome::WindowSelected(0)
         );
         assert_eq!(
+            engine.take_window_action(),
+            Some(WindowAction {
+                index: 0,
+                exit: WindowExit::Preview,
+                include_shadow: true,
+            })
+        );
+        assert_eq!(
+            engine.handle_event(InputEvent::RightDown { x: 50, y: 40 }),
+            EngineOutcome::WindowSelected(0)
+        );
+        assert_eq!(
+            engine.take_window_action(),
+            Some(WindowAction {
+                index: 0,
+                exit: WindowExit::Copy,
+                include_shadow: true,
+            })
+        );
+        assert_eq!(
             engine.handle_event(InputEvent::Key {
                 key: LogicalKey::Escape,
                 shift: false
             }),
             EngineOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn window_workspace_locked_action_bar_exits_and_shadow_toggle() {
+        let listed = vec![
+            listed_window("a", "Editor", 120, 100, 420, 260),
+            listed_window("b", "Terminal", 600, 120, 240, 200),
+        ];
+        let request =
+            WorkspaceRequest::from_listed(WorkspaceMode::Window, &listed, (0, 0), (1000, 700));
+        let mut engine =
+            SelectionEngine::new(1000, 700, FeatureFlags::default()).with_workspace(request);
+        engine.set_test_clock_ms(1000);
+        // 单击锁定窗口 0
+        engine.handle_event(InputEvent::PointerMove { x: 200, y: 180 });
+        engine.handle_event(InputEvent::LeftDown { x: 200, y: 180 });
+        engine.handle_event(InputEvent::LeftUp { x: 200, y: 180 });
+        assert_eq!(*engine.window_sub_state(), WindowSubState::Locked(0));
+
+        // 锁定态点击另一窗口立即切换锁定目标，再切回窗口 0
+        engine.set_test_clock_ms(2000);
+        engine.handle_event(InputEvent::LeftDown { x: 650, y: 180 });
+        engine.handle_event(InputEvent::LeftUp { x: 650, y: 180 });
+        assert_eq!(*engine.window_sub_state(), WindowSubState::Locked(1));
+        engine.set_test_clock_ms(3000);
+        engine.handle_event(InputEvent::LeftDown { x: 200, y: 180 });
+        engine.handle_event(InputEvent::LeftUp { x: 200, y: 180 });
+        assert_eq!(*engine.window_sub_state(), WindowSubState::Locked(0));
+
+        // S 快捷键切换阴影并产出回调事件
+        assert!(engine.window_shadow());
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Tool(AnnotationTool::Spotlight),
+                shift: false,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert!(!engine.window_shadow());
+        assert_eq!(engine.take_window_shadow_change(), Some(false));
+
+        // 逐一验证锁定动作条 7 个按钮（6 出口 + 阴影开关）
+        let hud = composer::window_hud(engine.metrics(), engine.size(), engine.window_shadow(), true);
+        let rect = engine.workspace_windows()[0].rect.unwrap();
+        let bar = composer::window_action_bar(
+            engine.metrics(),
+            rect,
+            engine.size(),
+            engine.flags(),
+            engine.window_shadow(),
+            Some(hud.panel),
+        );
+        let click_bar = |engine: &mut SelectionEngine, target: WindowBarButton| -> EngineOutcome {
+            let (_, btn_rect) = bar
+                .buttons
+                .iter()
+                .copied()
+                .find(|(b, _)| *b == target)
+                .expect("bar button");
+            let (cx, cy) = btn_rect.center();
+            engine.handle_event(InputEvent::LeftDown { x: cx, y: cy });
+            engine.handle_event(InputEvent::LeftUp { x: cx, y: cy })
+        };
+        assert_eq!(click_bar(&mut engine, WindowBarButton::ShadowToggle), EngineOutcome::Redraw);
+        assert!(engine.window_shadow());
+        assert_eq!(engine.take_window_shadow_change(), Some(true));
+
+        for (btn, expected_exit) in [
+            (WindowBarButton::Copy, WindowExit::Copy),
+            (WindowBarButton::Save, WindowExit::Save),
+            (WindowBarButton::Pin, WindowExit::Pin),
+            (WindowBarButton::Preview, WindowExit::Preview),
+            (WindowBarButton::Ocr, WindowExit::Ocr),
+            (WindowBarButton::Qr, WindowExit::Qr),
+        ] {
+            assert_eq!(click_bar(&mut engine, btn), EngineOutcome::WindowSelected(0));
+            assert_eq!(
+                engine.take_window_action(),
+                Some(WindowAction {
+                    index: 0,
+                    exit: expected_exit,
+                    include_shadow: true,
+                })
+            );
+        }
+
+        // 快捷键直出：Cmd/Ctrl+C / Cmd/Ctrl+S / P
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyAction,
+                shift: false,
+            }),
+            EngineOutcome::WindowSelected(0)
+        );
+        assert_eq!(engine.take_window_action().unwrap().exit, WindowExit::Copy);
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::SaveAction,
+                shift: false,
+            }),
+            EngineOutcome::WindowSelected(0)
+        );
+        assert_eq!(engine.take_window_action().unwrap().exit, WindowExit::Save);
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Mode(ToolMode::Pen),
+                shift: false,
+            }),
+            EngineOutcome::WindowSelected(0)
+        );
+        assert_eq!(engine.take_window_action().unwrap().exit, WindowExit::Pin);
+    }
+
+    #[test]
+    fn window_workspace_picker_fuzzy_search_focus_isolation_and_cross_screen() {
+        let mut w_main = listed_window("main-code", "composer.rs — Cropmark", 80, 60, 500, 340);
+        w_main.app_name = "VS Code".into();
+        w_main.monitor_label = "Display 1".into();
+        let mut w_cross = listed_window("sec-finder", "Downloads", 2400, 100, 900, 640);
+        w_cross.app_name = "Finder".into();
+        w_cross.monitor_id = "display-2".into();
+        w_cross.monitor_label = "Display 2".into();
+        let mut w_cjk = listed_window("sec-notes", "会议纪要", 2400, 300, 640, 480);
+        w_cjk.app_name = "备忘录".into();
+        w_cjk.monitor_id = "display-2".into();
+        w_cjk.monitor_label = "Display 2".into();
+
+        let request = WorkspaceRequest::from_listed(
+            WorkspaceMode::Window,
+            &[w_main, w_cross, w_cjk],
+            (0, 0),
+            (1280, 800),
+        );
+        let mut engine =
+            SelectionEngine::new(1280, 800, FeatureFlags::default()).with_workspace(request);
+        assert!(!engine.accepts_text_input());
+        assert_eq!(engine.text_caret(), None);
+
+        // Cmd/Ctrl+K 打开速搜抽屉：启用文本输入与搜索光标定位
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::WindowPicker,
+                shift: false,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert!(engine.picker_open());
+        assert!(engine.accepts_text_input());
+        assert!(engine.text_caret().is_some());
+        assert_eq!(engine.picker_filtered_indices(), vec![0, 1, 2]);
+        // 第 0 项在当前屏内，背景聚光灯联动高亮第 0 项
+        assert_eq!(engine.workspace_hovered(), Some(0));
+
+        // 焦点隔离：在抽屉内按 S / P / Space 不切换阴影、不贴图、不离开窗口模式
+        assert!(engine.window_shadow());
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Tool(AnnotationTool::Spotlight),
+            shift: false,
+        });
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Mode(ToolMode::Pen),
+            shift: false,
+        });
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Space,
+            shift: false,
+        });
+        assert!(engine.window_shadow());
+        assert_eq!(engine.workspace_mode(), WorkspaceMode::Window);
+        assert!(engine.picker_open());
+
+        // IME 组合期间按 Esc 只清组合串，不关闭抽屉
+        engine.handle_event(InputEvent::Composition("huiyi".into()));
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Escape,
+                shift: false,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert!(engine.picker_open());
+
+        // 中文模糊搜索命中跨屏备忘录
+        engine.handle_event(InputEvent::Text("纪要".into()));
+        assert_eq!(engine.picker_filtered_indices(), vec![2]);
+        assert_eq!(engine.workspace_hovered(), None); // 跨屏窗无当前屏聚光灯矩形
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyAction,
+                shift: false,
+            }),
+            EngineOutcome::WindowSelected(2)
+        );
+        assert_eq!(
+            engine.take_window_action(),
+            Some(WindowAction {
+                index: 2,
+                exit: WindowExit::Copy,
+                include_shadow: true,
+            })
+        );
+
+        // 退格清空后不区分大小写搜索 Finder，按 Enter 直接抓取预览
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Delete,
+            shift: false,
+        });
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Delete,
+            shift: false,
+        });
+        assert_eq!(engine.picker_filtered_indices(), vec![0, 1, 2]);
+        engine.handle_event(InputEvent::Text("FINDER".into()));
+        assert_eq!(engine.picker_filtered_indices(), vec![1]);
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Enter,
+                shift: false,
+            }),
+            EngineOutcome::WindowSelected(1)
+        );
+        assert_eq!(
+            engine.take_window_action(),
+            Some(WindowAction {
+                index: 1,
+                exit: WindowExit::Preview,
+                include_shadow: true,
+            })
+        );
+
+        // Esc 先关闭抽屉回到 Hover，不退出会话
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Escape,
+                shift: false,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert!(!engine.picker_open());
+        assert!(!engine.accepts_text_input());
+        assert_eq!(*engine.window_sub_state(), WindowSubState::Hover);
+    }
+
+    #[test]
+    fn space_switches_region_and_window_bidirectionally_and_gates_special_modes() {
+        let mut engine = SelectionEngine::new(800, 600, FeatureFlags::default());
+        assert_eq!(engine.workspace_mode(), WorkspaceMode::Region);
+        assert!(!engine.take_pending_windows_load());
+
+        // 区域空闲态按 Space 无缝切入窗口模式，首次触发懒加载
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Space,
+                shift: false,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(engine.workspace_mode(), WorkspaceMode::Window);
+        assert!(engine.take_pending_windows_load());
+        let listed = vec![listed_window("w1", "Notes", 40, 40, 200, 160)];
+        let req = WorkspaceRequest::from_listed(WorkspaceMode::Window, &listed, (0, 0), (800, 600));
+        engine.set_workspace_windows(req.windows);
+        engine.handle_event(InputEvent::PointerMove { x: 100, y: 100 });
+        assert_eq!(engine.workspace_hovered(), Some(0));
+
+        // 窗口锁定态按 Space 不切回区域
+        engine.handle_event(InputEvent::LeftDown { x: 100, y: 100 });
+        engine.handle_event(InputEvent::LeftUp { x: 100, y: 100 });
+        assert_eq!(*engine.window_sub_state(), WindowSubState::Locked(0));
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Space,
+            shift: false,
+        });
+        assert_eq!(engine.workspace_mode(), WorkspaceMode::Window);
+
+        // Esc 解锁回到 Hover 后按 Space 切回区域，再次按 Space 切回窗口不重复懒加载
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Escape,
+            shift: false,
+        });
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Space,
+            shift: false,
+        });
+        assert_eq!(engine.workspace_mode(), WorkspaceMode::Region);
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Space,
+            shift: false,
+        });
+        assert_eq!(engine.workspace_mode(), WorkspaceMode::Window);
+        assert!(!engine.take_pending_windows_load());
+
+        // 区域已拖出选区时按 Space 不切入窗口模式
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Space,
+            shift: false,
+        });
+        drag(&mut engine, (20, 20), (160, 140));
+        assert!(engine.selection().is_some());
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Space,
+            shift: false,
+        });
+        assert_eq!(engine.workspace_mode(), WorkspaceMode::Region);
+
+        // 录屏与长截图模式禁止 Space 切换
+        let mut recording = SelectionEngine::new(
+            800,
+            600,
+            FeatureFlags {
+                recording: true,
+                recording_entry: true,
+                ..FeatureFlags::default()
+            },
+        )
+        .with_workspace(WorkspaceRequest::recording());
+        recording.handle_event(InputEvent::Key {
+            key: LogicalKey::Space,
+            shift: false,
+        });
+        assert_eq!(recording.workspace_mode(), WorkspaceMode::Recording);
+
+        let mut long_cap = SelectionEngine::new(
+            800,
+            600,
+            FeatureFlags {
+                long_capture: true,
+                inline_annotation: false,
+                toolbar_copy: false,
+                toolbar_save: false,
+                ..FeatureFlags::default()
+            },
+        );
+        long_cap.handle_event(InputEvent::Key {
+            key: LogicalKey::Space,
+            shift: false,
+        });
+        assert_eq!(long_cap.workspace_mode(), WorkspaceMode::Region);
     }
 
     #[test]
@@ -6261,6 +7822,7 @@ mod tests {
             engine.handle_event(InputEvent::LeftUp { x: 250, y: 160 }),
             EngineOutcome::Redraw
         );
+        assert_eq!(*engine.window_sub_state(), WindowSubState::Hover);
         assert!(engine.selection().is_none());
     }
 

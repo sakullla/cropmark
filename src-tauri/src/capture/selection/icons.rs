@@ -69,19 +69,18 @@ fn stroke_coverage(alpha: u8) -> u8 {
     ((a * 65025 + smooth + 65025) / (2 * 65025)) as u8
 }
 
-/// 按目标物理像素尺寸取 SVG 蒙版，以当前状态的前景色绘制。
+/// 按目标物理像素尺寸取任意 SVG 图标蒙版，以当前状态的前景色绘制。
 #[allow(clippy::too_many_arguments)]
-pub fn draw(
+pub fn draw_icon(
     rgba: &mut [u8],
     w: u32,
     h: u32,
-    action: SelectionAction,
+    name: IconName,
     cx: i32,
     cy: i32,
     size: i32,
     ink: [u8; 4],
 ) {
-    let name = IconName::for_action(action);
     let size = size.clamp(1, 128) as u32;
     let mask = name.coverage(size);
     let half = size as i32 / 2;
@@ -95,6 +94,21 @@ pub fn draw(
             blend(rgba, w, h, cx - half + dx, cy - half + dy, color);
         }
     }
+}
+
+/// 按目标物理像素尺寸取 SVG 蒙版，以当前状态的前景色绘制。
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    action: SelectionAction,
+    cx: i32,
+    cy: i32,
+    size: i32,
+    ink: [u8; 4],
+) {
+    draw_icon(rgba, w, h, IconName::for_action(action), cx, cy, size, ink);
 }
 
 #[cfg(test)]

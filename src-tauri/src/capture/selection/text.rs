@@ -186,6 +186,48 @@ pub fn measure_ui_width(text: &str, size: f32) -> Option<f32> {
     measure_width(text, size)
 }
 
+/// 将单行 chrome 文字按目标最大物理宽度截断并在尾部追加 `…`。
+/// 超出宽度时按字符边界二分截断，确保返回值测量宽度不超过 `max_width`；
+/// 当 `max_width` 甚至容不下省略号时返回空串，绝不在 UTF-8 多字节中间切分。
+pub fn truncate_with_ellipsis(text: &str, size: f32, max_width: f32) -> String {
+    if text.is_empty() || !max_width.is_finite() || max_width <= 0.0 {
+        return String::new();
+    }
+    let measure = |sample: &str| {
+        measure_ui_width(sample, size)
+            .unwrap_or_else(|| sample.chars().count() as f32 * size * 0.65)
+    };
+    if measure(text) <= max_width {
+        return text.to_string();
+    }
+    const ELLIPSIS: &str = "…";
+    if measure(ELLIPSIS) > max_width {
+        return String::new();
+    }
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let mut low = 0usize;
+    let mut high = boundaries.len().saturating_sub(1);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let candidate = format!("{}{}", &text[..boundaries[mid]], ELLIPSIS);
+        if measure(&candidate) <= max_width {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let prefix = text[..boundaries[low]].trim_end();
+    if prefix.is_empty() {
+        ELLIPSIS.to_string()
+    } else {
+        format!("{prefix}{ELLIPSIS}")
+    }
+}
+
 /// chrome 文字的稳定宽度：数字和十六进制字母按最宽的一格计宽。
 pub fn measure_ui_stable_width(text: &str, size: f32) -> Option<f32> {
     #[cfg(windows)]
@@ -446,5 +488,32 @@ mod tests {
         };
         let second = crate::annotate::raster::ui_font().expect("raster ui_font");
         assert_eq!(first.as_slice().as_ptr(), second.as_slice().as_ptr());
+    }
+
+    #[test]
+    fn truncate_with_ellipsis_respects_max_width_and_utf8_boundaries() {
+        let size = 14.0;
+        assert_eq!(truncate_with_ellipsis("Notes", size, 240.0), "Notes");
+        assert_eq!(truncate_with_ellipsis("Notes", size, 0.0), "");
+        let long_cjk = "这是一个非常非常长的中文窗口标题用于验证省略号截断不会越界";
+        let max_w = 120.0;
+        let truncated = truncate_with_ellipsis(long_cjk, size, max_w);
+        assert!(truncated.ends_with('…'), "expected ellipsis: {truncated}");
+        assert!(truncated.len() < long_cjk.len());
+        if let Some(w) = measure_ui_width(&truncated, size) {
+            assert!(
+                w <= max_w + 0.5,
+                "truncated width {w} exceeded max {max_w}: {truncated}"
+            );
+        }
+        let long_ascii = "Visual Studio Code - src-tauri/src/capture/selection/composer.rs";
+        let truncated_ascii = truncate_with_ellipsis(long_ascii, size, 110.0);
+        assert!(truncated_ascii.ends_with('…'));
+        if let Some(w) = measure_ui_width(&truncated_ascii, size) {
+            assert!(
+                w <= 110.5,
+                "truncated ascii width {w} exceeded max 110: {truncated_ascii}"
+            );
+        }
     }
 }

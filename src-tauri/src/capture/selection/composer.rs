@@ -7,7 +7,8 @@ use super::icons;
 use super::text;
 use super::{
     AnnotationOverlay, AnnotationTool, EdgeKind, FeatureFlags, HandleKind, Scene, SelectionAction,
-    ToolMode, WorkspaceWindow,
+    ToolMode, WindowBarButton, WindowHudButton, WindowOverlay, WindowPickerAction,
+    WindowPickerOverlay, WorkspaceWindow,
 };
 use crate::annotate::raster;
 use crate::capture::buffer::{validate_frame, Frame};
@@ -15,8 +16,14 @@ use crate::capture::error::CaptureError;
 use crate::capture::geometry::PhysicalRect;
 use crate::capture::snap::SnapKind;
 use crate::i18n;
+use crate::ui::icons::Icon as IconName;
 
 use crate::ui::theme::{Accent, Palette, Theme};
+
+#[cfg(target_os = "macos")]
+const MOD_LABEL: &str = "Cmd";
+#[cfg(not(target_os = "macos"))]
+const MOD_LABEL: &str = "Ctrl";
 
 #[cfg(test)]
 const ACCENT: [u8; 4] = [0x09, 0x74, 0xE6, 255];
@@ -1295,6 +1302,8 @@ pub struct Composer {
     annotation_cache: RefCell<Option<AnnotationCache>>,
     /// 样式条位于主行外侧,工具切换/关闭时必须同时擦除上一帧的位置。
     previous_style_bounds: RefCell<Option<IntRect>>,
+    /// 窗口模式上一帧的视觉包围盒（用于增量脏矩形擦除与跨模式切换零残影）。
+    previous_window_bounds: RefCell<Option<IntRect>>,
     /// 整帧工作区(Fullscreen):不铺暗幕、不挖洞、不画裁剪手柄/徽标,只在
     /// 原图上叠加即时标注与动作条(ADR-2 / Web 工作区 `fixed` 同构)。
     workspace_fixed: bool,
@@ -1572,6 +1581,7 @@ impl Composer {
             dimmed,
             annotation_cache: RefCell::new(None),
             previous_style_bounds: RefCell::new(None),
+            previous_window_bounds: RefCell::new(None),
             workspace_fixed: false,
         })
     }
@@ -1648,79 +1658,1266 @@ impl Composer {
         self.compose_into_inner(scene, Some(overlay), out, None);
     }
 
-    /// 工作区窗口选择合成:先按普通场景合成(悬停窗口由 `snap_highlight`
-    /// 画强调描边),再为其余候选窗口补细描边。整帧重绘,不做脏矩形。
+    /// 完整合成窗口模式一帧（聚光灯聚焦 + 信息胶囊 + 底部 Window HUD + 锁定动作条 / 速搜抽屉）。
+    pub fn compose_window(&self, scene: &Scene, window: &WindowOverlay) -> Vec<u8> {
+        let mut out = self.dimmed.clone();
+        self.compose_into_window(scene, window, &mut out);
+        out
+    }
+
+    /// 就地完整合成窗口模式一帧（整帧暗幕底 + 聚光灯开洞 + 全部窗口 chrome）。
+    pub fn compose_into_window(&self, scene: &Scene, window: &WindowOverlay, out: &mut [u8]) {
+        out.copy_from_slice(&self.dimmed);
+        self.draw_window_overlay(scene, window, out, None);
+    }
+
+    /// 窗口模式增量脏矩形合成：仅恢复上一帧与当前帧视觉包围盒的并集，
+    /// 保证与 `compose_window` 逐字节完全等价。
+    pub fn compose_into_dirty_window(
+        &self,
+        scene: &Scene,
+        window: &WindowOverlay,
+        out: &mut [u8],
+        prev: Option<&Scene>,
+    ) -> IntRect {
+        let screen = (self.width as i32, self.height as i32);
+        let full = IntRect {
+            x: 0,
+            y: 0,
+            width: screen.0,
+            height: screen.1,
+        };
+        let current_bounds = self.window_visual_bounds(scene, window, screen);
+        let prev_bounds = self.previous_window_bounds.replace(Some(current_bounds));
+        if prev.is_none() || prev_bounds.is_none() {
+            self.compose_into_window(scene, window, out);
+            return full;
+        }
+        let dirty = prev_bounds
+            .unwrap_or(IntRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            })
+            .union(current_bounds)
+            .clamp_to(screen);
+        if dirty.is_empty() {
+            return dirty;
+        }
+        restore_rect(out, &self.dimmed, self.width as usize, dirty);
+        self.draw_window_overlay(scene, window, out, Some(dirty));
+        dirty
+    }
+
+    /// 兼容旧壳入口：转发至新的聚光灯单窗合成（已彻底移除满屏未悬停杂乱线框）。
     pub fn compose_into_workspace(
         &self,
         scene: &Scene,
-        overlay: &AnnotationOverlay,
+        _overlay: &AnnotationOverlay,
         windows: &[WorkspaceWindow],
         hovered: Option<usize>,
         out: &mut [u8],
     ) {
-        self.compose_into_inner(scene, Some(overlay), out, None);
-        self.draw_workspace_windows(out, windows, hovered);
+        let window = WindowOverlay {
+            windows,
+            focused: hovered,
+            locked: false,
+            overlap_stack: None,
+            shadow_enabled: scene.flags.window_shadow,
+            allow_region_switch: scene.flags.allow_window_switch,
+            picker: None,
+        };
+        self.compose_into_window(scene, &window, out);
     }
 
-    /// 工作区窗口选择脏矩形入口:窗口候选轮廓与悬停变化没有稳定的脏区
-    /// 来源,直接整帧重绘并返回全屏矩形;调用频率与普通鼠标移动一致。
+    /// 兼容旧壳脏矩形入口：转发至新窗口模式聚光灯合成。
     pub fn compose_into_dirty_workspace(
         &self,
         scene: &Scene,
-        overlay: &AnnotationOverlay,
+        _overlay: &AnnotationOverlay,
         windows: &[WorkspaceWindow],
         hovered: Option<usize>,
         out: &mut [u8],
     ) -> IntRect {
-        self.compose_into_workspace(scene, overlay, windows, hovered, out);
-        IntRect {
-            x: 0,
-            y: 0,
-            width: self.width as i32,
-            height: self.height as i32,
+        let window = WindowOverlay {
+            windows,
+            focused: hovered,
+            locked: false,
+            overlap_stack: None,
+            shadow_enabled: scene.flags.window_shadow,
+            allow_region_switch: scene.flags.allow_window_switch,
+            picker: None,
+        };
+        self.compose_into_dirty_window(scene, &window, out, None)
+    }
+
+    fn draw_window_overlay(
+        &self,
+        scene: &Scene,
+        window: &WindowOverlay,
+        out: &mut [u8],
+        dirty: Option<IntRect>,
+    ) {
+        let (w, h) = (self.width, self.height);
+        let hud = window_hud(
+            self.metrics,
+            (w, h),
+            window.shadow_enabled,
+            window.allow_region_switch,
+        );
+        let focused_window = window
+            .focused
+            .and_then(|idx| window.windows.get(idx))
+            .filter(|win| win.rect.is_some());
+        let action_bar = if window.locked && window.picker.is_none() {
+            focused_window.and_then(|win| {
+                win.rect.map(|rect| {
+                    window_action_bar(
+                        self.metrics,
+                        rect,
+                        (w, h),
+                        scene.flags,
+                        window.shadow_enabled,
+                        Some(hud.panel),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+
+        if let Some(win) = focused_window {
+            if let Some(rect) = win.rect {
+                // 聚光灯挖洞：目标窗内部 100% 原始清晰度，窗外保持柔和暗幕。
+                punch_hole(out, &self.original, w as usize, rect, dirty);
+                self.draw_window_spotlight_border(out, w, h, rect, window.locked);
+                if window.picker.is_none() {
+                    self.draw_window_info_capsule(
+                        out,
+                        w,
+                        h,
+                        rect,
+                        win,
+                        window.overlap_stack,
+                        window.locked,
+                        action_bar.as_ref().map(|bar| bar.panel),
+                        Some(hud.panel),
+                    );
+                }
+            }
+        }
+
+        if let Some(picker) = window.picker.as_ref() {
+            self.draw_window_picker(out, w, h, scene, window, picker);
+        } else {
+            if let Some(bar) = action_bar.as_ref() {
+                self.draw_window_action_bar(out, w, h, scene, bar, window.shadow_enabled);
+            }
+            self.draw_window_hud(out, w, h, scene, &hud, window.shadow_enabled);
+            if let Some(bar) = action_bar.as_ref() {
+                if let Some((button, rect)) = bar
+                    .buttons
+                    .iter()
+                    .copied()
+                    .find(|(_, rect)| cursor_over(scene, *rect))
+                {
+                    let tip = window_bar_tooltip(button, window.shadow_enabled);
+                    self.draw_text_tooltip(out, w, h, &tip, rect);
+                }
+            }
         }
     }
 
-    fn draw_workspace_windows(
+    fn window_visual_bounds(
         &self,
-        out: &mut [u8],
-        windows: &[WorkspaceWindow],
-        hovered: Option<usize>,
-    ) {
-        let halo = halo_for_palette(self.palette);
-        let ink_base = self.palette.ink.to_array();
-        let ink = [ink_base[0], ink_base[1], ink_base[2], 150];
-        for (index, window) in windows.iter().enumerate() {
-            if Some(index) == hovered {
-                continue;
+        scene: &Scene,
+        window: &WindowOverlay,
+        screen: (i32, i32),
+    ) -> IntRect {
+        let mut bounds = IntRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        let shadow_pad = panel_shadow_pad(self.metrics.scale);
+        let (w, h) = (self.width, self.height);
+        let hud = window_hud(
+            self.metrics,
+            (w, h),
+            window.shadow_enabled,
+            window.allow_region_switch,
+        );
+        let focused_window = window
+            .focused
+            .and_then(|idx| window.windows.get(idx))
+            .filter(|win| win.rect.is_some());
+        let action_bar = if window.locked && window.picker.is_none() {
+            focused_window.and_then(|win| {
+                win.rect.map(|rect| {
+                    window_action_bar(
+                        self.metrics,
+                        rect,
+                        (w, h),
+                        scene.flags,
+                        window.shadow_enabled,
+                        Some(hud.panel),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+        if let Some(win) = focused_window {
+            if let Some(rect) = win.rect {
+                let border_pad = outline_thickness(self.metrics.scale) * 3 + 6;
+                bounds = bounds.union(IntRect::from(rect).inflate(border_pad));
+                if window.picker.is_none() {
+                    if let Some(capsule) = window_info_capsule_rect(
+                        self.metrics,
+                        rect,
+                        win,
+                        window.overlap_stack,
+                        window.locked,
+                        (w, h),
+                        action_bar.as_ref().map(|bar| bar.panel),
+                        Some(hud.panel),
+                    ) {
+                        bounds = bounds.union(capsule.inflate(shadow_pad));
+                    }
+                }
             }
-            let rect = IntRect::from(window.rect);
-            if rect.is_empty() {
-                continue;
-            }
-            paint_outline_band(
-                out,
-                self.width,
-                self.height,
-                rect.x - 1,
-                rect.y - 1,
-                rect.right(),
-                rect.bottom(),
-                1,
-                halo,
+        }
+        if let Some(picker) = window.picker.as_ref() {
+            let layout = window_picker_layout(
+                self.metrics,
+                (w, h),
+                picker.filtered.len(),
+                picker.scroll,
+                window.shadow_enabled,
+                scene.flags,
             );
-            paint_outline_band(
-                out,
-                self.width,
-                self.height,
-                rect.x,
-                rect.y,
-                rect.right() - 1,
-                rect.bottom() - 1,
+            bounds = bounds.union(layout.panel.inflate(shadow_pad));
+        } else {
+            bounds = bounds.union(hud.panel.inflate(shadow_pad));
+            if let Some(bar) = action_bar.as_ref() {
+                bounds = bounds.union(bar.panel.inflate(shadow_pad));
+                if let Some((button, rect)) = bar
+                    .buttons
+                    .iter()
+                    .copied()
+                    .find(|(_, rect)| cursor_over(scene, *rect))
+                {
+                    let tip = window_bar_tooltip(button, window.shadow_enabled);
+                    if let Some(tip_rect) = self.text_tooltip_rect(&tip, rect, w, h) {
+                        bounds = bounds.union(tip_rect.inflate(shadow_pad));
+                    }
+                }
+            }
+        }
+        bounds.clamp_to(screen)
+    }
+
+    /// 聚光灯双层高对比强调光圈（锁定态线宽略增，呈现稳固质感）。
+    fn draw_window_spotlight_border(
+        &self,
+        rgba: &mut [u8],
+        w: u32,
+        h: u32,
+        rect: PhysicalRect,
+        locked: bool,
+    ) {
+        let base = outline_thickness(self.metrics.scale);
+        let border = if locked { base + 1 } else { base };
+        let glow_w = (2.0 * self.metrics.scale).round().max(2.0) as i32;
+        let x0 = rect.x as i32;
+        let y0 = rect.y as i32;
+        let x1 = x0 + rect.width as i32 - 1;
+        let y1 = y0 + rect.height as i32 - 1;
+        let accent = self.palette.accent.to_array();
+        let glow = [accent[0], accent[1], accent[2], if locked { 88 } else { 56 }];
+        paint_outline_band_blend(
+            rgba,
+            w,
+            h,
+            x0 - border - glow_w,
+            y0 - border - glow_w,
+            x1 + border + glow_w,
+            y1 + border + glow_w,
+            glow_w,
+            glow,
+        );
+        paint_outline_band(
+            rgba,
+            w,
+            h,
+            x0 - border,
+            y0 - border,
+            x1 + border,
+            y1 + border,
+            border,
+            halo_for_palette(self.palette),
+        );
+        paint_outline_band(rgba, w, h, x0, y0, x1, y1, border, accent);
+        // 内侧 1px 柔和提亮护边，提升深色窗口上的边缘层次感。
+        if rect.width as i32 > border * 2 + 2 && rect.height as i32 > border * 2 + 2 {
+            paint_outline_band_blend(
+                rgba,
+                w,
+                h,
+                x0 + border,
+                y0 + border,
+                x1 - border,
+                y1 - border,
                 1,
+                [255, 255, 255, if locked { 64 } else { 42 }],
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_window_info_capsule(
+        &self,
+        rgba: &mut [u8],
+        w: u32,
+        h: u32,
+        target: PhysicalRect,
+        window: &WorkspaceWindow,
+        overlap_stack: Option<(usize, usize)>,
+        locked: bool,
+        avoid_bar: Option<IntRect>,
+        avoid_hud: Option<IntRect>,
+    ) {
+        let Some(layout) = window_info_capsule_layout(
+            self.metrics,
+            target,
+            window,
+            overlap_stack,
+            locked,
+            (w, h),
+            avoid_bar,
+            avoid_hud,
+        ) else {
+            return;
+        };
+        let scale = self.metrics.scale;
+        let panel = layout.panel;
+        draw_panel_chrome(rgba, w, h, panel, panel.height / 2, self.palette, scale);
+        let cy = panel.center().1;
+        let dot_r = (3.5 * scale).round().max(3.0) as i32;
+        fill_circle(
+            rgba,
+            w,
+            h,
+            layout.dot_cx,
+            cy,
+            dot_r,
+            self.palette.accent.to_array(),
+        );
+        let font = layout.font;
+        let y_text = text::y_for_center(cy as f32, font);
+        if !layout.app_label.is_empty() {
+            text::draw_text_bold(
+                rgba,
+                w,
+                h,
+                layout.app_x as f32,
+                y_text,
+                &layout.app_label,
+                font,
+                self.palette.ink.to_array(),
+            );
+        }
+        if let Some((sep_x, title_x, title)) = layout.title_part.as_ref() {
+            text::draw_ui_text(
+                rgba,
+                w,
+                h,
+                *sep_x as f32,
+                y_text,
+                "·",
+                font,
+                self.palette.muted.to_array(),
+            );
+            text::draw_ui_text(
+                rgba,
+                w,
+                h,
+                *title_x as f32,
+                y_text,
+                title,
+                font,
+                self.palette.muted.to_array(),
+            );
+        }
+        if let Some((sep_x, dim_x, dims)) = layout.dims_part.as_ref() {
+            text::draw_ui_text(
+                rgba,
+                w,
+                h,
+                *sep_x as f32,
+                y_text,
+                "·",
+                font,
+                self.palette.muted.to_array(),
+            );
+            text::draw_ui_text(
+                rgba,
+                w,
+                h,
+                *dim_x as f32,
+                y_text,
+                dims,
+                font,
+                self.palette.muted.to_array(),
+            );
+        }
+        if let Some((pill_rect, pill_text, pill_font)) = layout.badge_pill.as_ref() {
+            fill_round_blend(
+                rgba,
+                w,
+                h,
+                *pill_rect,
+                pill_rect.height / 2,
+                self.palette.accent_soft.to_array(),
+            );
+            let accent = self.palette.accent.to_array();
+            stroke_round_blend(
+                rgba,
+                w,
+                h,
+                *pill_rect,
+                pill_rect.height / 2,
+                [accent[0], accent[1], accent[2], 90],
+            );
+            let tw = text::measure_ui_width(pill_text, *pill_font).unwrap_or_default();
+            text::draw_ui_text(
+                rgba,
+                w,
+                h,
+                pill_rect.center().0 as f32 - tw * 0.5,
+                text::y_for_center(pill_rect.center().1 as f32, *pill_font),
+                pill_text,
+                *pill_font,
+                accent,
+            );
+        }
+    }
+
+    fn draw_window_action_bar(
+        &self,
+        rgba: &mut [u8],
+        w: u32,
+        h: u32,
+        scene: &Scene,
+        bar: &WindowActionBar,
+        shadow_enabled: bool,
+    ) {
+        let metrics = self.metrics;
+        let scale = metrics.scale;
+        draw_panel_chrome(
+            rgba,
+            w,
+            h,
+            bar.panel,
+            metrics.panel_radius,
+            self.palette,
+            scale,
+        );
+        let btn_inset = (4.5 * scale).round() as i32;
+        let radius = (8.0 * scale).round() as i32;
+        let font = (metrics.bar_font * 0.94).round().max(11.0);
+        let icon_size = (20.0 * scale).round().max(16.0) as i32;
+        let mut previous: Option<WindowBarButton> = None;
+        for &(button, rect) in &bar.buttons {
+            let group_break = matches!(
+                (previous, button),
+                (
+                    Some(
+                        WindowBarButton::Copy
+                            | WindowBarButton::Save
+                            | WindowBarButton::Pin
+                            | WindowBarButton::Preview
+                    ),
+                    WindowBarButton::Ocr | WindowBarButton::Qr | WindowBarButton::ShadowToggle
+                ) | (
+                    Some(WindowBarButton::Ocr | WindowBarButton::Qr),
+                    WindowBarButton::ShadowToggle
+                )
+            );
+            if group_break {
+                for y in rect.y + rect.height / 4..rect.bottom() - rect.height / 4 {
+                    blend(rgba, w, h, rect.x, y, self.palette.line.to_array());
+                }
+            }
+            previous = Some(button);
+
+            let hover = cursor_over(scene, rect);
+            let pill = inset(rect, btn_inset);
+            let primary = button == WindowBarButton::Preview;
+            let shadow_active = button == WindowBarButton::ShadowToggle && shadow_enabled;
+            let ink = if primary {
+                self.palette.on_accent
+            } else if shadow_active {
+                self.palette.accent
+            } else {
+                self.palette.ink
+            }
+            .to_array();
+            if primary {
+                let fill = if hover {
+                    self.palette.accent.gamma_multiply(0.90)
+                } else {
+                    self.palette.accent
+                };
+                fill_round_blend(rgba, w, h, pill, radius, fill.to_array());
+            } else if shadow_active {
+                fill_round_blend(
+                    rgba,
+                    w,
+                    h,
+                    pill,
+                    radius,
+                    if hover {
+                        self.palette.accent_soft.gamma_multiply(1.08)
+                    } else {
+                        self.palette.accent_soft
+                    }
+                    .to_array(),
+                );
+                let accent = self.palette.accent.to_array();
+                stroke_round_blend(
+                    rgba,
+                    w,
+                    h,
+                    pill,
+                    radius,
+                    [accent[0], accent[1], accent[2], 96],
+                );
+            } else if hover {
+                fill_round(rgba, w, h, pill, radius, self.palette.hover.to_array());
+            }
+
+            let icon = match button {
+                WindowBarButton::Copy => IconName::Copy,
+                WindowBarButton::Save => IconName::Save,
+                WindowBarButton::Pin => IconName::Pin,
+                WindowBarButton::Preview => IconName::Edit,
+                WindowBarButton::Ocr => IconName::Ocr,
+                WindowBarButton::Qr => IconName::Qr,
+                WindowBarButton::ShadowToggle => IconName::Screen,
+            };
+            let label = match button {
+                WindowBarButton::Preview => Some(i18n::t("selection.action.annotate")),
+                WindowBarButton::ShadowToggle => Some(i18n::t(if shadow_enabled {
+                    "selection.window.shadow_short_on"
+                } else {
+                    "selection.window.shadow_short_off"
+                })),
+                _ => None,
+            };
+            let cy = rect.center().1;
+            if let Some(label) = label {
+                let text_w = text::measure_ui_width(&label, font).unwrap_or_default();
+                let gap = (5.0 * scale).round() as i32;
+                let total = icon_size + gap + text_w.ceil() as i32;
+                if total + btn_inset * 2 <= rect.width {
+                    let start = rect.center().0 - total / 2;
+                    icons::draw_icon(
+                        rgba,
+                        w,
+                        h,
+                        icon,
+                        start + icon_size / 2,
+                        cy,
+                        icon_size,
+                        ink,
+                    );
+                    text::draw_ui_text(
+                        rgba,
+                        w,
+                        h,
+                        (start + icon_size + gap) as f32,
+                        text::y_for_center(cy as f32, font),
+                        &label,
+                        font,
+                        ink,
+                    );
+                } else {
+                    icons::draw_icon(rgba, w, h, icon, rect.center().0, cy, icon_size, ink);
+                }
+            } else {
+                icons::draw_icon(rgba, w, h, icon, rect.center().0, cy, icon_size, ink);
+            }
+        }
+    }
+
+    fn draw_window_hud(
+        &self,
+        rgba: &mut [u8],
+        w: u32,
+        h: u32,
+        scene: &Scene,
+        hud: &WindowHud,
+        shadow_enabled: bool,
+    ) {
+        let scale = self.metrics.scale;
+        draw_panel_chrome(
+            rgba,
+            w,
+            h,
+            hud.panel,
+            hud.panel.height / 2,
+            self.palette,
+            scale,
+        );
+        let font = hud.font;
+        let icon_size = hud.icon_size;
+        let pad_v = (4.0 * scale).round().max(3.0) as i32;
+        for (idx, &(button, rect)) in hud.buttons.iter().enumerate() {
+            if idx > 0 {
+                for y in rect.y + rect.height / 4..rect.bottom() - rect.height / 4 {
+                    blend(rgba, w, h, rect.x, y, self.palette.line.to_array());
+                }
+            }
+            let hover = cursor_over(scene, rect);
+            let pill = IntRect {
+                x: rect.x + (3.0 * scale).round() as i32,
+                y: rect.y + pad_v,
+                width: (rect.width - (6.0 * scale).round() as i32).max(1),
+                height: (rect.height - pad_v * 2).max(1),
+            };
+            let is_shadow_on = button == WindowHudButton::ShadowToggle && shadow_enabled;
+            let danger_hover = button == WindowHudButton::Cancel && hover;
+            if danger_hover {
+                fill_round_blend(
+                    rgba,
+                    w,
+                    h,
+                    pill,
+                    pill.height / 2,
+                    self.palette.danger_soft.to_array(),
+                );
+            } else if is_shadow_on {
+                fill_round_blend(
+                    rgba,
+                    w,
+                    h,
+                    pill,
+                    pill.height / 2,
+                    self.palette.accent_soft.to_array(),
+                );
+            } else if hover {
+                fill_round_blend(
+                    rgba,
+                    w,
+                    h,
+                    pill,
+                    pill.height / 2,
+                    self.palette.hover.to_array(),
+                );
+            }
+            let ink = if danger_hover {
+                self.palette.danger
+            } else if is_shadow_on || (hover && button == WindowHudButton::AllWindows) {
+                self.palette.accent
+            } else if button == WindowHudButton::Cancel {
+                self.palette.muted
+            } else {
+                self.palette.ink
+            }
+            .to_array();
+            let icon = match button {
+                WindowHudButton::ShadowToggle => Some(IconName::Screen),
+                WindowHudButton::AllWindows => Some(IconName::Search),
+                WindowHudButton::SwitchToRegion => Some(IconName::Crop),
+                WindowHudButton::Cancel => None,
+            };
+            let label = hud
+                .labels
+                .get(idx)
+                .map(String::as_str)
+                .unwrap_or_default();
+            let gap = (5.0 * scale).round() as i32;
+            let max_text_w = (pill.width
+                - (12.0 * scale).round() as i32
+                - if icon.is_some() { icon_size + gap } else { 0 })
+            .max(0) as f32;
+            let drawn = text::truncate_with_ellipsis(label, font, max_text_w);
+            let text_w = text::measure_ui_width(&drawn, font).unwrap_or_default();
+            let total_w = if icon.is_some() {
+                icon_size + gap + text_w.ceil() as i32
+            } else {
+                text_w.ceil() as i32
+            };
+            let start_x = pill.center().0 - total_w / 2;
+            let cy = pill.center().1;
+            let text_x = if let Some(icon) = icon {
+                icons::draw_icon(
+                    rgba,
+                    w,
+                    h,
+                    icon,
+                    start_x + icon_size / 2,
+                    cy,
+                    icon_size,
+                    ink,
+                );
+                start_x + icon_size + gap
+            } else {
+                start_x
+            };
+            text::draw_ui_text(
+                rgba,
+                w,
+                h,
+                text_x as f32,
+                text::y_for_center(cy as f32, font),
+                &drawn,
+                font,
                 ink,
             );
         }
+    }
+
+    fn draw_window_picker(
+        &self,
+        rgba: &mut [u8],
+        w: u32,
+        h: u32,
+        scene: &Scene,
+        window: &WindowOverlay,
+        picker: &WindowPickerOverlay,
+    ) {
+        let scale = self.metrics.scale;
+        let layout = window_picker_layout(
+            self.metrics,
+            (w, h),
+            picker.filtered.len(),
+            picker.scroll,
+            window.shadow_enabled,
+            scene.flags,
+        );
+        let radius = ((16.0 * scale).round() as i32).clamp(12, 42);
+        draw_panel_chrome(rgba, w, h, layout.panel, radius, self.palette, scale);
+
+        // 1. 顶部搜索栏
+        let search = layout.search_rect;
+        let search_cy = search.center().1;
+        let search_icon_sz = (18.0 * scale).round().max(14.0) as i32;
+        let search_pad = (16.0 * scale).round() as i32;
+        icons::draw_icon(
+            rgba,
+            w,
+            h,
+            IconName::Search,
+            search.x + search_pad + search_icon_sz / 2,
+            search_cy,
+            search_icon_sz,
+            self.palette.muted.to_array(),
+        );
+        let search_font = (15.0 * scale).round().max(12.0);
+        let input_x = search.x + search_pad + search_icon_sz + (10.0 * scale).round() as i32;
+        let input_max_w = (layout.close_rect.x - input_x - (14.0 * scale).round() as i32).max(24);
+        let input_y = text::y_for_center(search_cy as f32, search_font);
+        if picker.query.is_empty() && picker.composition.is_empty() {
+            let placeholder = text::truncate_with_ellipsis(
+                &i18n::t("selection.window.picker_placeholder"),
+                search_font,
+                input_max_w as f32,
+            );
+            text::draw_ui_text(
+                rgba,
+                w,
+                h,
+                input_x as f32,
+                input_y,
+                &placeholder,
+                search_font,
+                self.palette.muted.to_array(),
+            );
+        } else {
+            let committed_w = text::measure_ui_width(&picker.query, search_font).unwrap_or(0.0);
+            let drawn_query =
+                text::truncate_with_ellipsis(&picker.query, search_font, input_max_w as f32);
+            text::draw_ui_text(
+                rgba,
+                w,
+                h,
+                input_x as f32,
+                input_y,
+                &drawn_query,
+                search_font,
+                self.palette.ink.to_array(),
+            );
+            if !picker.composition.is_empty() {
+                let comp_x = input_x as f32 + committed_w.min(input_max_w as f32);
+                let comp_avail = (input_max_w as f32 - committed_w).max(0.0);
+                if comp_avail > 8.0 {
+                    let drawn_comp = text::truncate_with_ellipsis(
+                        &picker.composition,
+                        search_font,
+                        comp_avail,
+                    );
+                    let comp_w = text::measure_ui_width(&drawn_comp, search_font).unwrap_or(0.0);
+                    text::draw_ui_text(
+                        rgba,
+                        w,
+                        h,
+                        comp_x,
+                        input_y,
+                        &drawn_comp,
+                        search_font,
+                        self.palette.accent.to_array(),
+                    );
+                    // 预编辑下划线
+                    let under_y = (input_y + text::line_height(search_font) - 1.0).round() as i32;
+                    let under_h = (1.5 * scale).round().max(1.0) as i32;
+                    fill_rect(
+                        rgba,
+                        w,
+                        h,
+                        IntRect {
+                            x: comp_x.round() as i32,
+                            y: under_y,
+                            width: comp_w.ceil() as i32,
+                            height: under_h,
+                        },
+                        self.palette.accent.to_array(),
+                    );
+                }
+            }
+        }
+        // 搜索光标
+        let (caret_x, caret_y) = window_picker_caret(
+            self.metrics,
+            (w, h),
+            &picker.query,
+            &picker.composition,
+        );
+        let (_, caret_h) = text::caret_span(search_font);
+        let caret_w = (2.0 * scale).round().max(2.0) as i32;
+        fill_rect(
+            rgba,
+            w,
+            h,
+            IntRect {
+                x: caret_x.clamp(input_x, layout.close_rect.x - (6.0 * scale).round() as i32),
+                y: caret_y,
+                width: caret_w,
+                height: caret_h.round().max(12.0) as i32,
+            },
+            self.palette.accent.to_array(),
+        );
+
+        // 右侧匹配计数 + Esc 关闭徽标
+        let close_hover = cursor_over(scene, layout.close_rect);
+        let close_fill = if close_hover {
+            self.palette.danger_soft
+        } else {
+            self.palette.hover
+        };
+        fill_round_blend(
+            rgba,
+            w,
+            h,
+            layout.close_rect,
+            (6.0 * scale).round() as i32,
+            close_fill.to_array(),
+        );
+        let close_font = (11.5 * scale).round().max(10.0);
+        let close_w = text::measure_ui_width("Esc", close_font).unwrap_or_default();
+        text::draw_ui_text(
+            rgba,
+            w,
+            h,
+            layout.close_rect.center().0 as f32 - close_w * 0.5,
+            text::y_for_center(layout.close_rect.center().1 as f32, close_font),
+            "Esc",
+            close_font,
+            if close_hover {
+                self.palette.danger
+            } else {
+                self.palette.muted
+            }
+            .to_array(),
+        );
+
+        // 搜索栏底部分隔线
+        for x in layout.panel.x + 1..layout.panel.right() - 1 {
+            blend(rgba, w, h, x, search.bottom(), self.palette.line.to_array());
+        }
+
+        // 2. 中部可滚动窗口列表
+        let list = layout.list_rect;
+        if picker.filtered.is_empty() {
+            let empty_font = (14.0 * scale).round().max(12.0);
+            let empty_text = i18n::t("selection.window.picker_empty");
+            let ew = text::measure_ui_width(&empty_text, empty_font).unwrap_or_default();
+            text::draw_ui_text(
+                rgba,
+                w,
+                h,
+                list.center().0 as f32 - ew * 0.5,
+                text::y_for_center(list.center().1 as f32, empty_font),
+                &empty_text,
+                empty_font,
+                self.palette.muted.to_array(),
+            );
+        } else {
+            let row_radius = (9.0 * scale).round() as i32;
+            let row_font = (13.5 * scale).round().max(11.0);
+            let meta_font = (12.0 * scale).round().max(10.0);
+            let icon_sz = (18.0 * scale).round().max(14.0) as i32;
+            let pad_x = (12.0 * scale).round() as i32;
+            let gap = (8.0 * scale).round() as i32;
+            for &(filtered_pos, row_rect) in &layout.rows {
+                let Some(&win_idx) = picker.filtered.get(filtered_pos) else {
+                    continue;
+                };
+                let Some(win) = window.windows.get(win_idx) else {
+                    continue;
+                };
+                let selected = filtered_pos == picker.selected;
+                let hovered = picker.hovered_row == Some(filtered_pos) || cursor_over(scene, row_rect);
+                if selected {
+                    fill_round_blend(
+                        rgba,
+                        w,
+                        h,
+                        row_rect,
+                        row_radius,
+                        self.palette.accent_soft.to_array(),
+                    );
+                    let accent = self.palette.accent.to_array();
+                    stroke_round_blend(
+                        rgba,
+                        w,
+                        h,
+                        row_rect,
+                        row_radius,
+                        [accent[0], accent[1], accent[2], 96],
+                    );
+                } else if hovered {
+                    fill_round_blend(
+                        rgba,
+                        w,
+                        h,
+                        row_rect,
+                        row_radius,
+                        self.palette.hover.to_array(),
+                    );
+                }
+                let cy = row_rect.center().1;
+                let icon_cx = row_rect.x + pad_x + icon_sz / 2;
+                icons::draw_icon(
+                    rgba,
+                    w,
+                    h,
+                    IconName::Window,
+                    icon_cx,
+                    cy,
+                    icon_sz,
+                    if selected {
+                        self.palette.accent
+                    } else {
+                        self.palette.muted
+                    }
+                    .to_array(),
+                );
+
+                // 右侧区域：尺寸 + 显示器徽标（跨屏窗口高亮显示）
+                let (rw, rh) = win.dimensions();
+                let dims_str = format!("{rw} × {rh}");
+                let dims_w = text::measure_ui_stable_width(&dims_str, meta_font)
+                    .unwrap_or(meta_font * 0.65 * dims_str.len() as f32)
+                    .ceil() as i32;
+                let mut right_cursor = row_rect.right() - pad_x;
+                let dims_x = right_cursor - dims_w;
+                text::draw_ui_text(
+                    rgba,
+                    w,
+                    h,
+                    dims_x as f32,
+                    text::y_for_center(cy as f32, meta_font),
+                    &dims_str,
+                    meta_font,
+                    self.palette.muted.to_array(),
+                );
+                right_cursor = dims_x - gap;
+
+                let is_cross_screen = win.rect.is_none();
+                let monitor_text = if !win.monitor_label.trim().is_empty() {
+                    win.monitor_label.trim().to_string()
+                } else if is_cross_screen {
+                    i18n::t("selection.window.other_display")
+                } else {
+                    String::new()
+                };
+                if !monitor_text.is_empty() {
+                    let badge_font = (11.0 * scale).round().max(9.5);
+                    let badge_text = text::truncate_with_ellipsis(
+                        &monitor_text,
+                        badge_font,
+                        (110.0 * scale).round(),
+                    );
+                    let bt_w = text::measure_ui_width(&badge_text, badge_font)
+                        .unwrap_or(badge_font * 0.65 * badge_text.chars().count() as f32)
+                        .ceil() as i32;
+                    let badge_pad_x = (7.0 * scale).round() as i32;
+                    let badge_h = (22.0 * scale).round().max(18.0) as i32;
+                    let badge_w = bt_w + badge_pad_x * 2;
+                    let badge_rect = IntRect {
+                        x: right_cursor - badge_w,
+                        y: cy - badge_h / 2,
+                        width: badge_w,
+                        height: badge_h,
+                    };
+                    if badge_rect.x > row_rect.x + pad_x + icon_sz + (90.0 * scale).round() as i32 {
+                        let (bg, fg) = if is_cross_screen {
+                            (self.palette.accent_soft, self.palette.accent)
+                        } else {
+                            (self.palette.hover, self.palette.muted)
+                        };
+                        fill_round_blend(
+                            rgba,
+                            w,
+                            h,
+                            badge_rect,
+                            badge_rect.height / 2,
+                            bg.to_array(),
+                        );
+                        text::draw_ui_text(
+                            rgba,
+                            w,
+                            h,
+                            (badge_rect.x + badge_pad_x) as f32,
+                            text::y_for_center(cy as f32, badge_font),
+                            &badge_text,
+                            badge_font,
+                            fg.to_array(),
+                        );
+                        right_cursor = badge_rect.x - gap;
+                    }
+                }
+
+                // 左侧名称区域：加粗应用名 · 自动截断窗口标题
+                let text_left = row_rect.x + pad_x + icon_sz + gap;
+                let text_avail = (right_cursor - text_left).max(0) as f32;
+                if text_avail > 16.0 {
+                    let primary = win.primary_label();
+                    let secondary = win.secondary_title();
+                    let app_max = if secondary.is_some() {
+                        (text_avail * 0.45).max(60.0 * scale).min(text_avail)
+                    } else {
+                        text_avail
+                    };
+                    let drawn_app = text::truncate_with_ellipsis(primary, row_font, app_max);
+                    let app_w = text::measure_ui_width(&drawn_app, row_font).unwrap_or(0.0);
+                    text::draw_text_bold(
+                        rgba,
+                        w,
+                        h,
+                        text_left as f32,
+                        text::y_for_center(cy as f32, row_font),
+                        &drawn_app,
+                        row_font,
+                        if selected {
+                            self.palette.accent
+                        } else {
+                            self.palette.ink
+                        }
+                        .to_array(),
+                    );
+                    if let Some(title) = secondary {
+                        let sep = " · ";
+                        let sep_w = text::measure_ui_width(sep, row_font).unwrap_or(10.0);
+                        let rem = text_avail - app_w - sep_w;
+                        if rem > 20.0 {
+                            text::draw_ui_text(
+                                rgba,
+                                w,
+                                h,
+                                text_left as f32 + app_w,
+                                text::y_for_center(cy as f32, row_font),
+                                sep,
+                                row_font,
+                                self.palette.muted.to_array(),
+                            );
+                            let drawn_title = text::truncate_with_ellipsis(title, row_font, rem);
+                            text::draw_ui_text(
+                                rgba,
+                                w,
+                                h,
+                                text_left as f32 + app_w + sep_w,
+                                text::y_for_center(cy as f32, row_font),
+                                &drawn_title,
+                                row_font,
+                                self.palette.muted.to_array(),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 细滚动条指示
+            if picker.filtered.len() > layout.visible_rows && layout.visible_rows > 0 {
+                let track_w = (4.0 * scale).round().max(3.0) as i32;
+                let track_margin = (5.0 * scale).round() as i32;
+                let track_h = (list.height - track_margin * 2).max(16);
+                let total = picker.filtered.len() as f32;
+                let vis = layout.visible_rows as f32;
+                let thumb_h = ((track_h as f32 * (vis / total)).round() as i32).max(18);
+                let max_scroll = picker.filtered.len().saturating_sub(layout.visible_rows).max(1);
+                let ratio = (picker.scroll.min(max_scroll) as f32) / (max_scroll as f32);
+                let thumb_y =
+                    list.y + track_margin + ((track_h - thumb_h) as f32 * ratio).round() as i32;
+                fill_round_blend(
+                    rgba,
+                    w,
+                    h,
+                    IntRect {
+                        x: layout.panel.right() - track_w - track_margin,
+                        y: thumb_y,
+                        width: track_w,
+                        height: thumb_h,
+                    },
+                    track_w / 2,
+                    self.palette.line_strong.to_array(),
+                );
+            }
+        }
+
+        // 3. 底部快捷操作栏
+        let footer = layout.footer_rect;
+        for x in layout.panel.x + 1..layout.panel.right() - 1 {
+            blend(rgba, w, h, x, footer.y, self.palette.line.to_array());
+        }
+        let has_selection = !picker.filtered.is_empty();
+        let footer_font = (12.5 * scale).round().max(10.5);
+        let footer_icon = (15.0 * scale).round().max(13.0) as i32;
+        let btn_radius = (8.0 * scale).round() as i32;
+        for &(action, rect) in &layout.actions {
+            let hover = cursor_over(scene, rect);
+            let primary = action == WindowPickerAction::Preview && has_selection;
+            let shadow_on = action == WindowPickerAction::ShadowToggle && window.shadow_enabled;
+            let disabled = !has_selection && action != WindowPickerAction::ShadowToggle;
+            if primary {
+                let fill = if hover {
+                    self.palette.accent.gamma_multiply(0.90)
+                } else {
+                    self.palette.accent
+                };
+                fill_round_blend(rgba, w, h, rect, btn_radius, fill.to_array());
+            } else if shadow_on {
+                fill_round_blend(
+                    rgba,
+                    w,
+                    h,
+                    rect,
+                    btn_radius,
+                    self.palette.accent_soft.to_array(),
+                );
+            } else if hover && !disabled {
+                fill_round_blend(
+                    rgba,
+                    w,
+                    h,
+                    rect,
+                    btn_radius,
+                    self.palette.hover.to_array(),
+                );
+            }
+            let ink = if primary {
+                self.palette.on_accent
+            } else if disabled {
+                self.palette.muted
+            } else if shadow_on {
+                self.palette.accent
+            } else {
+                self.palette.ink
+            }
+            .to_array();
+            let icon = match action {
+                WindowPickerAction::Copy => IconName::Copy,
+                WindowPickerAction::Save => IconName::Save,
+                WindowPickerAction::Pin => IconName::Pin,
+                WindowPickerAction::Preview => IconName::Edit,
+                WindowPickerAction::ShadowToggle => IconName::Screen,
+                WindowPickerAction::Close => IconName::Close,
+            };
+            let label = picker_action_label(action, window.shadow_enabled);
+            let gap = (5.0 * scale).round() as i32;
+            let text_w = text::measure_ui_width(&label, footer_font).unwrap_or_default();
+            let total = footer_icon + gap + text_w.ceil() as i32;
+            let cy = rect.center().1;
+            if total + (8.0 * scale).round() as i32 <= rect.width {
+                let start = rect.center().0 - total / 2;
+                icons::draw_icon(
+                    rgba,
+                    w,
+                    h,
+                    icon,
+                    start + footer_icon / 2,
+                    cy,
+                    footer_icon,
+                    ink,
+                );
+                text::draw_ui_text(
+                    rgba,
+                    w,
+                    h,
+                    (start + footer_icon + gap) as f32,
+                    text::y_for_center(cy as f32, footer_font),
+                    &label,
+                    footer_font,
+                    ink,
+                );
+            } else {
+                icons::draw_icon(rgba, w, h, icon, rect.center().0, cy, footer_icon, ink);
+            }
+        }
+    }
+
+    fn text_tooltip_rect(&self, label: &str, anchor: IntRect, w: u32, h: u32) -> Option<IntRect> {
+        let metrics = self.metrics;
+        let font = metrics.menu_font;
+        let text_width = text::measure_ui_width(label, font)?;
+        let pad_x = metrics.badge_pad_x.max(8);
+        let pad_y = metrics.badge_pad_y.max(4);
+        let gap = metrics.badge_margin.max(6);
+        let width = (text_width.ceil() as i32 + pad_x * 2).max(24);
+        let height = text::line_height(font).ceil() as i32 + pad_y * 2;
+        place_tooltip(anchor, width, height, gap, (w as i32, h as i32))
+    }
+
+    fn draw_text_tooltip(&self, rgba: &mut [u8], w: u32, h: u32, label: &str, anchor: IntRect) {
+        let Some(panel) = self.text_tooltip_rect(label, anchor, w, h) else {
+            return;
+        };
+        let metrics = self.metrics;
+        let font = metrics.menu_font;
+        let pad_x = metrics.badge_pad_x.max(8);
+        draw_panel_chrome(
+            rgba,
+            w,
+            h,
+            panel,
+            panel.height / 2,
+            self.palette,
+            metrics.scale,
+        );
+        text::draw_ui_text(
+            rgba,
+            w,
+            h,
+            (panel.x + pad_x) as f32,
+            text::y_for_center(panel.center().1 as f32, font),
+            label,
+            font,
+            self.palette.ink.to_array(),
+        );
     }
 
     /// 脏矩形合成:只从暗幕恢复 `prev` 与当前场景的视觉差集,再重绘 chrome。
@@ -1736,7 +2933,11 @@ impl Composer {
         let screen = (self.width as i32, self.height as i32);
         let shadow_pad = panel_shadow_pad(self.metrics.scale);
         let annotating = overlay.draft.is_some() || overlay.text.is_some();
+        let prev_window = self.previous_window_bounds.replace(None);
         let mut dirty = self.dirty_rect(scene, Some(overlay), prev, screen, annotating);
+        if let Some(prev_win) = prev_window {
+            dirty = dirty.union(prev_win).clamp_to(screen);
+        }
         let style_bounds = self.style_bounds(scene, overlay);
         for bounds in [
             self.previous_style_bounds.replace(style_bounds),
@@ -1748,6 +2949,7 @@ impl Composer {
             dirty = dirty.union(bounds.inflate(shadow_pad)).clamp_to(screen);
         }
         let cursor_follow = !annotating
+            && prev_window.is_none()
             && !self.workspace_fixed
             && prev.is_some_and(|prev| {
                 prev.selection == scene.selection
@@ -3614,6 +4816,829 @@ fn paint_outline_band(
             }
         }
     }
+}
+
+/// 半透明混合版矩形外圈描边（供聚光灯外发光与内侧高光护边使用）。
+#[allow(clippy::too_many_arguments)]
+fn paint_outline_band_blend(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thickness: i32,
+    color: [u8; 4],
+) {
+    if thickness <= 0 || x1 < x0 || y1 < y0 || color[3] == 0 {
+        return;
+    }
+    for t in 0..thickness {
+        let left = x0 + t;
+        let right = x1 - t;
+        let top = y0 + t;
+        let bottom = y1 - t;
+        if left > right || top > bottom {
+            break;
+        }
+        for x in left..=right {
+            blend(rgba, w, h, x, top, color);
+            if bottom != top {
+                blend(rgba, w, h, x, bottom, color);
+            }
+        }
+        for y in (top + 1)..bottom {
+            blend(rgba, w, h, left, y, color);
+            if right != left {
+                blend(rgba, w, h, right, y, color);
+            }
+        }
+    }
+}
+
+// ---- 窗口模式布局（聚光灯信息胶囊、底部 Window HUD、单击锁定动作条、居中速搜抽屉） ----
+
+/// 底部极简 Window HUD 布局（绘制与引擎命中同源）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowHud {
+    pub panel: IntRect,
+    pub buttons: Vec<(WindowHudButton, IntRect)>,
+    pub(crate) labels: Vec<String>,
+    pub(crate) font: f32,
+    pub(crate) icon_size: i32,
+}
+
+/// 单击锁定态浮动窗口动作条布局（绘制与引擎命中同源）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowActionBar {
+    pub panel: IntRect,
+    pub buttons: Vec<(WindowBarButton, IntRect)>,
+}
+
+/// 居中跨屏窗口速搜抽屉布局（绘制、命中与 IME 光标同源）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowPickerLayout {
+    pub panel: IntRect,
+    pub search_rect: IntRect,
+    pub list_rect: IntRect,
+    pub visible_rows: usize,
+    pub rows: Vec<(usize, IntRect)>,
+    pub footer_rect: IntRect,
+    pub actions: Vec<(WindowPickerAction, IntRect)>,
+    pub close_rect: IntRect,
+}
+
+struct WindowInfoCapsuleLayout {
+    panel: IntRect,
+    font: f32,
+    dot_cx: i32,
+    app_x: i32,
+    app_label: String,
+    title_part: Option<(i32, i32, String)>,
+    dims_part: Option<(i32, i32, String)>,
+    badge_pill: Option<(IntRect, String, f32)>,
+}
+
+fn window_bar_tooltip(button: WindowBarButton, shadow_enabled: bool) -> String {
+    match button {
+        WindowBarButton::Copy => {
+            format!("{} · {MOD_LABEL}+C", i18n::t("selection.action.copy"))
+        }
+        WindowBarButton::Save => {
+            format!("{} · {MOD_LABEL}+S", i18n::t("selection.action.save"))
+        }
+        WindowBarButton::Pin => format!("{} · P", i18n::t("selection.action.pin")),
+        WindowBarButton::Preview => format!("{} · Enter", i18n::t("selection.window.preview")),
+        WindowBarButton::Ocr => i18n::t("selection.action.ocr"),
+        WindowBarButton::Qr => i18n::t("selection.action.qr"),
+        WindowBarButton::ShadowToggle => format!(
+            "{} · S",
+            i18n::t(if shadow_enabled {
+                "selection.window.shadow_on"
+            } else {
+                "selection.window.shadow_off"
+            })
+        ),
+    }
+}
+
+fn picker_action_label(action: WindowPickerAction, shadow_enabled: bool) -> String {
+    match action {
+        WindowPickerAction::Copy => i18n::t("selection.action.copy"),
+        WindowPickerAction::Save => i18n::t("selection.action.save"),
+        WindowPickerAction::Pin => i18n::t("selection.action.pin"),
+        WindowPickerAction::Preview => i18n::t("selection.action.annotate"),
+        WindowPickerAction::ShadowToggle => i18n::t(if shadow_enabled {
+            "selection.window.shadow_short_on"
+        } else {
+            "selection.window.shadow_short_off"
+        }),
+        WindowPickerAction::Close => "Esc".to_string(),
+    }
+}
+
+/// 底部居中极简 Window HUD：集成阴影开关徽标、全部窗口 (`Cmd/Ctrl+K`)、
+/// 切换区域框选 (`Space`) 与退出 (`Esc`)，窄屏下自动收缩不越界。
+pub fn window_hud(
+    metrics: ChromeMetrics,
+    screen: (u32, u32),
+    shadow_enabled: bool,
+    allow_region_switch: bool,
+) -> WindowHud {
+    let scale = metrics.scale;
+    let sw = screen.0 as i32;
+    let sh = screen.1 as i32;
+    let height = (38.0 * scale).round().max(34.0) as i32;
+    let font = (12.5 * scale).round().max(11.0);
+    let icon_size = (15.0 * scale).round().max(13.0) as i32;
+    let gap = (5.0 * scale).round() as i32;
+    let seg_pad = (12.0 * scale).round() as i32;
+    let outer_pad = (6.0 * scale).round() as i32;
+    let margin_bottom = (18.0 * scale).round() as i32;
+    let max_panel_w = (sw - (20.0 * scale).round() as i32).max(120.min(sw));
+
+    let full_items = |compact: bool| -> Vec<(WindowHudButton, String, bool)> {
+        let mut items = Vec::with_capacity(4);
+        let shadow_label = if compact {
+            i18n::t(if shadow_enabled {
+                "selection.window.shadow_short_on"
+            } else {
+                "selection.window.shadow_short_off"
+            })
+        } else {
+            format!(
+                "{} · S",
+                i18n::t(if shadow_enabled {
+                    "selection.window.shadow_on"
+                } else {
+                    "selection.window.shadow_off"
+                })
+            )
+        };
+        items.push((WindowHudButton::ShadowToggle, shadow_label, true));
+        let all_label = if compact {
+            i18n::t("selection.window.all_windows")
+        } else {
+            format!("{} · {MOD_LABEL}+K", i18n::t("selection.window.all_windows"))
+        };
+        items.push((WindowHudButton::AllWindows, all_label, true));
+        if allow_region_switch {
+            let region_label = if compact {
+                i18n::t("selection.window.switch_region")
+            } else {
+                format!("{} · Space", i18n::t("selection.window.switch_region"))
+            };
+            items.push((WindowHudButton::SwitchToRegion, region_label, true));
+        }
+        items.push((WindowHudButton::Cancel, "Esc".to_string(), false));
+        items
+    };
+
+    let measure_segments = |items: &[(WindowHudButton, String, bool)]| -> Vec<i32> {
+        items
+            .iter()
+            .map(|(_, label, has_icon)| {
+                let tw = text::measure_ui_width(label, font)
+                    .unwrap_or(font * 0.7 * label.chars().count() as f32)
+                    .ceil() as i32;
+                let icon_w = if *has_icon { icon_size + gap } else { 0 };
+                (seg_pad * 2 + icon_w + tw).max((42.0 * scale).round() as i32)
+            })
+            .collect()
+    };
+
+    let mut items = full_items(false);
+    let mut widths = measure_segments(&items);
+    if outer_pad * 2 + widths.iter().sum::<i32>() > max_panel_w {
+        items = full_items(true);
+        widths = measure_segments(&items);
+    }
+    let raw_sum: i32 = widths.iter().sum();
+    if outer_pad * 2 + raw_sum > max_panel_w && raw_sum > 0 {
+        let avail = (max_panel_w - outer_pad * 2).max(items.len() as i32 * 24);
+        for w in &mut widths {
+            *w = ((*w as i64 * avail as i64) / raw_sum as i64).max(24) as i32;
+        }
+    }
+    let panel_w = (outer_pad * 2 + widths.iter().sum::<i32>()).min(sw.max(1));
+    let panel = IntRect {
+        x: ((sw - panel_w) / 2).clamp(0, (sw - panel_w).max(0)),
+        y: (sh - height - margin_bottom).clamp(0, (sh - height).max(0)),
+        width: panel_w,
+        height: height.min(sh.max(1)),
+    };
+    let mut x = panel.x + outer_pad;
+    let mut buttons = Vec::with_capacity(items.len());
+    let mut labels = Vec::with_capacity(items.len());
+    for ((btn, label, _), seg_w) in items.into_iter().zip(widths) {
+        let rect = IntRect {
+            x,
+            y: panel.y,
+            width: seg_w.min((panel.right() - x).max(1)),
+            height: panel.height,
+        };
+        x += seg_w;
+        buttons.push((btn, rect));
+        labels.push(label);
+    }
+    WindowHud {
+        panel,
+        buttons,
+        labels,
+        font,
+        icon_size,
+    }
+}
+
+/// 窗口锁定态紧凑动作条：智能外置避让（底边 → 顶边 → 右侧 → 左侧 → 窗内底边），并避让底部 HUD。
+pub fn window_action_bar(
+    metrics: ChromeMetrics,
+    target: PhysicalRect,
+    screen: (u32, u32),
+    flags: FeatureFlags,
+    shadow_enabled: bool,
+    avoid_hud: Option<IntRect>,
+) -> WindowActionBar {
+    let scale = metrics.scale;
+    let sw = screen.0 as i32;
+    let sh = screen.1 as i32;
+    let height = metrics.bar_button;
+    let font = (metrics.bar_font * 0.94).round().max(11.0);
+    let icon_size = (20.0 * scale).round().max(16.0) as i32;
+    let gap = (5.0 * scale).round() as i32;
+    let pad_x = (12.0 * scale).round() as i32;
+
+    let mut kinds = Vec::with_capacity(7);
+    if flags.toolbar_copy {
+        kinds.push(WindowBarButton::Copy);
+    }
+    if flags.toolbar_save {
+        kinds.push(WindowBarButton::Save);
+    }
+    if flags.toolbar_pin && flags.pin_entry {
+        kinds.push(WindowBarButton::Pin);
+    }
+    kinds.push(WindowBarButton::Preview);
+    if flags.ocr_entry {
+        kinds.push(WindowBarButton::Ocr);
+    }
+    if flags.qr_entry {
+        kinds.push(WindowBarButton::Qr);
+    }
+    kinds.push(WindowBarButton::ShadowToggle);
+
+    let button_width = |button: WindowBarButton, compact: bool| -> i32 {
+        match button {
+            WindowBarButton::Preview if !compact => {
+                let label = i18n::t("selection.action.annotate");
+                let tw = text::measure_ui_width(&label, font)
+                    .unwrap_or(font * 0.7 * label.chars().count() as f32)
+                    .ceil() as i32;
+                (icon_size + gap + tw + pad_x * 2).max(metrics.bar_button * 2)
+            }
+            WindowBarButton::ShadowToggle if !compact => {
+                let label = i18n::t(if shadow_enabled {
+                    "selection.window.shadow_short_on"
+                } else {
+                    "selection.window.shadow_short_off"
+                });
+                let tw = text::measure_ui_width(&label, font)
+                    .unwrap_or(font * 0.7 * label.chars().count() as f32)
+                    .ceil() as i32;
+                (icon_size + gap + tw + pad_x * 2).max((metrics.bar_button as f32 * 1.8).round() as i32)
+            }
+            _ => metrics.bar_button,
+        }
+    };
+
+    let mut widths: Vec<i32> = kinds.iter().map(|&b| button_width(b, false)).collect();
+    if widths.iter().sum::<i32>() > sw - (16.0 * scale).round() as i32 {
+        widths = kinds.iter().map(|&b| button_width(b, true)).collect();
+    }
+    let panel_w = widths.iter().sum::<i32>().min(sw.max(1));
+    let margin = metrics.bar_margin;
+    let sel = IntRect::from(target);
+    let clamp_x = |x: i32| x.clamp(0, (sw - panel_w).max(0));
+    let clamp_y = |y: i32| y.clamp(0, (sh - height).max(0));
+    let centered_x = clamp_x(sel.x + (sel.width - panel_w) / 2);
+    let centered_y = clamp_y(sel.y + (sel.height - height) / 2);
+
+    let candidates = [
+        IntRect {
+            x: centered_x,
+            y: sel.bottom() + margin,
+            width: panel_w,
+            height,
+        },
+        IntRect {
+            x: centered_x,
+            y: sel.y - margin - height,
+            width: panel_w,
+            height,
+        },
+        IntRect {
+            x: sel.right() + margin,
+            y: centered_y,
+            width: panel_w,
+            height,
+        },
+        IntRect {
+            x: sel.x - margin - panel_w,
+            y: centered_y,
+            width: panel_w,
+            height,
+        },
+    ];
+    let fits = |r: IntRect| r.x >= 0 && r.y >= 0 && r.right() <= sw && r.bottom() <= sh;
+    let clear_of_hud = |r: IntRect| avoid_hud.is_none_or(|hud| !intersects(r, hud));
+    let clear_of_sel = |r: IntRect| !intersects(r, sel);
+
+    let panel = candidates
+        .iter()
+        .copied()
+        .find(|&r| fits(r) && clear_of_sel(r) && clear_of_hud(r))
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|&r| fits(r) && clear_of_sel(r))
+        })
+        .unwrap_or_else(|| {
+            let mut inside = IntRect {
+                x: centered_x,
+                y: clamp_y(sel.bottom() - height - margin),
+                width: panel_w,
+                height,
+            };
+            if let Some(hud) = avoid_hud {
+                if intersects(inside, hud) {
+                    inside.y = clamp_y(hud.y - height - (8.0 * scale).round() as i32);
+                }
+            }
+            inside
+        });
+
+    let mut x = panel.x;
+    let buttons = kinds
+        .into_iter()
+        .zip(widths)
+        .map(|(button, bw)| {
+            let rect = IntRect {
+                x,
+                y: panel.y,
+                width: bw.min((panel.right() - x).max(1)),
+                height: panel.height,
+            };
+            x += bw;
+            (button, rect)
+        })
+        .collect();
+    WindowActionBar { panel, buttons }
+}
+
+/// 窗口信息胶囊矩形（用于脏矩形边界计算与避让）。
+#[allow(clippy::too_many_arguments)]
+pub fn window_info_capsule_rect(
+    metrics: ChromeMetrics,
+    target: PhysicalRect,
+    window: &WorkspaceWindow,
+    overlap_stack: Option<(usize, usize)>,
+    locked: bool,
+    screen: (u32, u32),
+    avoid_bar: Option<IntRect>,
+    avoid_hud: Option<IntRect>,
+) -> Option<IntRect> {
+    window_info_capsule_layout(
+        metrics,
+        target,
+        window,
+        overlap_stack,
+        locked,
+        screen,
+        avoid_bar,
+        avoid_hud,
+    )
+    .map(|layout| layout.panel)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn window_info_capsule_layout(
+    metrics: ChromeMetrics,
+    target: PhysicalRect,
+    window: &WorkspaceWindow,
+    overlap_stack: Option<(usize, usize)>,
+    locked: bool,
+    screen: (u32, u32),
+    avoid_bar: Option<IntRect>,
+    avoid_hud: Option<IntRect>,
+) -> Option<WindowInfoCapsuleLayout> {
+    let scale = metrics.scale;
+    let sw = screen.0 as i32;
+    let sh = screen.1 as i32;
+    if sw <= 0 || sh <= 0 {
+        return None;
+    }
+    let font = metrics.badge_font;
+    let pill_font = (11.5 * scale).round().max(10.0);
+    let pad_x = (12.0 * scale).round() as i32;
+    let pad_y = (6.0 * scale).round() as i32;
+    let gap = (7.0 * scale).round() as i32;
+    let dot_r = (3.5 * scale).round().max(3.0) as i32;
+    let max_capsule_w = ((540.0 * scale).round() as i32)
+        .min(sw - (24.0 * scale).round() as i32)
+        .max(140.min(sw));
+
+    let badge_text = if let Some((pos, total)) = overlap_stack {
+        if total > 1 {
+            Some(format!(
+                "{pos}/{total} · {}",
+                i18n::t("selection.window.stack_hint")
+            ))
+        } else {
+            None
+        }
+    } else if locked {
+        Some(i18n::t("selection.window.locked"))
+    } else {
+        None
+    };
+
+    let (rw, rh) = window.dimensions();
+    let dims_str = format!("{rw} × {rh}");
+    let sep_w = text::measure_ui_width("·", font)
+        .unwrap_or(font * 0.45)
+        .ceil() as i32;
+    let dims_w = text::measure_ui_stable_width(&dims_str, font)
+        .unwrap_or(font * 0.65 * dims_str.len() as f32)
+        .ceil() as i32;
+    let badge_pad_x = (8.0 * scale).round() as i32;
+    let badge_w = badge_text.as_ref().map(|txt| {
+        let tw = text::measure_ui_width(txt, pill_font)
+            .unwrap_or(pill_font * 0.65 * txt.chars().count() as f32)
+            .ceil() as i32;
+        tw + badge_pad_x * 2
+    });
+
+    let fixed_left = pad_x + dot_r * 2 + gap;
+    let fixed_right = pad_x + badge_w.map(|bw| gap + bw).unwrap_or(0);
+    let dims_block = gap + sep_w + gap + dims_w;
+    let primary_raw = window.primary_label();
+    let secondary_raw = window.secondary_title();
+
+    let avail_for_names = (max_capsule_w - fixed_left - fixed_right - dims_block).max(40);
+    let app_max = if secondary_raw.is_some() {
+        (avail_for_names as f32 * 0.45).max(56.0 * scale).min(avail_for_names as f32)
+    } else {
+        avail_for_names as f32
+    };
+    let app_label = text::truncate_with_ellipsis(primary_raw, font, app_max);
+    let app_w = text::measure_ui_width(&app_label, font)
+        .unwrap_or(font * 0.65 * app_label.chars().count() as f32)
+        .ceil() as i32;
+
+    let title_str = secondary_raw.and_then(|title| {
+        let rem = avail_for_names - app_w - gap * 2 - sep_w;
+        if rem > (24.0 * scale).round() as i32 {
+            let truncated = text::truncate_with_ellipsis(title, font, rem as f32);
+            (!truncated.is_empty()).then_some(truncated)
+        } else {
+            None
+        }
+    });
+    let title_w = title_str
+        .as_ref()
+        .map(|s| {
+            text::measure_ui_width(s, font)
+                .unwrap_or(font * 0.65 * s.chars().count() as f32)
+                .ceil() as i32
+        })
+        .unwrap_or(0);
+
+    let include_dims = fixed_left
+        + app_w
+        + title_str.as_ref().map(|_| gap * 2 + sep_w + title_w).unwrap_or(0)
+        + dims_block
+        + fixed_right
+        <= max_capsule_w + 4;
+
+    let content_w = fixed_left
+        + app_w
+        + title_str.as_ref().map(|_| gap * 2 + sep_w + title_w).unwrap_or(0)
+        + if include_dims { dims_block } else { 0 }
+        + fixed_right;
+    let width = content_w.min(sw.max(1));
+    let height = (text::line_height(font).ceil() as i32 + pad_y * 2)
+        .max((30.0 * scale).round() as i32)
+        .min(sh.max(1));
+
+    let sel = IntRect::from(target);
+    let margin = (10.0 * scale).round() as i32;
+    let inner_margin = (10.0 * scale).round() as i32;
+    let base_x = sel.x.clamp(
+        (8.0 * scale).round() as i32,
+        (sw - width - (8.0 * scale).round() as i32).max(0),
+    );
+    let clear = |r: IntRect| {
+        r.x >= 0
+            && r.y >= 0
+            && r.right() <= sw
+            && r.bottom() <= sh
+            && avoid_bar.is_none_or(|bar| !intersects(r, bar))
+            && avoid_hud.is_none_or(|hud| !intersects(r, hud))
+    };
+    let above = IntRect {
+        x: base_x,
+        y: sel.y - height - margin,
+        width,
+        height,
+    };
+    let inside_top = IntRect {
+        x: (sel.x + inner_margin).clamp(0, (sw - width).max(0)),
+        y: (sel.y + inner_margin).clamp(0, (sh - height).max(0)),
+        width,
+        height,
+    };
+    let below = IntRect {
+        x: base_x,
+        y: sel.bottom() + margin,
+        width,
+        height,
+    };
+    let panel = if clear(above) {
+        above
+    } else if sel.height >= height + inner_margin * 2 && clear(inside_top) {
+        inside_top
+    } else if clear(below) {
+        below
+    } else {
+        IntRect {
+            x: base_x,
+            y: inside_top.y.clamp(0, (sh - height).max(0)),
+            width,
+            height,
+        }
+    };
+
+    let mut x = panel.x + pad_x;
+    let dot_cx = x + dot_r;
+    x += dot_r * 2 + gap;
+    let app_x = x;
+    x += app_w;
+    let title_part = title_str.map(|t| {
+        x += gap;
+        let sep_x = x;
+        x += sep_w + gap;
+        let tx = x;
+        x += title_w;
+        (sep_x, tx, t)
+    });
+    let dims_part = if include_dims {
+        x += gap;
+        let sep_x = x;
+        x += sep_w + gap;
+        let dx = x;
+        x += dims_w;
+        Some((sep_x, dx, dims_str))
+    } else {
+        None
+    };
+    let badge_pill = match (badge_text, badge_w) {
+        (Some(txt), Some(bw)) => {
+            let pill_h = (height - (8.0 * scale).round() as i32).max(18);
+            let pill_rect = IntRect {
+                x: (x + gap).min((panel.right() - pad_x - bw).max(panel.x)),
+                y: panel.center().1 - pill_h / 2,
+                width: bw,
+                height: pill_h,
+            };
+            Some((pill_rect, txt, pill_font))
+        }
+        _ => None,
+    };
+
+    Some(WindowInfoCapsuleLayout {
+        panel,
+        font,
+        dot_cx,
+        app_x,
+        app_label,
+        title_part,
+        dims_part,
+        badge_pill,
+    })
+}
+
+/// 居中跨屏窗口速搜抽屉布局（最大宽 560pt，支持滚动与窄屏自适应）。
+pub fn window_picker_layout(
+    metrics: ChromeMetrics,
+    screen: (u32, u32),
+    total_filtered: usize,
+    scroll: usize,
+    shadow_enabled: bool,
+    flags: FeatureFlags,
+) -> WindowPickerLayout {
+    let scale = metrics.scale;
+    let sw = screen.0 as i32;
+    let sh = screen.1 as i32;
+    let margin_x = (24.0 * scale).round() as i32;
+    let panel_w = ((560.0 * scale).round() as i32)
+        .min((sw - margin_x * 2).max(240.min(sw)))
+        .max(180.min(sw));
+    let search_h = (52.0 * scale).round().max(42.0) as i32;
+    let footer_h = (50.0 * scale).round().max(42.0) as i32;
+    let row_h = (46.0 * scale).round().max(38.0) as i32;
+    let list_pad = (8.0 * scale).round() as i32;
+    let max_panel_h = (sh - (64.0 * scale).round() as i32).max(search_h + footer_h + row_h + list_pad * 2);
+    let max_rows_by_screen = ((max_panel_h - search_h - footer_h - list_pad * 2) / row_h).clamp(1, 7) as usize;
+    let visible_rows = if total_filtered == 0 {
+        1
+    } else {
+        total_filtered.min(max_rows_by_screen)
+    };
+    let list_h = (visible_rows as i32 * row_h + list_pad * 2)
+        .max((72.0 * scale).round() as i32);
+    let anchor_list_h = (max_rows_by_screen as i32 * row_h + list_pad * 2)
+        .max((72.0 * scale).round() as i32);
+    let panel_h = (search_h + list_h + footer_h).min(sh.max(1));
+    let anchor_panel_h = (search_h + anchor_list_h + footer_h).min(sh.max(1));
+    let panel_x = ((sw - panel_w) / 2).clamp(0, (sw - panel_w).max(0));
+    // 顶部按最大展开高度锚定，避免输入过滤导致搜索框与 IME 光标上下跳动。
+    let panel_y = (((sh - anchor_panel_h) * 42) / 100).clamp(0, (sh - panel_h).max(0));
+    let panel = IntRect {
+        x: panel_x,
+        y: panel_y,
+        width: panel_w,
+        height: panel_h,
+    };
+    let search_rect = IntRect {
+        x: panel.x,
+        y: panel.y,
+        width: panel.width,
+        height: search_h.min(panel.height),
+    };
+    let footer_rect = IntRect {
+        x: panel.x,
+        y: (panel.bottom() - footer_h).max(search_rect.bottom()),
+        width: panel.width,
+        height: (panel.bottom() - (panel.bottom() - footer_h).max(search_rect.bottom())).max(1),
+    };
+    let list_rect = IntRect {
+        x: panel.x,
+        y: search_rect.bottom(),
+        width: panel.width,
+        height: (footer_rect.y - search_rect.bottom()).max(0),
+    };
+
+    let close_w = (40.0 * scale).round() as i32;
+    let close_h = (24.0 * scale).round() as i32;
+    let close_rect = IntRect {
+        x: search_rect.right() - close_w - (14.0 * scale).round() as i32,
+        y: search_rect.center().1 - close_h / 2,
+        width: close_w,
+        height: close_h,
+    };
+
+    let row_pad_x = (10.0 * scale).round() as i32;
+    let row_gap = (2.0 * scale).round() as i32;
+    let max_scroll = total_filtered.saturating_sub(max_rows_by_screen);
+    let start = scroll.min(max_scroll);
+    let mut rows = Vec::new();
+    for offset in 0..max_rows_by_screen {
+        let idx = start + offset;
+        if idx >= total_filtered {
+            break;
+        }
+        let ry = list_rect.y + list_pad + offset as i32 * row_h;
+        if ry + row_h > list_rect.bottom() + 2 {
+            break;
+        }
+        rows.push((
+            idx,
+            IntRect {
+                x: list_rect.x + row_pad_x,
+                y: ry + row_gap,
+                width: (list_rect.width - row_pad_x * 2).max(1),
+                height: (row_h - row_gap * 2).max(1),
+            },
+        ));
+    }
+
+    // 底部操作按钮：左侧阴影开关，右侧 复制 / 保存 / 贴图 / 标注预览(主强调色)
+    let btn_h = (32.0 * scale).round().max(26.0) as i32;
+    let btn_y = footer_rect.center().1 - btn_h / 2;
+    let footer_font = (12.5 * scale).round().max(10.5);
+    let footer_icon = (15.0 * scale).round().max(13.0) as i32;
+    let btn_pad = (10.0 * scale).round() as i32;
+    let btn_gap = (6.0 * scale).round() as i32;
+    let measure_btn = |action: WindowPickerAction| -> i32 {
+        let label = picker_action_label(action, shadow_enabled);
+        let tw = text::measure_ui_width(&label, footer_font)
+            .unwrap_or(footer_font * 0.65 * label.chars().count() as f32)
+            .ceil() as i32;
+        footer_icon + (5.0 * scale).round() as i32 + tw + btn_pad * 2
+    };
+
+    let mut actions = Vec::with_capacity(5);
+    let shadow_w = measure_btn(WindowPickerAction::ShadowToggle);
+    let shadow_rect = IntRect {
+        x: footer_rect.x + (12.0 * scale).round() as i32,
+        y: btn_y,
+        width: shadow_w.min(footer_rect.width / 3),
+        height: btn_h,
+    };
+    actions.push((WindowPickerAction::ShadowToggle, shadow_rect));
+
+    let mut right_actions = Vec::with_capacity(4);
+    if flags.toolbar_copy {
+        right_actions.push(WindowPickerAction::Copy);
+    }
+    if flags.toolbar_save {
+        right_actions.push(WindowPickerAction::Save);
+    }
+    if flags.toolbar_pin && flags.pin_entry {
+        right_actions.push(WindowPickerAction::Pin);
+    }
+    right_actions.push(WindowPickerAction::Preview);
+
+    let right_widths: Vec<i32> = right_actions.iter().map(|&a| measure_btn(a)).collect();
+    let total_right: i32 =
+        right_widths.iter().sum::<i32>() + btn_gap * right_actions.len().saturating_sub(1) as i32;
+    let avail_right = (footer_rect.right() - (12.0 * scale).round() as i32 - shadow_rect.right() - btn_gap).max(40);
+    let compact_right = total_right > avail_right;
+    let icon_btn_w = (34.0 * scale).round().max(28.0) as i32;
+    let mut cursor_x = footer_rect.right() - (12.0 * scale).round() as i32;
+    let mut placed_right = Vec::with_capacity(right_actions.len());
+    for (&action, &full_w) in right_actions.iter().rev().zip(right_widths.iter().rev()) {
+        let w = if compact_right && action != WindowPickerAction::Preview {
+            icon_btn_w
+        } else {
+            full_w.min(avail_right)
+        };
+        cursor_x -= w;
+        if cursor_x < shadow_rect.right() + btn_gap {
+            break;
+        }
+        placed_right.push((
+            action,
+            IntRect {
+                x: cursor_x,
+                y: btn_y,
+                width: w,
+                height: btn_h,
+            },
+        ));
+        cursor_x -= btn_gap;
+    }
+    placed_right.reverse();
+    actions.extend(placed_right);
+
+    WindowPickerLayout {
+        panel,
+        search_rect,
+        list_rect,
+        visible_rows: max_rows_by_screen,
+        rows,
+        footer_rect,
+        actions,
+        close_rect,
+    }
+}
+
+/// 窗口速搜抽屉搜索框内文本光标左上角（物理像素），供三端壳定位中文 IME 候选框。
+pub fn window_picker_caret(
+    metrics: ChromeMetrics,
+    screen: (u32, u32),
+    query: &str,
+    composition: &str,
+) -> (i32, i32) {
+    let scale = metrics.scale;
+    let layout = window_picker_layout(
+        metrics,
+        screen,
+        0,
+        0,
+        true,
+        FeatureFlags::default(),
+    );
+    let search = layout.search_rect;
+    let search_icon_sz = (18.0 * scale).round().max(14.0) as i32;
+    let search_pad = (16.0 * scale).round() as i32;
+    let search_font = (15.0 * scale).round().max(12.0);
+    let input_x = search.x + search_pad + search_icon_sz + (10.0 * scale).round() as i32;
+    let input_max_x = (layout.close_rect.x - (8.0 * scale).round() as i32).max(input_x);
+    let combined = format!("{query}{composition}");
+    let width = if combined.is_empty() {
+        0.0
+    } else {
+        text::measure_ui_width(&combined, search_font)
+            .unwrap_or(search_font * 0.65 * combined.chars().count() as f32)
+    };
+    let caret_x = (input_x + width.ceil() as i32).clamp(input_x, input_max_x);
+    let (caret_top, _) = text::caret_span(search_font);
+    let input_y = text::y_for_center(search.center().1 as f32, search_font);
+    let caret_y = (input_y + caret_top).round() as i32;
+    (caret_x, caret_y)
 }
 
 fn halo_for_palette(palette: Palette) -> [u8; 4] {
@@ -6746,14 +8771,366 @@ mod tests {
         );
     }
 
+    fn sample_window(
+        id: &str,
+        app_name: &str,
+        title: &str,
+        monitor_label: &str,
+        rect: Option<PhysicalRect>,
+    ) -> WorkspaceWindow {
+        WorkspaceWindow {
+            id: id.into(),
+            app_name: app_name.into(),
+            title: title.into(),
+            monitor_id: "display-1".into(),
+            monitor_label: monitor_label.into(),
+            raw_width: rect.map(|r| r.width).unwrap_or(1280),
+            raw_height: rect.map(|r| r.height).unwrap_or(720),
+            rect,
+        }
+    }
+
     #[test]
-    fn workspace_window_candidates_draw_outlines_for_unhovered_windows() {
-        let source = [90, 110, 130, 255];
-        let frame = solid_frame(400, 300, source);
+    fn window_spotlight_removes_unhovered_clutter_and_punches_bright_hole() {
+        let source = [120, 150, 180, 255];
+        let frame = solid_frame(900, 600, source);
         let composer = Composer::new(&frame).unwrap();
         let scene = Scene {
             selection: None,
             cursor: (20, 20),
+            cursor_valid: true,
+            flags: FeatureFlags {
+                magnifier: false,
+                ..FeatureFlags::default()
+            },
+            toolbar_visible: false,
+            menu_open: false,
+            menu_anchor: (0, 0),
+            more_open: false,
+            snap_highlight: None,
+            snap_kind: None,
+            menu_scroll: 0,
+        };
+        let win_a = sample_window(
+            "a",
+            "VS Code",
+            "composer.rs — Cropmark Workspace Redesign Very Long Window Title For Ellipsis",
+            "Display 1",
+            Some(PhysicalRect {
+                x: 80,
+                y: 90,
+                width: 300,
+                height: 220,
+            }),
+        );
+        let win_b = sample_window(
+            "b",
+            "Terminal",
+            "zsh",
+            "Display 1",
+            Some(PhysicalRect {
+                x: 480,
+                y: 120,
+                width: 280,
+                height: 200,
+            }),
+        );
+        let windows = [win_a, win_b];
+        let base_dimmed = composer.dimmed.clone();
+
+        // 1. 无聚焦窗口时：绝不在未悬停窗口边缘画杂乱线框，窗口边缘与内部均保持纯粹暗幕。
+        let no_focus = WindowOverlay {
+            windows: &windows,
+            focused: None,
+            locked: false,
+            overlap_stack: None,
+            shadow_enabled: true,
+            allow_region_switch: true,
+            picker: None,
+        };
+        let out_idle = composer.compose_window(&scene, &no_focus);
+        assert_eq!(
+            composite_pixel(&out_idle, 900, 80, 150),
+            composite_pixel(&base_dimmed, 900, 80, 150),
+            "unhovered window border must NOT be drawn"
+        );
+        assert_eq!(
+            composite_pixel(&out_idle, 900, 480, 180),
+            composite_pixel(&base_dimmed, 900, 480, 180),
+            "second unhovered window border must NOT be drawn"
+        );
+
+        // 2. 聚焦窗口 0 时：内部 100% 原始清晰像素（聚光灯挖洞），窗外保持暗幕，
+        //    窗口 1 仍无杂乱线框，窗口 0 边缘绘制高对比强调光圈，且信息胶囊与底部 HUD 均在屏内。
+        let focused = WindowOverlay {
+            windows: &windows,
+            focused: Some(0),
+            locked: false,
+            overlap_stack: Some((1, 3)),
+            shadow_enabled: true,
+            allow_region_switch: true,
+            picker: None,
+        };
+        let out_focused = composer.compose_window(&scene, &focused);
+        assert_eq!(
+            composite_pixel(&out_focused, 900, 200, 200),
+            source,
+            "spotlight interior must preserve 100% original pixels"
+        );
+        assert_eq!(
+            composite_pixel(&out_focused, 900, 480, 180),
+            composite_pixel(&base_dimmed, 900, 480, 180),
+            "non-focused sibling window must stay dimmed without clutter border"
+        );
+        assert_ne!(
+            composite_pixel(&out_focused, 900, 80, 200),
+            source,
+            "spotlight border must draw accent ring"
+        );
+
+        let hud = window_hud(composer.metrics, (900, 600), true, true);
+        assert!(hud.panel.x >= 0 && hud.panel.right() <= 900);
+        assert!(hud.panel.y >= 0 && hud.panel.bottom() <= 600);
+        let capsule = window_info_capsule_rect(
+            composer.metrics,
+            windows[0].rect.unwrap(),
+            &windows[0],
+            Some((1, 3)),
+            false,
+            (900, 600),
+            None,
+            Some(hud.panel),
+        )
+        .expect("info capsule");
+        assert!(capsule.x >= 0 && capsule.right() <= 900);
+        assert!(capsule.y >= 0 && capsule.bottom() <= 600);
+
+        // 窄屏下 HUD 与信息胶囊自动收缩且不越界
+        let narrow_hud = window_hud(composer.metrics, (320, 240), true, true);
+        assert!(narrow_hud.panel.x >= 0 && narrow_hud.panel.right() <= 320);
+        assert!(narrow_hud.panel.y >= 0 && narrow_hud.panel.bottom() <= 240);
+
+        // 速搜抽屉：不同匹配数下搜索栏纵向锚定不变，且光标始终落在搜索栏内部。
+        let ref_search = window_picker_layout(
+            composer.metrics,
+            (900, 600),
+            0,
+            0,
+            true,
+            FeatureFlags::default(),
+        )
+        .search_rect;
+        for count in [0usize, 1, 3, 7, 20] {
+            let layout = window_picker_layout(
+                composer.metrics,
+                (900, 600),
+                count,
+                0,
+                true,
+                FeatureFlags::default(),
+            );
+            assert_eq!(
+                layout.search_rect, ref_search,
+                "picker search_rect must stay anchored for count={count}"
+            );
+            let (cx, cy) = window_picker_caret(composer.metrics, (900, 600), "Code", "中文");
+            assert!(
+                layout.search_rect.contains(cx, cy),
+                "picker caret ({cx}, {cy}) must lie inside search_rect {:?} for count={count}",
+                layout.search_rect
+            );
+        }
+    }
+
+    #[test]
+    fn window_compose_into_dirty_matches_full_compose_byte_for_byte() {
+        let frame = solid_frame(960, 640, [110, 130, 155, 255]);
+        let composer = Composer::new(&frame).unwrap();
+        let windows = [
+            sample_window(
+                "w1",
+                "Code",
+                "src-tauri/src/capture/selection/composer.rs",
+                "Display 1",
+                Some(PhysicalRect {
+                    x: 90,
+                    y: 100,
+                    width: 340,
+                    height: 240,
+                }),
+            ),
+            sample_window(
+                "w2",
+                "Safari",
+                "Cropmark Documentation",
+                "Display 1",
+                Some(PhysicalRect {
+                    x: 470,
+                    y: 140,
+                    width: 360,
+                    height: 260,
+                }),
+            ),
+            sample_window(
+                "w3",
+                "Finder",
+                "Screenshots",
+                "Display 2",
+                None,
+            ),
+        ];
+        let base_scene = |cursor: (i32, i32)| Scene {
+            selection: None,
+            cursor,
+            cursor_valid: true,
+            flags: FeatureFlags {
+                magnifier: false,
+                ..FeatureFlags::default()
+            },
+            toolbar_visible: false,
+            menu_open: false,
+            menu_anchor: (0, 0),
+            more_open: false,
+            snap_highlight: None,
+            snap_kind: None,
+            menu_scroll: 0,
+        };
+
+        let mut incremental = vec![0u8; frame.rgba.len()];
+        let mut prev_scene: Option<Scene> = None;
+
+        let hud = window_hud(composer.metrics, (960, 640), true, true);
+        let locked_bar = window_action_bar(
+            composer.metrics,
+            windows[1].rect.unwrap(),
+            (960, 640),
+            FeatureFlags::default(),
+            true,
+            Some(hud.panel),
+        );
+        let bar_hover_pt = locked_bar.buttons[0].1.center();
+
+        let steps: Vec<(Scene, WindowOverlay)> = vec![
+            (
+                base_scene((20, 20)),
+                WindowOverlay {
+                    windows: &windows,
+                    focused: None,
+                    locked: false,
+                    overlap_stack: None,
+                    shadow_enabled: true,
+                    allow_region_switch: true,
+                    picker: None,
+                },
+            ),
+            (
+                base_scene((180, 180)),
+                WindowOverlay {
+                    windows: &windows,
+                    focused: Some(0),
+                    locked: false,
+                    overlap_stack: Some((1, 2)),
+                    shadow_enabled: true,
+                    allow_region_switch: true,
+                    picker: None,
+                },
+            ),
+            (
+                base_scene((550, 220)),
+                WindowOverlay {
+                    windows: &windows,
+                    focused: Some(1),
+                    locked: false,
+                    overlap_stack: None,
+                    shadow_enabled: true,
+                    allow_region_switch: true,
+                    picker: None,
+                },
+            ),
+            (
+                base_scene(bar_hover_pt),
+                WindowOverlay {
+                    windows: &windows,
+                    focused: Some(1),
+                    locked: true,
+                    overlap_stack: None,
+                    shadow_enabled: true,
+                    allow_region_switch: true,
+                    picker: None,
+                },
+            ),
+            (
+                base_scene((550, 220)),
+                WindowOverlay {
+                    windows: &windows,
+                    focused: Some(1),
+                    locked: true,
+                    overlap_stack: None,
+                    shadow_enabled: false,
+                    allow_region_switch: true,
+                    picker: None,
+                },
+            ),
+            (
+                base_scene((480, 300)),
+                WindowOverlay {
+                    windows: &windows,
+                    focused: Some(0),
+                    locked: false,
+                    overlap_stack: None,
+                    shadow_enabled: false,
+                    allow_region_switch: true,
+                    picker: Some(WindowPickerOverlay {
+                        query: "Fi".into(),
+                        composition: "nd".into(),
+                        filtered: vec![0, 2],
+                        selected: 1,
+                        scroll: 0,
+                        hovered_row: Some(0),
+                    }),
+                },
+            ),
+            (
+                base_scene((480, 300)),
+                WindowOverlay {
+                    windows: &windows,
+                    focused: None,
+                    locked: false,
+                    overlap_stack: None,
+                    shadow_enabled: false,
+                    allow_region_switch: true,
+                    picker: Some(WindowPickerOverlay {
+                        query: "zzz-not-found".into(),
+                        composition: String::new(),
+                        filtered: vec![],
+                        selected: 0,
+                        scroll: 0,
+                        hovered_row: None,
+                    }),
+                },
+            ),
+        ];
+
+        for (idx, (scene, win_overlay)) in steps.iter().enumerate() {
+            let dirty = composer.compose_into_dirty_window(
+                scene,
+                win_overlay,
+                &mut incremental,
+                prev_scene.as_ref(),
+            );
+            assert!(dirty.width > 0 && dirty.height > 0, "step {idx} dirty empty");
+            let full = composer.compose_window(scene, win_overlay);
+            assert_eq!(
+                incremental, full,
+                "step {idx}: compose_into_dirty_window must be byte-identical to compose_window"
+            );
+            prev_scene = Some(*scene);
+        }
+
+        // Space 切换回 Region 态再切回 Window 态：脏矩形同样保持零残影逐字节一致！
+        let region_scene = Scene {
+            selection: None,
+            cursor: (260, 220),
             cursor_valid: true,
             flags: FeatureFlags::default(),
             toolbar_visible: false,
@@ -6765,29 +9142,39 @@ mod tests {
             menu_scroll: 0,
         };
         let annotations = [];
-        let overlay = annotation_overlay(&annotations, None, None, 0);
-        let windows = [WorkspaceWindow {
-            id: "w".into(),
-            title: "Window".into(),
-            rect: PhysicalRect {
-                x: 40,
-                y: 30,
-                width: 120,
-                height: 80,
-            },
-        }];
-        let base = composer.compose(&scene);
-        let mut out = vec![0; frame.rgba.len()];
-        composer.compose_into_workspace(&scene, &overlay, &windows, None, &mut out);
-        assert_ne!(
-            composite_pixel(&out, 400, 40, 70),
-            composite_pixel(&base, 400, 40, 70),
-            "window outline must be visible"
+        let ann_overlay = annotation_overlay(&annotations, None, None, 0);
+        composer.compose_into_dirty(
+            &region_scene,
+            &ann_overlay,
+            &mut incremental,
+            prev_scene.as_ref(),
         );
-        // 窗口内部不加填充也不挖洞:与仅压暗的基础合成一致。
+        let full_region = composer.compose_with_overlay(&region_scene, &ann_overlay);
         assert_eq!(
-            composite_pixel(&out, 400, 100, 70),
-            composite_pixel(&base, 400, 100, 70)
+            incremental, full_region,
+            "Window -> Region transition via compose_into_dirty must leave zero window chrome artifacts"
+        );
+        prev_scene = Some(region_scene);
+
+        let back_to_win = WindowOverlay {
+            windows: &windows,
+            focused: Some(0),
+            locked: false,
+            overlap_stack: None,
+            shadow_enabled: true,
+            allow_region_switch: true,
+            picker: None,
+        };
+        composer.compose_into_dirty_window(
+            &steps[1].0,
+            &back_to_win,
+            &mut incremental,
+            prev_scene.as_ref(),
+        );
+        let full_back = composer.compose_window(&steps[1].0, &back_to_win);
+        assert_eq!(
+            incremental, full_back,
+            "Region -> Window transition via compose_into_dirty_window must match full compose"
         );
     }
 
