@@ -195,6 +195,11 @@ pub struct PreviewView {
     tool_island_rect: Rect,
     transform_history: Vec<TransformRecord>,
     transform_position: usize,
+    /// R8: 跨帧持久化跟踪输入法组合态（收到非空 Preedit 置 true，Commit/空 Preedit 置 false），
+    /// 防止候选框交互期间误截 Enter/Esc 或因短暂失焦提前关闭文本框。
+    ime_composing: bool,
+    /// 当前帧是否处于 IME 保护窗口（进入本帧前在组合态，或本帧收到任一 ImeEvent）。
+    ime_active_frame: bool,
     dirty: bool,
 }
 
@@ -235,6 +240,8 @@ impl PreviewView {
             tool_island_rect: Rect::NOTHING,
             transform_history: Vec::new(),
             transform_position: 0,
+            ime_composing: false,
+            ime_active_frame: false,
             dirty: true,
         }
     }
@@ -353,6 +360,8 @@ impl PreviewView {
         self.loaded = true;
         self.load_error = None;
         self.note = None;
+        self.ime_composing = false;
+        self.ime_active_frame = false;
         self.dirty = true;
         // 打开即取字/二维码由运行时在此之后调用 `show_ocr`/`show_qr`。
     }
@@ -727,10 +736,46 @@ fn tool_mask(tools: &RegionTools) -> Vec<ToolId> {
     enabled
 }
 
+/// 根据当前帧的 egui 事件流更新跨帧 IME 组合态（R8）。
+///
+/// 返回 `(active_this_frame, next_composing)`:
+/// - `active_this_frame`：进入本帧时已在组合态，或本帧包含任一 `Event::Ime(_)`
+///   （含提交瞬间的 `Commit`），本帧不得将 `Enter`/`Esc`/短暂失焦视作确认或关闭文本框；
+/// - `next_composing`：持久化至下一帧的组合态——非空 `Preedit` 置 `true`，
+///   `Commit`/空 `Preedit`/`Disabled` 置 `false`，其余事件保持原态。
+pub(crate) fn advance_ime_composing(was_composing: bool, events: &[egui::Event]) -> (bool, bool) {
+    let mut composing = was_composing;
+    let mut saw_ime_event = false;
+    for event in events {
+        if let egui::Event::Ime(ime) = event {
+            saw_ime_event = true;
+            match ime {
+                egui::ImeEvent::Preedit { text, .. } => {
+                    composing = !text.is_empty();
+                }
+                egui::ImeEvent::Commit(_) => {
+                    composing = false;
+                }
+                _ => {}
+            }
+        }
+    }
+    (was_composing || saw_ime_event || composing, composing)
+}
+
 /// 画整个预览窗口。返回需要运行时执行的动作。
 pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
     view.upload_pending(root.ctx());
     view.reconcile_inspector();
+    if view.editor.text.is_some() {
+        let (active, next) =
+            root.input(|input| advance_ime_composing(view.ime_composing, &input.events));
+        view.ime_active_frame = active;
+        view.ime_composing = next;
+    } else {
+        view.ime_composing = false;
+        view.ime_active_frame = false;
+    }
     let palette = Palette::from_ui(root);
     let mut commands: Vec<PreviewCommand> = Vec::new();
     let mut close = false;
@@ -802,9 +847,13 @@ fn keyboard(
 
     // Esc 与裁剪 Enter 先处理；裁剪模式随后整体让位，避免 Ctrl+S/Z/Delete
     // 等快捷键在选区调整期间生效（旧版 cropping 分支只认 Enter/Esc）。
-    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+    // R8: 文本框处于 IME 组合态时不得抢占 Escape，让输入法先取消候选词。
+    let ime_guard_esc = view.editor.text.is_some() && view.ime_active_frame;
+    if !ime_guard_esc && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
         if view.editor.text.is_some() {
             view.editor.cancel_text();
+            view.ime_composing = false;
+            view.ime_active_frame = false;
         } else if view.crop.is_some() {
             view.exit_crop();
         } else if view.editor.more_open {
@@ -2576,27 +2625,29 @@ fn text_editor(ui: &mut Ui, view: &mut PreviewView, view_transform: FrameView, c
     let id = ui.make_persistent_id("preview-text-editor");
     let focus_requested = view.editor.take_text_focus_request();
     let was_focused = view.editor.text_focus;
-    // 任一 IME 事件（预编辑/提交/删除周边）都说明这一帧的 Enter 属于输入法，
-    // 不能当作确认提交。
-    let composing = ui.input(|input| {
-        input
-            .events
-            .iter()
-            .any(|event| matches!(event, egui::Event::Ime(_)))
-    });
+    // R8: 跨帧 IME 组合保护——组合期间以及提交同帧绝不抢占 Enter/Esc 或误把
+    // 候选框交互导致的短暂失焦当成确认关闭文本框。
+    let composing = view.ime_active_frame;
     // 输入法组合期间不抢 Enter/Esc：候选确认键必须先交给 IME。
     let focused_before = ui.memory(|memory| memory.has_focus(id));
     let mut commit = false;
     let mut cancel = false;
-    if focused_before && !composing {
-        // Enter 提交、Shift+Enter 换行；consume_key 会忽略额外 Shift，
-        // 所以先用当前修饰键区分，避免把 Shift+Enter 当成提交。
-        let shift = ui.input(|input| input.modifiers.shift);
-        if !shift && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
-            commit = true;
-        }
-        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-            cancel = true;
+    if focused_before {
+        if composing {
+            // R8: IME 组合态/提交同帧内消费 Enter/Esc，防止 TextEdit 插入多余换行
+            // 或因 Esc 自行 surrender_focus 导致下一帧误判失焦关闭文本框。
+            let _ = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+            let _ = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        } else {
+            // Enter 提交、Shift+Enter 换行；consume_key 会忽略额外 Shift，
+            // 所以先用当前修饰键区分，避免把 Shift+Enter 当成提交。
+            let shift = ui.input(|input| input.modifiers.shift);
+            if !shift && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
+                commit = true;
+            }
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                cancel = true;
+            }
         }
     }
     let Some(draft) = view.editor.text.as_mut() else {
@@ -2612,7 +2663,7 @@ fn text_editor(ui: &mut Ui, view: &mut PreviewView, view_transform: FrameView, c
             .desired_width(rect.width())
             .hint_text(i18n::t("preview.text_placeholder")),
     );
-    if focus_requested {
+    if focus_requested || (was_focused && !response.has_focus() && composing) {
         response.request_focus();
     }
     let buttons = Rect::from_min_size(
@@ -2630,16 +2681,22 @@ fn text_editor(ui: &mut Ui, view: &mut PreviewView, view_transform: FrameView, c
         });
     });
     let focused_now = response.has_focus();
-    view.editor.text_focus = focused_now || focus_requested;
+    view.editor.text_focus = focused_now || focus_requested || (was_focused && composing);
     if commit {
         view.editor.commit_text();
+        view.ime_composing = false;
+        view.ime_active_frame = false;
         view.dirty = true;
     } else if cancel {
         view.editor.cancel_text();
+        view.ime_composing = false;
+        view.ime_active_frame = false;
         view.dirty = true;
     } else if was_focused && !focused_now && !composing {
         // 与旧版失焦提交一致：点击画布/其他控件离开输入框时保留已输入文字。
         view.editor.commit_text();
+        view.ime_composing = false;
+        view.ime_active_frame = false;
         view.dirty = true;
     }
 }

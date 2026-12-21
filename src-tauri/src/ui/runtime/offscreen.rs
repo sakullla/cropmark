@@ -180,6 +180,159 @@ fn sample_frame() -> crate::capture::buffer::Frame {
     }
 }
 
+fn window_sample(
+    label: &str,
+    [width, height]: [u32; 2],
+    scale: f32,
+    settings: &StoredSettings,
+) -> Result<Vec<u8>, NativeError> {
+    use crate::capture::{
+        buffer::Frame,
+        geometry::PhysicalRect,
+        selection::{
+            composer::Composer, FeatureFlags, InputEvent, LogicalKey, SelectionEngine,
+            WorkspaceMode, WorkspaceRequest, WorkspaceWindow,
+        },
+    };
+    let original = sample_frame();
+    let pixels = image::RgbaImage::from_raw(original.width, original.height, original.rgba)
+        .expect("sample size");
+    let rgba = image::imageops::resize(
+        &pixels,
+        width,
+        height,
+        image::imageops::FilterType::Triangle,
+    )
+    .into_raw();
+    let frame = Frame {
+        width,
+        height,
+        scale: f64::from(scale),
+        rgba,
+    };
+
+    let primary = PhysicalRect {
+        x: (width as f32 * 0.14).round() as u32,
+        y: (height as f32 * 0.14).round() as u32,
+        width: (width as f32 * 0.56).round().max(120.0) as u32,
+        height: (height as f32 * 0.56).round().max(90.0) as u32,
+    };
+    let behind_browser = PhysicalRect {
+        x: (width as f32 * 0.22).round() as u32,
+        y: (height as f32 * 0.18).round() as u32,
+        width: (width as f32 * 0.62).round().max(120.0) as u32,
+        height: (height as f32 * 0.60).round().max(90.0) as u32,
+    };
+    let behind_term = PhysicalRect {
+        x: (width as f32 * 0.18).round() as u32,
+        y: (height as f32 * 0.22).round() as u32,
+        width: (width as f32 * 0.58).round().max(120.0) as u32,
+        height: (height as f32 * 0.54).round().max(90.0) as u32,
+    };
+    let windows = vec![
+        WorkspaceWindow {
+            id: "sample-vscode".into(),
+            app_name: "Visual Studio Code".into(),
+            title: "session.rs - Cropmark Window Capture Redesign".into(),
+            monitor_id: "display-1".into(),
+            monitor_label: "Display 1".into(),
+            raw_width: primary.width,
+            raw_height: primary.height,
+            rect: Some(primary),
+        },
+        WorkspaceWindow {
+            id: "sample-safari".into(),
+            app_name: "Safari".into(),
+            title: "ScreenCaptureKit Documentation".into(),
+            monitor_id: "display-1".into(),
+            monitor_label: "Display 1".into(),
+            raw_width: behind_browser.width,
+            raw_height: behind_browser.height,
+            rect: Some(behind_browser),
+        },
+        WorkspaceWindow {
+            id: "sample-terminal".into(),
+            app_name: "Terminal".into(),
+            title: "cargo test --locked".into(),
+            monitor_id: "display-1".into(),
+            monitor_label: "Display 1".into(),
+            raw_width: behind_term.width,
+            raw_height: behind_term.height,
+            rect: Some(behind_term),
+        },
+        WorkspaceWindow {
+            id: "sample-slack".into(),
+            app_name: "Slack".into(),
+            title: "#design-review - Cropmark".into(),
+            monitor_id: "display-2".into(),
+            monitor_label: "Display 2".into(),
+            raw_width: 1440,
+            raw_height: 900,
+            rect: None,
+        },
+        WorkspaceWindow {
+            id: "sample-figma".into(),
+            app_name: "Figma".into(),
+            title: "Window Spotlight & Picker Specs".into(),
+            monitor_id: "display-2".into(),
+            monitor_label: "Display 2".into(),
+            raw_width: 1920,
+            raw_height: 1080,
+            rect: None,
+        },
+    ];
+
+    let flags = FeatureFlags {
+        tools: crate::capture::session::region_tools_from_settings(settings.region_tools),
+        ocr_entry: true,
+        qr_entry: true,
+        pin_entry: true,
+        window_shadow: settings.capture.window_shadow,
+        allow_window_switch: true,
+        ..Default::default()
+    };
+    let mut engine = SelectionEngine::new(width, height, flags)
+        .with_scale(frame.scale)
+        .with_workspace(WorkspaceRequest {
+            mode: WorkspaceMode::Window,
+            windows,
+        });
+    let overlap_x = (primary.x + primary.width / 2) as i32;
+    let overlap_y = (primary.y + primary.height / 2) as i32;
+    engine.seed_cursor(overlap_x, overlap_y);
+    engine.handle_event(InputEvent::PointerMove {
+        x: overlap_x,
+        y: overlap_y,
+    });
+    match label {
+        "window-locked" => {
+            engine.handle_event(InputEvent::LeftDown {
+                x: overlap_x,
+                y: overlap_y,
+            });
+            engine.handle_event(InputEvent::LeftUp {
+                x: overlap_x,
+                y: overlap_y,
+            });
+        }
+        "window-picker" => {
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::WindowPicker,
+                shift: false,
+            });
+        }
+        _ => {}
+    }
+
+    let window_overlay = engine
+        .window_overlay()
+        .ok_or_else(|| NativeError("window sample did not produce a window overlay".into()))?;
+    let composer = Composer::new(&frame).map_err(|e| NativeError(format!("{e:?}")))?;
+    Ok(composer
+        .with_palette(Theme::from_settings(settings).palette(false))
+        .compose_window(&engine.scene(), &window_overlay))
+}
+
 fn region_sample(
     label: &str,
     [width, height]: [u32; 2],
@@ -255,10 +408,13 @@ fn region_sample(
             });
         }
     }
+    let window_overlay = engine
+        .window_overlay()
+        .ok_or_else(|| NativeError("window sample did not produce a window overlay".into()))?;
     let composer = Composer::new(&frame).map_err(|e| NativeError(format!("{e:?}")))?;
     Ok(composer
         .with_palette(Theme::from_settings(settings).palette(false))
-        .compose_with_overlay(&engine.scene(), &engine.annotation_overlay()))
+        .compose_window(&engine.scene(), &window_overlay))
 }
 
 fn sample_thumb(top: [u8; 3], bottom: [u8; 3]) -> crate::capture::buffer::Frame {
@@ -618,9 +774,16 @@ fn parse_accent(value: &str) -> Option<&'static str> {
 }
 
 fn resolve_render_key(label: &str) -> Option<(WindowKey, bool)> {
-    let region = matches!(
+    let overlay = matches!(
         label,
-        "region" | "region-pick" | "region-drag" | "region-style" | "region-menu"
+        "region"
+            | "region-pick"
+            | "region-drag"
+            | "region-style"
+            | "region-menu"
+            | "window-hover"
+            | "window-locked"
+            | "window-picker"
     );
     let key = match label {
         "hub"
@@ -634,11 +797,11 @@ fn resolve_render_key(label: &str) -> Option<(WindowKey, bool)> {
         "pin" | "pin-hover" | "pin-menu" => WindowKey::Pin(0),
         "preview-beautify" | "ocr" | "qr" => WindowKey::Preview,
         "record-preview" => WindowKey::RecordControl,
-        _ if region => WindowKey::Preview,
+        _ if overlay => WindowKey::Preview,
         _ => WindowKey::from_label(label)
             .filter(|key| !matches!(key, WindowKey::RecordOverlay | WindowKey::Pin(_)))?,
     };
-    Some((key, region))
+    Some((key, overlay))
 }
 
 /// 独立的 UI 验收入口，不进入 winit 事件循环，不加载真实截图、历史或配置。
@@ -716,12 +879,12 @@ pub fn render_ui(args: &[String]) -> Result<(), NativeError> {
     let [pw, ph] = dimensions(width, height, scale)?;
     crate::i18n::set_language(crate::i18n::resolve_setting(&settings.language));
     if region {
-        return write_png(
-            path,
-            pw,
-            ph,
-            &region_sample(label, [pw, ph], scale, &settings)?,
-        );
+        let rgba = if label.starts_with("window-") {
+            window_sample(label, [pw, ph], scale, &settings)?
+        } else {
+            region_sample(label, [pw, ph], scale, &settings)?
+        };
+        return write_png(path, pw, ph, &rgba);
     }
     let theme = Theme::from_settings(&settings);
     let ctx = egui::Context::default();
@@ -827,5 +990,19 @@ mod tests {
             resolve_render_key("record-preview"),
             Some((WindowKey::RecordControl, false))
         );
+        let mut window_frames = Vec::new();
+        for window_label in ["window-hover", "window-locked", "window-picker"] {
+            assert_eq!(
+                resolve_render_key(window_label),
+                Some((WindowKey::Preview, true))
+            );
+            let rgba = window_sample(window_label, [640, 360], 1.0, &StoredSettings::default())
+                .expect("window sample renders");
+            assert_eq!(rgba.len(), 640 * 360 * 4);
+            window_frames.push(rgba);
+        }
+        assert_ne!(window_frames[0], window_frames[1]);
+        assert_ne!(window_frames[0], window_frames[2]);
+        assert_ne!(window_frames[1], window_frames[2]);
     }
 }

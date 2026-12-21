@@ -176,6 +176,15 @@ pub fn open_preview_window(_frame: &Frame) -> Result<(), CaptureError> {
     Ok(())
 }
 
+/// 打开预览窗口并优先在目标窗口所在显示器居中锚定（跨屏窗口截图 R5）。
+pub fn open_preview_window_on(
+    _frame: &Frame,
+    monitor: Option<MonitorGeom>,
+) -> Result<(), CaptureError> {
+    dispatch_ui(UiCommand::OpenPreviewOn(monitor));
+    Ok(())
+}
+
 pub fn open_capture_delay(delay_ms: u64, mode: CaptureMode) -> Result<(), CaptureError> {
     crate::ui::delay::request(delay_ms);
     let _ = mode;

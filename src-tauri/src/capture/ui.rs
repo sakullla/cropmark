@@ -315,6 +315,14 @@ pub fn open_preview(_host: &impl super::HostArg, frame: &Frame) -> Result<(), Ca
     crate::host::open_preview_window(frame)
 }
 
+pub fn open_preview_on(
+    _host: &impl super::HostArg,
+    frame: &Frame,
+    monitor: Option<MonitorGeom>,
+) -> Result<(), CaptureError> {
+    crate::host::open_preview_window_on(frame, monitor)
+}
+
 pub fn open_delay(delay_ms: u64, mode: CaptureMode) -> Result<(), CaptureError> {
     crate::host::open_capture_delay(delay_ms, mode)
 }

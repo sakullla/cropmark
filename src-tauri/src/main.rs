@@ -10,6 +10,13 @@ use std::process::ExitCode;
 use cropmark_lib::ui::{self, NativeOptions};
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // R8: 移除 GTK 后进程 C locale 默认停留在 "C"，会导致 winit / X11 XOpenIM
+        // 无法连接 Fcitx5/IBus。启动即按环境初始化 LC_CTYPE 恢复 UTF-8 输入法支持。
+        let _ = libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args
         .iter()

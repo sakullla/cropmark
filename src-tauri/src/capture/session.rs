@@ -842,6 +842,24 @@ fn shell_notice(message: &str) {
     ui::show_toast(&CaptureHost, message);
 }
 
+/// R6: Space 懒加载写回当前会话的窗口列表与 `CaptureMode::Window`（代际校验）。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn apply_lazy_windows_to_slot(
+    session: &mut Option<ActiveSession>,
+    generation: u64,
+    listed: Vec<ListedWindow>,
+) -> bool {
+    let Some(current) = session.as_mut() else {
+        return false;
+    };
+    if current.cancelled || current.generation != generation {
+        return false;
+    }
+    current.windows = listed;
+    current.mode = CaptureMode::Window;
+    true
+}
+
 /// R6:区域空闲态按 Space 切入窗口模式时懒加载全显示器窗口候选，
 /// 同步写回当前会话的 `windows` 与 `CaptureMode::Window`。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -859,12 +877,7 @@ fn load_windows_for_shell() -> Vec<super::selection::WorkspaceWindow> {
         .map(|windows| super::windows_list::selectable_windows(&windows, platform::self_pid()))
         .unwrap_or_default();
     let _ = with_session_mut(&CaptureHost, |session| {
-        if let Some(current) = session.as_mut() {
-            if !current.cancelled && current.generation == generation {
-                current.windows = listed.clone();
-                current.mode = CaptureMode::Window;
-            }
-        }
+        apply_lazy_windows_to_slot(session, generation, listed.clone())
     });
     super::selection::WorkspaceRequest::from_listed_on_monitor(
         super::selection::WorkspaceMode::Window,
@@ -949,7 +962,17 @@ async fn capture_region_native(
     generation: u64,
     kind: NativeWorkspaceMode,
 ) -> Result<(), CaptureError> {
-    use super::native_overlay::{RegionOutcome, WorkspaceOutcome};
+    capture_region_native_with(app, generation, kind, None).await
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+async fn capture_region_native_with(
+    app: &CaptureHost,
+    generation: u64,
+    kind: NativeWorkspaceMode,
+    pregrabbed: Option<(Frame, MonitorGeom)>,
+) -> Result<(), CaptureError> {
+    use super::native_overlay::{RegionOutcome, WindowExit, WorkspaceOutcome};
 
     let handle = app.clone();
     let (picked, defer_window_only_notice) = host::spawn_blocking(move || {
@@ -957,7 +980,10 @@ async fn capture_region_native(
         if crate::ui::delay::take_cancel() {
             return Err(CaptureError::cancelled());
         }
-        let (frame, monitor) = grab_pointer_screen(&handle)?;
+        let (frame, monitor) = match pregrabbed {
+            Some(grabbed) => grabbed,
+            None => grab_pointer_screen(&handle)?,
+        };
         let windows = match &kind {
             NativeWorkspaceMode::Window(windows) => windows.clone(),
             _ => Vec::new(),
@@ -1059,13 +1085,27 @@ async fn capture_region_native(
     let dispatched = match picked {
         Err(error) => Err(error),
         Ok(WorkspaceOutcome::Window(request)) => {
-            // 窗口选择携带出口与阴影状态；此处先衔接 confirm_window，T4 补全 6 出口分发与跨屏锚定。
-            let handle = app.clone();
-            host::spawn_blocking(move || confirm_window(&handle, request.window_id))
-                .await
-                .map_err(|_| CaptureError::api("error.capture.thread_failed"))?
+            quiet_result = matches!(
+                request.exit,
+                WindowExit::Copy | WindowExit::Save | WindowExit::Pin
+            );
+            confirm_window_with(app, request, Some(generation)).await
         }
-        Ok(WorkspaceOutcome::Region(outcome)) => match outcome {
+        Ok(WorkspaceOutcome::Region(outcome)) => {
+            // R6: 从窗口模式按 Space 切回区域框选并确认时，将历史/文件名模式同步回 Region。
+            if !long_mode && !recording_mode && !matches!(outcome, RegionOutcome::Cancelled) {
+                with_session_mut(app, |session| {
+                    if let Some(current) = session.as_mut() {
+                        if current.generation == generation
+                            && !current.cancelled
+                            && current.mode == CaptureMode::Window
+                        {
+                            current.mode = CaptureMode::Region;
+                        }
+                    }
+                });
+            }
+            match outcome {
             RegionOutcome::Recording(rect, annotations) => {
                 start_recording_from_shell(app, rect, annotations, generation)
             }
@@ -1129,7 +1169,8 @@ async fn capture_region_native(
                 }
                 Ok(())
             }
-        },
+            }
+        }
     };
     // 壳正常返回后的提示。全屏工作区在打开成功时占名额,并把说明画进覆盖层,
     // 避免随后 setFocus 盖住 toast。复制/保存/贴图先留结果 toast,结束后再提示;
@@ -1830,20 +1871,78 @@ fn windows_for_window_mode(
     Ok(windows)
 }
 
+/// macOS 窗口模式单次 `SCShareableContent` 合并抓取冻结帧与全显示器窗口列表（R6）。
+#[cfg(target_os = "macos")]
+fn grab_pointer_screen_and_windows(
+    app: &CaptureHost,
+) -> Result<(Frame, MonitorGeom, Vec<ListedWindow>), CaptureError> {
+    require_capture_ready(app)?;
+    if crate::ui::delay::take_cancel() {
+        return Err(CaptureError::cancelled());
+    }
+    announce_screen_permission_wait(app);
+    if capture_timing_enabled() {
+        eprintln!("Cropmark capture: combined window grab start");
+    }
+    let started = Instant::now();
+    let self_pid = platform::self_pid();
+    let cursor = cursor_mode(app);
+    let (frame, monitor, outcome, listed) =
+        platform::capture_pointer_screen_and_windows(self_pid, cursor)?;
+    note_cursor(app, outcome);
+    let windows = windows_for_window_mode(Ok(super::windows_list::selectable_windows(
+        &listed, self_pid,
+    )))?;
+    if capture_timing_enabled() {
+        eprintln!(
+            "Cropmark capture: combined window grab done {}x{} windows={} elapsed={:?}",
+            frame.width,
+            frame.height,
+            windows.len(),
+            started.elapsed()
+        );
+    }
+    Ok((frame, monitor, windows))
+}
+
 async fn capture_window_mode(app: &CaptureHost, generation: u64) -> Result<(), CaptureError> {
-    let windows = host::spawn_blocking(move || {
-        platform::list_windows(platform::self_pid())
-            .map(|windows| super::windows_list::selectable_windows(&windows, platform::self_pid()))
-    })
-    .await
-    .map_err(|_| CaptureError::api("error.capture.window_list"))?;
-    let windows = windows_for_window_mode(windows)?;
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
+        let handle = *app;
+        let (frame, monitor, windows) =
+            host::spawn_blocking(move || grab_pointer_screen_and_windows(&handle))
+                .await
+                .map_err(|_| CaptureError::api("error.capture.thread_failed"))??;
+        capture_region_native_with(
+            app,
+            generation,
+            NativeWorkspaceMode::Window(windows),
+            Some((frame, monitor)),
+        )
+        .await
+    }
+    #[cfg(all(any(windows, target_os = "linux"), not(target_os = "macos")))]
+    {
+        let windows = host::spawn_blocking(move || {
+            platform::list_windows(platform::self_pid()).map(|windows| {
+                super::windows_list::selectable_windows(&windows, platform::self_pid())
+            })
+        })
+        .await
+        .map_err(|_| CaptureError::api("error.capture.window_list"))?;
+        let windows = windows_for_window_mode(windows)?;
         capture_region_native(app, generation, NativeWorkspaceMode::Window(windows)).await
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
+        let windows = host::spawn_blocking(move || {
+            platform::list_windows(platform::self_pid()).map(|windows| {
+                super::windows_list::selectable_windows(&windows, platform::self_pid())
+            })
+        })
+        .await
+        .map_err(|_| CaptureError::api("error.capture.window_list"))?;
+        let windows = windows_for_window_mode(windows)?;
         let monitor = freeze_screen(app, windows, generation).await?;
         ui::open_overlay(app, &monitor)?;
         Ok(())
@@ -1883,12 +1982,12 @@ async fn capture_fullscreen(app: &CaptureHost, generation: u64) -> Result<(), Ca
         if crate::ui::delay::take_cancel() || !session_matches_generation(&handle, generation) {
             return Err(CaptureError::cancelled());
         }
-        let (frame, _) = match target {
+        let (frame, monitor) = match target {
             FullscreenTarget::Pointer => grab_pointer_screen(&handle)?,
             FullscreenTarget::Monitor(key) => capture_keyed_monitor(&handle, &key)?,
             FullscreenTarget::All => capture_all_monitors(&handle)?,
         };
-        open_workspace_preview(&handle, frame, Vec::new(), Some(generation))
+        open_workspace_preview_on(&handle, frame, Vec::new(), Some(monitor), Some(generation))
     })
     .await
     .map_err(|_| CaptureError::api("error.capture.thread_failed"))?
@@ -2702,6 +2801,234 @@ pub fn confirm_window(app: &CaptureHost, window_id: String) -> Result<(), Captur
     deliver_fixed_frame(app, frame, Vec::new(), monitor, None)
 }
 
+/// R4/R5: 窗口确认出口的会话路由计划。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowExitPlan {
+    Preview { pending_ocr: bool, pending_qr: bool },
+    Quiet(QuietAction),
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn plan_window_exit(exit: super::native_overlay::WindowExit) -> WindowExitPlan {
+    use super::native_overlay::WindowExit;
+    match exit {
+        WindowExit::Preview => WindowExitPlan::Preview {
+            pending_ocr: false,
+            pending_qr: false,
+        },
+        WindowExit::Ocr => WindowExitPlan::Preview {
+            pending_ocr: true,
+            pending_qr: false,
+        },
+        WindowExit::Qr => WindowExitPlan::Preview {
+            pending_ocr: false,
+            pending_qr: true,
+        },
+        WindowExit::Copy => WindowExitPlan::Quiet(QuietAction::Copy),
+        WindowExit::Save => WindowExitPlan::Quiet(QuietAction::Save),
+        WindowExit::Pin => WindowExitPlan::Quiet(QuietAction::Pin),
+    }
+}
+
+/// 窗口抓取失败（例如目标窗口瞬间关闭）时清理匹配代际的会话并取出待恢复表面。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn take_window_abort_restore(
+    slot: &mut Option<ActiveSession>,
+    expected: Option<u64>,
+) -> Option<Vec<RecordedSurface>> {
+    let current = slot.as_ref()?;
+    if generation_mismatch(current, expected) {
+        return None;
+    }
+    let restore = current.hide.restore_on_cancel();
+    *slot = None;
+    Some(restore)
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn abort_window_capture_with_toast(
+    app: &CaptureHost,
+    expected: Option<u64>,
+    error: &CaptureError,
+) {
+    if error.is_cancelled() {
+        return;
+    }
+    let Some(restore) = with_session_mut(app, |slot| take_window_abort_restore(slot, expected))
+    else {
+        return;
+    };
+    for label in ui::session_window_labels() {
+        ui::hide_window(app, label);
+    }
+    for surface in restore {
+        ui::show_window(app, &surface.label);
+    }
+    host::restore_pins();
+    set_last_error(app, Some(error.clone()));
+    ui::show_toast(app, &error.user_message());
+}
+
+/// R4/R5: 窗口模式 6 出口完整闭环（Preview/Ocr/Qr/Copy/Save/Pin）+ 代际校验 + 失败恢复。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub async fn confirm_window_with(
+    app: &CaptureHost,
+    request: super::native_overlay::WindowCaptureRequest,
+    expected: Option<u64>,
+) -> Result<(), CaptureError> {
+    confirm_window_with_grabber(
+        app,
+        request,
+        expected,
+        |window_id, cursor, include_shadow| {
+            platform::capture_window_with_options(window_id, cursor, include_shadow)
+        },
+    )
+    .await
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+async fn confirm_window_with_grabber<F>(
+    app: &CaptureHost,
+    request: super::native_overlay::WindowCaptureRequest,
+    expected: Option<u64>,
+    grabber: F,
+) -> Result<(), CaptureError>
+where
+    F: FnOnce(&str, platform::CursorMode, bool) -> Result<(Frame, platform::CursorOutcome), CaptureError>
+        + Send
+        + 'static,
+{
+    ui::hide_window(app, ui::OVERLAY);
+    if is_cancelled(app) || finish_generation_stale(app, expected) {
+        return Err(CaptureError::cancelled());
+    }
+    let plan = plan_window_exit(request.exit);
+    let handle = *app;
+    let window_id = request.window_id.clone();
+    let include_shadow = request.include_shadow;
+    let grabbed = host::spawn_blocking(move || {
+        require_capture_ready(&handle)?;
+        if is_cancelled(&handle) || finish_generation_stale(&handle, expected) {
+            return Err(CaptureError::cancelled());
+        }
+        let cursor = cursor_mode(&handle);
+        grabber(&window_id, cursor, include_shadow)
+    })
+    .await
+    .map_err(|_| CaptureError::api("error.capture.thread_failed"))?;
+
+    let (frame, outcome) = match grabbed {
+        Ok(pair) => pair,
+        Err(error) => {
+            if error.is_cancelled() || finish_generation_stale(app, expected) {
+                return Err(CaptureError::cancelled());
+            }
+            abort_window_capture_with_toast(app, expected, &error);
+            return Ok(());
+        }
+    };
+
+    if is_cancelled(app) || finish_generation_stale(app, expected) {
+        return Err(CaptureError::cancelled());
+    }
+    note_cursor(app, outcome);
+    with_session_mut(app, |session| {
+        if let Some(current) = session.as_mut() {
+            if !current.cancelled && !generation_mismatch(current, expected) {
+                current.mode = CaptureMode::Window;
+            }
+        }
+    });
+
+    match plan {
+        WindowExitPlan::Preview {
+            pending_ocr,
+            pending_qr,
+        } => {
+            if pending_ocr || pending_qr {
+                with_session_mut(app, |session| {
+                    if let Some(current) = session.as_mut() {
+                        if !current.cancelled && !generation_mismatch(current, expected) {
+                            current.pending_ocr = pending_ocr;
+                            current.pending_qr = pending_qr;
+                        }
+                    }
+                });
+            }
+            let monitor = window_monitor(app, &request.window_id);
+            let handle = *app;
+            let result = host::spawn_blocking(move || {
+                deliver_fixed_frame(&handle, frame, Vec::new(), monitor, expected)
+            })
+            .await
+            .map_err(|_| CaptureError::api("error.capture.thread_failed"))?;
+            if let Err(error) = result {
+                if pending_ocr || pending_qr {
+                    with_session_mut(app, |session| {
+                        if let Some(current) = session.as_mut() {
+                            if !generation_mismatch(current, expected) {
+                                current.pending_ocr = false;
+                                current.pending_qr = false;
+                            }
+                        }
+                    });
+                }
+                if error.is_cancelled() || finish_generation_stale(app, expected) {
+                    return Err(CaptureError::cancelled());
+                }
+                abort_window_capture_with_toast(app, expected, &error);
+            }
+            Ok(())
+        }
+        WindowExitPlan::Quiet(action) => {
+            let handle = *app;
+            let auto_copy = quiet_action_copies_clipboard(action);
+            let finish = host::spawn_blocking(move || {
+                finish_with_ttl_on(
+                    &handle,
+                    frame,
+                    Vec::new(),
+                    FinishDisposition::Quiet,
+                    DEFAULT_FRAME_TTL,
+                    auto_copy,
+                    None,
+                    expected,
+                )
+            })
+            .await
+            .map_err(|_| CaptureError::api("error.capture.thread_failed"))?;
+            let finish = match finish {
+                Ok(summary) => summary,
+                Err(error) => {
+                    if error.is_cancelled() || finish_generation_stale(app, expected) {
+                        return Err(CaptureError::cancelled());
+                    }
+                    abort_window_capture_with_toast(app, expected, &error);
+                    return Ok(());
+                }
+            };
+            match action {
+                QuietAction::Copy => {
+                    if finish.clipboard_written {
+                        ui::show_toast_key(app, "toast.copied");
+                    } else {
+                        ui::show_toast_key(app, "toast.copy_failed");
+                    }
+                }
+                other => {
+                    host::run_quiet_action(other).await;
+                    if other == QuietAction::Save {
+                        restore_product_surfaces(app);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// 当前会话已列举窗口 `window_id` 所在显示器(窗口模式冻结时记录过窗口矩形)。
 fn window_monitor(app: &CaptureHost, window_id: &str) -> Option<MonitorGeom> {
     let listed = with_session(app, |session| {
@@ -3116,11 +3443,11 @@ fn deliver_fixed_frame(
     let monitor = monitor.or(session_monitor);
     // 取字和二维码不进全屏冻结层。标记留在会话里,预览打开后消费并开始识别。
     if recognition_surface(pending_ocr, pending_qr) == WorkspaceRoute::Preview {
-        return open_workspace_preview(app, frame, annotations, expected);
+        return open_workspace_preview_on(app, frame, annotations, monitor, expected);
     }
-    // 纯 native 宿主没有 Web 覆盖层窗口：工作区动作直接进入原生预览。
-    let _ = (mode, monitor);
-    open_workspace_preview(app, frame, annotations, expected)
+    // 纯 native 宿主没有 Web 覆盖层窗口：工作区动作直接进入原生预览，并携带目标显示器锚点。
+    let _ = mode;
+    open_workspace_preview_on(app, frame, annotations, monitor, expected)
 }
 
 fn open_workspace_preview(
@@ -3129,13 +3456,24 @@ fn open_workspace_preview(
     annotations: Vec<Annotation>,
     expected: Option<u64>,
 ) -> Result<(), CaptureError> {
-    match finish_with_ttl(
+    open_workspace_preview_on(app, frame, annotations, None, expected)
+}
+
+fn open_workspace_preview_on(
+    app: &CaptureHost,
+    frame: Frame,
+    annotations: Vec<Annotation>,
+    monitor: Option<MonitorGeom>,
+    expected: Option<u64>,
+) -> Result<(), CaptureError> {
+    match finish_with_ttl_on(
         app,
         frame,
         annotations,
         FinishDisposition::Preview,
         DEFAULT_FRAME_TTL,
         false,
+        monitor,
         expected,
     ) {
         Ok(_) => Ok(()),
@@ -3273,6 +3611,29 @@ fn finish_with_ttl(
     auto_copy: bool,
     expected: Option<u64>,
 ) -> Result<FinishSummary, CaptureError> {
+    finish_with_ttl_on(
+        app,
+        frame,
+        annotations,
+        disposition,
+        frame_ttl,
+        auto_copy,
+        None,
+        expected,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_with_ttl_on(
+    app: &CaptureHost,
+    frame: Frame,
+    annotations: Vec<Annotation>,
+    disposition: FinishDisposition,
+    frame_ttl: Duration,
+    auto_copy: bool,
+    preview_monitor: Option<MonitorGeom>,
+    expected: Option<u64>,
+) -> Result<FinishSummary, CaptureError> {
     let started = Instant::now();
     if is_cancelled(app) || finish_generation_stale(app, expected) {
         return Err(CaptureError::cancelled());
@@ -3329,7 +3690,7 @@ fn finish_with_ttl(
     ui::hide_window(app, ui::DELAY);
     ui::hide_window(app, ui::ERROR);
     if disposition == FinishDisposition::Preview {
-        ui::open_preview(app, &frame)?;
+        ui::open_preview_on(app, &frame, preview_monitor)?;
     }
     let quiet_deadline = with_session_mut(app, |session| {
         let current = session
@@ -5545,5 +5906,240 @@ mod tests {
         slot = None;
         assert!(preview_frame_from_slot(&mut slot, Some(gen), now).is_err());
         assert!(!mark_file_written_in_slot(&mut slot, Some(gen)));
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn window_exit_plan_covers_all_six_exits() {
+        use super::super::native_overlay::WindowExit;
+        assert_eq!(
+            plan_window_exit(WindowExit::Preview),
+            WindowExitPlan::Preview {
+                pending_ocr: false,
+                pending_qr: false
+            }
+        );
+        assert_eq!(
+            plan_window_exit(WindowExit::Ocr),
+            WindowExitPlan::Preview {
+                pending_ocr: true,
+                pending_qr: false
+            }
+        );
+        assert_eq!(
+            plan_window_exit(WindowExit::Qr),
+            WindowExitPlan::Preview {
+                pending_ocr: false,
+                pending_qr: true
+            }
+        );
+        assert_eq!(
+            plan_window_exit(WindowExit::Copy),
+            WindowExitPlan::Quiet(QuietAction::Copy)
+        );
+        assert_eq!(
+            plan_window_exit(WindowExit::Save),
+            WindowExitPlan::Quiet(QuietAction::Save)
+        );
+        assert_eq!(
+            plan_window_exit(WindowExit::Pin),
+            WindowExitPlan::Quiet(QuietAction::Pin)
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn lazy_window_load_updates_windows_and_mode_only_for_matching_generation() {
+        let now = Instant::now();
+        let session = ActiveSession::new(CaptureMode::Region, 0, now);
+        let gen = session.generation;
+        let mut slot = Some(session);
+
+        // 代际不匹配时不写入。
+        assert!(!apply_lazy_windows_to_slot(
+            &mut slot,
+            gen + 1,
+            vec![listed_window("w1")]
+        ));
+        assert_eq!(slot.as_ref().unwrap().mode, CaptureMode::Region);
+        assert!(slot.as_ref().unwrap().windows.is_empty());
+
+        // 代际匹配时同步写回 windows 与 CaptureMode::Window。
+        assert!(apply_lazy_windows_to_slot(
+            &mut slot,
+            gen,
+            vec![listed_window("w1")]
+        ));
+        assert_eq!(slot.as_ref().unwrap().mode, CaptureMode::Window);
+        assert_eq!(slot.as_ref().unwrap().windows.len(), 1);
+        assert_eq!(slot.as_ref().unwrap().windows[0].id, "w1");
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn window_abort_restore_respects_generation_and_returns_hidden_surfaces() {
+        let now = Instant::now();
+        let mut session = ActiveSession::new(CaptureMode::Window, 0, now);
+        let gen = session.generation;
+        session.hide = HideWait::record(vec![RecordedSurface {
+            label: ui::SETTINGS.into(),
+            kind: SurfaceKind::Settings,
+            was_visible: true,
+        }]);
+        let mut slot = Some(session);
+
+        // 旧代际失败不得误清当前会话。
+        assert!(take_window_abort_restore(&mut slot, Some(gen + 99)).is_none());
+        assert!(slot.is_some());
+
+        // 匹配代际失败时返回待恢复产品窗并清空会话槽位。
+        let restored = take_window_abort_restore(&mut slot, Some(gen)).expect("matching restore");
+        assert!(slot.is_none());
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].label, ui::SETTINGS);
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn confirm_window_with_dispatches_exits_enforces_generation_and_recovers_on_error() {
+        use super::super::native_overlay::{WindowCaptureRequest, WindowExit};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let seed_ready_window_session = |mode: CaptureMode| -> u64 {
+            let mut session = ActiveSession::new(mode, 0, Instant::now());
+            session.hide = HideWait::record(vec![RecordedSurface {
+                label: ui::HISTORY.into(),
+                kind: SurfaceKind::History,
+                was_visible: true,
+            }]);
+            session.hide.request_hide();
+            session.hide.commit_presented(true, true).unwrap();
+            session.windows = vec![listed_window("win-42")];
+            let gen = session.generation;
+            with_session_mut(&CaptureHost, |slot| *slot = Some(session));
+            gen
+        };
+
+        let make_frame = || Frame {
+            width: 4,
+            height: 4,
+            rgba: vec![200u8; 64],
+            scale: 2.0,
+        };
+
+        // 1. Ocr / Qr / Preview 出口：同步 CaptureMode::Window、透传 include_shadow、设置 pending_ocr/qr。
+        for (exit, expect_ocr, expect_qr, shadow) in [
+            (WindowExit::Preview, false, false, true),
+            (WindowExit::Ocr, true, false, false),
+            (WindowExit::Qr, false, true, true),
+        ] {
+            let gen = seed_ready_window_session(CaptureMode::Region);
+            let saw_shadow = Arc::new(AtomicBool::new(!shadow));
+            let saw_shadow_cb = Arc::clone(&saw_shadow);
+            let frame = make_frame();
+            let req = WindowCaptureRequest {
+                window_id: "win-42".into(),
+                exit,
+                include_shadow: shadow,
+            };
+            rt.block_on(confirm_window_with_grabber(
+                &CaptureHost,
+                req,
+                Some(gen),
+                move |id, _, inc_shadow| {
+                    assert_eq!(id, "win-42");
+                    saw_shadow_cb.store(inc_shadow, Ordering::SeqCst);
+                    Ok((frame, platform::CursorOutcome::NotRequested))
+                },
+            ))
+            .unwrap();
+            assert_eq!(saw_shadow.load(Ordering::SeqCst), shadow);
+            assert_eq!(current_capture_mode(&CaptureHost), Some(CaptureMode::Window));
+            assert_eq!(take_pending_preview_ocr(&CaptureHost), expect_ocr);
+            assert_eq!(take_pending_preview_qr(&CaptureHost), expect_qr);
+        }
+
+        // 2. Pin 静默出口：以 Quiet 形态保留 TTL 帧并切至 Window 模式（不弹出文件对话框）。
+        {
+            let gen = seed_ready_window_session(CaptureMode::Region);
+            let frame = make_frame();
+            let req = WindowCaptureRequest {
+                window_id: "win-42".into(),
+                exit: WindowExit::Pin,
+                include_shadow: false,
+            };
+            rt.block_on(confirm_window_with_grabber(
+                &CaptureHost,
+                req,
+                Some(gen),
+                move |_, _, inc_shadow| {
+                    assert!(!inc_shadow);
+                    Ok((frame, platform::CursorOutcome::NotRequested))
+                },
+            ))
+            .unwrap();
+            assert_eq!(current_capture_mode(&CaptureHost), Some(CaptureMode::Window));
+            let retained = current_preview_frame(&CaptureHost).expect("retained quiet frame");
+            assert_eq!((retained.width, retained.height), (4, 4));
+        }
+
+        // 3. 代际不匹配：旧壳结果被丢弃，且不触发抓窗回调。
+        {
+            let gen = seed_ready_window_session(CaptureMode::Window);
+            let grabbed = Arc::new(AtomicBool::new(false));
+            let grabbed_cb = Arc::clone(&grabbed);
+            let req = WindowCaptureRequest {
+                window_id: "win-42".into(),
+                exit: WindowExit::Copy,
+                include_shadow: true,
+            };
+            let res = rt.block_on(confirm_window_with_grabber(
+                &CaptureHost,
+                req,
+                Some(gen + 10),
+                move |_, _, _| {
+                    grabbed_cb.store(true, Ordering::SeqCst);
+                    Err(CaptureError::api("error.capture.window_closed"))
+                },
+            ));
+            assert!(res.is_err_and(|e| e.is_cancelled()));
+            assert!(!grabbed.load(Ordering::SeqCst));
+            assert!(capture_session_present(&CaptureHost));
+        }
+
+        // 4. 抓窗失败（如目标窗口已关闭）：清空会话槽位、写入 toast 与 last_error，安全返回 Ok。
+        {
+            let gen = seed_ready_window_session(CaptureMode::Window);
+            let req = WindowCaptureRequest {
+                window_id: "win-42".into(),
+                exit: WindowExit::Preview,
+                include_shadow: true,
+            };
+            let res = rt.block_on(confirm_window_with_grabber(
+                &CaptureHost,
+                req,
+                Some(gen),
+                move |_, _, _| Err(CaptureError::api("error.capture.window_read")),
+            ));
+            assert!(res.is_ok());
+            assert!(
+                !capture_session_present(&CaptureHost),
+                "failed window capture must clear session slot"
+            );
+            assert!(ui::toast_message().is_some());
+            assert!(last_error(&CaptureHost).is_some());
+        }
+
+        // 清理全局状态以免影响其他测试。
+        with_session_mut(&CaptureHost, |slot| *slot = None);
+        set_last_error(&CaptureHost, None);
     }
 }

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use winit::event_loop::EventLoopProxy;
 
+use crate::capture::geometry::MonitorGeom;
 use crate::events::AppEvent;
 use crate::host::UiHost;
 use crate::system::menu::MenuCommand;
@@ -20,6 +21,8 @@ pub type UiTask = Box<dyn FnOnce() + Send + 'static>;
 /// 跨线程投递的 UI 命令。
 pub enum UiCommand {
     Open(WindowKey),
+    /// 打开（或唤出）预览窗口并优先居中锚定至目标显示器（跨屏窗口截图 R5）。
+    OpenPreviewOn(Option<MonitorGeom>),
     /// 隐藏但保留窗口与视图状态；抓取前后恢复时走 `Open` 唤回。
     Hide(WindowKey),
     Close(WindowKey),
@@ -40,6 +43,9 @@ impl fmt::Debug for UiCommand {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Open(key) => formatter.debug_tuple("Open").field(key).finish(),
+            Self::OpenPreviewOn(monitor) => {
+                formatter.debug_tuple("OpenPreviewOn").field(monitor).finish()
+            }
             Self::Hide(key) => formatter.debug_tuple("Hide").field(key).finish(),
             Self::Close(key) => formatter.debug_tuple("Close").field(key).finish(),
             Self::Focus(key) => formatter.debug_tuple("Focus").field(key).finish(),
@@ -241,6 +247,12 @@ mod tests {
         assert_eq!(
             format!("{:?}", UiCommand::Open(WindowKey::Preview)),
             "Open(Preview)"
+        );
+        let monitor = MonitorGeom::from_physical("display-2", 1920, 0, 1920, 1080, 1.0);
+        assert!(format!("{:?}", UiCommand::OpenPreviewOn(Some(monitor))).contains("display-2"));
+        assert_eq!(
+            format!("{:?}", UiCommand::OpenPreviewOn(None)),
+            "OpenPreviewOn(None)"
         );
     }
 }

@@ -1399,6 +1399,14 @@
     "zh-CN": "开启后托盘和选区出现长截图入口。",
     "en": "Shows scrolling capture in the tray and on the region toolbar."
   },
+  "settings.capture.window_shadow_label": {
+    "zh-CN": "窗口截图保留阴影",
+    "en": "Window capture shadow"
+  },
+  "settings.capture.window_shadow_hint": {
+    "zh-CN": "开启后窗口截图保留圆角与透明阴影；也可在选窗时按 S 即时切换。",
+    "en": "Keep rounded corners and a soft transparent shadow for window captures. Press S while picking to toggle."
+  },
   "settings.capture.multi_monitor_hint": {
     "zh-CN": "全屏截图时，可选择一个显示器或拼接所有屏幕。关闭后只截取指针所在屏幕。",
     "en": "Choose a display or combine all displays. When off, capture only the display under the pointer."

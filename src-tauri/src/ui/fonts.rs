@@ -5,8 +5,8 @@
 //! 名称中的全部字符，保证 CI/无中文字体系统也能稳定渲染。`CROPMARK_CJK_FONT`
 //! 可指定备注、路径等动态文本的回退字体。默认自动查找系统中文字体。
 
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{FontData, FontDefinitions, FontFamily};
 
@@ -31,11 +31,31 @@ pub fn platform_cjk_candidates() -> &'static [FontCandidate] {
     {
         &[
             FontCandidate {
+                path: "/System/Library/Fonts/PingFang.ttc",
+                face_index: 0,
+            },
+            FontCandidate {
                 path: "/System/Library/Fonts/Hiragino Sans GB.ttc",
                 face_index: 0,
             },
             FontCandidate {
+                path: "/System/Library/Fonts/STHeiti Medium.ttc",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/System/Library/Fonts/STHeiti Light.ttc",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/System/Library/Fonts/Supplemental/Songti.ttc",
+                face_index: 0,
+            },
+            FontCandidate {
                 path: "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/Library/Fonts/Arial Unicode.ttf",
                 face_index: 0,
             },
         ]
@@ -55,9 +75,55 @@ pub fn platform_cjk_candidates() -> &'static [FontCandidate] {
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
+        // R8: 移除不含汉字却会短路截胡的 DejaVuSans.ttf，覆盖 Debian/Ubuntu、Arch、
+        // Fedora 与 openSUSE 主流 Noto CJK / SourceHan / WenQuanYi 发行版路径。
         &[
             FontCandidate {
                 path: "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/usr/share/fonts/noto-cjk/NotoSansSC-Regular.otf",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/usr/share/fonts/adobe-source-han-sans/SourceHanSansSC-Regular.otf",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/usr/share/fonts/adobe-source-han-sans-cn/SourceHanSansCN-Regular.otf",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/usr/share/fonts/opentype/source-han-sans/SourceHanSansSC-Regular.otf",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                face_index: 0,
+            },
+            FontCandidate {
+                path: "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
                 face_index: 0,
             },
             FontCandidate {
@@ -65,7 +131,7 @@ pub fn platform_cjk_candidates() -> &'static [FontCandidate] {
                 face_index: 0,
             },
             FontCandidate {
-                path: "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                path: "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
                 face_index: 0,
             },
         ]
@@ -188,14 +254,135 @@ pub fn install(context: &egui::Context) -> FontReport {
     report
 }
 
-fn read_font(path: PathBuf, face_index: u32) -> Option<LoadedFont> {
-    let bytes = std::fs::read(&path).ok()?;
+/// R8: 强制校验字体能实际解析并栅格化常用汉字（`glyph_id != 0` 且轮廓非空），
+/// 彻底杜绝不含中文的西文字体或空轮廓占位面短路截胡系统 CJK 回退链。
+pub(crate) fn font_supports_cjk<F: ab_glyph::Font>(font: &F) -> bool {
+    ['中', '汉'].into_iter().all(|ch| {
+        let id = font.glyph_id(ch);
+        id.0 != 0 && font.outline_glyph(id.with_scale(16.0)).is_some()
+    })
+}
+
+fn read_cjk_font_from_bytes(
+    path: PathBuf,
+    bytes: Vec<u8>,
+    preferred_face_index: u32,
+) -> Option<LoadedFont> {
+    let mut chosen = None;
+    for face_index in std::iter::once(preferred_face_index)
+        .chain((0..8).filter(|&idx| idx != preferred_face_index))
+    {
+        let Ok(face) = ab_glyph::FontRef::try_from_slice_and_index(&bytes, face_index) else {
+            continue;
+        };
+        if font_supports_cjk(&face) {
+            chosen = Some(face_index);
+            break;
+        }
+    }
+    let face_index = chosen?;
     let font = ab_glyph::FontVec::try_from_vec_and_index(bytes, face_index).ok()?;
     Some(LoadedFont {
         path,
         font: Arc::new(SharedFontVec(font)),
         face_index,
     })
+}
+
+fn read_cjk_font(path: PathBuf, face_index: u32) -> Option<LoadedFont> {
+    let bytes = std::fs::read(&path).ok()?;
+    read_cjk_font_from_bytes(path, bytes, face_index)
+}
+
+/// R8: 扫描 macOS 15+ (Sequoia) `/System/Library/AssetsV2/com_apple_MobileAsset_Font*`
+/// 下的 `PingFang*.ttc`，按目录版本降序、精确 `PingFang.ttc` 优先返回候选路径。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn scan_macos_assets_v2_pingfang(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut font_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("com_apple_MobileAsset_Font"))
+        })
+        .collect();
+    // 较新版本目录（如 Font8 > Font7）排在前面。
+    font_dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+
+    let mut found = Vec::new();
+    for dir in font_dirs {
+        let Ok(assets) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut asset_dirs: Vec<PathBuf> = assets
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        asset_dirs.sort();
+        for asset in asset_dirs {
+            let data_dir = asset.join("AssetData");
+            let scan_dir = if data_dir.is_dir() { data_dir } else { asset };
+            let Ok(files) = std::fs::read_dir(&scan_dir) else {
+                continue;
+            };
+            let mut candidates: Vec<PathBuf> = files
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| {
+                                name.starts_with("PingFang") && name.ends_with(".ttc")
+                            })
+                })
+                .collect();
+            candidates.sort_by(|a, b| {
+                let a_exact = a.file_name().and_then(|n| n.to_str()) == Some("PingFang.ttc");
+                let b_exact = b.file_name().and_then(|n| n.to_str()) == Some("PingFang.ttc");
+                b_exact.cmp(&a_exact).then_with(|| a.cmp(b))
+            });
+            found.extend(candidates);
+        }
+    }
+    found
+}
+
+/// 解析 `fc-match -f "%{file}\n%{index}\n" ":lang=zh-cn"` 的标准输出。
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub(crate) fn parse_fc_match_output(stdout: &str) -> Option<(PathBuf, u32)> {
+    let mut lines = stdout.lines();
+    let file = lines.next()?.trim();
+    if file.is_empty() {
+        return None;
+    }
+    let index = lines
+        .next()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((PathBuf::from(file), index))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn probe_fc_match_cjk() -> Option<LoadedFont> {
+    let output = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}\n%{index}\n", ":lang=zh-cn"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    let (path, index) = parse_fc_match_output(stdout)?;
+    read_cjk_font(path, index)
 }
 
 /// 进程内可回收的系统 CJK 字体缓存：所有 egui 窗口与 `annotate::raster`
@@ -253,61 +440,64 @@ fn fallback_raster_candidates() -> Vec<PathBuf> {
             fonts.join("msyhl.ttc"),
             fonts.join("simhei.ttf"),
             fonts.join("simsun.ttc"),
-            fonts.join("arial.ttf"),
-            fonts.join("segoeui.ttf"),
         ]);
     }
     #[cfg(target_os = "macos")]
-    paths.extend([
-        PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-        PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
-        PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
-    ]);
+    {
+        paths.extend(scan_macos_assets_v2_pingfang(Path::new(
+            "/System/Library/AssetsV2",
+        )));
+    }
     #[cfg(not(any(target_os = "macos", windows)))]
-    paths.extend([
-        PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
-        PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
-    ]);
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let local = PathBuf::from(home).join(".local/share/fonts");
+            paths.extend([
+                local.join("NotoSansCJK-Regular.ttc"),
+                local.join("NotoSansSC-Regular.otf"),
+            ]);
+        }
+    }
     paths
 }
 
 fn probe_system_cjk() -> Option<LoadedFont> {
+    #[cfg(target_os = "macos")]
+    {
+        // macOS 15+ Sequoia 已将 PingFang.ttc 迁至 AssetsV2，优先于传统路径探测。
+        if let Some(found) = read_cjk_font(PathBuf::from("/System/Library/Fonts/PingFang.ttc"), 0)
+            .or_else(|| {
+                scan_macos_assets_v2_pingfang(Path::new("/System/Library/AssetsV2"))
+                    .into_iter()
+                    .find_map(|path| read_cjk_font(path, 0))
+            })
+        {
+            return Some(found);
+        }
+    }
     if let Some(found) = platform_cjk_candidates()
         .iter()
-        .find_map(|candidate| read_font(candidate.path.into(), candidate.face_index))
+        .find_map(|candidate| read_cjk_font(candidate.path.into(), candidate.face_index))
     {
         return Some(found);
     }
-    for path in fallback_raster_candidates() {
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let mut chosen_index = None;
-        for face_index in 0..6 {
-            let Ok(face) = ab_glyph::FontRef::try_from_slice_and_index(&bytes, face_index) else {
-                continue;
-            };
-            use ab_glyph::Font as _;
-            if face.glyph_id('中').0 != 0 || face.glyph_id('A').0 != 0 {
-                chosen_index = Some(face_index);
-                break;
-            }
-        }
-        if let Some(face_index) = chosen_index {
-            if let Ok(font) = ab_glyph::FontVec::try_from_vec_and_index(bytes, face_index) {
-                return Some(LoadedFont {
-                    path,
-                    font: Arc::new(SharedFontVec(font)),
-                    face_index,
-                });
-            }
-        }
+    if let Some(found) = fallback_raster_candidates()
+        .into_iter()
+        .find_map(|path| read_cjk_font(path, 0))
+    {
+        return Some(found);
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    if let Some(found) = probe_fc_match_cjk() {
+        return Some(found);
     }
     None
 }
 
 fn load_system_cjk() -> Option<LoadedFont> {
-    if let Some(font) = std::env::var_os(CJK_FONT_ENV).and_then(|path| read_font(path.into(), 0)) {
+    if let Some(font) =
+        std::env::var_os(CJK_FONT_ENV).and_then(|path| read_cjk_font(path.into(), 0))
+    {
         return Some(font);
     }
     // A collection can exceed 20 MB. Share its backing storage across contexts
@@ -344,6 +534,18 @@ fn load_system_cjk() -> Option<LoadedFont> {
 /// 共享系统字体实例，供 `annotate::raster` 复用同一份 20+ MB 内存。
 pub(crate) fn system_cjk_font() -> Option<Arc<SharedFontVec>> {
     load_system_cjk().map(|font| font.font)
+}
+
+/// 随包 `BUNDLED_CJK` 子集字体实例，供 `annotate::raster` 在系统无中文字体时兜底（R8）。
+pub(crate) fn bundled_cjk_font() -> Option<Arc<SharedFontVec>> {
+    static BUNDLED: OnceLock<Option<Arc<SharedFontVec>>> = OnceLock::new();
+    BUNDLED
+        .get_or_init(|| {
+            ab_glyph::FontVec::try_from_vec(BUNDLED_CJK.to_vec())
+                .ok()
+                .map(|font| Arc::new(SharedFontVec(font)))
+        })
+        .clone()
 }
 
 /// 释放缓存的系统大字体字节；下次建窗或栅格化文字时按需重新读取。
@@ -439,7 +641,7 @@ mod tests {
         else {
             return;
         };
-        let Some(font) = read_font(candidate.path.into(), candidate.face_index) else {
+        let Some(font) = read_cjk_font(candidate.path.into(), candidate.face_index) else {
             return;
         };
         if font.font.font().glyph_id('湖').0 == 0 {
@@ -511,5 +713,72 @@ mod tests {
         assert_eq!(loads, 2);
         assert!(cache.is_loaded());
         drop(reloaded);
+    }
+
+    #[test]
+    fn cjk_validation_rejects_latin_only_fonts_and_accepts_system_cjk() {
+        let latin = ab_glyph::FontRef::try_from_slice(BUNDLED_LATIN).expect("Inter");
+        assert!(
+            !font_supports_cjk(&latin),
+            "Latin-only font must never short-circuit system CJK detection"
+        );
+        assert!(
+            read_cjk_font_from_bytes(PathBuf::from("Inter.ttf"), BUNDLED_LATIN.to_vec(), 0)
+                .is_none(),
+            "read_cjk_font_from_bytes must reject fonts without Chinese outlines"
+        );
+        if let Some(system) = system_cjk_font() {
+            assert!(
+                font_supports_cjk(system.font()),
+                "loaded system CJK font must provide rasterizable CJK outlines"
+            );
+        }
+    }
+
+    #[test]
+    fn candidates_never_include_dejavu_and_fc_match_parser_handles_output() {
+        for candidate in platform_cjk_candidates() {
+            assert!(
+                !candidate.path.to_ascii_lowercase().contains("dejavu"),
+                "DejaVuSans must not be in CJK candidates: {}",
+                candidate.path
+            );
+        }
+        assert_eq!(
+            parse_fc_match_output("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc\n2\n"),
+            Some((
+                PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+                2
+            ))
+        );
+        assert_eq!(
+            parse_fc_match_output("/usr/share/fonts/wqy-zenhei.ttc\n"),
+            Some((PathBuf::from("/usr/share/fonts/wqy-zenhei.ttc"), 0))
+        );
+        assert_eq!(parse_fc_match_output(""), None);
+        assert_eq!(parse_fc_match_output("   \n0\n"), None);
+    }
+
+    #[test]
+    fn scan_macos_assets_v2_pingfang_discovers_sequoia_layout_newest_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "cropmark-assets-v2-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let font7 = dir.join("com_apple_MobileAsset_Font7/aaa.asset/AssetData");
+        let font8 = dir.join("com_apple_MobileAsset_Font8/bbb.asset/AssetData");
+        std::fs::create_dir_all(&font7).unwrap();
+        std::fs::create_dir_all(&font8).unwrap();
+        let p7 = font7.join("PingFang.ttc");
+        let p8 = font8.join("PingFang.ttc");
+        let other = font8.join("Helvetica.ttc");
+        std::fs::write(&p7, b"").unwrap();
+        std::fs::write(&p8, b"").unwrap();
+        std::fs::write(&other, b"").unwrap();
+
+        let found = scan_macos_assets_v2_pingfang(&dir);
+        assert_eq!(found, vec![p8, p7]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

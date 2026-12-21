@@ -50,7 +50,7 @@ cropmark — Cropmark 截图工具
 
 用法:
   cropmark [--window <label>]... [--demo] [--no-windows] [--exit-when-empty]
-  cropmark --render-ui <hub|hub-history|hub-settings|hub-guide|settings|guide|history|preview|preview-beautify|record-control|record-preview|region|region-pick|region-drag|region-style|region-menu|pin|pin-hover|pin-menu|ocr|qr|scroll|capture-delay|capture-error|toast> <文件.png>
+  cropmark --render-ui <hub|hub-history|hub-settings|hub-guide|settings|guide|history|preview|preview-beautify|record-control|record-preview|region|region-pick|region-drag|region-style|region-menu|window-hover|window-locked|window-picker|pin|pin-hover|pin-menu|ocr|qr|scroll|capture-delay|capture-error|toast> <文件.png>
            [--theme light|dark] [--accent cobalt|iris|amber|jade|graphite] [--language zh-CN|en] [--scale 1.5] [--size 960x640]
            [--section capture|shortcuts|recording|history|export|general|about]
 
@@ -492,6 +492,8 @@ struct NativeApp {
     fonts: Option<egui::FontDefinitions>,
     /// 创建 `WindowKey::Hub` 时的初始页签。
     pending_hub_tab: Option<HubTab>,
+    /// R5: 跨屏窗口截图打开/唤出预览时的目标显示器锚点。
+    pending_preview_monitor: Option<crate::capture::geometry::MonitorGeom>,
     settings: crate::settings::StoredSettings,
     theme: Theme,
     system_dark: bool,
@@ -549,6 +551,7 @@ impl NativeApp {
             gpu_release_deadline: None,
             fonts: None,
             pending_hub_tab: None,
+            pending_preview_monitor: None,
             theme: Theme::from_settings(&settings),
             settings,
             system_dark: false,
@@ -893,6 +896,18 @@ impl NativeApp {
         })
     }
 
+    fn is_product_window(key: WindowKey) -> bool {
+        matches!(
+            key,
+            WindowKey::Hub
+                | WindowKey::Settings
+                | WindowKey::History
+                | WindowKey::Preview
+                | WindowKey::Guide
+                | WindowKey::CaptureError
+        )
+    }
+
     fn sync_activation_policy(&self) {
         if self.product_ui_visible() {
             crate::front::native_promote();
@@ -1096,12 +1111,23 @@ impl NativeApp {
         self.manager.created(key);
         if key == WindowKey::Toast {
             place_toast_bottom_right(&window, event_loop);
+        } else if key == WindowKey::Preview {
+            if let Some(target_monitor) = self.pending_preview_monitor.take() {
+                center_on_target_monitor(&window, &target_monitor);
+            } else {
+                center_on_current_monitor(&window);
+            }
         } else if placement.is_none()
             && !matches!(key, WindowKey::Pin(_) | WindowKey::RecordOverlay)
             && !(key == WindowKey::Scroll && crate::ui::scroll::placement().is_some())
             && !(key == WindowKey::RecordControl && crate::ui::record::control_bounds().is_some())
         {
             center_on_current_monitor(&window);
+        }
+        // R8: 产品窗口显示与聚焦之前先执行 native_promote（macOS 切 Regular 并激活），
+        // 确保窗口首帧即可成为 Key Window 并激活 NSTextInputContext 支持中文输入法。
+        if Self::is_product_window(key) {
+            crate::front::native_promote();
         }
         window.set_visible(true);
         if key == WindowKey::Scroll {
@@ -1402,6 +1428,15 @@ impl NativeApp {
     fn reveal_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
         if let Some(renderer) = self.renderers.get(&key) {
             let window = renderer.window().clone();
+            if key == WindowKey::Preview {
+                if let Some(target_monitor) = self.pending_preview_monitor.take() {
+                    center_on_target_monitor(&window, &target_monitor);
+                }
+            }
+            // R8: 唤出产品窗前先切 Regular 并激活应用，避免 macOS 下首帧失去 Key Window / IME 上下文。
+            if Self::is_product_window(key) {
+                crate::front::native_promote();
+            }
             window.set_minimized(false);
             window.set_visible(true);
             crate::host::set_native_window_visible(key, true);
@@ -3795,6 +3830,13 @@ impl NativeApp {
                     log::error!("open {} failed: {error}", key.label());
                 }
             }
+            UiCommand::OpenPreviewOn(monitor) => {
+                self.pending_preview_monitor = monitor;
+                if let Err(error) = self.open_window(event_loop, WindowKey::Preview) {
+                    self.pending_preview_monitor = None;
+                    log::error!("open preview failed: {error}");
+                }
+            }
             UiCommand::Close(key) => self.close_window(event_loop, key),
             UiCommand::Hide(key) => self.hide_window(key),
             UiCommand::Focus(key) => {
@@ -4647,6 +4689,60 @@ fn center_on_current_monitor(window: &Window) {
     window.set_outer_position(LogicalPosition::new(x, y));
 }
 
+/// 在目标显示器物理像素空间内计算居中外框起点（Windows / Linux 跨屏异构 DPI 安全）。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn centered_physical_on_monitor(
+    target: &crate::capture::geometry::MonitorGeom,
+    window_logical_size: (f64, f64),
+) -> (i32, i32) {
+    let scale = if target.scale.is_finite() && target.scale > 0.0 {
+        target.scale
+    } else {
+        1.0
+    };
+    let (x, y) = centered_origin(
+        (f64::from(target.physical_x), f64::from(target.physical_y)),
+        (
+            f64::from(target.physical_width),
+            f64::from(target.physical_height),
+        ),
+        (window_logical_size.0 * scale, window_logical_size.1 * scale),
+    );
+    (x.round() as i32, y.round() as i32)
+}
+
+/// 在目标显示器 CG 顶原点逻辑空间内计算居中外框起点（macOS 异构 DPI 安全）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn centered_logical_on_monitor(
+    target: &crate::capture::geometry::MonitorGeom,
+    window_logical_size: (f64, f64),
+) -> (f64, f64) {
+    let rect = target.top_origin_logical_rect();
+    centered_origin((rect.x, rect.y), (rect.width, rect.height), window_logical_size)
+}
+
+/// R5: 将预览窗口居中锚定到目标窗口所在的显示器（支持跨屏异构 DPI）。
+fn center_on_target_monitor(window: &Window, target: &crate::capture::geometry::MonitorGeom) {
+    let current_scale = window.scale_factor().max(f64::EPSILON);
+    let outer = window.outer_size().to_logical::<f64>(current_scale);
+    let spec_size = WindowKey::Preview.spec().initial_size;
+    let window_logical = if outer.width > 1.0 && outer.height > 1.0 {
+        (outer.width, outer.height)
+    } else {
+        (f64::from(spec_size.0), f64::from(spec_size.1))
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let (x, y) = centered_logical_on_monitor(target, window_logical);
+        window.set_outer_position(LogicalPosition::new(x, y));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (x, y) = centered_physical_on_monitor(target, window_logical);
+        window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+    }
+}
+
 /// Toast 固定在工作区右下角，使用与旧实现相同的 32px 留白。
 ///
 /// 工作区按光标所在显示器查询：macOS Dock、Windows 任务栏、X11 面板
@@ -5185,5 +5281,42 @@ mod tests {
         assert_eq!(favs, vec![true, false, false]);
         assert_eq!(notes, vec!["", "", "final note"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_target_monitor_centering_handles_cross_display_heterogeneous_dpi() {
+        use crate::capture::geometry::MonitorGeom;
+
+        // 1x 副屏位于 2x 主屏右侧（物理起点 3840,0，尺寸 1920x1080，scale=1.0）。
+        let secondary_1x = MonitorGeom::from_physical("ext", 3840, 0, 1920, 1080, 1.0);
+        let (px, py) = centered_physical_on_monitor(&secondary_1x, (960.0, 640.0));
+        assert_eq!((px, py), (3840 + 480, 220));
+
+        // 1.5x 副屏位于左侧（物理起点 -2880,0，尺寸 2880x1620，scale=1.5）。
+        let left_hidpi = MonitorGeom::from_physical("left", -2880, 0, 2880, 1620, 1.5);
+        // 逻辑宽 960 * 1.5 = 1440px，居中偏移 (2880 - 1440) / 2 = 720px -> -2160。
+        // 逻辑高 640 * 1.5 = 960px，居中偏移 (1620 - 960) / 2 = 330px -> 330。
+        assert_eq!(
+            centered_physical_on_monitor(&left_hidpi, (960.0, 640.0)),
+            (-2160, 330)
+        );
+
+        // macOS CG 顶原点逻辑居中（Retina 2x 屏 1440x900pt 位于 (1920, 0)）。
+        let mac_retina = MonitorGeom::from_logical("mac-retina", 1920, 0, 1440, 900, 2.0);
+        let (lx, ly) = centered_logical_on_monitor(&mac_retina, (960.0, 640.0));
+        assert_eq!((lx, ly), (1920.0 + 240.0, 130.0));
+    }
+
+    #[test]
+    fn product_window_predicate_matches_activatable_windows() {
+        assert!(NativeApp::is_product_window(WindowKey::Preview));
+        assert!(NativeApp::is_product_window(WindowKey::Hub));
+        assert!(NativeApp::is_product_window(WindowKey::Settings));
+        assert!(NativeApp::is_product_window(WindowKey::History));
+        assert!(NativeApp::is_product_window(WindowKey::Guide));
+        assert!(NativeApp::is_product_window(WindowKey::CaptureError));
+        assert!(!NativeApp::is_product_window(WindowKey::Toast));
+        assert!(!NativeApp::is_product_window(WindowKey::Scroll));
+        assert!(!NativeApp::is_product_window(WindowKey::Pin(1)));
     }
 }

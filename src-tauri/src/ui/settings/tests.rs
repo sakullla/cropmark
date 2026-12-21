@@ -945,3 +945,29 @@ fn about_card_visibility_requires_empty_search_query() {
     view.search.clear();
     assert!(view.is_about_card_visible());
 }
+
+#[test]
+fn window_shadow_toggle_is_visible_searchable_and_persists() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::Capture;
+    harness.run();
+    assert!(harness.state().view.settings.capture.window_shadow);
+
+    let label = i18n::t("settings.capture.window_shadow_label");
+    harness.get_by_label(&label).click();
+    harness.run();
+
+    assert!(!harness.state().view.settings.capture.window_shadow);
+    let saved = last_save(harness.state()).expect("toggling window shadow must save");
+    assert!(!saved.capture.window_shadow);
+
+    // 切到其他分组也可通过搜索定位到窗口阴影开关。
+    harness.state_mut().view.section = Section::About;
+    harness.run();
+    let search = i18n::t("settings.search.placeholder");
+    let input = harness.get_by_label(&search);
+    input.click();
+    input.type_text(&label);
+    harness.run();
+    assert!(harness.query_by_label(&label).is_some());
+}

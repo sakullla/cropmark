@@ -776,3 +776,60 @@ fn vertical_arrow_navigation_respects_group_row_boundaries() {
     harness.run();
     assert_eq!(harness.state().view.selected.as_deref(), Some("fav-0"));
 }
+
+#[test]
+fn note_editor_ignores_enter_while_ime_is_composing() {
+    use egui::{Event, ImeEvent};
+
+    let now = now();
+    let mut harness = harness(payload(vec![entry("a", now, Some("region"), false, "")]));
+    harness.state_mut().view.selected = Some("a".into());
+    harness.run();
+
+    let note_label = i18n::t("history.note_label");
+    harness.get_by_label(&note_label).click();
+    harness.step();
+
+    // 进入 IME 预编辑。
+    harness.input_mut().events.push(Event::Ime(ImeEvent::Preedit {
+        text: "beizhu".into(),
+        active_range_chars: None,
+    }));
+    harness.step();
+    assert!(harness.state().view.note_ime_composing);
+
+    // 跨帧组合态下按 Enter：不得提前提交或失焦。
+    harness.key_press(Key::Enter);
+    harness.step();
+    assert!(
+        commands(harness.state()).is_empty(),
+        "Enter during IME composition must not emit SetNote"
+    );
+
+    // Commit 同帧带 Enter：写入文字但该 Enter 仍属于选词确认，不立即结束编辑。
+    harness
+        .input_mut()
+        .events
+        .push(Event::Ime(ImeEvent::Commit("备注".into())));
+    harness.input_mut().events.push(Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    assert!(
+        commands(harness.state()).is_empty(),
+        "Enter on Commit frame must not prematurely submit note"
+    );
+    assert!(!harness.state().view.note_ime_composing);
+
+    // 组合态结束后再按 Enter：正常提交保存备注。
+    harness.key_press(Key::Enter);
+    harness.step();
+    assert!(commands(harness.state()).contains(&HistoryCommand::SetNote {
+        id: "a".into(),
+        note: "备注".into(),
+    }));
+}

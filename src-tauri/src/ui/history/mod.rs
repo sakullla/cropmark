@@ -448,6 +448,8 @@ pub struct HistoryView {
     confirm: Option<Confirm>,
     confirm_focus: bool,
     note_drafts: HashMap<String, String>,
+    /// R8: 备注输入框跨帧 IME 组合态，防止中文选词按 Enter 提前失焦提交。
+    note_ime_composing: bool,
     thumbs: ThumbCache,
     requested_thumb_ids: HashSet<String>,
     status: Option<Status>,
@@ -488,6 +490,7 @@ impl HistoryView {
             confirm: None,
             confirm_focus: false,
             note_drafts: HashMap::new(),
+            note_ime_composing: false,
             thumbs: ThumbCache::new(THUMB_CACHE_CAPACITY),
             requested_thumb_ids: HashSet::new(),
             status: None,
@@ -531,6 +534,7 @@ impl HistoryView {
             confirm: None,
             confirm_focus: false,
             note_drafts: HashMap::new(),
+            note_ime_composing: false,
             thumbs: ThumbCache::new(THUMB_CACHE_CAPACITY),
             requested_thumb_ids: HashSet::new(),
             status: None,
@@ -2386,6 +2390,19 @@ fn note_editor(
         .cloned()
         .unwrap_or_else(|| entry.note.clone());
     let focused = ui.memory(|m| m.has_focus(id));
+    // R8: 输入法组合期间与提交同帧的 Enter/Esc 属于选词确认，须在 TextEdit 之前消费，
+    // 防止单行 TextEdit 自行 surrender_focus 提前结束备注编辑。
+    let (ime_active, next_composing) = if focused || view.note_ime_composing {
+        ui.input(|input| {
+            crate::ui::preview::advance_ime_composing(view.note_ime_composing, &input.events)
+        })
+    } else {
+        (false, false)
+    };
+    if focused && ime_active {
+        let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter));
+        let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+    }
     let response = Frame::new()
         .fill(palette.bg)
         .stroke(if focused {
@@ -2410,12 +2427,22 @@ fn note_editor(
         })
         .inner;
 
-    let enter = response.has_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+    if focused && !response.has_focus() && ime_active {
+        response.request_focus();
+    }
+    view.note_ime_composing = if response.has_focus() || ime_active {
+        next_composing
+    } else {
+        false
+    };
+
+    let enter =
+        response.has_focus() && !ime_active && ui.input(|input| input.key_pressed(Key::Enter));
     if enter {
         response.surrender_focus();
     }
     let mut save = None;
-    if response.lost_focus() || enter {
+    if !ime_active && (response.lost_focus() || enter) {
         let normalized = normalize_note(&draft);
         draft = normalized.clone();
         if normalized != entry.note {

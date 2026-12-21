@@ -62,6 +62,10 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
                 "settings.capture.long_capture_label",
                 "settings.capture.long_capture_hint",
             ),
+            (
+                "settings.capture.window_shadow_label",
+                "settings.capture.window_shadow_hint",
+            ),
             ("settings.region_tools.title", "settings.region_tools.hint"),
             ("selection.tool.arrow", ""),
             ("selection.tool.rect", ""),
@@ -205,6 +209,7 @@ pub(crate) fn labeled_row(
             "capture-cursor"
                 | "capture-multi-monitor"
                 | "capture-long"
+                | "capture-window-shadow"
                 | "capture-delay"
                 | "history-limit"
                 | "history-enabled"
@@ -403,7 +408,11 @@ impl SettingsView {
             "settings.capture.long_capture_label",
             "settings.capture.long_capture_hint",
         );
-        if !(show_delay || show_cursor || show_multi || show_long) {
+        let show_window_shadow = filter.row(
+            "settings.capture.window_shadow_label",
+            "settings.capture.window_shadow_hint",
+        );
+        if !(show_delay || show_cursor || show_multi || show_long || show_window_shadow) {
             return;
         }
         let mut capture = self.settings.capture;
@@ -495,6 +504,7 @@ impl SettingsView {
                 if drew {
                     ui.separator();
                 }
+                drew = true;
                 let mut value = capture.long_capture;
                 let response = labeled_row(
                     ui,
@@ -505,6 +515,23 @@ impl SettingsView {
                 );
                 if response.changed() {
                     capture.long_capture = value;
+                }
+            }
+
+            if show_window_shadow {
+                if drew {
+                    ui.separator();
+                }
+                let mut value = capture.window_shadow;
+                let response = labeled_row(
+                    ui,
+                    "capture-window-shadow",
+                    "settings.capture.window_shadow_label",
+                    "settings.capture.window_shadow_hint",
+                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                );
+                if response.changed() {
+                    capture.window_shadow = value;
                 }
             }
         });

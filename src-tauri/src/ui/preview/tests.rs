@@ -1487,3 +1487,121 @@ fn more_tools_popover_hides_style_capsule_and_stays_inside_canvas() {
             .is_some());
     }
 }
+
+#[test]
+fn advance_ime_composing_tracks_preedit_commit_and_empty_preedit() {
+    use egui::{Event, ImeEvent};
+
+    // 非空 Preedit 进入跨帧组合态。
+    assert_eq!(
+        advance_ime_composing(
+            false,
+            &[Event::Ime(ImeEvent::Preedit {
+                text: "ni".into(),
+                active_range_chars: None,
+            })]
+        ),
+        (true, true)
+    );
+    // 下一帧无 IME 事件但仍处于组合态（候选框等待选词）：保持受保护。
+    assert_eq!(advance_ime_composing(true, &[]), (true, true));
+    // 提交瞬间同帧仍受保护（防止选词 Enter 误关文本框），下一帧退出组合态。
+    assert_eq!(
+        advance_ime_composing(true, &[Event::Ime(ImeEvent::Commit("你".into()))]),
+        (true, false)
+    );
+    // 空 Preedit 退出组合态。
+    assert_eq!(
+        advance_ime_composing(
+            true,
+            &[Event::Ime(ImeEvent::Preedit {
+                text: String::new(),
+                active_range_chars: None,
+            })]
+        ),
+        (true, false)
+    );
+    // 非组合态且无 IME 事件时放行 Enter/Esc。
+    assert_eq!(advance_ime_composing(false, &[]), (false, false));
+}
+
+#[test]
+fn text_editor_preserves_draft_across_ime_composition_frames_on_enter_escape_and_blur() {
+    use egui::{Event, ImeEvent, Key};
+
+    let mut view = view_with(Vec::new());
+    view.editor.select_tool(ToolId::Text);
+    view.editor.begin_text(20.0, 20.0);
+    let mut harness = harness(view);
+    harness.run();
+    assert!(harness.state().0.editor.text.is_some());
+
+    // Frame 1: 进入 IME 预编辑。
+    harness.input_mut().events.push(Event::Ime(ImeEvent::Preedit {
+        text: "nihao".into(),
+        active_range_chars: None,
+    }));
+    harness.step();
+    assert!(harness.state().0.ime_composing);
+    assert!(harness.state().0.editor.text.is_some());
+
+    // Frame 2: 无 IME 事件的后续帧按 Enter（选词/确认拼音），不得提前提交关闭文本框。
+    harness.key_press(Key::Enter);
+    harness.step();
+    assert!(
+        harness.state().0.editor.text.is_some(),
+        "Enter during cross-frame IME composition must not close preview text editor"
+    );
+    assert!(harness.state().0.editor.annotations().is_empty());
+
+    // Frame 3: 组合态中按 Escape（取消候选框），不得取消文本框。
+    harness.key_press(Key::Escape);
+    harness.step();
+    assert!(
+        harness.state().0.editor.text.is_some(),
+        "Escape during cross-frame IME composition must not cancel preview text editor"
+    );
+
+    // Frame 4: 组合态中候选框引起短暂失焦，不得自动提交关闭文本框，且应维持焦点恢复。
+    let focused_id = harness.ctx.memory(|m| m.focused());
+    if let Some(id) = focused_id {
+        harness.ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    harness.step();
+    assert!(
+        harness.state().0.editor.text.is_some(),
+        "Transient focus loss during IME composition must not close preview text editor"
+    );
+
+    // 同帧携带 ImeEvent::Commit + Key::Enter：写入汉字且本帧不关闭文本框，同时退出组合态。
+    harness
+        .input_mut()
+        .events
+        .push(Event::Ime(ImeEvent::Commit("你好".into())));
+    harness.input_mut().events.push(Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    assert!(
+        harness.state().0.editor.text.is_some(),
+        "Enter on the same frame as ImeEvent::Commit must not close preview text editor"
+    );
+    assert!(!harness.state().0.ime_composing);
+
+    // 下一帧已退出组合态，此时按 Enter 正常确认提交。
+    harness.key_press(Key::Enter);
+    harness.step();
+    assert!(harness.state().0.editor.text.is_none());
+    assert_eq!(harness.state().0.editor.annotations().len(), 1);
+    match &harness.state().0.editor.annotations()[0] {
+        Annotation::Text { text, .. } => assert!(
+            text.contains("你好"),
+            "committed text should preserve IME Chinese output, got {text:?}"
+        ),
+        other => panic!("expected text annotation, got {other:?}"),
+    }
+}

@@ -1404,7 +1404,13 @@ impl Font for UiFont {
 }
 
 pub(crate) fn ui_font() -> Option<UiFont> {
-    crate::ui::fonts::system_cjk_font().map(UiFont)
+    ui_font_with_fallback(crate::ui::fonts::system_cjk_font())
+}
+
+fn ui_font_with_fallback(system: Option<Arc<crate::ui::fonts::SharedFontVec>>) -> Option<UiFont> {
+    system
+        .or_else(crate::ui::fonts::bundled_cjk_font)
+        .map(UiFont)
 }
 
 #[cfg(test)]
@@ -2241,13 +2247,28 @@ mod tests {
 
     #[test]
     fn ui_font_shares_reclaimable_backing_with_ui_fonts() {
-        let Some(raster_font) = ui_font() else {
+        let Some(shared) = crate::ui::fonts::system_cjk_font() else {
+            let fallback = ui_font().expect("bundled cjk fallback");
+            let bundled = crate::ui::fonts::bundled_cjk_font().expect("bundled cjk");
+            assert!(Arc::ptr_eq(&fallback.0, &bundled));
             return;
         };
-        let shared = crate::ui::fonts::system_cjk_font().expect("shared system cjk font");
+        let raster_font = ui_font().expect("raster ui font");
         assert!(
             Arc::ptr_eq(&raster_font.0, &shared),
             "raster and ui::fonts must share one system font Arc"
         );
+    }
+
+    #[test]
+    fn ui_font_falls_back_to_bundled_cjk_when_system_font_missing() {
+        let fallback = ui_font_with_fallback(None).expect("bundled cjk fallback");
+        let bundled = crate::ui::fonts::bundled_cjk_font().expect("bundled cjk");
+        assert!(Arc::ptr_eq(&fallback.0, &bundled));
+        assert_ne!(fallback.glyph_id('中').0, 0);
+        assert_ne!(fallback.glyph_id('窗').0, 0);
+        assert!(fallback
+            .outline_glyph(fallback.glyph_id('中').with_scale(20.0))
+            .is_some());
     }
 }
