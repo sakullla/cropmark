@@ -450,6 +450,8 @@ pub struct HistoryView {
     note_drafts: HashMap<String, String>,
     /// R8: 备注输入框跨帧 IME 组合态，防止中文选词按 Enter 提前失焦提交。
     note_ime_composing: bool,
+    /// 记录当前处于 IME 组合态的历史条目 ID，切换条目或取消选中时立即复位。
+    note_ime_entry: Option<String>,
     thumbs: ThumbCache,
     requested_thumb_ids: HashSet<String>,
     status: Option<Status>,
@@ -491,6 +493,7 @@ impl HistoryView {
             confirm_focus: false,
             note_drafts: HashMap::new(),
             note_ime_composing: false,
+            note_ime_entry: None,
             thumbs: ThumbCache::new(THUMB_CACHE_CAPACITY),
             requested_thumb_ids: HashSet::new(),
             status: None,
@@ -535,6 +538,7 @@ impl HistoryView {
             confirm_focus: false,
             note_drafts: HashMap::new(),
             note_ime_composing: false,
+            note_ime_entry: None,
             thumbs: ThumbCache::new(THUMB_CACHE_CAPACITY),
             requested_thumb_ids: HashSet::new(),
             status: None,
@@ -631,6 +635,16 @@ impl HistoryView {
     pub fn set_wake_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
         if let Ok(mut guard) = self.io_waker.lock() {
             *guard = Some(callback);
+        }
+    }
+
+    fn reconcile_note_ime(&mut self) {
+        if !self.tools_enabled
+            || self.selected.is_none()
+            || self.selected.as_deref() != self.note_ime_entry.as_deref()
+        {
+            self.note_ime_composing = false;
+            self.note_ime_entry = None;
         }
     }
 
@@ -967,8 +981,10 @@ pub fn history_content_ui(ui: &mut Ui, view: &mut HistoryView, embedded: bool) -
     let mut commands = Vec::new();
     view.ensure_filtered_cache(now);
     let mut close = handle_keys(ui, view, now, embedded, &mut commands);
+    view.reconcile_note_ime();
 
     content(ui, view, now, embedded, &mut commands, &mut close);
+    view.reconcile_note_ime();
 
     // 仅在无 EventLoopProxy 唤醒回调（如无头单测）时退回轻量轮询；
     // 生产运行由 IoService 完成 IO 后主动唤醒事件循环，零盲轮询。
@@ -2390,12 +2406,15 @@ fn note_editor(
         .cloned()
         .unwrap_or_else(|| entry.note.clone());
     let focused = ui.memory(|m| m.has_focus(id));
+    let still_selected = view.selected.as_deref() == Some(entry.id.as_str());
+    let was_composing = focused
+        && still_selected
+        && view.note_ime_composing
+        && view.note_ime_entry.as_deref() == Some(entry.id.as_str());
     // R8: 输入法组合期间与提交同帧的 Enter/Esc 属于选词确认，须在 TextEdit 之前消费，
     // 防止单行 TextEdit 自行 surrender_focus 提前结束备注编辑。
-    let (ime_active, next_composing) = if focused || view.note_ime_composing {
-        ui.input(|input| {
-            crate::ui::preview::advance_ime_composing(view.note_ime_composing, &input.events)
-        })
+    let (ime_active, next_composing) = if focused && still_selected {
+        ui.input(|input| crate::ui::preview::advance_ime_composing(was_composing, &input.events))
     } else {
         (false, false)
     };
@@ -2427,14 +2446,17 @@ fn note_editor(
         })
         .inner;
 
-    if focused && !response.has_focus() && ime_active {
+    let focus_moved_elsewhere = ui.memory(|m| m.focused()).is_some_and(|other| other != id);
+    let blur_by_user = response.clicked_elsewhere() || focus_moved_elsewhere;
+    if focused && still_selected && !response.has_focus() && !blur_by_user && ime_active {
         response.request_focus();
     }
-    view.note_ime_composing = if response.has_focus() || ime_active {
-        next_composing
-    } else {
-        false
-    };
+    let keep_composing = still_selected
+        && !blur_by_user
+        && (response.has_focus() || (focused && ime_active))
+        && next_composing;
+    view.note_ime_composing = keep_composing;
+    view.note_ime_entry = keep_composing.then(|| entry.id.clone());
 
     let enter =
         response.has_focus() && !ime_active && ui.input(|input| input.key_pressed(Key::Enter));
@@ -2442,7 +2464,7 @@ fn note_editor(
         response.surrender_focus();
     }
     let mut save = None;
-    if !ime_active && (response.lost_focus() || enter) {
+    if (!ime_active || blur_by_user) && (response.lost_focus() || enter) {
         let normalized = normalize_note(&draft);
         draft = normalized.clone();
         if normalized != entry.note {

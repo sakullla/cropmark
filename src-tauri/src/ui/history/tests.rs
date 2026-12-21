@@ -833,3 +833,127 @@ fn note_editor_ignores_enter_while_ime_is_composing() {
         note: "备注".into(),
     }));
 }
+
+#[test]
+fn note_ime_composing_resets_when_switching_selected_entry_or_deselecting() {
+    use egui::{Event, ImeEvent};
+
+    let now = now();
+    let mut harness = harness(payload(vec![
+        entry("a", now, Some("region"), false, ""),
+        entry("b", now - 1_000, Some("region"), false, ""),
+    ]));
+    harness.state_mut().view.selected = Some("a".into());
+    harness.run();
+
+    let note_label = i18n::t("history.note_label");
+    harness.get_by_label(&note_label).click();
+    harness.step();
+
+    // 在条目 a 备注框进入 IME 预编辑，不发送 Commit / 空 Preedit。
+    harness.input_mut().events.push(Event::Ime(ImeEvent::Preedit {
+        text: "beizhu".into(),
+        active_range_chars: None,
+    }));
+    harness.step();
+    assert!(harness.state().view.note_ime_composing);
+
+    // 切换选中条目到 b：组合态必须立即复位，不得沿用到条目 b。
+    harness.state_mut().view.selected = Some("b".into());
+    harness.step();
+    assert!(
+        !harness.state().view.note_ime_composing,
+        "switching selected entry must reset note_ime_composing"
+    );
+
+    // 编辑条目 b 备注并按 Enter：能正常保存 SetNote。
+    let note_b = harness.get_by_label(&note_label);
+    note_b.click();
+    note_b.type_text("second");
+    harness.step();
+    harness.key_press(Key::Enter);
+    harness.step();
+    assert!(commands(harness.state()).contains(&HistoryCommand::SetNote {
+        id: "b".into(),
+        note: "second".into(),
+    }));
+
+    // 再次进入预编辑后取消选中（selected = None）：即使备注框不再渲染也应复位。
+    harness.get_by_label(&note_label).click();
+    harness.step();
+    harness.input_mut().events.push(Event::Ime(ImeEvent::Preedit {
+        text: "zhongwen".into(),
+        active_range_chars: None,
+    }));
+    harness.step();
+    assert!(harness.state().view.note_ime_composing);
+
+    harness.state_mut().view.selected = None;
+    harness.step();
+    assert!(
+        !harness.state().view.note_ime_composing,
+        "deselecting entry must reset note_ime_composing"
+    );
+}
+
+#[test]
+fn note_ime_composing_resets_when_focus_moves_to_another_control() {
+    use egui::{Event, ImeEvent};
+
+    let now = now();
+    let mut harness = harness(payload(vec![entry("a", now, Some("region"), false, "")]));
+    harness.state_mut().view.selected = Some("a".into());
+    harness.run();
+
+    let note_label = i18n::t("history.note_label");
+    let note_input = harness.get_by_label(&note_label);
+    note_input.click();
+    note_input.type_text("draft");
+    harness.step();
+
+    // 进入 IME 预编辑，不发送 Commit / 空 Preedit。
+    harness.input_mut().events.push(Event::Ime(ImeEvent::Preedit {
+        text: "beizhu".into(),
+        active_range_chars: None,
+    }));
+    harness.step();
+    assert!(harness.state().view.note_ime_composing);
+
+    // 点击顶部搜索框移走焦点：不得抢回焦点，组合态复位且能保存已输入草稿。
+    let search_label = i18n::t("history.filter.note_label");
+    harness.get_by_label(&search_label).click();
+    harness.step();
+    assert!(
+        !harness.state().view.note_ime_composing,
+        "moving focus to search box must reset note_ime_composing"
+    );
+    let saved_on_blur = commands(harness.state()).into_iter().find_map(|cmd| match cmd {
+        HistoryCommand::SetNote { id, note } if id == "a" => Some(note),
+        _ => None,
+    });
+    assert!(
+        saved_on_blur
+            .as_deref()
+            .is_some_and(|note| note.starts_with("draft")),
+        "losing focus to search box must still save non-empty draft, got: {saved_on_blur:?}"
+    );
+
+    // 重新聚焦备注框并直接编辑提交：不会卡死在组合态。
+    harness.state_mut().outcomes.clear();
+    let note_input = harness.get_by_label(&note_label);
+    note_input.click();
+    note_input.type_text("2");
+    harness.step();
+    harness.key_press(Key::Enter);
+    harness.step();
+    let saved_after_refocus = commands(harness.state()).into_iter().find_map(|cmd| match cmd {
+        HistoryCommand::SetNote { id, note } if id == "a" => Some(note),
+        _ => None,
+    });
+    assert!(
+        saved_after_refocus
+            .as_deref()
+            .is_some_and(|note| note.starts_with("draft") && note.contains('2')),
+        "re-focusing note after blur must submit on Enter, got: {saved_after_refocus:?}"
+    );
+}

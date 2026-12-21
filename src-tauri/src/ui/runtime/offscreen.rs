@@ -408,13 +408,10 @@ fn region_sample(
             });
         }
     }
-    let window_overlay = engine
-        .window_overlay()
-        .ok_or_else(|| NativeError("window sample did not produce a window overlay".into()))?;
     let composer = Composer::new(&frame).map_err(|e| NativeError(format!("{e:?}")))?;
     Ok(composer
         .with_palette(Theme::from_settings(settings).palette(false))
-        .compose_window(&engine.scene(), &window_overlay))
+        .compose_with_overlay(&engine.scene(), &engine.annotation_overlay()))
 }
 
 fn sample_thumb(top: [u8; 3], bottom: [u8; 3]) -> crate::capture::buffer::Frame {
@@ -1004,5 +1001,25 @@ mod tests {
         assert_ne!(window_frames[0], window_frames[1]);
         assert_ne!(window_frames[0], window_frames[2]);
         assert_ne!(window_frames[1], window_frames[2]);
+
+        let mut region_frames = Vec::new();
+        for region_label in [
+            "region",
+            "region-pick",
+            "region-drag",
+            "region-style",
+            "region-menu",
+        ] {
+            assert_eq!(
+                resolve_render_key(region_label),
+                Some((WindowKey::Preview, true))
+            );
+            let rgba = region_sample(region_label, [640, 360], 1.0, &StoredSettings::default())
+                .unwrap_or_else(|err| panic!("{region_label} sample failed: {err}"));
+            assert_eq!(rgba.len(), 640 * 360 * 4);
+            region_frames.push(rgba);
+        }
+        assert_ne!(region_frames[0], region_frames[1]);
+        assert_ne!(region_frames[0], region_frames[3]);
     }
 }
