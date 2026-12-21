@@ -378,6 +378,15 @@ impl SettingsView {
         if !ui.input(|input| input.key_pressed(Key::Escape)) {
             return;
         }
+        let ime_active = ui.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Ime(_)))
+        });
+        if ime_active {
+            return;
+        }
         if self.confirming_update_install {
             let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
             self.confirming_update_install = false;

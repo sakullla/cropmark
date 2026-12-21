@@ -53,8 +53,8 @@ use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThread
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
     NSBackingStoreType, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSGraphicsContext, NSImage, NSPanel, NSResponder, NSRunningApplication, NSScreen,
-    NSTextInputClient, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSGraphicsContext, NSImage, NSResponder, NSRunningApplication, NSScreen, NSTextInputClient,
+    NSTextInputContext, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
     NSWorkspace,
 };
 use objc2_core_foundation::{
@@ -62,7 +62,7 @@ use objc2_core_foundation::{
     CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    kCGPopUpMenuWindowLevel, kCGScreenSaverWindowLevel, CGBitmapInfo, CGColorRenderingIntent,
+    kCGFloatingWindowLevel, kCGScreenSaverWindowLevel, CGBitmapInfo, CGColorRenderingIntent,
     CGColorSpace, CGContext, CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
     CGInterpolationQuality,
 };
@@ -644,13 +644,22 @@ define_class!(
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
         unsafe fn attributed_substring(
             &self,
-            _range: NSRange,
+            range: NSRange,
             actual_range: NSRangePointer,
         ) -> Option<Retained<NSAttributedString>> {
-            if !actual_range.is_null() {
-                unsafe { *actual_range = not_found_range() };
+            let committed = committed_text_string();
+            if let Some((slice, resolved)) = utf16_substring_range(&committed, range) {
+                if !actual_range.is_null() {
+                    unsafe { *actual_range = resolved };
+                }
+                let ns = NSString::from_str(&slice);
+                Some(NSAttributedString::from_nsstring(&ns))
+            } else {
+                if !actual_range.is_null() {
+                    unsafe { *actual_range = not_found_range() };
+                }
+                None
             }
-            None
         }
 
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
@@ -668,6 +677,9 @@ define_class!(
 
         #[unsafe(method(doCommandBySelector:))]
         fn do_command_by_selector(&self, selector: Sel) {
+            if state_marked().is_some() {
+                return;
+            }
             let mapped = if selector == sel!(insertNewline:)
                 || selector == sel!(insertNewlineIgnoringFieldEditor:)
             {
@@ -698,11 +710,12 @@ define_class!(
     }
 );
 
-// 自定义面板:borderless NSWindow 默认不能成为 key window;放行 key/main 并禁止
-// AppKit 把全屏框钳到菜单栏下（R8 已移除 NonactivatingPanel 以保障 TSM/IMK 绑定）。
+// 自定义覆盖窗:borderless NSWindow 默认不能成为 key window;放行 key/main 并禁止
+// AppKit 把全屏框钳到菜单栏下。直接继承 NSWindow（不再使用 floating NSPanel），
+// 确保 macOS TSM/IMK 中文输入法上下文与候选窗稳定绑定。
 define_class!(
-    // SAFETY: superclass 是 NSPanel;放行 key/main,并禁止 AppKit 把全屏框钳到菜单栏下.
-    #[unsafe(super(NSPanel))]
+    // SAFETY: superclass 是 NSWindow;放行 key/main,并禁止 AppKit 把全屏框钳到菜单栏下.
+    #[unsafe(super(NSWindow))]
     #[name = "CropmarkSelectionKeyWindow"]
     #[thread_kind = MainThreadOnly]
     struct KeyWindow;
@@ -1112,11 +1125,6 @@ fn start_shell(
     window.setOpaque(true);
     window.setHasShadow(false);
     window.setHidesOnDeactivate(false);
-    window.setFloatingPanel(true);
-    window.setBecomesKeyOnlyIfNeeded(false);
-    window.setWorksWhenModal(true);
-    // setFloatingPanel 会把 level 打回 floating(3);必须在其后重新设屏保级,
-    // 否则选区层会沉到 Dock/菜单栏下面。进入文本输入态时会动态降至候选栏下方。
     window.setLevel(overlay_window_level(false));
     let content_view: &NSView = &view;
     window.setContentView(Some(content_view));
@@ -1477,13 +1485,21 @@ unsafe fn create_key_window(
 }
 
 /// 非文本输入态使用屏保级覆盖菜单栏与 Dock；进入文本输入态（文字标注或
-/// 窗口速搜抽屉）时降级至 `kCGPopUpMenuWindowLevel - 1`，确保系统拼音/双拼
-/// 与第三方输入法候选栏不被覆盖层遮挡。
+/// 窗口速搜抽屉）时降级至 `kCGFloatingWindowLevel`，确保系统拼音/双拼与
+/// 搜狗、微信、鼠须管等第三方输入法候选栏（status / popup 层级）不被覆盖层遮挡。
 fn overlay_window_level(accepts_text_input: bool) -> isize {
     if accepts_text_input {
-        (kCGPopUpMenuWindowLevel as isize) - 1
+        kCGFloatingWindowLevel as isize
     } else {
         kCGScreenSaverWindowLevel as isize
+    }
+}
+
+/// 仅处理发往本覆盖层窗口（或无窗口归属）的事件；绝不截获系统/第三方输入法候选窗的点击与按键。
+fn event_targets_overlay(event_window_number: isize, overlay_window_number: Option<isize>) -> bool {
+    match overlay_window_number {
+        Some(target) if event_window_number != 0 => event_window_number == target,
+        _ => true,
     }
 }
 
@@ -1505,6 +1521,41 @@ fn should_monitor_passthrough_key(
     true
 }
 
+/// 确保覆盖层窗口处于 Key Window 且 `SelectionView` 为第一响应者，激活 IMK 输入上下文。
+fn ensure_overlay_key_and_responder(view: &SelectionView, activate_ime: bool) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        if !app.isActive() {
+            app.activate();
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+    }
+    if let Some(window) = view.window() {
+        if !window.isKeyWindow() {
+            window.makeKeyAndOrderFront(None);
+        }
+        let responder: &NSResponder = view;
+        let already_first = window
+            .firstResponder()
+            .is_some_and(|first| std::ptr::eq(&*first as *const NSResponder, responder));
+        if !already_first {
+            window.makeFirstResponder(Some(responder));
+        }
+    }
+    if activate_ime {
+        if let Some(ctx) = view.inputContext() {
+            let is_current = MainThreadMarker::new()
+                .and_then(NSTextInputContext::currentInputContext)
+                .is_some_and(|current| std::ptr::eq(&*current, &*ctx));
+            if !is_current {
+                ctx.activate();
+            }
+            ctx.invalidateCharacterCoordinates();
+        }
+    }
+}
+
 /// 同步文本输入态对应的窗口层级与 IMK 输入上下文；调用 AppKit 前先释放 STATE 借用。
 fn sync_text_input_mode(view: &SelectionView) {
     let transition = STATE.with(|slot| {
@@ -1524,19 +1575,11 @@ fn sync_text_input_mode(view: &SelectionView) {
     if changed {
         if let Some(window) = window {
             window.setLevel(overlay_window_level(accepts));
-            if accepts {
-                window.makeKeyAndOrderFront(None);
-                let responder: &NSResponder = view;
-                window.makeFirstResponder(Some(responder));
-            }
         }
-        if let Some(ctx) = view.inputContext() {
-            if accepts {
-                ctx.activate();
-                ctx.invalidateCharacterCoordinates();
-            } else {
-                ctx.discardMarkedText();
-            }
+        if accepts {
+            ensure_overlay_key_and_responder(view, true);
+        } else if let Some(ctx) = view.inputContext() {
+            ctx.discardMarkedText();
         }
     } else if accepts {
         if let Some(ctx) = view.inputContext() {
@@ -1571,6 +1614,10 @@ fn should_cancel(outcome_set: bool, abandoned: bool, baseline: u64, current_epoc
 
 /// 消费鼠标/键盘并交给引擎;返回 true 表示已处理,调用方不再 sendEvent(避免双分发).
 fn route_input(view: &SelectionView, event: &NSEvent) -> bool {
+    let overlay_win_num = view.window().map(|w| w.windowNumber());
+    if !event_targets_overlay(event.windowNumber(), overlay_win_num) {
+        return false;
+    }
     let ty = event.r#type();
     if ty == NSEventType::MouseMoved
         || ty == NSEventType::LeftMouseDragged
@@ -1579,6 +1626,13 @@ fn route_input(view: &SelectionView, event: &NSEvent) -> bool {
         forward_mouse(view, event, MouseInput::Move);
         true
     } else if ty == NSEventType::LeftMouseDown {
+        let accepts = STATE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|state| state.canvas.engine.accepts_text_input())
+                .unwrap_or(false)
+        });
+        ensure_overlay_key_and_responder(view, accepts);
         forward_mouse(view, event, MouseInput::LeftDown);
         true
     } else if ty == NSEventType::LeftMouseUp {
@@ -1604,6 +1658,7 @@ fn route_input(view: &SelectionView, event: &NSEvent) -> bool {
         let command =
             flags.intersects(NSEventModifierFlags::Command.union(NSEventModifierFlags::Control));
         if should_monitor_passthrough_key(accepts_text_input, code, shift, command) {
+            ensure_overlay_key_and_responder(view, true);
             return false;
         }
         handle_shortcut_key(view, event);
@@ -2146,8 +2201,9 @@ fn handle_shortcut_key(view: &SelectionView, event: &NSEvent) {
     }
 }
 
-/// 标准 AppKit `SelectionView::keyDown:` 入口：文本输入态由 `NSTextInputContext`
-/// 驱动 IMK（不经 local monitor 截吞），非输入态回退快捷键处理。
+/// 标准 AppKit `SelectionView::keyDown:` 入口：文本输入态统一经
+/// `interpretKeyEvents:` 交给系统 `NSTextInputContext` / IMK 管线，
+/// 避免 `ctx.handleEvent` 与 `interpretKeyEvents:` 双重派发冲突。
 fn handle_view_key_down(view: &SelectionView, event: &NSEvent) {
     let accepts = STATE.with(|slot| {
         slot.borrow()
@@ -2159,14 +2215,9 @@ fn handle_view_key_down(view: &SelectionView, event: &NSEvent) {
         handle_shortcut_key(view, event);
         return;
     }
-    let handled_by_imk = view
-        .inputContext()
-        .map(|ctx| ctx.handleEvent(event))
-        .unwrap_or(false);
-    if !handled_by_imk {
-        let events = NSArray::from_retained_slice(&[Retained::from(event)]);
-        view.interpretKeyEvents(&events);
-    }
+    ensure_overlay_key_and_responder(view, true);
+    let events = NSArray::from_retained_slice(&[Retained::from(event)]);
+    view.interpretKeyEvents(&events);
     if let Some(ctx) = view.inputContext() {
         ctx.invalidateCharacterCoordinates();
     }
@@ -2215,6 +2266,29 @@ fn marked_from_input(text: String, selected_range: NSRange) -> Option<MarkedText
 /// 读 shell 状态执行副作用;测试/收尾后状态缺失时静默忽略。
 fn with_shell_state<R>(f: impl FnOnce(&mut ShellState) -> R) -> Option<R> {
     STATE.with(|slot| slot.borrow_mut().as_mut().map(f))
+}
+
+/// 当前活跃文本会话（文字标注或窗口速搜抽屉）的已提交文本副本。
+fn committed_text_string() -> String {
+    STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|state| state.canvas.engine.committed_text())
+            .map(ToOwned::to_owned)
+            .unwrap_or_default()
+    })
+}
+
+/// 按 UTF-16 `NSRange` 从已提交文本中提取子串（供 `attributedSubstringForProposedRange:`）。
+fn utf16_substring_range(text: &str, range: NSRange) -> Option<(String, NSRange)> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.is_empty() || range.location >= units.len() || range.length == 0 {
+        return None;
+    }
+    let end = range.location.saturating_add(range.length).min(units.len());
+    let actual = NSRange::new(range.location, end - range.location);
+    let slice = String::from_utf16_lossy(&units[range.location..end]);
+    Some((slice, actual))
 }
 
 /// 当前活跃文本会话（文字标注或窗口速搜抽屉）的已提交文本 UTF-16 长度;无会话为 0。
@@ -2814,10 +2888,18 @@ mod tests {
 
     #[test]
     fn ime_range_offsets_window_level_and_monitor_passthrough_follow_r8() {
-        // R8: 非文本输入态保持屏保级，文本输入态降级至候选栏之下。
+        // R8: 非文本输入态保持屏保级，文本输入态降级至 floating 层级，确保系统与第三方 IME 候选栏可见。
         assert_eq!(overlay_window_level(false), kCGScreenSaverWindowLevel as isize);
-        assert_eq!(overlay_window_level(true), (kCGPopUpMenuWindowLevel as isize) - 1);
-        assert!(overlay_window_level(true) < kCGPopUpMenuWindowLevel as isize);
+        assert_eq!(overlay_window_level(true), kCGFloatingWindowLevel as isize);
+        assert!(overlay_window_level(true) < kCGScreenSaverWindowLevel as isize);
+        assert!(event_targets_overlay(100, Some(100)));
+        assert!(event_targets_overlay(0, Some(100)));
+        assert!(!event_targets_overlay(202, Some(100)));
+        assert_eq!(
+            utf16_substring_range("你好世界", NSRange::new(1, 2)),
+            Some(("好世".to_owned(), NSRange::new(1, 2)))
+        );
+        assert_eq!(utf16_substring_range("你好", NSRange::new(5, 1)), None);
 
         // R8: 本地事件监听在文本输入态放行非组合快捷键的 KeyDown 交 IMK，
         // 同时仍拦截 Cmd/Ctrl+K/C/S/Z/Y 避免双分发。
