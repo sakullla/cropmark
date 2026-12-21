@@ -44,7 +44,7 @@ mod imp;
 mod imp_wayland;
 
 #[allow(unused_imports)]
-pub use crate::capture::selection::{WorkspaceMode, WorkspaceRequest};
+pub use crate::capture::selection::{WindowExit, WorkspaceMode, WorkspaceRequest, WorkspaceWindow};
 
 /// 区域/整帧工作区的最终结果:会话层据此选择完成路径。R21 起携带即时
 /// 标注图元(坐标相对冻结帧物理像素,由会话层平移到裁剪坐标系)。
@@ -71,24 +71,54 @@ pub enum RegionOutcome {
     Cancelled,
 }
 
+/// 窗口截图最终确认请求：携带目标窗口 id、出口类型与阴影开关（R4 / R5）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowCaptureRequest {
+    pub window_id: String,
+    pub exit: WindowExit,
+    pub include_shadow: bool,
+}
+
 /// 一次原生覆盖层会话的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkspaceOutcome {
     /// 区域/整帧工作区结果(沿用会话层现有 `RegionOutcome` 契约)。
     Region(RegionOutcome),
-    /// 窗口选择:窗口 id;会话层按既有 `confirm_window(window_id)` 契约
-    /// 重新抓取该窗口,避免把冻结帧上的遮挡物当成窗口内容。
-    Window(String),
+    /// 窗口选择结果：携带窗口 id、出口类型与阴影开关；会话层据此执行独立单窗
+    /// 抓取与多出口分发，避免把冻结帧上的遮挡物当成窗口内容。
+    Window(WindowCaptureRequest),
 }
 
-/// 壳侧回调:色值复制等副作用由会话层注入,壳不直接触碰宿主运行时
-/// (在壳内实例化 Tauri 方法会把 dialog 模块链入测试二进制)。
+/// 壳侧回调:色值复制、窗口懒加载与阴影开关持久化由会话层注入,壳不直接触碰
+/// 宿主运行时(在壳内实例化完整宿主方法会把多余模块链入测试二进制)。
 #[derive(Debug, Clone, Copy)]
 pub struct ShellHooks {
     /// 复制色值文本并给出反馈;参数为完整文本与 HEX 简写。
     pub copy_color: fn(text: &str, hex: &str),
     /// 录屏区域放不进格式时的说明。壳保持打开,由会话层提示。
     pub notify: fn(message: &str),
+    /// R6:区域空闲态按 Space 切入窗口模式时懒加载全显示器窗口候选。
+    pub load_windows: fn() -> Vec<WorkspaceWindow>,
+    /// R4:窗口阴影开关（`S` 快捷键或动作条按钮）切换时的即时持久化回调。
+    pub set_window_shadow: fn(enabled: bool),
+}
+
+/// 从引擎最近一次 `WindowSelected(index)` 构造 `WindowCaptureRequest`。
+pub(crate) fn window_capture_request(
+    engine: &mut crate::capture::selection::SelectionEngine,
+    index: usize,
+) -> Option<WindowCaptureRequest> {
+    let action = engine.take_window_action();
+    let window = engine.workspace_windows().get(index)?;
+    let (exit, include_shadow) = match action {
+        Some(action) if action.index == index => (action.exit, action.include_shadow),
+        _ => (WindowExit::Preview, engine.window_shadow()),
+    };
+    Some(WindowCaptureRequest {
+        window_id: window.id.clone(),
+        exit,
+        include_shadow,
+    })
 }
 
 /// 驱动一次原生覆盖层会话。区域模式等价于既有 `pick_region` 行为;窗口/
@@ -237,9 +267,14 @@ mod tests {
     }
 
     #[test]
-    fn window_outcome_carries_window_id() {
-        let outcome = WorkspaceOutcome::Window("0x2a".into());
-        assert_eq!(outcome, WorkspaceOutcome::Window("0x2a".into()));
+    fn window_outcome_carries_capture_request() {
+        let req = WindowCaptureRequest {
+            window_id: "0x2a".into(),
+            exit: WindowExit::Copy,
+            include_shadow: false,
+        };
+        let outcome = WorkspaceOutcome::Window(req.clone());
+        assert_eq!(outcome, WorkspaceOutcome::Window(req));
     }
 
     #[cfg(target_os = "linux")]

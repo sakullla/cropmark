@@ -45,7 +45,7 @@
 //! `poll` 同时等壳连接、XIM 与结果管道,超时很短;结果到达后应用并重绘。
 //! 检测卡住时不 join、不等待,Esc/取消/自由拖选仍由 X 事件驱动。
 
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr};
 use std::os::fd::AsRawFd;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -69,15 +69,21 @@ use crate::capture::scroll::CaptureAxis;
 use crate::capture::selection::composer::{self, Composer};
 use crate::capture::selection::{
     AnnotationOptions, AnnotationTool, CursorHint, EngineOutcome, FeatureFlags, InputEvent,
-    LogicalKey, SelectionAction, SelectionEngine, SnapWorker, ToolMode,
+    LogicalKey, Scene, SelectionAction, SelectionEngine, SnapWorker, ToolMode,
 };
 use crate::capture::session::QuietAction;
-use super::{RegionOutcome, ShellHooks, WorkspaceOutcome, WorkspaceRequest};
+use super::{
+    window_capture_request, RegionOutcome, ShellHooks, WindowCaptureRequest, WorkspaceOutcome,
+    WorkspaceRequest,
+};
 use crate::capture::snap::{FrameSnap, SnapContext};
 
 // keysym 常量(X11/keysymdef.h;与键盘布局无关)。
 const XK_RETURN: u32 = 0xff0d;
 const XK_ESCAPE: u32 = 0xff1b;
+const XK_TAB: u32 = 0xff09;
+const XK_ISO_LEFT_TAB: u32 = 0xfe20;
+const XK_SPACE: u32 = 0x0020;
 const XK_LEFT: u32 = 0xff51;
 const XK_UP: u32 = 0xff52;
 const XK_RIGHT: u32 = 0xff53;
@@ -504,6 +510,8 @@ struct Canvas {
     width: i32,
     height: i32,
     layout: VisualLayout,
+    /// 上一帧场景;脏矩形增量合成用。首帧为 None。
+    last_scene: Option<Scene>,
 }
 
 /// MIT-SHM 共享内存段;Drop 时仅解除本进程映射,X server 侧的 attach 由
@@ -556,11 +564,13 @@ struct ShellState {
     /// 最近一次应用的引擎提示;未变化时不重复切换请求。
     cursor_hint: Option<CursorHint>,
     outcome: Option<RegionOutcome>,
-    /// Window 工作区确认的窗口 id;与 `outcome` 互斥。
-    window_outcome: Option<String>,
+    /// Window 工作区确认的窗口抓取请求;与 `outcome` 互斥。
+    window_outcome: Option<WindowCaptureRequest>,
     timing: bool,
-    /// R21 文本输入通道(XIM);None = Xlib 不可用,直输走核心键盘映射。
+    /// R21/R8 文本输入通道(XIM);None = Xlib 不可用,直输走核心键盘映射。
     xim: Option<XimSession>,
+    /// 当前是否已向 XIM IC 设置输入焦点（仅 `accepts_text_input()` 为真时持有）。
+    xim_focused: bool,
     /// 会话级吸附线程。命中不在 UI 线程;Drop 只分离,不 join。
     snap: Option<SnapWorker>,
 }
@@ -855,6 +865,8 @@ impl KeyboardMap {
         match self.plain_keysym(keycode)? {
             XK_RETURN | XK_KP_ENTER => Some(LogicalKey::Enter),
             XK_ESCAPE => Some(LogicalKey::Escape),
+            XK_TAB | XK_ISO_LEFT_TAB => Some(LogicalKey::Tab),
+            XK_SPACE => Some(LogicalKey::Space),
             XK_LEFT | XK_KP_LEFT => Some(LogicalKey::ArrowLeft),
             XK_UP | XK_KP_UP => Some(LogicalKey::ArrowUp),
             XK_RIGHT | XK_KP_RIGHT => Some(LogicalKey::ArrowRight),
@@ -882,7 +894,7 @@ impl KeyboardMap {
         }
     }
 
-    /// 撤销/重做快捷键:与 Windows 壳一致用 Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y。
+    /// 组合快捷键:Ctrl+Z/Y 撤销重做、Ctrl+K 跨屏速搜抽屉、Ctrl+C 复制、Ctrl+S 保存。
     fn shortcut_key(&self, keycode: u8, state: u16) -> Option<LogicalKey> {
         if state & u16::from(KeyButMask::CONTROL) == 0 {
             return None;
@@ -895,6 +907,9 @@ impl KeyboardMap {
                 LogicalKey::Undo
             }),
             XK_Y_LOWER | XK_Y_UPPER => Some(LogicalKey::Redo),
+            XK_K_LOWER | XK_K_UPPER => Some(LogicalKey::WindowPicker),
+            XK_C_LOWER | XK_C_UPPER => Some(LogicalKey::CopyAction),
+            XK_S_LOWER | XK_S_UPPER => Some(LogicalKey::SaveAction),
             _ => None,
         }
     }
@@ -972,10 +987,36 @@ const XIM_KEY_DRAIN_MS: c_int = 15;
 /// 单次 drain 收集上限(防御 IM 持续灌数据导致泵饥饿)。
 const XIM_DRAIN_MAX_EVENTS: usize = 128;
 
+/// XPoint 的 C 布局（供 `XNSpotLocation` 通知 XIM 候选窗位置）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct XPoint {
+    x: i16,
+    y: i16,
+}
+
+/// XIM 修饰键回退列表（R8）：优先遵循用户当前 `XMODIFIERS`（空串 `""`），
+/// 失败时依次尝试 Fcitx/Fcitx5、IBus 与本地 Compose (`@im=none`)。
+const XIM_MODIFIER_FALLBACKS: &[&CStr] = &[c"", c"@im=fcitx", c"@im=ibus", c"@im=none"];
+
+/// 仅在文本输入态（`accepts_text_input()`）且非明确控制快捷键/Alt/Super 组合时
+/// 转发按键至 XIM，防止非输入态下拦截 Space/Tab/S/P 等全局快捷键。
+fn should_forward_key_to_xim(
+    accepts_text_input: bool,
+    state_mask: u16,
+    is_control_shortcut: bool,
+) -> bool {
+    if !accepts_text_input || is_control_shortcut {
+        return false;
+    }
+    state_mask & (u16::from(KeyButMask::MOD1) | u16::from(KeyButMask::MOD4)) == 0
+}
+
 #[link(name = "X11")]
 extern "C" {
     fn XOpenDisplay(name: *const c_char) -> *mut XDisplay;
     fn XCloseDisplay(dpy: *mut XDisplay) -> c_int;
+    fn XSupportsLocale() -> c_int;
     fn XSetLocaleModifiers(mods: *const c_char) -> *mut c_char;
     fn XOpenIM(
         dpy: *mut XDisplay,
@@ -985,6 +1026,8 @@ extern "C" {
     ) -> *mut XimOpaque;
     fn XCloseIM(im: *mut XimOpaque) -> c_int;
     fn XCreateIC(im: *mut XimOpaque, ...) -> *mut XicOpaque;
+    fn XSetICValues(ic: *mut XicOpaque, ...) -> *mut c_char;
+    fn XVaCreateNestedList(unused: c_int, ...) -> *mut c_void;
     fn XDestroyIC(ic: *mut XicOpaque);
     fn XSetICFocus(ic: *mut XicOpaque);
     fn XUnsetICFocus(ic: *mut XicOpaque);
@@ -1013,6 +1056,22 @@ extern "C" {
     fn XFree(data: *mut c_void) -> c_int;
     fn XPending(dpy: *mut XDisplay) -> c_int;
     fn XNextEvent(dpy: *mut XDisplay, ev: *mut XEventBuf) -> c_int;
+}
+
+/// R8: 移出 GTK 后进程默认停留在 "C" locale，启动 XIM 前显式初始化
+/// `LC_CTYPE` 并校验 `XSupportsLocale()`，失败时安全回退 UTF-8 locale。
+unsafe fn ensure_x11_locale() -> bool {
+    let _ = libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+    if XSupportsLocale() != 0 {
+        return true;
+    }
+    for fallback in [c"C.UTF-8", c"en_US.UTF-8"] {
+        let _ = libc::setlocale(libc::LC_CTYPE, fallback.as_ptr());
+        if XSupportsLocale() != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// IM 回放/提交的输出;文本进引擎,`Key` 回放经 `apply_xim_output` 仅分派
@@ -1061,22 +1120,29 @@ impl XimSession {
     /// 在独立 Xlib 连接上打开 XIM 并绑定选区窗;任一步失败只退回直输。
     fn open(window: xproto::Window) -> Option<Self> {
         unsafe {
+            let locale_ok = ensure_x11_locale();
             let dpy = XOpenDisplay(ptr::null());
             if dpy.is_null() {
                 return None;
             }
-            // 使用当前 locale 的 IM 修饰键;locale 由 GTK 初始化设置。
-            XSetLocaleModifiers(c"".as_ptr());
             let mut session = Self {
                 dpy,
                 im: ptr::null_mut(),
                 ic: ptr::null_mut(),
                 fds: Vec::new(),
             };
-            let im = XOpenIM(dpy, ptr::null_mut(), ptr::null(), ptr::null());
-            if !im.is_null() {
-                session.im = im;
-                session.create_ic(window);
+            if locale_ok {
+                for modifier in XIM_MODIFIER_FALLBACKS {
+                    if XSetLocaleModifiers(modifier.as_ptr()).is_null() {
+                        continue;
+                    }
+                    let im = XOpenIM(dpy, ptr::null_mut(), ptr::null(), ptr::null());
+                    if !im.is_null() {
+                        session.im = im;
+                        session.create_ic(window);
+                        break;
+                    }
+                }
             }
             session.refresh_fds();
             Some(session)
@@ -1126,6 +1192,43 @@ impl XimSession {
     fn focus(&self) {
         if !self.ic.is_null() {
             unsafe { XSetICFocus(self.ic) };
+        }
+    }
+
+    /// 退出文本输入态时释放 IC 焦点，避免 IM 在非输入态抢占快捷键。
+    fn unfocus(&self) {
+        if !self.ic.is_null() {
+            unsafe { XUnsetICFocus(self.ic) };
+        }
+    }
+
+    /// 尽力通知 XIM 候选窗位置（Fcitx5/IBus XIM 桥支持通过 `XNSpotLocation` 跟随光标）。
+    fn set_spot_location(&self, x: i32, y: i32) {
+        if self.ic.is_null() {
+            return;
+        }
+        const XN_PREEDIT_ATTRIBUTES: &[u8] = b"preeditAttributes\0";
+        const XN_SPOT_LOCATION: &[u8] = b"spotLocation\0";
+        let spot = XPoint {
+            x: x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            y: y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        };
+        unsafe {
+            let list = XVaCreateNestedList(
+                0,
+                XN_SPOT_LOCATION.as_ptr().cast::<c_char>(),
+                &spot as *const XPoint,
+                ptr::null::<c_char>(),
+            );
+            if !list.is_null() {
+                let _ = XSetICValues(
+                    self.ic,
+                    XN_PREEDIT_ATTRIBUTES.as_ptr().cast::<c_char>(),
+                    list,
+                    ptr::null::<c_char>(),
+                );
+                XFree(list);
+            }
         }
     }
 
@@ -1437,6 +1540,7 @@ pub fn pick_workspace(
             width,
             height,
             layout,
+            last_scene: None,
         },
         cursors,
         cursor_hint: Some(CursorHint::Crosshair),
@@ -1444,6 +1548,7 @@ pub fn pick_workspace(
         window_outcome: None,
         timing: std::env::var_os("CROPMARK_CAPTURE_TIMING").is_some(),
         xim,
+        xim_focused: false,
         snap: Some(worker),
     };
 
@@ -1490,11 +1595,9 @@ pub fn pick_workspace(
     ACTIVE_SHELL_WINDOW.store(window, Ordering::SeqCst);
     ACTIVE_SHELL_CANCEL_ATOM.store(cancel_atom, Ordering::SeqCst);
     grab_inputs(&conn, window, grab_cursor);
-    // XIM 焦点跟随键盘抓取:无 WM 的 override-redirect 窗没有 FocusIn,
-    // 抓取成功即视为 IC 获得输入焦点。
-    if let Some(xim) = state.xim.as_ref() {
-        xim.focus();
-    }
+    // R8: XIM 焦点仅在文本输入态（accepts_text_input()）按需激活，
+    // 启动处于普通框选/选窗态时不聚焦 IC，避免输入法拦截全局快捷键。
+    sync_xim_state(&mut state);
     let _ = conn.flush();
 
     pump_until_done(&mut state, &surface, &keyboard, wake.as_ref());
@@ -1871,8 +1974,33 @@ fn key_event_for(
     }
 }
 
-/// 按键:先交 IM 转发(被消费的按键由回放/提交输出继续处理),
-/// 未被消费时按壳内映射处理(Enter/Esc/方向/Ctrl+Z 与文本直输)。
+/// 依 `engine.accepts_text_input()` 同步 XIM 焦点与候选窗位置。
+fn sync_xim_state(state: &mut ShellState) {
+    let accepts = state.canvas.engine.accepts_text_input();
+    let caret = accepts.then(|| {
+        let (x, y) = state.canvas.engine.text_caret().unwrap_or((0, 0));
+        let line_h = state.canvas.engine.active_text_line_height().ceil() as i32;
+        (x, y + line_h)
+    });
+    let Some(xim) = state.xim.as_ref() else {
+        state.xim_focused = false;
+        return;
+    };
+    if accepts != state.xim_focused {
+        if accepts {
+            xim.focus();
+        } else {
+            xim.unfocus();
+        }
+        state.xim_focused = accepts;
+    }
+    if let Some((x, y)) = caret {
+        xim.set_spot_location(x, y);
+    }
+}
+
+/// 按键:仅在文本输入态且非明确控制快捷键时交 IM 转发(被消费的按键由回放/提交
+/// 输出继续处理),否则按壳内映射处理(Enter/Esc/Tab/Space/方向/Ctrl+K/C/S/Z/Y)。
 fn handle_key_press(
     state: &mut ShellState,
     surface: &Surface<'_>,
@@ -1891,30 +2019,46 @@ fn handle_key_press(
         u16::from(event.state),
         event.root,
     );
-    let (forwarded, outputs) = match state.xim.as_mut() {
-        Some(xim) => {
-            let forwarded = xim.forward_key(&mut key, surface.window);
-            (forwarded, xim.drain(XIM_KEY_DRAIN_MS))
+    let is_control_shortcut = keyboard
+        .shortcut_key(event.detail, u16::from(event.state))
+        .is_some();
+    let forward_to_xim = should_forward_key_to_xim(
+        state.canvas.engine.accepts_text_input(),
+        u16::from(event.state),
+        is_control_shortcut,
+    );
+    let (forwarded, outputs) = if forward_to_xim {
+        match state.xim.as_mut() {
+            Some(xim) => {
+                let forwarded = xim.forward_key(&mut key, surface.window);
+                (forwarded, xim.drain(XIM_KEY_DRAIN_MS))
+            }
+            None => (false, Vec::new()),
         }
-        None => (false, Vec::new()),
+    } else {
+        (false, Vec::new())
     };
     let mut done = false;
     for output in outputs {
         done |= apply_xim_output(state, surface, keyboard, output);
     }
     if forwarded {
+        sync_xim_state(state);
         return done;
     }
     done || handle_key_event(state, surface, keyboard, &key)
 }
 
-/// 释放事件只用于 IM 追踪按键状态;其回放(含 IM 回显)不产生引擎动作。
+/// 释放事件仅在文本输入态供 IM 追踪按键状态;其回放不产生引擎动作。
 fn handle_key_release(
     state: &mut ShellState,
     surface: &Surface<'_>,
     keyboard: &KeyboardMap,
     event: &xproto::KeyReleaseEvent,
 ) -> bool {
+    if !state.canvas.engine.accepts_text_input() {
+        return false;
+    }
     let outputs = match state.xim.as_mut() {
         Some(xim) => {
             let mut key = key_event_for(
@@ -1974,7 +2118,7 @@ fn flush_xim(state: &mut ShellState, surface: &Surface<'_>, keyboard: &KeyboardM
     done
 }
 
-/// 单次按键的壳内语义:逻辑键(含 Ctrl+Z/Y)与文本直输;控制键不插入文本。
+/// 单次按键的壳内语义:逻辑键(含 Ctrl+Z/Y/K/C/S)与文本直输;控制键不插入文本。
 fn handle_key_event(
     state: &mut ShellState,
     surface: &Surface<'_>,
@@ -1984,14 +2128,22 @@ fn handle_key_event(
     let shift = key.state & u32::from(KeyButMask::SHIFT) != 0;
     let ctrl = key.state & u32::from(KeyButMask::CONTROL) != 0;
     let keycode = key.keycode as u8;
-    let typing = state.canvas.engine.text_edit().is_some();
+    let typing = state.canvas.engine.accepts_text_input();
     let logical = keyboard
         .shortcut_key(keycode, key.state as u16)
         .or_else(|| {
             let mapped = keyboard.logical_key(keycode);
-            // 文本编辑中字母键属于输入内容;Ctrl 组合也不作为工具/模式快捷键
-            // (与 Windows 壳一致,避免 Ctrl+R 等误切工具)。
-            if matches!(mapped, Some(LogicalKey::Tool(_) | LogicalKey::Mode(_))) && (typing || ctrl)
+            // 文本输入态（文字标注或窗口速搜抽屉）下字母键/空格属于输入内容；
+            // Ctrl 组合也不作为工具/模式/取色/切模式快捷键。
+            if matches!(
+                mapped,
+                Some(
+                    LogicalKey::Tool(_)
+                        | LogicalKey::Mode(_)
+                        | LogicalKey::CopyColor
+                        | LogicalKey::Space
+                )
+            ) && (typing || ctrl)
             {
                 None
             } else {
@@ -2011,7 +2163,7 @@ fn handle_key_event(
         }
     }
     // 控制键不进入文本输入(与 Windows 壳丢弃 WM_CHAR 控制字符一致);
-    // 修饰组合(Ctrl/Alt/Super)同样不产生文本;取色键 C 仍允许插入字符。
+    // 修饰组合(Ctrl/Alt/Super)同样不产生文本。
     if key.state
         & (u32::from(KeyButMask::CONTROL)
             | u32::from(KeyButMask::MOD1)
@@ -2020,13 +2172,11 @@ fn handle_key_event(
     {
         return false;
     }
-    if let Some(logical) = logical {
-        if logical != LogicalKey::CopyColor {
-            return false;
-        }
+    if logical.is_some() {
+        return false;
     }
-    // 无编辑会话时文本没有落点:直接跳过,避免无意义重合成。
-    if state.canvas.engine.text_edit().is_none() {
+    // 非文本输入态时没有落点:直接跳过,避免无意义重合成。
+    if !state.canvas.engine.accepts_text_input() {
         return false;
     }
     let text = match state.xim.as_ref() {
@@ -2039,9 +2189,9 @@ fn handle_key_event(
     }
 }
 
-/// 文本进入引擎(仅文本编辑态;空串丢弃)。
+/// 文本进入引擎(文字标注或窗口速搜抽屉;空串丢弃)。
 fn feed_text(state: &mut ShellState, surface: &Surface<'_>, text: String) -> bool {
-    if text.is_empty() || state.canvas.engine.text_edit().is_none() {
+    if text.is_empty() || !state.canvas.engine.accepts_text_input() {
         return false;
     }
     feed_event(state, surface, InputEvent::Text(text))
@@ -2100,7 +2250,15 @@ fn publish_notice(state: &mut ShellState) {
 fn feed_event(state: &mut ShellState, surface: &Surface<'_>, event: InputEvent) -> bool {
     let outcome = state.canvas.engine.handle_event(event);
     publish_notice(state);
+    if let Some(enabled) = state.canvas.engine.take_window_shadow_change() {
+        (state.hooks.set_window_shadow)(enabled);
+    }
+    if state.canvas.engine.take_pending_windows_load() {
+        let windows = (state.hooks.load_windows)();
+        state.canvas.engine.set_workspace_windows(windows);
+    }
     sync_cursor(state, surface);
+    sync_xim_state(state);
     // 请求交给 worker 后立刻返回;高亮在 poll 到结果时再 present。
     submit_snap(state);
     match outcome {
@@ -2109,8 +2267,8 @@ fn feed_event(state: &mut ShellState, surface: &Surface<'_>, event: InputEvent) 
             false
         }
         EngineOutcome::WindowSelected(index) => {
-            if let Some(window) = state.canvas.engine.workspace_windows().get(index) {
-                state.window_outcome = Some(window.id.clone());
+            if let Some(request) = window_capture_request(&mut state.canvas.engine, index) {
+                state.window_outcome = Some(request);
                 return true;
             }
             false
@@ -2274,40 +2432,42 @@ fn copy_color_value(state: &mut ShellState) {
 }
 
 /// 单次合成耗时(仅 Redraw 路径调用;ADR-007 护栏的可观察基线)。
-fn compose_canvas(canvas: &mut Canvas) -> Option<Duration> {
+fn compose_canvas(canvas: &mut Canvas) -> Option<(Duration, composer::IntRect)> {
     let started = Instant::now();
     let (w, h) = canvas.composer.size();
     let expected = w as usize * h as usize * 4;
-    // 壳侧防御:compose_into 要求 out 长度与冻结帧严格一致,越界会 panic;
+    // 壳侧防御:compose_* 要求 out 长度与冻结帧严格一致,越界会 panic;
     // 长度不符时跳过本次合成而非崩溃。
     if canvas.scratch.len() == expected && canvas.present.len() == expected {
         let scene = canvas.engine.scene();
         let overlay = canvas.engine.annotation_overlay();
-        if canvas.engine.workspace_mode().is_window() {
-            let windows = canvas.engine.workspace_windows();
-            let hovered = canvas.engine.workspace_hovered();
-            canvas.composer.compose_into_workspace(
+        let dirty = if let Some(window_overlay) = canvas.engine.window_overlay() {
+            canvas.composer.compose_into_dirty_window(
+                &scene,
+                &window_overlay,
+                &mut canvas.scratch,
+                canvas.last_scene.as_ref(),
+            )
+        } else {
+            canvas.composer.compose_into_dirty(
                 &scene,
                 &overlay,
-                windows,
-                hovered,
                 &mut canvas.scratch,
-            );
-        } else {
-            canvas
-                .composer
-                .compose_into_with_overlay(&scene, &overlay, &mut canvas.scratch);
-        }
+                canvas.last_scene.as_ref(),
+            )
+        };
         let layout = canvas.layout;
         let present = canvas.present.as_mut_slice();
-        pack_rgba_to_x(&canvas.scratch, present, &layout);
-        return Some(started.elapsed());
+        pack_rgba_to_x_rect(&canvas.scratch, present, w as i32, h as i32, &layout, dirty);
+        canvas.last_scene = Some(scene);
+        return Some((started.elapsed(), dirty));
     }
     None
 }
 
 /// RGBA→X 像素打包:按根视觉掩码组像素值,再按服务器字节序写 4 字节单元。
 /// 长度不齐时,剩余尾部不参与交换。
+#[cfg(test)]
 fn pack_rgba_to_x(src: &[u8], dst: &mut [u8], layout: &VisualLayout) {
     for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
         let pixel = layout.red.pack(s[0]) | layout.green.pack(s[1]) | layout.blue.pack(s[2]);
@@ -2325,6 +2485,53 @@ fn pack_rgba_to_x(src: &[u8], dst: &mut [u8], layout: &VisualLayout) {
     }
 }
 
+/// 仅打包脏矩形内的 RGBA→X 像素，避免每次移动扫完整屏。
+fn pack_rgba_to_x_rect(
+    src: &[u8],
+    dst: &mut [u8],
+    width: i32,
+    height: i32,
+    layout: &VisualLayout,
+    rect: composer::IntRect,
+) {
+    if width <= 0 || height <= 0 || rect.is_empty() {
+        return;
+    }
+    let stride = width as usize * 4;
+    let y0 = rect.y.max(0) as usize;
+    let y1 = rect.bottom().min(height) as usize;
+    let x0 = rect.x.max(0) as usize;
+    let x1 = rect.right().min(width) as usize;
+    if y0 >= y1 || x0 >= x1 {
+        return;
+    }
+    for y in y0..y1 {
+        let row = y * stride;
+        let start = row + x0 * 4;
+        let end = row + x1 * 4;
+        if end > src.len() || end > dst.len() {
+            break;
+        }
+        for (s, d) in src[start..end]
+            .chunks_exact(4)
+            .zip(dst[start..end].chunks_exact_mut(4))
+        {
+            let pixel = layout.red.pack(s[0]) | layout.green.pack(s[1]) | layout.blue.pack(s[2]);
+            if layout.msb_first {
+                d[0] = (pixel >> 24) as u8;
+                d[1] = (pixel >> 16) as u8;
+                d[2] = (pixel >> 8) as u8;
+                d[3] = pixel as u8;
+            } else {
+                d[0] = pixel as u8;
+                d[1] = (pixel >> 8) as u8;
+                d[2] = (pixel >> 16) as u8;
+                d[3] = (pixel >> 24) as u8;
+            }
+        }
+    }
+}
+
 /// 仅在引擎要求 Redraw 时重合成并上屏;Expose 路径直接呈现缓存位图。
 fn present(state: &mut ShellState, surface: &Surface<'_>) {
     let started = if state.timing {
@@ -2332,17 +2539,90 @@ fn present(state: &mut ShellState, surface: &Surface<'_>) {
     } else {
         None
     };
-    let compose_at = compose_canvas(&mut state.canvas);
-    put_frame(surface, &state.canvas);
+    let composed = compose_canvas(&mut state.canvas);
+    if let Some((_, dirty)) = composed {
+        put_frame_dirty(surface, &state.canvas, dirty);
+    }
     if let Some(started) = started {
         eprintln!(
             "Cropmark overlay {}x{} present: compose+pack={:?}, total={:?}",
             state.canvas.width,
             state.canvas.height,
-            compose_at,
+            composed.map(|(elapsed, _)| elapsed),
             started.elapsed()
         );
     }
+}
+
+/// 仅把脏矩形区域写入窗口：MIT-SHM 精确子矩形直传，socket 仅上传脏行带。
+fn put_frame_dirty(surface: &Surface<'_>, canvas: &Canvas, dirty: composer::IntRect) {
+    if dirty.is_empty() {
+        return;
+    }
+    let x0 = dirty.x.clamp(0, canvas.width.max(0));
+    let y0 = dirty.y.clamp(0, canvas.height.max(0));
+    let x1 = dirty.right().clamp(x0, canvas.width.max(0));
+    let y1 = dirty.bottom().clamp(y0, canvas.height.max(0));
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if x0 == 0 && y0 == 0 && w >= canvas.width && h >= canvas.height {
+        put_frame(surface, canvas);
+        return;
+    }
+    match &canvas.present {
+        PresentBuffer::Shm(segment) => {
+            let _ = surface.conn.shm_put_image(
+                surface.window,
+                surface.gc,
+                canvas.width as u16,
+                canvas.height as u16,
+                x0 as u16,
+                y0 as u16,
+                w as u16,
+                h as u16,
+                x0 as i16,
+                y0 as i16,
+                surface.depth,
+                u8::from(ImageFormat::Z_PIXMAP),
+                false,
+                segment.seg,
+                0,
+            );
+        }
+        PresentBuffer::Socket(buf) => {
+            let stride = (canvas.width as usize).max(1) * 4;
+            let end = y1 as usize * stride;
+            if end <= buf.len() {
+                let band_rows = (PUT_IMAGE_BAND_LIMIT / stride).max(1);
+                let mut cur_y = y0 as usize;
+                while cur_y < y1 as usize {
+                    let rows = band_rows.min(y1 as usize - cur_y);
+                    let row_start = cur_y * stride;
+                    let row_end = (cur_y + rows) * stride;
+                    let _ = surface.conn.put_image(
+                        ImageFormat::Z_PIXMAP,
+                        surface.window,
+                        surface.gc,
+                        canvas.width as u16,
+                        rows as u16,
+                        0,
+                        cur_y as i16,
+                        0,
+                        surface.depth,
+                        &buf[row_start..row_end],
+                    );
+                    cur_y += rows;
+                }
+            } else {
+                put_frame(surface, canvas);
+                return;
+            }
+        }
+    }
+    let _ = surface.conn.flush();
 }
 
 /// 把呈现缓冲写入窗口:MIT-SHM 单请求直传,回退路径按行分带 XPutImage。
@@ -2789,7 +3069,16 @@ mod tests {
         let map = KeyboardMap {
             min_keycode: 8,
             per_keycode: 2,
-            keysyms: vec![XK_Z_LOWER, NO_SYMBOL, XK_Y_LOWER, NO_SYMBOL],
+            keysyms: vec![
+                XK_Z_LOWER, NO_SYMBOL,
+                XK_Y_LOWER, NO_SYMBOL,
+                XK_K_LOWER, NO_SYMBOL,
+                XK_C_LOWER, NO_SYMBOL,
+                XK_S_LOWER, NO_SYMBOL,
+                XK_TAB, NO_SYMBOL,
+                XK_ISO_LEFT_TAB, NO_SYMBOL,
+                XK_SPACE, NO_SYMBOL,
+            ],
         };
         let ctrl = u16::from(KeyButMask::CONTROL);
         let shift = u16::from(KeyButMask::SHIFT);
@@ -2798,6 +3087,35 @@ mod tests {
         assert_eq!(map.shortcut_key(8, ctrl | shift), Some(LogicalKey::Redo));
         assert_eq!(map.shortcut_key(9, ctrl), Some(LogicalKey::Redo));
         assert_eq!(map.shortcut_key(9, ctrl | shift), Some(LogicalKey::Redo));
+        assert_eq!(map.shortcut_key(10, ctrl), Some(LogicalKey::WindowPicker));
+        assert_eq!(map.shortcut_key(11, ctrl), Some(LogicalKey::CopyAction));
+        assert_eq!(map.shortcut_key(12, ctrl), Some(LogicalKey::SaveAction));
+        assert_eq!(map.logical_key(13), Some(LogicalKey::Tab));
+        assert_eq!(map.logical_key(14), Some(LogicalKey::Tab));
+        assert_eq!(map.logical_key(15), Some(LogicalKey::Space));
+    }
+
+    #[test]
+    fn xim_gating_and_modifier_fallbacks_follow_r8() {
+        let modifiers: Vec<&str> = XIM_MODIFIER_FALLBACKS
+            .iter()
+            .map(|c| c.to_str().unwrap())
+            .collect();
+        assert_eq!(modifiers, vec!["", "@im=fcitx", "@im=ibus", "@im=none"]);
+
+        let ctrl = u16::from(KeyButMask::CONTROL);
+        let alt = u16::from(KeyButMask::MOD1);
+        let super_key = u16::from(KeyButMask::MOD4);
+        // 非文本输入态绝不转发至 XIM（保护全局快捷键）。
+        assert!(!should_forward_key_to_xim(false, 0, false));
+        assert!(!should_forward_key_to_xim(false, ctrl, false));
+        // 文本输入态下：普通按键与 Ctrl+Space（非控制快捷键）放行至 XIM，
+        // Ctrl+K/C/S/Z/Y 控制快捷键及 Alt/Super 组合不交给 XIM。
+        assert!(should_forward_key_to_xim(true, 0, false));
+        assert!(should_forward_key_to_xim(true, ctrl, false));
+        assert!(!should_forward_key_to_xim(true, ctrl, true));
+        assert!(!should_forward_key_to_xim(true, alt, false));
+        assert!(!should_forward_key_to_xim(true, super_key, false));
     }
 
     #[test]
@@ -3178,6 +3496,7 @@ mod tests {
             width: 4,
             height: 4,
             layout: VisualLayout::typical(),
+            last_scene: None,
         };
         assert!(compose_canvas(&mut canvas).is_none());
     }
@@ -3447,6 +3766,7 @@ mod tests {
             width: w as i32,
             height: h as i32,
             layout: VisualLayout::typical(),
+            last_scene: None,
         };
         canvas
             .engine
@@ -3464,7 +3784,7 @@ mod tests {
         let mut total = Duration::ZERO;
         let rounds = 60;
         for _ in 0..rounds {
-            let elapsed = compose_canvas(&mut canvas).expect("lengths match");
+            let (elapsed, _) = compose_canvas(&mut canvas).expect("lengths match");
             worst = worst.max(elapsed);
             total += elapsed;
         }

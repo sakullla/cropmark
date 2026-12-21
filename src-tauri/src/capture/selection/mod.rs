@@ -1143,6 +1143,8 @@ pub struct SelectionEngine {
     pending_windows_load: bool,
     /// 跨平台双击判定记录：(上次点击时间戳 ms, 点击坐标, 目标窗口索引)。
     last_window_click: Option<(u64, (i32, i32), usize)>,
+    /// 滚轮/Tab 重叠穿透时的光标锚点：在其微抖动死区内移动不立即弹回最上层窗口。
+    window_cycle_anchor: Option<(i32, i32)>,
     /// 引擎创建时刻（用于跨平台双击间隔计时）。
     created_at: Instant,
     /// 测试可注入时钟（毫秒）；生产环境恒为 None。
@@ -1244,6 +1246,7 @@ impl SelectionEngine {
             windows_loaded: false,
             pending_windows_load: false,
             last_window_click: None,
+            window_cycle_anchor: None,
             created_at: Instant::now(),
             test_clock_ms: None,
             workspace_fixed: false,
@@ -1263,6 +1266,7 @@ impl SelectionEngine {
         self.pending_window_action = None;
         self.pending_windows_load = false;
         self.last_window_click = None;
+        self.window_cycle_anchor = None;
         self.workspace_fixed = request.mode.is_fixed();
         if self.workspace_fixed {
             self.flags.workspace_bar = true;
@@ -1360,6 +1364,43 @@ impl SelectionEngine {
     /// 统一文本输入门控（ADR-4 / R8）：选区文字标注或窗口速搜抽屉打开时返回 true。
     pub fn accepts_text_input(&self) -> bool {
         self.text_edit.is_some() || self.picker_open()
+    }
+
+    /// 当前活跃文本输入通道（文字标注或窗口速搜抽屉）的已提交文本。
+    pub fn committed_text(&self) -> Option<&str> {
+        if let Some(edit) = self.text_edit.as_ref() {
+            return Some(&edit.text);
+        }
+        if self.workspace_mode == WorkspaceMode::Window {
+            if let WindowSubState::Picker(picker) = &self.window_sub_state {
+                return Some(&picker.query);
+            }
+        }
+        None
+    }
+
+    /// 当前活跃文本输入通道（文字标注或窗口速搜抽屉）的 IME 组合串（preedit）。
+    pub fn preedit_text(&self) -> Option<&str> {
+        if let Some(edit) = self.text_edit.as_ref() {
+            return Some(&edit.preedit);
+        }
+        if self.workspace_mode == WorkspaceMode::Window {
+            if let WindowSubState::Picker(picker) = &self.window_sub_state {
+                return Some(&picker.composition);
+            }
+        }
+        None
+    }
+
+    /// 当前活跃文本输入通道的行高（物理像素），供平台壳定位 IME 候选窗。
+    pub fn active_text_line_height(&self) -> f32 {
+        if self.text_edit.is_some() {
+            return self.resolved_text_size();
+        }
+        if self.picker_open() {
+            return (15.0 * self.metrics().scale).round().max(12.0);
+        }
+        self.resolved_text_size()
     }
 
     /// 读取最近一次窗口确认动作（出口类型 + 阴影状态）。
@@ -1675,9 +1716,13 @@ impl SelectionEngine {
         self.cursor_valid
     }
 
-    /// 首帧呈现前写入已知指针。坐标钳制进帧内并标为有效，不查询吸附。
+    /// 首帧呈现前写入已知指针。坐标钳制进帧内并标为有效，不查询吸附；
+    /// 窗口模式下立即刷新聚光灯悬停命中，确保首帧即亮起鼠标下方的窗口。
     pub fn seed_cursor(&mut self, x: i32, y: i32) {
         self.adopt_cursor(x, y);
+        if self.workspace_mode == WorkspaceMode::Window {
+            self.refresh_workspace_hover();
+        }
     }
 
     pub fn menu_anchor(&self) -> (i32, i32) {
@@ -1830,7 +1875,7 @@ impl SelectionEngine {
     }
 
     /// Window 工作区指针移动：悬停态仅在实际移动或光标移出当前高亮窗时更新最上层命中
-    /// （保护滚轮/Tab 穿透后原地点击锁定），速搜抽屉态同步悬停行。
+    /// （保护滚轮/Tab 穿透后微抖动死区内的原地点击锁定），速搜抽屉态同步悬停行。
     fn on_window_pointer_move(&mut self, moved: bool) {
         match &mut self.window_sub_state {
             WindowSubState::Hover => {
@@ -1839,6 +1884,14 @@ impl SelectionEngine {
                     .and_then(|idx| self.workspace_windows.get(idx))
                     .and_then(|w| w.rect)
                     .is_some_and(|rect| IntRect::from(rect).contains(self.cursor.0, self.cursor.1));
+                if let Some(anchor) = self.window_cycle_anchor {
+                    let within_deadzone = (self.cursor.0 - anchor.0).abs() <= SNAP_DRAG_THRESHOLD
+                        && (self.cursor.1 - anchor.1).abs() <= SNAP_DRAG_THRESHOLD;
+                    if hovered_still_contains && within_deadzone {
+                        return;
+                    }
+                    self.window_cycle_anchor = None;
+                }
                 if moved || !hovered_still_contains {
                     self.refresh_workspace_hover();
                 }
@@ -1859,6 +1912,7 @@ impl SelectionEngine {
         if self.workspace_mode != WorkspaceMode::Window {
             return;
         }
+        self.window_cycle_anchor = None;
         self.workspace_hovered = self.workspace_window_at(self.cursor.0, self.cursor.1);
     }
 
@@ -1933,6 +1987,9 @@ impl SelectionEngine {
         let target = candidates[next];
         let changed = self.workspace_hovered != Some(target);
         self.workspace_hovered = Some(target);
+        if self.cursor_valid {
+            self.window_cycle_anchor = Some(self.cursor);
+        }
         changed
     }
 
@@ -7942,5 +7999,77 @@ mod tests {
         assert_eq!(ws.scene().snap_kind, None);
         ws.handle_event(InputEvent::PointerMove { x: 40, y: 40 });
         assert_eq!(ws.scene().snap_kind, Some(SnapKind::Window));
+    }
+
+    #[test]
+    fn seed_cursor_illuminates_window_spotlight_on_first_frame() {
+        let listed = vec![
+            listed_window("top", "Top", 20, 20, 120, 80),
+            listed_window("bottom", "Bottom", 10, 10, 240, 180),
+        ];
+        let request =
+            WorkspaceRequest::from_listed(WorkspaceMode::Window, &listed, (0, 0), (320, 200));
+        let mut engine =
+            SelectionEngine::new(320, 200, FeatureFlags::default()).with_workspace(request);
+        assert_eq!(engine.workspace_hovered(), None);
+        engine.seed_cursor(60, 50);
+        assert_eq!(engine.workspace_hovered(), Some(0));
+        engine.seed_cursor(200, 150);
+        assert_eq!(engine.workspace_hovered(), Some(1));
+        engine.seed_cursor(300, 190);
+        assert_eq!(engine.workspace_hovered(), None);
+    }
+
+    #[test]
+    fn overlap_cycle_tolerates_micro_jitter_before_resetting_to_top_window() {
+        let listed = vec![
+            listed_window("top", "Top", 20, 20, 160, 120),
+            listed_window("bottom", "Bottom", 10, 10, 260, 180),
+        ];
+        let request =
+            WorkspaceRequest::from_listed(WorkspaceMode::Window, &listed, (0, 0), (320, 200));
+        let mut engine =
+            SelectionEngine::new(320, 200, FeatureFlags::default()).with_workspace(request);
+        engine.handle_event(InputEvent::PointerMove { x: 80, y: 70 });
+        assert_eq!(engine.workspace_hovered(), Some(0));
+        // 滚轮向下穿透到底层窗口。
+        engine.handle_event(InputEvent::Wheel { delta: -1 });
+        assert_eq!(engine.workspace_hovered(), Some(1));
+        // 阈值内的 1-3px 手抖不弹回顶窗。
+        engine.handle_event(InputEvent::PointerMove {
+            x: 80 + SNAP_DRAG_THRESHOLD,
+            y: 70 - SNAP_DRAG_THRESHOLD,
+        });
+        assert_eq!(engine.workspace_hovered(), Some(1));
+        // 越过死区阈值后恢复最上层窗口命中。
+        engine.handle_event(InputEvent::PointerMove {
+            x: 80 + SNAP_DRAG_THRESHOLD + 2,
+            y: 70,
+        });
+        assert_eq!(engine.workspace_hovered(), Some(0));
+    }
+
+    #[test]
+    fn active_text_accessors_cover_both_annotation_text_and_window_picker() {
+        let listed = vec![listed_window("a", "Editor", 20, 20, 200, 140)];
+        let request =
+            WorkspaceRequest::from_listed(WorkspaceMode::Window, &listed, (0, 0), (640, 480));
+        let mut engine =
+            SelectionEngine::new(640, 480, FeatureFlags::default()).with_workspace(request);
+        assert!(!engine.accepts_text_input());
+        assert_eq!(engine.committed_text(), None);
+        assert_eq!(engine.preedit_text(), None);
+
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::WindowPicker,
+            shift: false,
+        });
+        assert!(engine.accepts_text_input());
+        engine.handle_event(InputEvent::Text("你好".into()));
+        engine.handle_event(InputEvent::Composition("shijie".into()));
+        assert_eq!(engine.committed_text(), Some("你好"));
+        assert_eq!(engine.preedit_text(), Some("shijie"));
+        assert!(engine.text_caret().is_some());
+        assert!(engine.active_text_line_height() >= 12.0);
     }
 }

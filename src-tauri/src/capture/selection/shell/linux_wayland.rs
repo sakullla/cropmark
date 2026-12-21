@@ -32,6 +32,10 @@ use smithay_client_toolkit::{
             },
             Connection, Dispatch, Proxy, QueueHandle, WEnum,
         },
+        protocols::wp::text_input::zv3::client::{
+            zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+            zwp_text_input_v3::{ContentHint, ContentPurpose, Event as TextInputEvent, ZwpTextInputV3},
+        },
     },
     seat::{
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
@@ -53,12 +57,12 @@ use crate::capture::geometry::MonitorGeom;
 use crate::capture::scroll::CaptureAxis;
 use crate::capture::selection::composer::{self, Composer};
 use crate::capture::selection::{
-    AnnotationOptions, EngineOutcome, FeatureFlags, InputEvent, LogicalKey, SelectionAction,
-    SelectionEngine, WorkspaceRequest,
+    AnnotationOptions, EngineOutcome, FeatureFlags, InputEvent, LogicalKey, Scene,
+    SelectionAction, SelectionEngine, WorkspaceRequest,
 };
 use crate::capture::session::QuietAction;
 
-use super::{RegionOutcome, ShellHooks, WorkspaceOutcome};
+use super::{window_capture_request, RegionOutcome, ShellHooks, WorkspaceOutcome};
 
 /// 当前是否有 layer-shell 覆盖层。`request_shell_close` 只在活动会话中生效。
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -125,6 +129,148 @@ fn scale_position_to_frame(
     (x.clamp(0, fw as i32 - 1), y.clamp(0, fh as i32 - 1))
 }
 
+/// 冻结帧物理像素矩形 → surface 局部坐标（供 `zwp_text_input_v3.set_cursor_rectangle` 定位候选框）。
+fn frame_rect_to_surface(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    frame: (u32, u32),
+    surface: (u32, u32),
+) -> (i32, i32, i32, i32) {
+    let (fw, fh) = frame;
+    let (sw, sh) = surface;
+    if fw == 0 || fh == 0 || sw == 0 || sh == 0 {
+        return (0, 0, 1, 1);
+    }
+    let sx = (f64::from(x.max(0)) / f64::from(fw) * f64::from(sw)).round() as i32;
+    let sy = (f64::from(y.max(0)) / f64::from(fh) * f64::from(sh)).round() as i32;
+    let sw_rect = ((f64::from(w.max(1)) / f64::from(fw) * f64::from(sw)).round() as i32).max(1);
+    let sh_rect = ((f64::from(h.max(1)) / f64::from(fh) * f64::from(sh)).round() as i32).max(1);
+    (
+        sx.clamp(0, sw as i32 - 1),
+        sy.clamp(0, sh as i32 - 1),
+        sw_rect,
+        sh_rect,
+    )
+}
+
+/// evdev Ctrl 组合快捷键映射（与 Windows/macOS/X11 壳保持一致）。
+fn evdev_ctrl_shortcut(key: u32, shift: bool) -> Option<LogicalKey> {
+    match key {
+        44 => Some(if shift {
+            LogicalKey::Redo
+        } else {
+            LogicalKey::Undo
+        }),
+        21 => Some(LogicalKey::Redo),
+        37 => Some(LogicalKey::WindowPicker),
+        46 => Some(LogicalKey::CopyAction),
+        31 => Some(LogicalKey::SaveAction),
+        _ => None,
+    }
+}
+
+/// Wayland `zwp_text_input_v3` 同步动作（由纯状态机派生，方便单测覆盖）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaylandTextInputSync {
+    None,
+    Enable {
+        cursor_rect: Option<(i32, i32, i32, i32)>,
+    },
+    UpdateCursor {
+        cursor_rect: Option<(i32, i32, i32, i32)>,
+    },
+    Disable,
+}
+
+/// Wayland `zwp_text_input_v3` 协议状态机（R8）：跟踪焦点、双缓冲 preedit/commit
+/// 与 `accepts_text_input()` 门控。合成器不支持该协议时静默回退 `evdev_text`。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WaylandTextInputState {
+    focused: bool,
+    enabled: bool,
+    last_cursor_rect: Option<(i32, i32, i32, i32)>,
+    pending_commit: Option<String>,
+    pending_preedit: Option<String>,
+}
+
+impl WaylandTextInputState {
+    fn on_enter(&mut self) {
+        self.focused = true;
+        self.enabled = false;
+        self.last_cursor_rect = None;
+    }
+
+    /// 焦点离开 surface 时复位状态；返回 true 表示需要发送 `disable() + commit()`。
+    fn on_leave(&mut self) -> bool {
+        let was_enabled = self.enabled;
+        self.focused = false;
+        self.enabled = false;
+        self.last_cursor_rect = None;
+        self.pending_commit = None;
+        self.pending_preedit = None;
+        was_enabled
+    }
+
+    fn on_preedit(&mut self, text: Option<String>) {
+        self.pending_preedit = Some(text.unwrap_or_default());
+    }
+
+    fn on_commit(&mut self, text: Option<String>) {
+        self.pending_commit = text.filter(|s| !s.is_empty());
+        self.pending_preedit = None;
+    }
+
+    /// 按 `zwp_text_input_v3.done` 语义将双缓冲事件转为引擎 `InputEvent`。
+    fn on_done(&mut self) -> Vec<InputEvent> {
+        let commit = self.pending_commit.take();
+        let preedit = self.pending_preedit.take();
+        if !self.focused {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if let Some(text) = commit {
+            events.push(InputEvent::Text(text));
+        }
+        if let Some(pre) = preedit {
+            events.push(InputEvent::Composition(pre));
+        } else if events.is_empty() {
+            events.push(InputEvent::Composition(String::new()));
+        }
+        events
+    }
+
+    /// 依 `accepts_text_input` 与光标矩形推导下一步 Wayland 协议提交动作。
+    fn plan_sync(
+        &mut self,
+        accepts_text_input: bool,
+        cursor_rect: Option<(i32, i32, i32, i32)>,
+    ) -> WaylandTextInputSync {
+        if !self.focused {
+            return WaylandTextInputSync::None;
+        }
+        if accepts_text_input {
+            if !self.enabled {
+                self.enabled = true;
+                self.last_cursor_rect = cursor_rect;
+                return WaylandTextInputSync::Enable { cursor_rect };
+            }
+            if cursor_rect != self.last_cursor_rect {
+                self.last_cursor_rect = cursor_rect;
+                return WaylandTextInputSync::UpdateCursor { cursor_rect };
+            }
+            WaylandTextInputSync::None
+        } else if self.enabled {
+            self.enabled = false;
+            self.last_cursor_rect = None;
+            WaylandTextInputSync::Disable
+        } else {
+            WaylandTextInputSync::None
+        }
+    }
+}
+
 /// 驱动一次 layer-shell 覆盖层会话。`monitor` 仅用于日志;冻结帧尺寸即
 /// layer surface 的请求尺寸,合成器可向下钳制,呈现时按最近邻缩放。
 pub fn pick_workspace(
@@ -158,6 +304,10 @@ pub fn pick_workspace(
     })?;
     let shm = Shm::bind(&globals, &qh)
         .map_err(|_| CaptureError::api("error.capture.platform_no_interface"))?;
+    // R8: 可选绑定 zwp_text_input_manager_v3 支持中文 IME；合成器不支持时静默回退 evdev_text。
+    let text_input_manager = globals
+        .bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
+        .ok();
 
     let surface = compositor_state.create_surface(&qh);
     let layer = layer_shell.create_layer_surface(
@@ -223,6 +373,7 @@ pub fn pick_workspace(
         composer,
         engine,
         scratch: vec![0; frame_w as usize * frame_h as usize * 4],
+        last_scene: None,
         frame_size: (frame_w, frame_h),
         surface_size: (frame_w, frame_h),
         configured: false,
@@ -230,6 +381,9 @@ pub fn pick_workspace(
         hooks,
         keyboard: None,
         pointer: None,
+        text_input_manager,
+        text_input: None,
+        text_input_state: WaylandTextInputState::default(),
         shift: false,
         ctrl: false,
         signal,
@@ -240,6 +394,12 @@ pub fn pick_workspace(
             state.signal.stop();
         }
     });
+    if let Some(text_input) = state.text_input.take() {
+        text_input.destroy();
+    }
+    if let Some(manager) = state.text_input_manager.take() {
+        manager.destroy();
+    }
     if let Some(pointer) = state.pointer.take() {
         pointer.release();
     }
@@ -262,6 +422,7 @@ struct WaylandShell {
     composer: Composer,
     engine: SelectionEngine,
     scratch: Vec<u8>,
+    last_scene: Option<Scene>,
     frame_size: (u32, u32),
     surface_size: (u32, u32),
     configured: bool,
@@ -269,6 +430,9 @@ struct WaylandShell {
     hooks: ShellHooks,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    text_input_manager: Option<ZwpTextInputManagerV3>,
+    text_input: Option<ZwpTextInputV3>,
+    text_input_state: WaylandTextInputState,
     shift: bool,
     ctrl: bool,
     signal: LoopSignal,
@@ -306,20 +470,22 @@ impl WaylandShell {
         };
         let scene = self.engine.scene();
         let overlay = self.engine.annotation_overlay();
-        if self.engine.workspace_mode().is_window() {
-            let windows = self.engine.workspace_windows();
-            let hovered = self.engine.workspace_hovered();
-            self.composer.compose_into_workspace(
+        let _dirty = if let Some(window_overlay) = self.engine.window_overlay() {
+            self.composer.compose_into_dirty_window(
+                &scene,
+                &window_overlay,
+                &mut self.scratch,
+                self.last_scene.as_ref(),
+            )
+        } else {
+            self.composer.compose_into_dirty(
                 &scene,
                 &overlay,
-                windows,
-                hovered,
                 &mut self.scratch,
-            );
-        } else {
-            self.composer
-                .compose_into_with_overlay(&scene, &overlay, &mut self.scratch);
-        }
+                self.last_scene.as_ref(),
+            )
+        };
+        self.last_scene = Some(scene);
         let (fw, fh) = self.frame_size;
         for y in 0..sh {
             let fy = (u64::from(y) * u64::from(fh) / u64::from(sh).max(1)) as u32;
@@ -349,14 +515,56 @@ impl WaylandShell {
         }
     }
 
+    fn sync_text_input(&mut self) {
+        let accepts = self.engine.accepts_text_input();
+        let cursor_rect = accepts.then(|| {
+            let (x, y) = self.engine.text_caret().unwrap_or((0, 0));
+            let h = self.engine.active_text_line_height().ceil().max(1.0) as i32;
+            frame_rect_to_surface(x, y, 1, h, self.frame_size, self.surface_size)
+        });
+        let action = self.text_input_state.plan_sync(accepts, cursor_rect);
+        let Some(text_input) = self.text_input.as_ref() else {
+            return;
+        };
+        match action {
+            WaylandTextInputSync::None => {}
+            WaylandTextInputSync::Enable { cursor_rect } => {
+                text_input.enable();
+                text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
+                if let Some((x, y, w, h)) = cursor_rect {
+                    text_input.set_cursor_rectangle(x, y, w, h);
+                }
+                text_input.commit();
+            }
+            WaylandTextInputSync::UpdateCursor { cursor_rect } => {
+                if let Some((x, y, w, h)) = cursor_rect {
+                    text_input.set_cursor_rectangle(x, y, w, h);
+                    text_input.commit();
+                }
+            }
+            WaylandTextInputSync::Disable => {
+                text_input.disable();
+                text_input.commit();
+            }
+        }
+    }
+
     fn feed(&mut self, event: InputEvent) {
         let outcome = self.engine.handle_event(event);
         self.publish_notice();
+        if let Some(enabled) = self.engine.take_window_shadow_change() {
+            (self.hooks.set_window_shadow)(enabled);
+        }
+        if self.engine.take_pending_windows_load() {
+            let windows = (self.hooks.load_windows)();
+            self.engine.set_workspace_windows(windows);
+        }
+        self.sync_text_input();
         match outcome {
             EngineOutcome::Redraw => self.present(),
             EngineOutcome::WindowSelected(index) => {
-                if let Some(window) = self.engine.workspace_windows().get(index) {
-                    self.finish(WorkspaceOutcome::Window(window.id.clone()));
+                if let Some(request) = window_capture_request(&mut self.engine, index) {
+                    self.finish(WorkspaceOutcome::Window(request));
                 }
             }
             EngineOutcome::Cancelled => {
@@ -465,25 +673,72 @@ impl WaylandShell {
         if !pressed {
             return;
         }
-        if self.engine.text_edit().is_some() {
+        if self.ctrl {
+            if let Some(shortcut) = evdev_ctrl_shortcut(key, self.shift) {
+                self.feed(InputEvent::Key {
+                    key: shortcut,
+                    shift: self.shift,
+                });
+                return;
+            }
+        }
+        if self.engine.accepts_text_input() {
+            if self.ctrl {
+                return;
+            }
+            let composing = self
+                .engine
+                .preedit_text()
+                .is_some_and(|preedit| !preedit.is_empty());
+            if composing {
+                if key == 1 {
+                    self.feed(InputEvent::Key {
+                        key: LogicalKey::Escape,
+                        shift: self.shift,
+                    });
+                }
+                return;
+            }
             if let Some(ch) = crate::capture::selection::evdev_text(key, self.shift) {
                 self.feed(InputEvent::Text(ch.to_string()));
                 return;
             }
+            if let Some(mapped) = crate::capture::selection::logical_key_from_evdev(key) {
+                if matches!(
+                    mapped,
+                    LogicalKey::Escape
+                        | LogicalKey::Enter
+                        | LogicalKey::Delete
+                        | LogicalKey::ArrowUp
+                        | LogicalKey::ArrowDown
+                        | LogicalKey::ArrowLeft
+                        | LogicalKey::ArrowRight
+                        | LogicalKey::Tab
+                ) {
+                    self.feed(InputEvent::Key {
+                        key: mapped,
+                        shift: self.shift,
+                    });
+                }
+            }
+            return;
         }
-        let key = if self.ctrl && key == 44 {
-            LogicalKey::Undo
-        } else if self.ctrl && key == 21 {
-            LogicalKey::Redo
-        } else {
-            let mapped = crate::capture::selection::logical_key_from_evdev(key);
-            let Some(mapped) = mapped else {
-                return;
-            };
-            mapped
+        let Some(mapped) = crate::capture::selection::logical_key_from_evdev(key) else {
+            return;
         };
+        if self.ctrl
+            && matches!(
+                mapped,
+                LogicalKey::Tool(_)
+                    | LogicalKey::Mode(_)
+                    | LogicalKey::CopyColor
+                    | LogicalKey::Space
+            )
+        {
+            return;
+        }
         self.feed(InputEvent::Key {
-            key,
+            key: mapped,
             shift: self.shift,
         });
     }
@@ -609,7 +864,13 @@ impl SeatHandler for WaylandShell {
         &mut self.seat_state
     }
 
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.text_input.is_none() {
+            if let Some(manager) = self.text_input_manager.as_ref() {
+                self.text_input = Some(manager.get_text_input(&seat, qh, ()));
+            }
+        }
+    }
 
     fn new_capability(
         &mut self,
@@ -620,6 +881,11 @@ impl SeatHandler for WaylandShell {
     ) {
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = Some(seat.get_keyboard(qh, ()));
+            if self.text_input.is_none() {
+                if let Some(manager) = self.text_input_manager.as_ref() {
+                    self.text_input = Some(manager.get_text_input(&seat, qh, ()));
+                }
+            }
         }
         if capability == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
@@ -645,7 +911,12 @@ impl SeatHandler for WaylandShell {
         }
     }
 
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {
+        if let Some(text_input) = self.text_input.take() {
+            text_input.destroy();
+        }
+        self.text_input_state.on_leave();
+    }
 }
 
 impl PointerHandler for WaylandShell {
@@ -740,6 +1011,65 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandShell {
     }
 }
 
+impl Dispatch<ZwpTextInputManagerV3, ()> for WaylandShell {
+    fn event(
+        _: &mut Self,
+        _: &ZwpTextInputManagerV3,
+        _: <ZwpTextInputManagerV3 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for WaylandShell {
+    fn event(
+        state: &mut Self,
+        text_input: &ZwpTextInputV3,
+        event: <ZwpTextInputV3 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            TextInputEvent::Enter { surface } => {
+                if &surface == state.layer.wl_surface() {
+                    state.text_input_state.on_enter();
+                    state.sync_text_input();
+                }
+            }
+            TextInputEvent::Leave { surface } => {
+                if &surface == state.layer.wl_surface() {
+                    if state.text_input_state.on_leave() {
+                        text_input.disable();
+                        text_input.commit();
+                    }
+                    if state
+                        .engine
+                        .preedit_text()
+                        .is_some_and(|preedit| !preedit.is_empty())
+                    {
+                        state.feed(InputEvent::Composition(String::new()));
+                    }
+                }
+            }
+            TextInputEvent::PreeditString { text, .. } => {
+                state.text_input_state.on_preedit(text);
+            }
+            TextInputEvent::CommitString { text } => {
+                state.text_input_state.on_commit(text);
+            }
+            TextInputEvent::Done { .. } => {
+                for ev in state.text_input_state.on_done() {
+                    state.feed(ev);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl ShmHandler for WaylandShell {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
@@ -773,14 +1103,84 @@ mod tests {
             Some(LogicalKey::Escape)
         );
         assert_eq!(
+            crate::capture::selection::logical_key_from_evdev(15),
+            Some(LogicalKey::Tab)
+        );
+        assert_eq!(
             crate::capture::selection::logical_key_from_evdev(28),
             Some(LogicalKey::Enter)
+        );
+        assert_eq!(
+            crate::capture::selection::logical_key_from_evdev(57),
+            Some(LogicalKey::Space)
         );
         assert_eq!(
             crate::capture::selection::logical_key_from_evdev(30),
             Some(LogicalKey::Tool(crate::capture::selection::AnnotationTool::Arrow))
         );
         assert!(crate::capture::selection::logical_key_from_evdev(0).is_none());
+        assert_eq!(evdev_ctrl_shortcut(37, false), Some(LogicalKey::WindowPicker));
+        assert_eq!(evdev_ctrl_shortcut(46, false), Some(LogicalKey::CopyAction));
+        assert_eq!(evdev_ctrl_shortcut(31, false), Some(LogicalKey::SaveAction));
+        assert_eq!(evdev_ctrl_shortcut(44, false), Some(LogicalKey::Undo));
+        assert_eq!(evdev_ctrl_shortcut(44, true), Some(LogicalKey::Redo));
+        assert_eq!(evdev_ctrl_shortcut(21, false), Some(LogicalKey::Redo));
+        assert_eq!(evdev_ctrl_shortcut(30, false), None);
+    }
+
+    #[test]
+    fn wayland_text_input_state_transitions_and_double_buffer_events() {
+        let mut ti = WaylandTextInputState::default();
+        // 未进入 surface 前不下发 enable/disable。
+        assert_eq!(ti.plan_sync(true, Some((10, 20, 1, 16))), WaylandTextInputSync::None);
+
+        ti.on_enter();
+        assert_eq!(
+            ti.plan_sync(true, Some((10, 20, 1, 16))),
+            WaylandTextInputSync::Enable {
+                cursor_rect: Some((10, 20, 1, 16)),
+            }
+        );
+        // 光标未动时不重复提交。
+        assert_eq!(ti.plan_sync(true, Some((10, 20, 1, 16))), WaylandTextInputSync::None);
+        // 光标移动触发 UpdateCursor。
+        assert_eq!(
+            ti.plan_sync(true, Some((24, 20, 1, 16))),
+            WaylandTextInputSync::UpdateCursor {
+                cursor_rect: Some((24, 20, 1, 16)),
+            }
+        );
+
+        // PreeditString + Done -> Composition("nihao")
+        ti.on_preedit(Some("nihao".into()));
+        assert_eq!(ti.on_done(), vec![InputEvent::Composition("nihao".into())]);
+
+        // CommitString + Done -> Text("你好")
+        ti.on_commit(Some("你好".into()));
+        assert_eq!(ti.on_done(), vec![InputEvent::Text("你好".into())]);
+
+        // 退出文本输入态 -> Disable
+        assert_eq!(ti.plan_sync(false, None), WaylandTextInputSync::Disable);
+        assert_eq!(ti.plan_sync(false, None), WaylandTextInputSync::None);
+
+        // 重新启用并离开 surface -> on_leave 返回 true 提示发送 disable。
+        assert_eq!(
+            ti.plan_sync(true, Some((8, 8, 1, 16))),
+            WaylandTextInputSync::Enable {
+                cursor_rect: Some((8, 8, 1, 16)),
+            }
+        );
+        assert!(ti.on_leave());
+        assert!(!ti.on_leave());
+    }
+
+    #[test]
+    fn frame_cursor_rect_scales_back_to_surface_coordinates() {
+        assert_eq!(
+            frame_rect_to_surface(200, 100, 2, 40, (400, 200), (200, 100)),
+            (100, 50, 1, 20)
+        );
+        assert_eq!(frame_rect_to_surface(10, 10, 1, 10, (0, 0), (100, 100)), (0, 0, 1, 1));
     }
 
     #[test]

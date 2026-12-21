@@ -62,8 +62,9 @@ use objc2_core_foundation::{
     CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    kCGScreenSaverWindowLevel, CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGContext,
-    CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
+    kCGPopUpMenuWindowLevel, kCGScreenSaverWindowLevel, CGBitmapInfo, CGColorRenderingIntent,
+    CGColorSpace, CGContext, CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    CGInterpolationQuality,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSNotFound, NSPoint, NSRange, NSRangePointer, NSRect, NSSize,
@@ -79,10 +80,13 @@ use crate::capture::scroll::CaptureAxis;
 use crate::capture::selection::composer::{self, Composer};
 use crate::capture::selection::{
     AnnotationOptions, AnnotationTool, CursorHint, EngineOutcome, EngineState, FeatureFlags,
-    InputEvent, LogicalKey, SelectionAction, SelectionEngine, SnapWorker, ToolMode,
+    InputEvent, LogicalKey, Scene, SelectionAction, SelectionEngine, SnapWorker, ToolMode,
 };
 use crate::capture::session::QuietAction;
-use super::{RegionOutcome, ShellHooks, WorkspaceOutcome, WorkspaceRequest};
+use super::{
+    window_capture_request, RegionOutcome, ShellHooks, WindowCaptureRequest, WorkspaceOutcome,
+    WorkspaceRequest,
+};
 use crate::capture::snap::{FrameSnap, SnapContext};
 
 // macOS Carbon 键码(HIToolbox/Events.h,kVK_*;与键盘布局无关的物理键位)。
@@ -90,6 +94,8 @@ const KC_ANSI_C: u16 = 0x08;
 const KC_ANSI_Z: u16 = 0x06;
 const KC_ANSI_Y: u16 = 0x10;
 const KC_DELETE: u16 = 0x33;
+const KC_TAB: u16 = 0x30;
+const KC_SPACE: u16 = 0x31;
 const KC_RETURN: u16 = 0x24;
 const KC_ESCAPE: u16 = 0x35;
 const KC_LEFT: u16 = 0x7B;
@@ -124,6 +130,8 @@ struct Canvas {
     present_buf: Vec<u8>,
     width: i32,
     height: i32,
+    /// 上一帧场景;脏矩形增量合成用。首帧为 None。
+    last_scene: Option<Scene>,
 }
 
 struct ShellState {
@@ -143,8 +151,8 @@ struct ShellState {
     /// 有待 AppKit 合批刷新的合成帧;只 setNeedsDisplay,不强制 display。
     dirty: bool,
     outcome: Option<RegionOutcome>,
-    /// Window 工作区确认的窗口 id;与 `outcome` 互斥,二者先到者结束会话。
-    window_outcome: Option<String>,
+    /// Window 工作区确认的窗口抓取请求;与 `outcome` 互斥,二者先到者结束会话。
+    window_outcome: Option<WindowCaptureRequest>,
     timing: bool,
     /// 选区层 present 日志节流,避免每次鼠标移动刷 stderr。
     last_present_log: Option<Instant>,
@@ -158,6 +166,10 @@ struct ShellState {
     abandoned: Arc<AtomicBool>,
     /// IME 组合(未提交)文本与选区;None = 无组合。
     marked: Option<MarkedText>,
+    /// 当前是否处于文本输入态（文字标注或窗口速搜抽屉）：决定窗口层级与 IMK 放行。
+    text_input_active: bool,
+    /// 按 Space 懒加载全显示器窗口候选是否正在后台执行，防重复派发。
+    windows_load_in_flight: bool,
     window: Option<Retained<KeyWindow>>,
     view: Option<Retained<SelectionView>>,
     monitor: Option<Retained<AnyObject>>,
@@ -548,7 +560,7 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            handle_key(self, event);
+            handle_view_key_down(self, event);
         }
 
         #[unsafe(method(drawRect:))]
@@ -597,7 +609,14 @@ define_class!(
 
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
-            apply_marked_text(self, None);
+            let had_marked = with_shell_state(|state| state.marked.take().is_some()).unwrap_or(false);
+            if had_marked {
+                dispatch_input(self, InputEvent::Composition(String::new()));
+                if let Some(ctx) = self.inputContext() {
+                    ctx.discardMarkedText();
+                    ctx.invalidateCharacterCoordinates();
+                }
+            }
         }
 
         #[unsafe(method(hasMarkedText))]
@@ -607,18 +626,12 @@ define_class!(
 
         #[unsafe(method(markedRange))]
         fn marked_range(&self) -> NSRange {
-            match state_marked() {
-                Some(marked) => NSRange::new(0, marked.utf16_len()),
-                None => not_found_range(),
-            }
+            compute_marked_range(committed_utf16_len(), state_marked().as_ref())
         }
 
         #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
-            match state_marked() {
-                Some(marked) => marked.selected,
-                None => NSRange::new(editing_utf16_len(), 0),
-            }
+            compute_selected_range(committed_utf16_len(), state_marked().as_ref())
         }
 
         #[unsafe(method_id(validAttributesForMarkedText))]
@@ -653,25 +666,31 @@ define_class!(
 
         #[unsafe(method(doCommandBySelector:))]
         fn do_command_by_selector(&self, selector: Sel) {
-            let key = if selector == sel!(insertNewline:) {
-                Some(LogicalKey::Enter)
+            let mapped = if selector == sel!(insertNewline:)
+                || selector == sel!(insertNewlineIgnoringFieldEditor:)
+            {
+                Some((LogicalKey::Enter, false))
             } else if selector == sel!(cancelOperation:) {
-                Some(LogicalKey::Escape)
+                Some((LogicalKey::Escape, false))
             } else if selector == sel!(deleteBackward:) || selector == sel!(deleteForward:) {
-                Some(LogicalKey::Delete)
+                Some((LogicalKey::Delete, false))
             } else if selector == sel!(moveLeft:) {
-                Some(LogicalKey::ArrowLeft)
+                Some((LogicalKey::ArrowLeft, false))
             } else if selector == sel!(moveRight:) {
-                Some(LogicalKey::ArrowRight)
+                Some((LogicalKey::ArrowRight, false))
             } else if selector == sel!(moveUp:) {
-                Some(LogicalKey::ArrowUp)
+                Some((LogicalKey::ArrowUp, false))
             } else if selector == sel!(moveDown:) {
-                Some(LogicalKey::ArrowDown)
+                Some((LogicalKey::ArrowDown, false))
+            } else if selector == sel!(insertTab:) {
+                Some((LogicalKey::Tab, false))
+            } else if selector == sel!(insertBacktab:) {
+                Some((LogicalKey::Tab, true))
             } else {
                 None
             };
-            if let Some(key) = key {
-                dispatch_input(self, InputEvent::Key { key, shift: false });
+            if let Some((key, shift)) = mapped {
+                dispatch_input(self, InputEvent::Key { key, shift });
             }
         }
     }
@@ -921,6 +940,7 @@ pub fn pick_workspace(
         present_buf: Vec::new(),
         width,
         height,
+        last_scene: None,
     };
     let geometry = ShellGeometry {
         logical_x: monitor.logical_x,
@@ -1091,8 +1111,8 @@ fn start_shell(
     window.setBecomesKeyOnlyIfNeeded(false);
     window.setWorksWhenModal(true);
     // setFloatingPanel 会把 level 打回 floating(3);必须在其后重新设屏保级,
-    // 否则选区层会沉到 Dock/菜单栏下面。
-    window.setLevel(kCGScreenSaverWindowLevel as isize);
+    // 否则选区层会沉到 Dock/菜单栏下面。进入文本输入态时会动态降至候选栏下方。
+    window.setLevel(overlay_window_level(false));
     let content_view: &NSView = &view;
     window.setContentView(Some(content_view));
     window.setFrame_display(frame, true);
@@ -1117,6 +1137,8 @@ fn start_shell(
             close_baseline,
             abandoned,
             marked: None,
+            text_input_active: false,
+            windows_load_in_flight: false,
             window: None,
             view: None,
             monitor: None,
@@ -1437,13 +1459,101 @@ unsafe fn create_key_window(
     content_rect: NSRect,
 ) -> Result<Retained<KeyWindow>, CaptureError> {
     let allocated = mtm.alloc::<KeyWindow>().set_ivars(());
-    let style = NSWindowStyleMask::Borderless.union(NSWindowStyleMask::NonactivatingPanel);
+    // R8: 仅使用 Borderless（配合 canBecomeKeyWindow + Regular 激活），
+    // 确保 macOS TSM/IMK 输入法上下文稳定绑定到本覆盖层。
+    let style = NSWindowStyleMask::Borderless;
     let window: Retained<KeyWindow> = msg_send![super(allocated),
         initWithContentRect: content_rect,
         styleMask: style,
         backing: NSBackingStoreType::Buffered,
         defer: false];
     Ok(window)
+}
+
+/// 非文本输入态使用屏保级覆盖菜单栏与 Dock；进入文本输入态（文字标注或
+/// 窗口速搜抽屉）时降级至 `kCGPopUpMenuWindowLevel - 1`，确保系统拼音/双拼
+/// 与第三方输入法候选栏不被覆盖层遮挡。
+fn overlay_window_level(accepts_text_input: bool) -> isize {
+    if accepts_text_input {
+        (kCGPopUpMenuWindowLevel as isize) - 1
+    } else {
+        kCGScreenSaverWindowLevel as isize
+    }
+}
+
+/// 文本输入态下，本地事件监听放行非组合快捷键的 KeyDown，交由标准 AppKit
+/// `NSWindow.sendEvent:` → `SelectionView::keyDown:` → `NSTextInputContext`
+/// 驱动 IMK；明确控制快捷键（Cmd/Ctrl+K/C/S/Z/Y）仍由监听拦截避免双分发。
+fn should_monitor_passthrough_key(
+    accepts_text_input: bool,
+    code: u16,
+    shift: bool,
+    command: bool,
+) -> bool {
+    if !accepts_text_input {
+        return false;
+    }
+    if command && shortcut_key(code, shift).is_some() {
+        return false;
+    }
+    true
+}
+
+/// 同步文本输入态对应的窗口层级与 IMK 输入上下文；调用 AppKit 前先释放 STATE 借用。
+fn sync_text_input_mode(view: &SelectionView) {
+    let transition = STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        let accepts = state.canvas.engine.accepts_text_input();
+        let changed = state.text_input_active != accepts;
+        state.text_input_active = accepts;
+        if !accepts {
+            state.marked = None;
+        }
+        Some((accepts, changed, state.window.clone()))
+    });
+    let Some((accepts, changed, window)) = transition else {
+        return;
+    };
+    if changed {
+        if let Some(window) = window {
+            window.setLevel(overlay_window_level(accepts));
+            if accepts {
+                window.makeKeyAndOrderFront(None);
+                let responder: &NSResponder = view;
+                window.makeFirstResponder(Some(responder));
+            }
+        }
+        if let Some(ctx) = view.inputContext() {
+            if accepts {
+                ctx.activate();
+                ctx.invalidateCharacterCoordinates();
+            } else {
+                ctx.discardMarkedText();
+            }
+        }
+    } else if accepts {
+        if let Some(ctx) = view.inputContext() {
+            ctx.invalidateCharacterCoordinates();
+        }
+    }
+}
+
+/// 丢弃当前 IME 组合串并通知 IMK（鼠标点击外部或退出文本输入时调用）。
+fn discard_marked_text_on_view(view: &SelectionView) {
+    let had_marked = with_shell_state(|state| state.marked.take().is_some()).unwrap_or(false);
+    if had_marked {
+        with_shell_state(|state| {
+            let _ = state
+                .canvas
+                .engine
+                .handle_event(InputEvent::Composition(String::new()));
+        });
+        if let Some(ctx) = view.inputContext() {
+            ctx.discardMarkedText();
+            ctx.invalidateCharacterCoordinates();
+        }
+    }
 }
 
 /// 泵的取消判定:已有终态不覆盖;派发方放弃(主线程进入超时)或关闭代际
@@ -1476,7 +1586,21 @@ fn route_input(view: &SelectionView, event: &NSEvent) -> bool {
         forward_mouse(view, event, MouseInput::Scroll);
         true
     } else if ty == NSEventType::KeyDown {
-        handle_key(view, event);
+        let accepts_text_input = STATE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|state| state.canvas.engine.accepts_text_input())
+                .unwrap_or(false)
+        });
+        let code = event.keyCode();
+        let flags = event.modifierFlags();
+        let shift = flags.contains(NSEventModifierFlags::Shift);
+        let command =
+            flags.intersects(NSEventModifierFlags::Command.union(NSEventModifierFlags::Control));
+        if should_monitor_passthrough_key(accepts_text_input, code, shift, command) {
+            return false;
+        }
+        handle_shortcut_key(view, event);
         true
     } else {
         false
@@ -1494,6 +1618,9 @@ enum MouseInput {
 }
 
 fn forward_mouse(view: &SelectionView, event: &NSEvent, kind: MouseInput) {
+    if matches!(kind, MouseInput::LeftDown) {
+        discard_marked_text_on_view(view);
+    }
     let input = match kind {
         // 向上滚(父级方向)为正,与 Windows WM_MOUSEWHEEL 语义一致。
         MouseInput::Scroll => InputEvent::Wheel {
@@ -1663,6 +1790,7 @@ fn dispatch_input(view: &SelectionView, event: InputEvent) {
                 }
             });
         }
+        sync_text_input_mode(view);
         finish_shell_if_needed();
     }));
 }
@@ -1733,14 +1861,29 @@ fn publish_notice(state: &mut ShellState) {
 fn feed_event(state: &mut ShellState, event: InputEvent, view: &SelectionView) {
     let outcome = state.canvas.engine.handle_event(event);
     publish_notice(state);
+    if let Some(enabled) = state.canvas.engine.take_window_shadow_change() {
+        (state.hooks.set_window_shadow)(enabled);
+    }
+    if state.canvas.engine.take_pending_windows_load() && !state.windows_load_in_flight {
+        state.windows_load_in_flight = true;
+        let load_windows = state.hooks.load_windows;
+        let _ = std::thread::Builder::new()
+            .name("cropmark-macos-load-windows".into())
+            .spawn(move || {
+                let windows = load_windows();
+                schedule_boxed(Box::new(move || {
+                    apply_lazy_windows(windows);
+                }));
+            });
+    }
     submit_engine_snap(&mut state.canvas.engine, state.snap.as_ref());
     match outcome {
         EngineOutcome::Redraw => {
             present(state, view);
         }
         EngineOutcome::WindowSelected(index) => {
-            if let Some(window) = state.canvas.engine.workspace_windows().get(index) {
-                state.window_outcome = Some(window.id.clone());
+            if let Some(request) = window_capture_request(&mut state.canvas.engine, index) {
+                state.window_outcome = Some(request);
             }
         }
         EngineOutcome::Confirmed(rect) => {
@@ -1881,10 +2024,36 @@ fn copy_color_value(state: &mut ShellState) {
     (state.hooks.copy_color)(&text, &hex);
 }
 
+fn apply_lazy_windows(windows: Vec<crate::capture::selection::WorkspaceWindow>) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let view = STATE.with(|slot| slot.borrow().as_ref().and_then(|state| state.view.clone()));
+        let Some(view) = view else {
+            return;
+        };
+        let dirty = STATE.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let Some(state) = guard.as_mut() else {
+                return false;
+            };
+            state.windows_load_in_flight = false;
+            state.canvas.engine.set_workspace_windows(windows);
+            present(state, &view);
+            let dirty = state.dirty;
+            state.dirty = false;
+            dirty
+        });
+        if dirty {
+            view.setNeedsDisplay(true);
+        }
+    }));
+}
+
 fn map_key_code(code: u16) -> Option<LogicalKey> {
     match code {
         KC_RETURN => Some(LogicalKey::Enter),
         KC_ESCAPE => Some(LogicalKey::Escape),
+        KC_TAB => Some(LogicalKey::Tab),
+        KC_SPACE => Some(LogicalKey::Space),
         KC_LEFT => Some(LogicalKey::ArrowLeft),
         KC_UP => Some(LogicalKey::ArrowUp),
         KC_RIGHT => Some(LogicalKey::ArrowRight),
@@ -1912,7 +2081,7 @@ fn map_key_code(code: u16) -> Option<LogicalKey> {
     }
 }
 
-/// 撤销/重做快捷键键码映射(Cmd/Ctrl 由调用方判定,Shift 决定重做)。
+/// 组合快捷键键码映射(Cmd/Ctrl 由调用方判定,Shift 决定重做)。
 fn shortcut_key(code: u16, shift: bool) -> Option<LogicalKey> {
     match code {
         KC_ANSI_Z => Some(if shift {
@@ -1921,24 +2090,15 @@ fn shortcut_key(code: u16, shift: bool) -> Option<LogicalKey> {
             LogicalKey::Undo
         }),
         KC_ANSI_Y => Some(LogicalKey::Redo),
+        KC_ANSI_K => Some(LogicalKey::WindowPicker),
+        KC_ANSI_C => Some(LogicalKey::CopyAction),
+        KC_ANSI_S => Some(LogicalKey::SaveAction),
         _ => None,
     }
 }
 
-/// 键盘事件分发:文本编辑中走 `interpretKeyEvents:`(系统输入上下文/IME);
-/// 其余情况保持壳内直接映射(Enter/Esc/方向/C),Cmd/Ctrl+Z/Y 撤销/重做。
-fn handle_key(view: &SelectionView, event: &NSEvent) {
-    let editing = STATE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|state| state.canvas.engine.text_edit().is_some())
-            .unwrap_or(false)
-    });
-    if editing {
-        let events = NSArray::from_retained_slice(&[Retained::from(event)]);
-        view.interpretKeyEvents(&events);
-        return;
-    }
+/// 非文本态及明确组合快捷键的直接映射分发（由 local monitor 调用）。
+fn handle_shortcut_key(view: &SelectionView, event: &NSEvent) {
     let code = event.keyCode();
     let flags = event.modifierFlags();
     let shift = flags.contains(NSEventModifierFlags::Shift);
@@ -1951,19 +2111,72 @@ fn handle_key(view: &SelectionView, event: &NSEvent) {
         }
     }
     if let Some(key) = map_key_code(code) {
-        // Cmd/Ctrl 组合不作为工具/模式快捷键(与 Windows/Linux 壳一致)。
-        if command && matches!(key, LogicalKey::Tool(_) | LogicalKey::Mode(_)) {
+        // Cmd/Ctrl 组合不作为工具/模式/取色/切模式快捷键(与 Windows/Linux 壳一致)。
+        if command
+            && matches!(
+                key,
+                LogicalKey::Tool(_)
+                    | LogicalKey::Mode(_)
+                    | LogicalKey::CopyColor
+                    | LogicalKey::Space
+            )
+        {
             return;
         }
         dispatch_input(view, InputEvent::Key { key, shift });
     }
 }
 
-// ---- R21 文本输入:组合/提交到引擎的转发与输入上下文查询 ----
+/// 标准 AppKit `SelectionView::keyDown:` 入口：文本输入态由 `NSTextInputContext`
+/// 驱动 IMK（不经 local monitor 截吞），非输入态回退快捷键处理。
+fn handle_view_key_down(view: &SelectionView, event: &NSEvent) {
+    let accepts = STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|state| state.canvas.engine.accepts_text_input())
+            .unwrap_or(false)
+    });
+    if !accepts {
+        handle_shortcut_key(view, event);
+        return;
+    }
+    let handled_by_imk = view
+        .inputContext()
+        .map(|ctx| ctx.handleEvent(event))
+        .unwrap_or(false);
+    if !handled_by_imk {
+        let events = NSArray::from_retained_slice(&[Retained::from(event)]);
+        view.interpretKeyEvents(&events);
+    }
+    if let Some(ctx) = view.inputContext() {
+        ctx.invalidateCharacterCoordinates();
+    }
+}
+
+// ---- R21/R8 文本输入:组合/提交到引擎的转发与输入上下文查询 ----
 
 /// `NSRange` 的“无范围”值(NSNotFound, 0)。
 fn not_found_range() -> NSRange {
     NSRange::new(NSNotFound as usize, 0)
+}
+
+/// 计算 `markedRange`：相对已提交文本末尾的 `(committed_utf16_len, marked_len)`。
+fn compute_marked_range(committed_utf16_len: usize, marked: Option<&MarkedText>) -> NSRange {
+    match marked {
+        Some(marked) => NSRange::new(committed_utf16_len, marked.utf16_len()),
+        None => not_found_range(),
+    }
+}
+
+/// 计算 `selectedRange`：组合态相对已提交文本末尾偏移，非组合态位于已提交文本末尾。
+fn compute_selected_range(committed_utf16_len: usize, marked: Option<&MarkedText>) -> NSRange {
+    match marked {
+        Some(marked) => NSRange::new(
+            committed_utf16_len.saturating_add(marked.selected.location),
+            marked.selected.length,
+        ),
+        None => NSRange::new(committed_utf16_len, 0),
+    }
 }
 
 /// setMarkedText: 的入参校验:空串等于结束组合,选区钳制在组合串长度内。
@@ -1985,13 +2198,13 @@ fn with_shell_state<R>(f: impl FnOnce(&mut ShellState) -> R) -> Option<R> {
     STATE.with(|slot| slot.borrow_mut().as_mut().map(f))
 }
 
-/// 当前编辑会话的文本(已提交 + 组合)UTF-16 长度;无会话为 0。
-fn editing_utf16_len() -> usize {
+/// 当前活跃文本会话（文字标注或窗口速搜抽屉）的已提交文本 UTF-16 长度;无会话为 0。
+fn committed_utf16_len() -> usize {
     STATE.with(|slot| {
         slot.borrow()
             .as_ref()
-            .and_then(|state| state.canvas.engine.text_edit())
-            .map(|edit| edit.display().encode_utf16().count())
+            .and_then(|state| state.canvas.engine.committed_text())
+            .map(|text| text.encode_utf16().count())
             .unwrap_or(0)
     })
 }
@@ -2011,13 +2224,19 @@ fn apply_committed_text(view: &SelectionView, text: String) {
     }
     with_shell_state(|state| state.marked = None);
     dispatch_input(view, InputEvent::Text(text));
+    if let Some(ctx) = view.inputContext() {
+        ctx.invalidateCharacterCoordinates();
+    }
 }
 
-/// 更新组合串(setMarkedText:/unmarkText):作为 preedit 交引擎绘制。
+/// 更新组合串(setMarkedText:):作为 preedit 交引擎绘制并刷新候选窗坐标。
 fn apply_marked_text(view: &SelectionView, marked: Option<MarkedText>) {
     with_shell_state(|state| state.marked = marked.clone());
     let preedit = marked.map(|marked| marked.text).unwrap_or_default();
     dispatch_input(view, InputEvent::Composition(preedit));
+    if let Some(ctx) = view.inputContext() {
+        ctx.invalidateCharacterCoordinates();
+    }
 }
 
 /// insertText:/setMarkedText: 的 string 参数可能是 NSString 或 NSAttributedString。
@@ -2031,13 +2250,13 @@ fn input_text(string: &AnyObject) -> String {
     String::new()
 }
 
-/// 文本光标在 AppKit 屏幕坐标系(主屏左下原点)的矩形:候选窗定位用。
+/// 文本光标在 AppKit 屏幕坐标系(主屏左下原点)的矩形:候选窗定位用（覆盖文字标注与窗口速搜抽屉）。
 fn caret_screen_rect() -> Option<NSRect> {
     let (caret, text_size, frame_x, frame_y, frame_h, scale) = STATE.with(|slot| {
         let guard = slot.borrow();
         let state = guard.as_ref()?;
         let caret = state.canvas.engine.text_caret()?;
-        let text_size = state.canvas.engine.annotation_overlay().text_size as f64;
+        let text_size = state.canvas.engine.active_text_line_height() as f64;
         Some((
             caret,
             text_size,
@@ -2065,26 +2284,27 @@ fn compose_canvas(canvas: &mut Canvas) -> Option<Duration> {
     let started = Instant::now();
     let (w, h) = canvas.composer.size();
     let expected = w as usize * h as usize * 4;
-    // 壳侧防御:compose_into 要求 out 长度与冻结帧严格一致,越界会 panic;
+    // 壳侧防御:compose_* 要求 out 长度与冻结帧严格一致,越界会 panic;
     // 长度不符时跳过本次合成而非崩溃。
     if canvas.scratch.len() == expected {
         let scene = canvas.engine.scene();
         let overlay = canvas.engine.annotation_overlay();
-        if canvas.engine.workspace_mode().is_window() {
-            let windows = canvas.engine.workspace_windows();
-            let hovered = canvas.engine.workspace_hovered();
-            canvas.composer.compose_into_workspace(
+        if let Some(window_overlay) = canvas.engine.window_overlay() {
+            let _ = canvas.composer.compose_into_dirty_window(
                 &scene,
-                &overlay,
-                windows,
-                hovered,
+                &window_overlay,
                 &mut canvas.scratch,
+                canvas.last_scene.as_ref(),
             );
         } else {
-            canvas
-                .composer
-                .compose_into_with_overlay(&scene, &overlay, &mut canvas.scratch);
+            let _ = canvas.composer.compose_into_dirty(
+                &scene,
+                &overlay,
+                &mut canvas.scratch,
+                canvas.last_scene.as_ref(),
+            );
         }
+        canvas.last_scene = Some(scene);
         return Some(started.elapsed());
     }
     None
@@ -2548,6 +2768,8 @@ mod tests {
     fn key_codes_map_to_engine_logical_keys() {
         assert_eq!(map_key_code(KC_RETURN), Some(LogicalKey::Enter));
         assert_eq!(map_key_code(KC_ESCAPE), Some(LogicalKey::Escape));
+        assert_eq!(map_key_code(KC_TAB), Some(LogicalKey::Tab));
+        assert_eq!(map_key_code(KC_SPACE), Some(LogicalKey::Space));
         assert_eq!(map_key_code(KC_LEFT), Some(LogicalKey::ArrowLeft));
         assert_eq!(map_key_code(KC_UP), Some(LogicalKey::ArrowUp));
         assert_eq!(map_key_code(KC_RIGHT), Some(LogicalKey::ArrowRight));
@@ -2560,12 +2782,61 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_keys_cover_undo_and_redo() {
+    fn shortcut_keys_cover_undo_redo_and_window_actions() {
         assert_eq!(shortcut_key(KC_ANSI_Z, false), Some(LogicalKey::Undo));
         assert_eq!(shortcut_key(KC_ANSI_Z, true), Some(LogicalKey::Redo));
         assert_eq!(shortcut_key(KC_ANSI_Y, false), Some(LogicalKey::Redo));
         assert_eq!(shortcut_key(KC_ANSI_Y, true), Some(LogicalKey::Redo));
-        assert_eq!(shortcut_key(KC_ANSI_C, false), None);
+        assert_eq!(shortcut_key(KC_ANSI_K, false), Some(LogicalKey::WindowPicker));
+        assert_eq!(shortcut_key(KC_ANSI_C, false), Some(LogicalKey::CopyAction));
+        assert_eq!(shortcut_key(KC_ANSI_S, false), Some(LogicalKey::SaveAction));
+        assert_eq!(shortcut_key(KC_ANSI_A, false), None);
+    }
+
+    #[test]
+    fn ime_range_offsets_window_level_and_monitor_passthrough_follow_r8() {
+        // R8: 非文本输入态保持屏保级，文本输入态降级至候选栏之下。
+        assert_eq!(overlay_window_level(false), kCGScreenSaverWindowLevel as isize);
+        assert_eq!(overlay_window_level(true), (kCGPopUpMenuWindowLevel as isize) - 1);
+        assert!(overlay_window_level(true) < kCGPopUpMenuWindowLevel as isize);
+
+        // R8: 本地事件监听在文本输入态放行非组合快捷键的 KeyDown 交 IMK，
+        // 同时仍拦截 Cmd/Ctrl+K/C/S/Z/Y 避免双分发。
+        assert!(!should_monitor_passthrough_key(false, KC_ANSI_A, false, false));
+        assert!(!should_monitor_passthrough_key(false, KC_SPACE, false, false));
+        assert!(should_monitor_passthrough_key(true, KC_ANSI_A, false, false));
+        assert!(should_monitor_passthrough_key(true, KC_SPACE, false, false));
+        assert!(should_monitor_passthrough_key(true, KC_SPACE, false, true));
+        assert!(!should_monitor_passthrough_key(true, KC_ANSI_K, false, true));
+        assert!(!should_monitor_passthrough_key(true, KC_ANSI_C, false, true));
+        assert!(!should_monitor_passthrough_key(true, KC_ANSI_S, false, true));
+        assert!(!should_monitor_passthrough_key(true, KC_ANSI_Z, false, true));
+
+        // R8: markedRange / selectedRange 相对已提交文本 UTF-16 长度偏移。
+        let committed_len = "你好".encode_utf16().count();
+        assert_eq!(committed_len, 2);
+        assert_eq!(compute_marked_range(committed_len, None), not_found_range());
+        assert_eq!(
+            compute_selected_range(committed_len, None),
+            NSRange::new(2, 0)
+        );
+        let marked = marked_from_input("shijie".into(), NSRange::new(3, 2)).unwrap();
+        assert_eq!(
+            compute_marked_range(committed_len, Some(&marked)),
+            NSRange::new(2, 6)
+        );
+        assert_eq!(
+            compute_selected_range(committed_len, Some(&marked)),
+            NSRange::new(5, 2)
+        );
+
+        // R8: create_key_window 不再使用非激活面板掩码。
+        let src = include_str!("macos.rs");
+        let create_fn = fn_source(src, "unsafe fn create_key_window(");
+        assert!(
+            !create_fn.contains("NSWindowStyleMask::NonactivatingPanel"),
+            "create_key_window must not use NonactivatingPanel"
+        );
     }
 
     #[test]
@@ -2703,6 +2974,7 @@ mod tests {
             present_buf: Vec::new(),
             width: 4,
             height: 4,
+            last_scene: None,
         };
         assert!(compose_canvas(&mut canvas).is_none());
     }

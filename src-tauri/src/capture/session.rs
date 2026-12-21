@@ -842,6 +842,57 @@ fn shell_notice(message: &str) {
     ui::show_toast(&CaptureHost, message);
 }
 
+/// R6:区域空闲态按 Space 切入窗口模式时懒加载全显示器窗口候选，
+/// 同步写回当前会话的 `windows` 与 `CaptureMode::Window`。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn load_windows_for_shell() -> Vec<super::selection::WorkspaceWindow> {
+    let target = with_session(&CaptureHost, |session| {
+        let current = session.as_ref()?;
+        let monitor = current.monitor.clone()?;
+        let frame = current.freeze.as_ref()?;
+        Some((monitor, (frame.width, frame.height), current.generation))
+    });
+    let Some((monitor, frame_size, generation)) = target else {
+        return Vec::new();
+    };
+    let listed = platform::list_windows(platform::self_pid())
+        .map(|windows| super::windows_list::selectable_windows(&windows, platform::self_pid()))
+        .unwrap_or_default();
+    let _ = with_session_mut(&CaptureHost, |session| {
+        if let Some(current) = session.as_mut() {
+            if !current.cancelled && current.generation == generation {
+                current.windows = listed.clone();
+                current.mode = CaptureMode::Window;
+            }
+        }
+    });
+    super::selection::WorkspaceRequest::from_listed_on_monitor(
+        super::selection::WorkspaceMode::Window,
+        &listed,
+        &monitor,
+        frame_size,
+    )
+    .windows
+}
+
+/// R4:窗口阴影开关（`S` 快捷键或动作条按钮）切换时即时持久化到用户设置。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn set_window_shadow_from_shell(enabled: bool) {
+    let Some(context) = crate::context::get() else {
+        return;
+    };
+    let mut settings = context.settings();
+    if settings.capture.window_shadow == enabled {
+        return;
+    }
+    settings.capture.window_shadow = enabled;
+    context.replace_settings(settings.clone());
+    let _ = crate::settings::save_to_path(&context.paths.settings_file(), &settings);
+    context
+        .events
+        .emit(crate::events::AppEvent::SettingsChanged);
+}
+
 /// R21:选区即时标注的样式与文本输入能力。样式沿用 `AnnotationDefaults`
 /// (R8 记忆);三平台原生壳都具备文本输入通道(Windows WM_CHAR/IME、
 /// macOS NSTextInputClient、Linux X11 XIM+直输回退),工具条含文字工具。
@@ -936,6 +987,8 @@ async fn capture_region_native(
         }
         flags.mode_line = flags.tools.arrow;
         flags.mode_blur = flags.tools.mosaic;
+        flags.window_shadow = super::capture_settings().window_shadow;
+        flags.allow_window_switch = matches!(mode, CaptureMode::Region | CaptureMode::Window);
         let recording_format = super::recording_settings().format;
         if mode == CaptureMode::Recording {
             flags.record_even = recording_format == crate::record::RecordFormat::Mp4;
@@ -970,6 +1023,8 @@ async fn capture_region_native(
             super::native_overlay::ShellHooks {
                 copy_color: copy_color_feedback,
                 notify: shell_notice,
+                load_windows: load_windows_for_shell,
+                set_window_shadow: set_window_shadow_from_shell,
             },
         );
         Ok((picked, snap_notice.after_shell))
@@ -1003,11 +1058,10 @@ async fn capture_region_native(
     let mut quiet_result = false;
     let dispatched = match picked {
         Err(error) => Err(error),
-        Ok(WorkspaceOutcome::Window(window_id)) => {
-            // 窗口选择只返回 id;按既有 `confirm_window` 契约重新抓取该窗口,
-            // 避免把冻结帧上的遮挡物当成窗口内容。
+        Ok(WorkspaceOutcome::Window(request)) => {
+            // 窗口选择携带出口与阴影状态；此处先衔接 confirm_window，T4 补全 6 出口分发与跨屏锚定。
             let handle = app.clone();
-            host::spawn_blocking(move || confirm_window(&handle, window_id))
+            host::spawn_blocking(move || confirm_window(&handle, request.window_id))
                 .await
                 .map_err(|_| CaptureError::api("error.capture.thread_failed"))?
         }

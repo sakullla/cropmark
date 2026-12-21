@@ -68,7 +68,10 @@ use crate::capture::selection::{
     LogicalKey, Scene, SelectionAction, SelectionEngine, SnapWorker, ToolMode,
 };
 use crate::capture::session::QuietAction;
-use super::{RegionOutcome, ShellHooks, WorkspaceOutcome, WorkspaceRequest};
+use super::{
+    window_capture_request, RegionOutcome, ShellHooks, WindowCaptureRequest, WorkspaceOutcome,
+    WorkspaceRequest,
+};
 use crate::capture::snap;
 
 const CLASS: &str = "CropmarkRegionOverlay";
@@ -83,10 +86,12 @@ static ACTIVE_SHELL_HWND: AtomicIsize = AtomicIsize::new(0);
 
 // 虚拟键码(直接使用数值,不为修饰键状态引入新的 windows crate feature)。
 const VK_BACK: u32 = 0x08;
+const VK_TAB: u32 = 0x09;
 const VK_SHIFT: u32 = 0x10;
 const VK_CONTROL: u32 = 0x11;
 const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
+const VK_SPACE: u32 = 0x20;
 const VK_C: u32 = 0x43;
 const VK_Y: u32 = 0x59;
 const VK_Z: u32 = 0x5A;
@@ -135,8 +140,8 @@ struct ShellState {
     ime_enabled: bool,
     high_surrogate: Option<u16>,
     outcome: Option<RegionOutcome>,
-    /// Window 工作区确认的窗口 id;与 `outcome` 互斥。
-    window_outcome: Option<String>,
+    /// Window 工作区确认的窗口抓取请求;与 `outcome` 互斥。
+    window_outcome: Option<WindowCaptureRequest>,
     timing: bool,
     /// 冻结帧 DPI 缩放(frame.scale):十字光标按它 keyed 重建。
     scale: f64,
@@ -513,6 +518,13 @@ fn apply_snap_wake(state: &mut ShellState, hwnd: HWND) {
 fn feed_event(state: &mut ShellState, event: InputEvent, hwnd: HWND) -> bool {
     let outcome = state.canvas.engine.handle_event(event);
     publish_notice(state);
+    if let Some(enabled) = state.canvas.engine.take_window_shadow_change() {
+        (state.hooks.set_window_shadow)(enabled);
+    }
+    if state.canvas.engine.take_pending_windows_load() {
+        let windows = (state.hooks.load_windows)();
+        state.canvas.engine.set_workspace_windows(windows);
+    }
     submit_pending_snap(state);
     match outcome {
         EngineOutcome::Redraw => {
@@ -520,8 +532,8 @@ fn feed_event(state: &mut ShellState, event: InputEvent, hwnd: HWND) -> bool {
             false
         }
         EngineOutcome::WindowSelected(index) => {
-            if let Some(window) = state.canvas.engine.workspace_windows().get(index) {
-                state.window_outcome = Some(window.id.clone());
+            if let Some(request) = window_capture_request(&mut state.canvas.engine, index) {
+                state.window_outcome = Some(request);
                 return true;
             }
             false
@@ -990,6 +1002,8 @@ fn map_virtual_key(vk: u32) -> Option<LogicalKey> {
     match vk {
         VK_RETURN => Some(LogicalKey::Enter),
         VK_ESCAPE => Some(LogicalKey::Escape),
+        VK_TAB => Some(LogicalKey::Tab),
+        VK_SPACE => Some(LogicalKey::Space),
         VK_LEFT => Some(LogicalKey::ArrowLeft),
         VK_UP => Some(LogicalKey::ArrowUp),
         VK_RIGHT => Some(LogicalKey::ArrowRight),
@@ -1018,6 +1032,22 @@ fn map_virtual_key(vk: u32) -> Option<LogicalKey> {
     }
 }
 
+/// Ctrl 组合快捷键映射：撤销/重做、跨屏速搜抽屉(Ctrl+K)、快捷复制(Ctrl+C)与保存(Ctrl+S)。
+fn map_ctrl_shortcut(vk: u32, shift: bool) -> Option<LogicalKey> {
+    match vk {
+        VK_Z => Some(if shift {
+            LogicalKey::Redo
+        } else {
+            LogicalKey::Undo
+        }),
+        VK_Y => Some(LogicalKey::Redo),
+        VK_K => Some(LogicalKey::WindowPicker),
+        VK_C => Some(LogicalKey::CopyAction),
+        VK_S => Some(LogicalKey::SaveAction),
+        _ => None,
+    }
+}
+
 /// 单次合成耗时(首帧及 Redraw 路径调用;ADR-007 护栏的可观察基线)。
 fn compose_canvas(canvas: &mut Canvas) -> Option<(Duration, composer::IntRect)> {
     let started = Instant::now();
@@ -1028,15 +1058,12 @@ fn compose_canvas(canvas: &mut Canvas) -> Option<(Duration, composer::IntRect)> 
     if canvas.scratch.len() == expected && canvas.present_buf.len() == expected {
         let scene = canvas.engine.scene();
         let overlay = canvas.engine.annotation_overlay();
-        let dirty = if canvas.engine.workspace_mode().is_window() {
-            let windows = canvas.engine.workspace_windows();
-            let hovered = canvas.engine.workspace_hovered();
-            canvas.composer.compose_into_dirty_workspace(
+        let dirty = if let Some(window_overlay) = canvas.engine.window_overlay() {
+            canvas.composer.compose_into_dirty_window(
                 &scene,
-                &overlay,
-                windows,
-                hovered,
+                &window_overlay,
                 &mut canvas.scratch,
+                canvas.last_scene.as_ref(),
             )
         } else {
             canvas.composer.compose_into_dirty(
@@ -1601,37 +1628,34 @@ unsafe extern "system" fn wnd_proc(
                 }
                 if msg == WM_KEYDOWN {
                     let shift = state.shift_down;
-                    // 即时标注快捷键:Ctrl+Z 撤销、Ctrl+Y / Ctrl+Shift+Z 重做
-                    // (非编辑/非标注态由引擎忽略)。
+                    // Ctrl 组合快捷键:撤销/重做、速搜抽屉(Ctrl+K)、快捷复制/保存(Ctrl+C/S)。
                     if state.ctrl_down {
-                        let redo = shift;
-                        match vk {
-                            VK_Z => {
-                                let key = if redo {
-                                    LogicalKey::Redo
-                                } else {
-                                    LogicalKey::Undo
-                                };
-                                return feed_event(state, InputEvent::Key { key, shift }, hwnd);
-                            }
-                            VK_Y => {
-                                return feed_event(
-                                    state,
-                                    InputEvent::Key {
-                                        key: LogicalKey::Redo,
-                                        shift,
-                                    },
-                                    hwnd,
-                                );
-                            }
-                            _ => {}
+                        if let Some(key) = map_ctrl_shortcut(vk, shift) {
+                            return feed_event(state, InputEvent::Key { key, shift }, hwnd);
                         }
                     }
                     if let Some(key) = map_virtual_key(vk) {
-                        // 工具/模式快捷键仅在无 Ctrl 时生效(Ctrl+Z/Y 已在上方处理;
-                        // 其余 Ctrl 组合不切换标注工具)。
+                        // Ctrl 组合不作为工具/模式/取色/切模式快捷键。
                         if state.ctrl_down
-                            && matches!(key, LogicalKey::Tool(_) | LogicalKey::Mode(_))
+                            && matches!(
+                                key,
+                                LogicalKey::Tool(_)
+                                    | LogicalKey::Mode(_)
+                                    | LogicalKey::CopyColor
+                                    | LogicalKey::Space
+                            )
+                        {
+                            return false;
+                        }
+                        // 文本输入态（文字标注或窗口速搜抽屉）下，可打印字母与空格交 WM_CHAR/IME 处理。
+                        if state.canvas.engine.accepts_text_input()
+                            && matches!(
+                                key,
+                                LogicalKey::Tool(_)
+                                    | LogicalKey::Mode(_)
+                                    | LogicalKey::CopyColor
+                                    | LogicalKey::Space
+                            )
                         {
                             return false;
                         }
@@ -1642,8 +1666,8 @@ unsafe extern "system" fn wnd_proc(
             });
             if done {
                 PostQuitMessage(0);
-            } else if msg == WM_KEYDOWN && matches!(vk, VK_RETURN | VK_ESCAPE | VK_BACK | VK_DELETE)
-            {
+            } else if msg == WM_KEYDOWN {
+                // 抽屉开关(Ctrl+K / Esc)与文字标注起止均立即同步 IME 状态。
                 sync_text_input(hwnd);
             }
             LRESULT(0)
@@ -1652,7 +1676,9 @@ unsafe extern "system" fn wnd_proc(
             let ch = STATE.with(|slot| {
                 let mut guard = slot.borrow_mut();
                 let state = guard.as_mut()?;
-                state.canvas.engine.text_edit()?;
+                if !state.canvas.engine.accepts_text_input() {
+                    return None;
+                }
                 decode_char(&mut state.high_surrogate, wparam.0 as u16)
             });
             if let Some(ch) = ch.filter(|ch| !ch.is_control()) {
@@ -1733,7 +1759,7 @@ unsafe fn sync_text_input(hwnd: HWND) {
     let Some((enabled, changed)) = STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
-        let enabled = state.canvas.engine.text_edit().is_some();
+        let enabled = state.canvas.engine.accepts_text_input();
         let changed = state.ime_enabled != enabled;
         state.ime_enabled = enabled;
         state.high_surrogate = None;
@@ -1753,11 +1779,13 @@ unsafe fn sync_text_input(hwnd: HWND) {
 fn send_text_input(hwnd: HWND, event: InputEvent) {
     STATE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
-            let Some(edit) = state.canvas.engine.text_edit() else {
+            if !state.canvas.engine.accepts_text_input() {
                 return;
-            };
-            if matches!(&event, InputEvent::Composition(text) if *text == edit.preedit) {
-                return;
+            }
+            if let InputEvent::Composition(text) = &event {
+                if state.canvas.engine.preedit_text() == Some(text.as_str()) {
+                    return;
+                }
             }
             feed_event(state, event, hwnd);
         }
@@ -1769,8 +1797,8 @@ unsafe fn cancel_preedit(hwnd: HWND) -> bool {
         let guard = slot.borrow();
         guard
             .as_ref()
-            .and_then(|s| s.canvas.engine.text_edit())
-            .is_some_and(|edit| !edit.preedit.is_empty())
+            .and_then(|s| s.canvas.engine.preedit_text())
+            .is_some_and(|preedit| !preedit.is_empty())
     });
     if composing {
         let himc = ImmGetContext(hwnd);
@@ -1820,7 +1848,7 @@ unsafe fn position_composition_window(hwnd: HWND) {
         let guard = slot.borrow();
         let state = guard.as_ref()?;
         let caret = state.canvas.engine.text_caret()?;
-        let height = state.canvas.engine.annotation_overlay().text_size.ceil() as i32;
+        let height = state.canvas.engine.active_text_line_height().ceil() as i32;
         Some((caret, height, state.canvas.width, state.canvas.height))
     });
     let Some(((x, y), height, engine_w, engine_h)) = target else {
@@ -2000,6 +2028,10 @@ mod tests {
     fn test_state_with_flags(width: u32, height: u32, flags: FeatureFlags) -> ShellState {
         fn noop_copy_color(_text: &str, _hex: &str) {}
         fn noop_notice(_message: &str) {}
+        fn noop_load_windows() -> Vec<crate::capture::selection::WorkspaceWindow> {
+            Vec::new()
+        }
+        fn noop_set_window_shadow(_enabled: bool) {}
         let frame = accept_buffer(RawBuffer::ready(
             width,
             height,
@@ -2011,6 +2043,8 @@ mod tests {
             hooks: ShellHooks {
                 copy_color: noop_copy_color,
                 notify: noop_notice,
+                load_windows: noop_load_windows,
+                set_window_shadow: noop_set_window_shadow,
             },
             canvas: Canvas {
                 engine: SelectionEngine::new(width, height, flags)
@@ -3785,6 +3819,97 @@ mod tests {
                 .as_ref()
                 .map(|scene| scene.snap_highlight),
             Some(Some(expected))
+        );
+    }
+
+    #[test]
+    fn window_shortcuts_and_ctrl_combos_map_consistently() {
+        assert_eq!(map_virtual_key(VK_TAB), Some(LogicalKey::Tab));
+        assert_eq!(map_virtual_key(VK_SPACE), Some(LogicalKey::Space));
+        assert_eq!(map_ctrl_shortcut(VK_K, false), Some(LogicalKey::WindowPicker));
+        assert_eq!(map_ctrl_shortcut(VK_C, false), Some(LogicalKey::CopyAction));
+        assert_eq!(map_ctrl_shortcut(VK_S, false), Some(LogicalKey::SaveAction));
+        assert_eq!(map_ctrl_shortcut(VK_Z, false), Some(LogicalKey::Undo));
+        assert_eq!(map_ctrl_shortcut(VK_Z, true), Some(LogicalKey::Redo));
+        assert_eq!(map_ctrl_shortcut(VK_Y, false), Some(LogicalKey::Redo));
+        assert_eq!(map_ctrl_shortcut(VK_A, false), None);
+    }
+
+    #[test]
+    fn window_hooks_shadow_lazy_load_picker_ime_and_request_work_end_to_end() {
+        use std::sync::atomic::AtomicBool;
+        use crate::capture::selection::{WindowExit, WorkspaceMode, WorkspaceWindow};
+
+        static LOAD_COUNT: AtomicU32 = AtomicU32::new(0);
+        static LAST_SHADOW: AtomicBool = AtomicBool::new(true);
+
+        fn mock_load_windows() -> Vec<WorkspaceWindow> {
+            LOAD_COUNT.fetch_add(1, Ordering::SeqCst);
+            vec![WorkspaceWindow {
+                id: "hwnd:42".into(),
+                app_name: "Code".into(),
+                title: "main.rs".into(),
+                monitor_id: "m1".into(),
+                monitor_label: "Display 1".into(),
+                raw_width: 200,
+                raw_height: 120,
+                rect: Some(PhysicalRect {
+                    x: 40,
+                    y: 30,
+                    width: 200,
+                    height: 120,
+                }),
+            }]
+        }
+        fn mock_set_shadow(enabled: bool) {
+            LAST_SHADOW.store(enabled, Ordering::SeqCst);
+        }
+
+        LOAD_COUNT.store(0, Ordering::SeqCst);
+        LAST_SHADOW.store(true, Ordering::SeqCst);
+
+        let mut state = test_state(640, 480);
+        state.hooks.load_windows = mock_load_windows;
+        state.hooks.set_window_shadow = mock_set_shadow;
+        let hwnd = HWND::default();
+
+        // 区域空闲态按 Space 切入窗口模式并触发懒加载。
+        assert!(!feed_event(&mut state, key(LogicalKey::Space), hwnd));
+        assert_eq!(state.canvas.engine.workspace_mode(), WorkspaceMode::Window);
+        assert_eq!(LOAD_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(state.canvas.engine.workspace_windows().len(), 1);
+
+        // 窗口模式下 S 键切换阴影并实时回调持久化 hook。
+        assert!(!feed_event(
+            &mut state,
+            key(LogicalKey::Tool(AnnotationTool::Spotlight)),
+            hwnd
+        ));
+        assert!(!state.canvas.engine.window_shadow());
+        assert!(!LAST_SHADOW.load(Ordering::SeqCst));
+
+        // Ctrl+K 打开速搜抽屉：accepts_text_input() 为真，可接收中文组合与提交。
+        assert!(!feed_event(&mut state, key(LogicalKey::WindowPicker), hwnd));
+        assert!(state.canvas.engine.accepts_text_input());
+        assert!(state.canvas.engine.text_caret().is_some());
+        assert!(!feed_event(
+            &mut state,
+            InputEvent::Composition("code".into()),
+            hwnd
+        ));
+        assert_eq!(state.canvas.engine.preedit_text(), Some("code"));
+        assert!(!feed_event(&mut state, InputEvent::Text("Code".into()), hwnd));
+        assert_eq!(state.canvas.engine.committed_text(), Some("Code"));
+
+        // Ctrl+C 在速搜抽屉中直接以 Copy 出口与当前阴影状态结束会话。
+        assert!(feed_event(&mut state, key(LogicalKey::CopyAction), hwnd));
+        assert_eq!(
+            state.window_outcome,
+            Some(WindowCaptureRequest {
+                window_id: "hwnd:42".into(),
+                exit: WindowExit::Copy,
+                include_shadow: false,
+            })
         );
     }
 }
