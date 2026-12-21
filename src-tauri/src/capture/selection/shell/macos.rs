@@ -160,6 +160,8 @@ struct ShellState {
     applied_cursor: Option<CursorKind>,
     /// resize 自绘光标缓存(懒构建;符号不可用时保持 None,显示时退回十字)。
     resize_cursors: ResizeCursors,
+    /// 当前壳会话唯一递增代际（用于拦截旧壳懒加载线程的迟到回调）。
+    session_id: u64,
     /// 本次壳启动时的关闭代际基线;泵检测到代际变化即取消(ADR-16/17)。
     close_baseline: u64,
     /// 派发方主线程进入超时后置位:迟到的壳在泵内自行退出,不悬挂在屏幕上。
@@ -696,8 +698,8 @@ define_class!(
     }
 );
 
-// 自定义面板:borderless NSWindow 默认不能成为 key window;NonactivatingPanel
-// 让 Accessory 应用在不抢前台的情况下仍能收鼠标/键盘(macOS 14+ 无法 steal focus).
+// 自定义面板:borderless NSWindow 默认不能成为 key window;放行 key/main 并禁止
+// AppKit 把全屏框钳到菜单栏下（R8 已移除 NonactivatingPanel 以保障 TSM/IMK 绑定）。
 define_class!(
     // SAFETY: superclass 是 NSPanel;放行 key/main,并禁止 AppKit 把全屏框钳到菜单栏下.
     #[unsafe(super(NSPanel))]
@@ -872,6 +874,8 @@ pub fn show_scroll_control_unfocused(window: *mut c_void) {
 /// 当前壳的关闭代际(stale 重置/超时兜底):从任意线程递增,泵在下一轮迭代取消。
 /// 用代际而不是布尔标志:旧壳的收尾不会清除新壳的待关闭状态(评审 P3)。
 static SHELL_CLOSE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// 每次 `start_shell` 分配的递增会话 id，防止旧会话后台懒加载结果回写新会话。
+static SHELL_SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 static SHELL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 请求关闭当前选区壳(线程安全,可从任意线程调用):递增关闭代际并经
@@ -1074,6 +1078,7 @@ fn start_shell(
     done: Sender<Result<WorkspaceOutcome, CaptureError>>,
 ) -> Result<(), CaptureError> {
     let close_baseline = SHELL_CLOSE_EPOCH.load(Ordering::SeqCst);
+    let session_id = SHELL_SESSION_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let timing = timing_enabled();
     if timing {
         eprintln!(
@@ -1134,6 +1139,7 @@ fn start_shell(
             last_present_log: None,
             applied_cursor: Some(CursorKind::Crosshair),
             resize_cursors: ResizeCursors::default(),
+            session_id,
             close_baseline,
             abandoned,
             marked: None,
@@ -1865,16 +1871,19 @@ fn feed_event(state: &mut ShellState, event: InputEvent, view: &SelectionView) {
         (state.hooks.set_window_shadow)(enabled);
     }
     if state.canvas.engine.take_pending_windows_load() && !state.windows_load_in_flight {
-        state.windows_load_in_flight = true;
         let load_windows = state.hooks.load_windows;
-        let _ = std::thread::Builder::new()
+        let session_id = state.session_id;
+        let spawned = std::thread::Builder::new()
             .name("cropmark-macos-load-windows".into())
             .spawn(move || {
-                let windows = load_windows();
+                let windows = catch_unwind(AssertUnwindSafe(load_windows)).unwrap_or_default();
                 schedule_boxed(Box::new(move || {
-                    apply_lazy_windows(windows);
+                    apply_lazy_windows(session_id, windows);
                 }));
             });
+        if spawned.is_ok() {
+            state.windows_load_in_flight = true;
+        }
     }
     submit_engine_snap(&mut state.canvas.engine, state.snap.as_ref());
     match outcome {
@@ -2024,7 +2033,14 @@ fn copy_color_value(state: &mut ShellState) {
     (state.hooks.copy_color)(&text, &hex);
 }
 
-fn apply_lazy_windows(windows: Vec<crate::capture::selection::WorkspaceWindow>) {
+fn lazy_windows_session_matches(active_session_id: u64, request_session_id: u64) -> bool {
+    active_session_id == request_session_id
+}
+
+fn apply_lazy_windows(
+    session_id: u64,
+    windows: Vec<crate::capture::selection::WorkspaceWindow>,
+) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let view = STATE.with(|slot| slot.borrow().as_ref().and_then(|state| state.view.clone()));
         let Some(view) = view else {
@@ -2035,6 +2051,9 @@ fn apply_lazy_windows(windows: Vec<crate::capture::selection::WorkspaceWindow>) 
             let Some(state) = guard.as_mut() else {
                 return false;
             };
+            if !lazy_windows_session_matches(state.session_id, session_id) {
+                return false;
+            }
             state.windows_load_in_flight = false;
             state.canvas.engine.set_workspace_windows(windows);
             present(state, &view);
@@ -2837,6 +2856,10 @@ mod tests {
             !create_fn.contains("NSWindowStyleMask::NonactivatingPanel"),
             "create_key_window must not use NonactivatingPanel"
         );
+
+        // 懒加载会话代际校验：旧会话回调不覆盖新会话。
+        assert!(lazy_windows_session_matches(42, 42));
+        assert!(!lazy_windows_session_matches(43, 42));
     }
 
     #[test]

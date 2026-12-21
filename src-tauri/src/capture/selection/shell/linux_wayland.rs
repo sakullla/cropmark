@@ -219,7 +219,6 @@ impl WaylandTextInputState {
 
     fn on_commit(&mut self, text: Option<String>) {
         self.pending_commit = text.filter(|s| !s.is_empty());
-        self.pending_preedit = None;
     }
 
     /// 按 `zwp_text_input_v3.done` 语义将双缓冲事件转为引擎 `InputEvent`。
@@ -1155,9 +1154,35 @@ mod tests {
         ti.on_preedit(Some("nihao".into()));
         assert_eq!(ti.on_done(), vec![InputEvent::Composition("nihao".into())]);
 
-        // CommitString + Done -> Text("你好")
+        // CommitString + Done -> 仅 Text("你好")，不误发额外空组合事件。
         ti.on_commit(Some("你好".into()));
         assert_eq!(ti.on_done(), vec![InputEvent::Text("你好".into())]);
+
+        // 同一 Done 批次内先 PreeditString 后 CommitString（连续拼音分段上屏并保留剩余音节）：
+        // 双缓冲字段互相独立，均在 done 中按先提交后更新组合的顺序输出。
+        ti.on_preedit(Some("hao".into()));
+        ti.on_commit(Some("你".into()));
+        assert_eq!(
+            ti.on_done(),
+            vec![
+                InputEvent::Text("你".into()),
+                InputEvent::Composition("hao".into()),
+            ]
+        );
+
+        // 同一 Done 批次内先 CommitString 后 PreeditString：语义一致。
+        ti.on_commit(Some("好".into()));
+        ti.on_preedit(Some("ma".into()));
+        assert_eq!(
+            ti.on_done(),
+            vec![
+                InputEvent::Text("好".into()),
+                InputEvent::Composition("ma".into()),
+            ]
+        );
+
+        // 空 Done 批次（合成器取消预编辑）-> 发出空组合以清空旧 preedit。
+        assert_eq!(ti.on_done(), vec![InputEvent::Composition(String::new())]);
 
         // 退出文本输入态 -> Disable
         assert_eq!(ti.plan_sync(false, None), WaylandTextInputSync::Disable);

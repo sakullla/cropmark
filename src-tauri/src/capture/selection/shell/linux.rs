@@ -979,8 +979,10 @@ impl XEventBuf {
 // X11 常量(Xlib.h):事件类型、XIM 样式、查找状态。
 const X_KEY_PRESS: c_int = 2;
 const X_KEY_RELEASE: c_int = 3;
-/// XIMPreeditNothing | XIMStatusNothing:IM 自绘预编辑/状态,不要求客户端窗口。
-const XIM_STYLE_NO_CLIENT_DRAW: c_ulong = (1 << 3) | (1 << 18);
+/// XIMPreeditNothing | XIMStatusNothing (0x0008 | 0x0400): IM 自绘预编辑/状态，不要求客户端窗口。
+const XIM_STYLE_NO_CLIENT_DRAW: c_ulong = (1 << 3) | (1 << 10);
+/// XIMPreeditNone | XIMStatusNone (0x0010 | 0x0800): 极简兜底样式。
+const XIM_STYLE_NONE_FALLBACK: c_ulong = (1 << 4) | (1 << 11);
 const X_BUFFER_OVERFLOW: c_int = -1;
 /// 转发按键后等待 IM 回放/提交的上限(ms);IM 无响应时只多这一次轮询。
 const XIM_KEY_DRAIN_MS: c_int = 15;
@@ -1140,7 +1142,11 @@ impl XimSession {
                     if !im.is_null() {
                         session.im = im;
                         session.create_ic(window);
-                        break;
+                        if !session.ic.is_null() {
+                            break;
+                        }
+                        XCloseIM(im);
+                        session.im = ptr::null_mut();
                     }
                 }
             }
@@ -1153,23 +1159,27 @@ impl XimSession {
         &self.fds
     }
 
-    /// XCreateIC(style=Nothing|Nothing + client/focus window);失败保持 ic=NULL。
+    /// XCreateIC(style=Nothing|Nothing + client/focus window，失败时回退 None|None)；
+    /// 全部失败保持 ic=NULL。
     unsafe fn create_ic(&mut self, window: xproto::Window) {
         const XN_INPUT_STYLE: &[u8] = b"inputStyle\0";
         const XN_CLIENT_WINDOW: &[u8] = b"clientWindow\0";
         const XN_FOCUS_WINDOW: &[u8] = b"focusWindow\0";
-        let ic = XCreateIC(
-            self.im,
-            XN_INPUT_STYLE.as_ptr().cast::<c_char>(),
-            XIM_STYLE_NO_CLIENT_DRAW,
-            XN_CLIENT_WINDOW.as_ptr().cast::<c_char>(),
-            window as c_ulong,
-            XN_FOCUS_WINDOW.as_ptr().cast::<c_char>(),
-            window as c_ulong,
-            ptr::null::<c_char>(),
-        );
-        if !ic.is_null() {
-            self.ic = ic;
+        for style in [XIM_STYLE_NO_CLIENT_DRAW, XIM_STYLE_NONE_FALLBACK] {
+            let ic = XCreateIC(
+                self.im,
+                XN_INPUT_STYLE.as_ptr().cast::<c_char>(),
+                style,
+                XN_CLIENT_WINDOW.as_ptr().cast::<c_char>(),
+                window as c_ulong,
+                XN_FOCUS_WINDOW.as_ptr().cast::<c_char>(),
+                window as c_ulong,
+                ptr::null::<c_char>(),
+            );
+            if !ic.is_null() {
+                self.ic = ic;
+                return;
+            }
         }
     }
 
@@ -3097,6 +3107,11 @@ mod tests {
 
     #[test]
     fn xim_gating_and_modifier_fallbacks_follow_r8() {
+        // X11/Xlib.h: XIMPreeditNothing = 0x0008, XIMStatusNothing = 0x0400;
+        // XIMPreeditNone = 0x0010, XIMStatusNone = 0x0800。
+        assert_eq!(XIM_STYLE_NO_CLIENT_DRAW, 0x0008 | 0x0400);
+        assert_eq!(XIM_STYLE_NONE_FALLBACK, 0x0010 | 0x0800);
+
         let modifiers: Vec<&str> = XIM_MODIFIER_FALLBACKS
             .iter()
             .map(|c| c.to_str().unwrap())
