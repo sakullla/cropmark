@@ -558,6 +558,10 @@ fn x11_list_windows(self_pid: u32) -> Result<Vec<ListedWindow>, CaptureError> {
     Ok(selectable_windows(&listed, self_pid))
 }
 
+fn is_x11_window_capturable(map_state: xproto::MapState) -> bool {
+    map_state == xproto::MapState::VIEWABLE
+}
+
 fn x11_window_info(
     conn: &impl Connection,
     root: xproto::Window,
@@ -567,7 +571,7 @@ fn x11_window_info(
 ) -> Option<ListedWindow> {
     let geom = conn.get_geometry(id).ok()?.reply().ok()?;
     let attrs = conn.get_window_attributes(id).ok()?.reply().ok()?;
-    if attrs.map_state != xproto::MapState::VIEWABLE {
+    if !is_x11_window_capturable(attrs.map_state) {
         return None;
     }
     let translated = conn
@@ -647,6 +651,14 @@ fn x11_capture_window_at(id: &str) -> Result<(Frame, i32, i32), CaptureError> {
         .map_err(|_| CaptureError::api("error.capture.window_unknown"))?;
     let (conn, screen_num) =
         x11rb::connect(None).map_err(|_| CaptureError::unavailable(PORTAL_WINDOW_CAPTURE_KEY))?;
+    let attrs = conn
+        .get_window_attributes(window)
+        .map_err(|_| CaptureError::api("error.capture.window_gone"))?
+        .reply()
+        .map_err(|_| CaptureError::api("error.capture.window_gone"))?;
+    if !is_x11_window_capturable(attrs.map_state) {
+        return Err(CaptureError::api("error.capture.window_gone"));
+    }
     let geom = conn
         .get_geometry(window)
         .map_err(|_| CaptureError::api("error.capture.window_read"))?
@@ -890,5 +902,12 @@ mod tests {
             match_x11_monitor(&monitors, 100, 100, 800, 600),
             ("x11-0".to_string(), "eDP-1".to_string())
         );
+    }
+
+    #[test]
+    fn x11_window_capturable_requires_viewable_map_state() {
+        assert!(is_x11_window_capturable(xproto::MapState::VIEWABLE));
+        assert!(!is_x11_window_capturable(xproto::MapState::UNMAPPED));
+        assert!(!is_x11_window_capturable(xproto::MapState::UNVIEWABLE));
     }
 }

@@ -1004,6 +1004,10 @@ int32_t cropmark_sck_capture_window(uint32_t window_id, int32_t include_shadow,
     cropmark_set_error(out, 2, "找不到该窗口。");
     return -1;
   }
+  if (!chosen.isOnScreen) {
+    cropmark_set_error(out, 2, "目标窗口已最小化或不可见。");
+    return -1;
+  }
   SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:chosen];
   CGFloat scale = 0.0;
   CGRect targetRect = chosen.frame;

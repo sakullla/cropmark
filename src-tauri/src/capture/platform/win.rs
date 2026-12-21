@@ -22,8 +22,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, DestroyIcon, DrawIconEx, EndMenu, EnumWindows, GetClassNameW, GetCursorInfo,
     GetCursorPos, GetIconInfo, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, CURSORINFO, CURSOR_SHOWING, DI_NORMAL,
-    GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, CURSORINFO, CURSOR_SHOWING,
+    DI_NORMAL, GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
 };
 
 use super::{CursorMode, CursorOutcome};
@@ -444,11 +444,52 @@ unsafe fn window_extended_rect(hwnd: HWND) -> Option<RECT> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowCaptureState {
+    valid: bool,
+    visible: bool,
+    iconic: bool,
+    cloaked: bool,
+}
+
+fn is_window_capturable(state: WindowCaptureState) -> bool {
+    state.valid && state.visible && !state.iconic && !state.cloaked
+}
+
+unsafe fn window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+}
+
+unsafe fn query_window_capture_state(hwnd: HWND) -> WindowCaptureState {
+    if hwnd.is_invalid() || !IsWindow(Some(hwnd)).as_bool() {
+        return WindowCaptureState {
+            valid: false,
+            visible: false,
+            iconic: false,
+            cloaked: false,
+        };
+    }
+    WindowCaptureState {
+        valid: true,
+        visible: IsWindowVisible(hwnd).as_bool(),
+        iconic: IsIconic(hwnd).as_bool(),
+        cloaked: window_cloaked(hwnd),
+    }
+}
+
 unsafe fn capture_hwnd(
     hwnd: HWND,
     mode: CursorMode,
 ) -> Result<(Frame, CursorOutcome), CaptureError> {
-    if hwnd.is_invalid() {
+    if !is_window_capturable(query_window_capture_state(hwnd)) {
         return Err(CaptureError::api("error.capture.window_gone"));
     }
     let mut win_rect = RECT::default();
@@ -690,14 +731,7 @@ unsafe fn selectable_window_unchecked(hwnd: HWND) -> Option<ListedWindow> {
     {
         return None;
     }
-    let mut cloaked = 0u32;
-    let _ = DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_CLOAKED,
-        &mut cloaked as *mut u32 as *mut _,
-        size_of::<u32>() as u32,
-    );
-    if cloaked != 0 {
+    if window_cloaked(hwnd) {
         return None;
     }
     let mut class_buf = [0u16; 64];
@@ -865,5 +899,39 @@ mod tests {
         assert!(is_ignored_shell_window_class("Progman"));
         assert!(is_ignored_shell_window_class("Shell_TrayWnd"));
         assert!(!is_ignored_shell_window_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn window_capture_state_rejects_invalid_hidden_iconic_and_cloaked() {
+        let capturable = WindowCaptureState {
+            valid: true,
+            visible: true,
+            iconic: false,
+            cloaked: false,
+        };
+        assert!(is_window_capturable(capturable));
+        assert!(!is_window_capturable(WindowCaptureState {
+            valid: false,
+            ..capturable
+        }));
+        assert!(!is_window_capturable(WindowCaptureState {
+            visible: false,
+            ..capturable
+        }));
+        assert!(!is_window_capturable(WindowCaptureState {
+            iconic: true,
+            ..capturable
+        }));
+        assert!(!is_window_capturable(WindowCaptureState {
+            cloaked: true,
+            ..capturable
+        }));
+    }
+
+    #[test]
+    fn capture_hwnd_rejects_invalid_handle_with_window_gone() {
+        let error = unsafe { capture_hwnd(HWND::default(), CursorMode::Off) }.unwrap_err();
+        assert_eq!(error.kind, CaptureErrorKind::Api);
+        assert_eq!(error.message, crate::i18n::t("error.capture.window_gone"));
     }
 }
