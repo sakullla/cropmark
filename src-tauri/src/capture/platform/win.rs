@@ -1,9 +1,9 @@
 use std::mem::size_of;
 
-use windows::core::BOOL;
+use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{
-    SetLastError, ERROR_ACCESS_DENIED, ERROR_SUCCESS, E_ACCESSDENIED, HWND, LPARAM, POINT, RECT,
-    WIN32_ERROR,
+    CloseHandle, SetLastError, ERROR_ACCESS_DENIED, ERROR_SUCCESS, E_ACCESSDENIED, HWND, LPARAM,
+    POINT, RECT, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -14,18 +14,21 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, MONITORINFO, MONITORINFOEXW,
     MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, DestroyIcon, DrawIconEx, EndMenu, EnumWindows, GetClassNameW, GetCursorInfo,
     GetCursorPos, GetIconInfo, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, CURSORINFO, CURSOR_SHOWING, DI_NORMAL,
-    GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
 };
 
 use super::{CursorMode, CursorOutcome};
 
-use crate::capture::buffer::{accept_buffer, Frame, RawBuffer};
+use crate::capture::buffer::{accept_buffer, apply_window_shadow, Frame, RawBuffer};
 use crate::capture::error::{classify_platform_failure, CaptureError, PlatformFailure};
 use crate::capture::geometry::MonitorGeom;
 use crate::capture::windows_list::{selectable_windows, ListedWindow};
@@ -79,16 +82,32 @@ pub fn list_windows(self_pid: u32) -> Result<Vec<ListedWindow>, CaptureError> {
     Ok(selectable_windows(&collected, self_pid))
 }
 
+#[allow(dead_code)]
 pub fn capture_window(id: &str) -> Result<Frame, CaptureError> {
-    capture_window_with_cursor(id, CursorMode::Off).map(|(frame, _)| frame)
+    capture_window_with_options(id, CursorMode::Off, true).map(|(frame, _)| frame)
 }
 
+#[allow(dead_code)]
 pub fn capture_window_with_cursor(
     id: &str,
     mode: CursorMode,
 ) -> Result<(Frame, CursorOutcome), CaptureError> {
+    capture_window_with_options(id, mode, true)
+}
+
+pub fn capture_window_with_options(
+    id: &str,
+    mode: CursorMode,
+    include_shadow: bool,
+) -> Result<(Frame, CursorOutcome), CaptureError> {
     let hwnd = parse_hwnd(id)?;
-    unsafe { capture_hwnd(hwnd, mode) }
+    let (frame, outcome) = unsafe { capture_hwnd(hwnd, mode)? };
+    let frame = if include_shadow {
+        apply_window_shadow(&frame)?
+    } else {
+        frame
+    };
+    Ok((frame, outcome))
 }
 
 pub fn dismiss_tray_popup() {
@@ -386,6 +405,45 @@ fn bgra_to_opaque_rgba(pixels: &mut [u8]) {
     }
 }
 
+/// 计算 `PrintWindow`（从 `GetWindowRect` 左上角开始绘制）相对
+/// `DWMWA_EXTENDED_FRAME_BOUNDS` 可见边框的裁剪偏移与输出矩形，消除 Win10/11
+/// 左右底各 ~7px 透明缩放边框导致的整体偏移与右/底边裁切。
+fn print_window_crop_rect(
+    win_rect: (i32, i32, i32, i32),
+    ext_rect: (i32, i32, i32, i32),
+) -> Option<(i32, i32, u32, u32, i32, i32)> {
+    let (win_left, win_top, win_right, win_bottom) = win_rect;
+    let (ext_left, ext_top, ext_right, ext_bottom) = ext_rect;
+    let crop_left = ext_left.max(win_left);
+    let crop_top = ext_top.max(win_top);
+    let crop_right = ext_right.min(win_right);
+    let crop_bottom = ext_bottom.min(win_bottom);
+    if crop_right <= crop_left || crop_bottom <= crop_top {
+        return None;
+    }
+    let offset_x = crop_left - win_left;
+    let offset_y = crop_top - win_top;
+    let crop_w = (crop_right - crop_left) as u32;
+    let crop_h = (crop_bottom - crop_top) as u32;
+    Some((offset_x, offset_y, crop_w, crop_h, crop_left, crop_top))
+}
+
+unsafe fn window_extended_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    let ok = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut rect as *mut RECT as *mut _,
+        size_of::<RECT>() as u32,
+    )
+    .is_ok();
+    if ok && rect.right > rect.left && rect.bottom > rect.top {
+        Some(rect)
+    } else {
+        None
+    }
+}
+
 unsafe fn capture_hwnd(
     hwnd: HWND,
     mode: CursorMode,
@@ -393,47 +451,113 @@ unsafe fn capture_hwnd(
     if hwnd.is_invalid() {
         return Err(CaptureError::api("error.capture.window_gone"));
     }
-    let mut rect = RECT::default();
-    let dwm = DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_EXTENDED_FRAME_BOUNDS,
-        &mut rect as *mut RECT as *mut _,
-        size_of::<RECT>() as u32,
-    );
-    if dwm.is_err() {
-        GetWindowRect(hwnd, &mut rect)
-            .map_err(|_| CaptureError::api("error.capture.window_rect"))?;
-    }
-    let width = (rect.right - rect.left).max(0) as u32;
-    let height = (rect.bottom - rect.top).max(0) as u32;
-    if width == 0 || height == 0 {
+    let mut win_rect = RECT::default();
+    let has_win_rect = GetWindowRect(hwnd, &mut win_rect).is_ok()
+        && win_rect.right > win_rect.left
+        && win_rect.bottom > win_rect.top;
+    let ext_rect = match window_extended_rect(hwnd) {
+        Some(rect) => rect,
+        None if has_win_rect => win_rect,
+        None => return Err(CaptureError::api("error.capture.window_rect")),
+    };
+    let effective_win_rect = if has_win_rect { win_rect } else { ext_rect };
+    let win_w = (effective_win_rect.right - effective_win_rect.left).max(0) as u32;
+    let win_h = (effective_win_rect.bottom - effective_win_rect.top).max(0) as u32;
+    let Some((offset_x, offset_y, crop_w, crop_h, crop_left, crop_top)) = print_window_crop_rect(
+        (
+            effective_win_rect.left,
+            effective_win_rect.top,
+            effective_win_rect.right,
+            effective_win_rect.bottom,
+        ),
+        (ext_rect.left, ext_rect.top, ext_rect.right, ext_rect.bottom),
+    ) else {
         return Err(classify_platform_failure(PlatformFailure::BufferZeroSize));
-    }
+    };
     let hdc_screen = screen_dc()?;
-    let scale = monitor_scale_at(rect.left, rect.top);
+    let scale = monitor_scale_at(
+        crop_left.saturating_add(crop_w as i32 / 2),
+        crop_top.saturating_add(crop_h as i32 / 2),
+    );
     let captured = capture_dc(
         hdc_screen,
         |hdc_mem| {
-            if print_window(hwnd, hdc_mem) {
+            let printed = if offset_x == 0 && offset_y == 0 && crop_w == win_w && crop_h == win_h {
+                print_window(hwnd, hdc_mem)
+            } else {
+                print_window_cropped(
+                    hwnd,
+                    hdc_screen,
+                    hdc_mem,
+                    win_w,
+                    win_h,
+                    offset_x,
+                    offset_y,
+                    crop_w,
+                    crop_h,
+                )
+            };
+            if printed {
                 Ok(())
             } else {
                 bitblt_capture(
                     hdc_mem,
-                    width as i32,
-                    height as i32,
+                    crop_w as i32,
+                    crop_h as i32,
                     hdc_screen,
-                    rect.left,
-                    rect.top,
+                    crop_left,
+                    crop_top,
                 )
             }
         },
-        width,
-        height,
+        crop_w,
+        crop_h,
         scale,
-        cursor_rect(mode, rect.left, rect.top, width, height),
+        cursor_rect(mode, crop_left, crop_top, crop_w, crop_h),
     );
     ReleaseDC(None, hdc_screen);
     captured
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn print_window_cropped(
+    hwnd: HWND,
+    hdc_screen: HDC,
+    hdc_dst: HDC,
+    win_w: u32,
+    win_h: u32,
+    offset_x: i32,
+    offset_y: i32,
+    crop_w: u32,
+    crop_h: u32,
+) -> bool {
+    let hdc_tmp = CreateCompatibleDC(Some(hdc_screen));
+    if hdc_tmp.is_invalid() {
+        return false;
+    }
+    let bmp_tmp = CreateCompatibleBitmap(hdc_screen, win_w as i32, win_h as i32);
+    if bmp_tmp.is_invalid() {
+        let _ = DeleteDC(hdc_tmp);
+        return false;
+    }
+    let old = SelectObject(hdc_tmp, bmp_tmp.into());
+    let ok = print_window(hwnd, hdc_tmp)
+        && BitBlt(
+            hdc_dst,
+            0,
+            0,
+            crop_w as i32,
+            crop_h as i32,
+            Some(hdc_tmp),
+            offset_x,
+            offset_y,
+            SRCCOPY,
+        )
+        .is_ok();
+    SelectObject(hdc_tmp, old);
+    let _ = DeleteObject(bmp_tmp.into());
+    let _ = DeleteDC(hdc_tmp);
+    ok
 }
 
 unsafe fn print_window(hwnd: HWND, hdc: HDC) -> bool {
@@ -455,8 +579,97 @@ unsafe fn monitor_scale_at(x: i32, y: i32) -> f64 {
     }
 }
 
+fn is_ignored_shell_window_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+    )
+}
+
+fn app_name_from_exe_path(path: &str) -> String {
+    let file_name = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .trim();
+    if file_name.is_empty() {
+        return String::new();
+    }
+    if file_name.len() > 4 && file_name[file_name.len() - 4..].eq_ignore_ascii_case(".exe") {
+        file_name[..file_name.len() - 4].to_string()
+    } else {
+        file_name.to_string()
+    }
+}
+
+fn windows_monitor_label(device_name: &str, is_primary: bool) -> String {
+    let trimmed = device_name.trim().trim_end_matches('\0');
+    let digits: String = trimmed
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if !digits.is_empty() {
+        format!("Display {digits}")
+    } else if is_primary {
+        "Display 1".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+unsafe fn process_app_name(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return String::new();
+    };
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let name = if QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok()
+        && len > 0
+    {
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        app_name_from_exe_path(&full)
+    } else {
+        String::new()
+    };
+    let _ = CloseHandle(handle);
+    name
+}
+
+unsafe fn monitor_meta_at(x: i32, y: i32) -> (String, String) {
+    let handle = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if !GetMonitorInfoW(handle, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+        return (String::new(), String::new());
+    }
+    let id = String::from_utf16_lossy(info.szDevice.as_slice())
+        .trim_end_matches('\0')
+        .to_string();
+    let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    let label = windows_monitor_label(&id, is_primary);
+    (id, label)
+}
+
 /// 单个顶层窗口的可截取快照,过滤规则与 `EnumWindows` 列表完全同源(可见、
-/// 非最小化、非工具窗、无属主、非 DWM cloaked、有标题、非零尺寸);
+/// 非最小化、非工具窗、无属主、非 DWM cloaked、非桌面/任务栏宿主、
+/// 标题或进程应用名非空、非零可见 DWM 尺寸);
 /// `owner_is_self` 标记本进程窗口,是否排除由调用方决定。R7 元素吸附 provider
 /// 用它判断悬停点下的窗口能否作为吸附目标,避免两处过滤规则漂移。
 pub fn selectable_window(hwnd: HWND) -> Option<ListedWindow> {
@@ -487,32 +700,58 @@ unsafe fn selectable_window_unchecked(hwnd: HWND) -> Option<ListedWindow> {
     if cloaked != 0 {
         return None;
     }
-    let mut rect = RECT::default();
-    if GetWindowRect(hwnd, &mut rect).is_err() {
-        return None;
+    let mut class_buf = [0u16; 64];
+    let class_len = GetClassNameW(hwnd, &mut class_buf);
+    if class_len > 0 {
+        let class = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+        if is_ignored_shell_window_class(&class) {
+            return None;
+        }
     }
+    let rect = match window_extended_rect(hwnd) {
+        Some(rect) => rect,
+        None => {
+            let mut fallback = RECT::default();
+            if GetWindowRect(hwnd, &mut fallback).is_err() {
+                return None;
+            }
+            fallback
+        }
+    };
     let width = (rect.right - rect.left).max(0) as u32;
     let height = (rect.bottom - rect.top).max(0) as u32;
     if width == 0 || height == 0 {
         return None;
     }
-    let mut title = [0u16; 512];
-    let len = GetWindowTextW(hwnd, &mut title);
-    if len <= 0 {
-        return None;
-    }
-    let title = String::from_utf16_lossy(&title[..len as usize]);
+    let mut title_buf = [0u16; 512];
+    let len = GetWindowTextW(hwnd, &mut title_buf);
+    let title = if len > 0 {
+        String::from_utf16_lossy(&title_buf[..len as usize])
+    } else {
+        String::new()
+    };
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let app_name = process_app_name(pid);
+    if title.trim().is_empty() && app_name.trim().is_empty() {
+        return None;
+    }
+    let center_x = rect.left.saturating_add(width as i32 / 2);
+    let center_y = rect.top.saturating_add(height as i32 / 2);
+    let (monitor_id, monitor_label) = monitor_meta_at(center_x, center_y);
     let self_pid = GetCurrentProcessId();
     Some(ListedWindow {
         id: format!("{}", hwnd.0 as usize),
+        app_name,
         title,
         pid,
         x: rect.left,
         y: rect.top,
         width,
         height,
+        monitor_id,
+        monitor_label,
+        logical_bounds: None,
         visible: true,
         owner_is_self: pid == self_pid,
     })
@@ -594,5 +833,37 @@ mod tests {
         assert!(!error.user_message().contains("权限"));
         assert!(!error.user_message().contains("屏幕截图"));
         assert!(!error.user_message().contains("屏幕录制"));
+    }
+
+    #[test]
+    fn print_window_crop_computes_exact_dwm_inset_offset() {
+        // Win11 窗口左右底各 7px 不可见 DWM 缩放边框：GetWindowRect 比 DWM 扩展边框大 14×7。
+        let crop = print_window_crop_rect((93, 50, 907, 657), (100, 50, 900, 650)).unwrap();
+        assert_eq!(crop, (7, 0, 800, 600, 100, 50));
+
+        // 无边框偏移时零偏移无裁剪
+        let exact = print_window_crop_rect((0, 0, 800, 600), (0, 0, 800, 600)).unwrap();
+        assert_eq!(exact, (0, 0, 800, 600, 0, 0));
+
+        // 零相交时安全返回 None
+        assert!(print_window_crop_rect((0, 0, 100, 100), (200, 200, 400, 400)).is_none());
+    }
+
+    #[test]
+    fn exe_path_and_monitor_label_helpers_extract_clean_names() {
+        assert_eq!(
+            app_name_from_exe_path(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+            "Code"
+        );
+        assert_eq!(app_name_from_exe_path(r"C:\Windows\EXPLORER.EXE"), "EXPLORER");
+        assert_eq!(app_name_from_exe_path(""), "");
+
+        assert_eq!(windows_monitor_label(r"\\.\DISPLAY1", true), "Display 1");
+        assert_eq!(windows_monitor_label(r"\\.\DISPLAY2", false), "Display 2");
+        assert_eq!(windows_monitor_label("", true), "Display 1");
+
+        assert!(is_ignored_shell_window_class("Progman"));
+        assert!(is_ignored_shell_window_class("Shell_TrayWnd"));
+        assert!(!is_ignored_shell_window_class("Chrome_WidgetWin_1"));
     }
 }

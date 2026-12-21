@@ -18,15 +18,19 @@ typedef struct CropmarkSckResult {
   uint8_t *rgba;
   uint32_t width;
   uint32_t height;
+  double scale;
   char *error;
   int32_t kind;
 } CropmarkSckResult;
 
 typedef struct CropmarkSckMonitor {
+  uint32_t display_id;
   int32_t logical_x;
   int32_t logical_y;
   uint32_t logical_w;
   uint32_t logical_h;
+  int32_t cg_x;
+  int32_t cg_y;
   int32_t physical_x;
   int32_t physical_y;
   uint32_t physical_w;
@@ -37,11 +41,20 @@ typedef struct CropmarkSckMonitor {
 typedef struct CropmarkSckWindow {
   uint32_t window_id;
   uint32_t pid;
+  uint32_t display_id;
+  int32_t display_index;
   int32_t x;
   int32_t y;
   uint32_t width;
   uint32_t height;
+  double logical_x;
+  double logical_y;
+  double logical_w;
+  double logical_h;
+  double scale;
+  char app_name[256];
   char title[512];
+  char monitor_label[128];
 } CropmarkSckWindow;
 
 typedef struct CropmarkSckDisplay {
@@ -51,6 +64,24 @@ typedef struct CropmarkSckDisplay {
   uint32_t h;
   double scale;
 } CropmarkSckDisplay;
+
+// 每次异步 SCK 等待独立持有的状态令牌，消除全局共享超时放弃标志的并发竞态：
+// 0 = 等待中，1 = 回调已完成写入，2 = 调用方已超时放弃。
+@interface CropmarkWaitToken : NSObject {
+@public
+  atomic_int state;
+}
+@end
+
+@implementation CropmarkWaitToken
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    atomic_init(&state, 0);
+  }
+  return self;
+}
+@end
 
 static void cropmark_set_error(CropmarkSckResult *out, int32_t kind, const char *msg) {
   out->kind = kind;
@@ -67,8 +98,73 @@ static dispatch_time_t cropmark_wait_deadline(void) {
   return dispatch_time(DISPATCH_TIME_NOW, (int64_t)CROPMARK_SCK_WAIT_SECONDS * NSEC_PER_SEC);
 }
 
-// 超时放弃后置位:迟到的 SCK 回调不再保留像素/不再信号空等信号量。
-static atomic_bool g_sck_wait_abandoned = false;
+static void cropmark_copy_nsstring(NSString *str, char *dst, size_t cap) {
+  if (!dst || cap == 0) {
+    return;
+  }
+  dst[0] = '\0';
+  if (!str || str.length == 0) {
+    return;
+  }
+  const char *utf8 = str.UTF8String;
+  if (utf8) {
+    strncpy(dst, utf8, cap - 1);
+    dst[cap - 1] = '\0';
+  }
+}
+
+static void cropmark_copy_cfstring(CFTypeRef value, char *buffer, size_t cap) {
+  if (!buffer || cap == 0) {
+    return;
+  }
+  buffer[0] = '\0';
+  if (!value || CFGetTypeID(value) != CFStringGetTypeID()) {
+    return;
+  }
+  if (!CFStringGetCString((CFStringRef)value, buffer, (CFIndex)cap, kCFStringEncodingUTF8)) {
+    buffer[0] = '\0';
+  }
+}
+
+static int32_t cropmark_cf_int_value(CFTypeRef value, int32_t fallback) {
+  if (!value) {
+    return fallback;
+  }
+  if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+    return CFBooleanGetValue((CFBooleanRef)value) ? 1 : 0;
+  }
+  if (CFGetTypeID(value) != CFNumberGetTypeID()) {
+    return fallback;
+  }
+  int32_t result = fallback;
+  if (!CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &result)) {
+    return fallback;
+  }
+  return result;
+}
+
+static double cropmark_cf_double_value(CFTypeRef value, double fallback) {
+  if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) {
+    return fallback;
+  }
+  double result = fallback;
+  if (!CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &result)) {
+    return fallback;
+  }
+  return result;
+}
+
+static bool cropmark_cstr_has_non_whitespace(const char *str) {
+  if (!str) {
+    return false;
+  }
+  for (const unsigned char *p = (const unsigned char *)str; *p != '\0'; p++) {
+    if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+      return true;
+    }
+  }
+  return false;
+}
 
 // 未授权后同一进程内不再走 getShareableContent，避免热键连按反复弹 TCC。
 static atomic_int g_sck_content_denied = 0;
@@ -162,6 +258,29 @@ int32_t cropmark_sck_permission_state(void) {
   return atomic_load(&g_sck_permission_requested) != 0 ? 2 : 1;
 }
 
+// CoreGraphics 位图上下文仅支持预乘 Alpha；还原为 straight-alpha RGBA8，
+// 防止带半透明柔和投影与抗锯齿圆角的透明 PNG 在下游编码或展示时边缘发黑。
+static void cropmark_unpremultiply_rgba(uint8_t *rgba, size_t pixel_count) {
+  for (size_t i = 0; i < pixel_count; i++) {
+    uint8_t *px = rgba + i * 4;
+    uint8_t a = px[3];
+    if (a == 0) {
+      px[0] = 0;
+      px[1] = 0;
+      px[2] = 0;
+    } else if (a < 255) {
+      uint32_t alpha = (uint32_t)a;
+      uint32_t half = alpha / 2;
+      uint32_t r = ((uint32_t)px[0] * 255u + half) / alpha;
+      uint32_t g = ((uint32_t)px[1] * 255u + half) / alpha;
+      uint32_t b = ((uint32_t)px[2] * 255u + half) / alpha;
+      px[0] = (uint8_t)(r > 255u ? 255u : r);
+      px[1] = (uint8_t)(g > 255u ? 255u : g);
+      px[2] = (uint8_t)(b > 255u ? 255u : b);
+    }
+  }
+}
+
 static bool cropmark_cgimage_to_rgba(CGImageRef image, CropmarkSckResult *out) {
   if (!image) {
     cropmark_set_error(out, 3, "截屏缓冲未初始化。");
@@ -191,6 +310,7 @@ static bool cropmark_cgimage_to_rgba(CGImageRef image, CropmarkSckResult *out) {
   }
   CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), image);
   CGContextRelease(ctx);
+  cropmark_unpremultiply_rgba(rgba, width * height);
   out->rgba = rgba;
   out->width = (uint32_t)width;
   out->height = (uint32_t)height;
@@ -215,11 +335,12 @@ static int32_t cropmark_content(SCShareableContent **outContent, NSError **error
     return 2;
   }
   dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+  CropmarkWaitToken *token = [CropmarkWaitToken new];
   __block SCShareableContent *content = nil;
   __block NSError *contentError = nil;
-  atomic_store(&g_sck_wait_abandoned, false);
   [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *c, NSError *e) {
-    if (atomic_load(&g_sck_wait_abandoned)) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&token->state, &expected, 1)) {
       return;
     }
     content = c;
@@ -227,12 +348,15 @@ static int32_t cropmark_content(SCShareableContent **outContent, NSError **error
     dispatch_semaphore_signal(sema);
   }];
   if (dispatch_semaphore_wait(sema, cropmark_wait_deadline()) != 0) {
-    atomic_store(&g_sck_wait_abandoned, true);
-    if (cropmark_timing_enabled()) {
-      fprintf(stderr, "Cropmark macos sck: getShareableContent timeout after %ds\n",
-              CROPMARK_SCK_WAIT_SECONDS);
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&token->state, &expected, 2)) {
+      if (cropmark_timing_enabled()) {
+        fprintf(stderr, "Cropmark macos sck: getShareableContent timeout after %ds\n",
+                CROPMARK_SCK_WAIT_SECONDS);
+      }
+      return 1;
     }
-    return 1;
+    dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
   }
   if (!content) {
     (void)cropmark_classify_error(contentError);
@@ -250,15 +374,17 @@ static int32_t cropmark_content(SCShareableContent **outContent, NSError **error
   return 0;
 }
 
-static bool cropmark_capture_filter(SCContentFilter *filter, SCStreamConfiguration *config, CropmarkSckResult *out) {
+static bool cropmark_capture_filter(SCContentFilter *filter, SCStreamConfiguration *config,
+                                    CropmarkSckResult *out) {
   dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+  CropmarkWaitToken *token = [CropmarkWaitToken new];
   __block CGImageRef captured = NULL;
   __block NSError *capError = nil;
-  atomic_store(&g_sck_wait_abandoned, false);
   [SCScreenshotManager captureImageWithFilter:filter
                                 configuration:config
                             completionHandler:^(CGImageRef image, NSError *error) {
-                              if (atomic_load(&g_sck_wait_abandoned)) {
+                              int expected = 0;
+                              if (!atomic_compare_exchange_strong(&token->state, &expected, 1)) {
                                 return;
                               }
                               if (image) {
@@ -268,13 +394,16 @@ static bool cropmark_capture_filter(SCContentFilter *filter, SCStreamConfigurati
                               dispatch_semaphore_signal(sema);
                             }];
   if (dispatch_semaphore_wait(sema, cropmark_wait_deadline()) != 0) {
-    atomic_store(&g_sck_wait_abandoned, true);
-    if (cropmark_timing_enabled()) {
-      fprintf(stderr, "Cropmark macos sck: captureImage timeout after %ds\n",
-              CROPMARK_SCK_WAIT_SECONDS);
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&token->state, &expected, 2)) {
+      if (cropmark_timing_enabled()) {
+        fprintf(stderr, "Cropmark macos sck: captureImage timeout after %ds\n",
+                CROPMARK_SCK_WAIT_SECONDS);
+      }
+      cropmark_set_error(out, 6, "ScreenCaptureKit 截取超时。");
+      return false;
     }
-    cropmark_set_error(out, 6, "ScreenCaptureKit 截取超时。");
-    return false;
+    dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
   }
   if (capError || !captured) {
     int kind = cropmark_classify_error(capError);
@@ -290,37 +419,181 @@ static bool cropmark_capture_filter(SCContentFilter *filter, SCStreamConfigurati
   return ok;
 }
 
-static NSScreen *cropmark_screen_at(int32_t px, int32_t py) {
-  NSPoint point = NSMakePoint(px, py);
+static CGFloat cropmark_primary_screen_height(void) {
+  CGRect mainBounds = CGDisplayBounds(CGMainDisplayID());
+  if (CGRectGetHeight(mainBounds) > 0.0) {
+    return CGRectGetHeight(mainBounds);
+  }
+  NSScreen *primary = [NSScreen screens].firstObject;
+  return primary ? NSHeight(primary.frame) : 0.0;
+}
+
+static CGDirectDisplayID cropmark_display_id_for_screen(NSScreen *screen) {
+  if (!screen) {
+    return 0;
+  }
+  id number = screen.deviceDescription[@"NSScreenNumber"];
+  if ([number isKindOfClass:[NSNumber class]]) {
+    return (CGDirectDisplayID)[(NSNumber *)number unsignedIntValue];
+  }
+  return 0;
+}
+
+static NSScreen *cropmark_screen_for_display_id(CGDirectDisplayID display_id) {
+  if (display_id == 0) {
+    return nil;
+  }
   for (NSScreen *screen in [NSScreen screens]) {
-    if (NSPointInRect(point, screen.frame)) {
+    if (cropmark_display_id_for_screen(screen) == display_id) {
       return screen;
     }
   }
-  return [NSScreen mainScreen];
+  return nil;
 }
 
-// SCDisplay.width 在部分系统上是点不是像素。用 NSScreen.frame × backingScale
-// 对齐 Retina backing,避免 1x 抓屏画到 2x 视图上发糊、选区也对不齐。
-static CGFloat cropmark_backing_scale_for_display(SCDisplay *display) {
-  CGFloat width = CGRectGetWidth(display.frame);
-  CGFloat height = CGRectGetHeight(display.frame);
+// 精确按 CGDirectDisplayID 查询显示器真实 backingScale，回退到 CG 逻辑矩形与
+// CGDisplayCopyDisplayMode，避免两块逻辑尺寸相同的异构 DPI 显示器错配。
+static CGFloat cropmark_backing_scale_for_display_id(CGDirectDisplayID display_id,
+                                                     CGRect cg_frame) {
+  NSScreen *matched = cropmark_screen_for_display_id(display_id);
+  if (matched && matched.backingScaleFactor > 0.0) {
+    return matched.backingScaleFactor;
+  }
+  if (display_id != 0) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display_id);
+    if (mode) {
+      size_t pw = CGDisplayModeGetPixelWidth(mode);
+      size_t lw = CGDisplayModeGetWidth(mode);
+      CGDisplayModeRelease(mode);
+      if (lw > 0 && pw > 0) {
+        return (CGFloat)pw / (CGFloat)lw;
+      }
+    }
+  }
+  CGFloat primary_h = cropmark_primary_screen_height();
   for (NSScreen *screen in [NSScreen screens]) {
     NSRect frame = screen.frame;
-    if (llround(NSWidth(frame)) == llround(width) && llround(NSHeight(frame)) == llround(height)) {
-      return screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 1.0;
+    CGFloat screen_cg_y = primary_h - NSMaxY(frame);
+    if (llround(NSMinX(frame)) == llround(CGRectGetMinX(cg_frame)) &&
+        llround(screen_cg_y) == llround(CGRectGetMinY(cg_frame)) &&
+        llround(NSWidth(frame)) == llround(CGRectGetWidth(cg_frame)) &&
+        llround(NSHeight(frame)) == llround(CGRectGetHeight(cg_frame))) {
+      return screen.backingScaleFactor > 0.0 ? screen.backingScaleFactor : 1.0;
     }
   }
   NSScreen *main = [NSScreen mainScreen];
-  return main && main.backingScaleFactor > 0 ? main.backingScaleFactor : 1.0;
+  return main && main.backingScaleFactor > 0.0 ? main.backingScaleFactor : 1.0;
 }
 
-static void cropmark_configure_display_capture(SCStreamConfiguration *config, SCDisplay *display) {
+static CGFloat cropmark_backing_scale_for_display(SCDisplay *display) {
+  if (!display) {
+    return 1.0;
+  }
+  return cropmark_backing_scale_for_display_id(display.displayID, display.frame);
+}
+
+static SCDisplay *cropmark_choose_display_for_point(NSArray<SCDisplay *> *displays, CGFloat px,
+                                                    CGFloat py) {
+  CGPoint point = CGPointMake(px, py);
+  for (SCDisplay *display in displays) {
+    if (CGRectContainsPoint(display.frame, point)) {
+      return display;
+    }
+  }
+  CGDirectDisplayID display_id = 0;
+  uint32_t count = 0;
+  if (CGGetDisplaysWithPoint(point, 1, &display_id, &count) == kCGErrorSuccess && count > 0) {
+    for (SCDisplay *display in displays) {
+      if (display.displayID == display_id) {
+        return display;
+      }
+    }
+  }
+  return displays.firstObject;
+}
+
+static SCDisplay *cropmark_choose_display_for_rect(NSArray<SCDisplay *> *displays, CGRect rect,
+                                                   int32_t *out_index) {
+  SCDisplay *best = nil;
+  int32_t best_index = 0;
+  double best_area = 0.0;
+  int32_t idx = 1;
+  for (SCDisplay *display in displays) {
+    CGRect inter = CGRectIntersection(display.frame, rect);
+    if (!CGRectIsNull(inter) && !CGRectIsEmpty(inter)) {
+      double area = (double)CGRectGetWidth(inter) * (double)CGRectGetHeight(inter);
+      if (area > best_area) {
+        best_area = area;
+        best = display;
+        best_index = idx;
+      }
+    }
+    idx += 1;
+  }
+  if (!best) {
+    CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+    idx = 1;
+    for (SCDisplay *display in displays) {
+      if (CGRectContainsPoint(display.frame, center)) {
+        best = display;
+        best_index = idx;
+        break;
+      }
+      idx += 1;
+    }
+  }
+  if (!best && displays.count > 0) {
+    best = displays.firstObject;
+    best_index = 1;
+  }
+  if (out_index) {
+    *out_index = best_index;
+  }
+  return best;
+}
+
+static void cropmark_fill_monitor_from_cg(CGDirectDisplayID display_id, CGRect cg_bounds,
+                                          CropmarkSckMonitor *out) {
+  memset(out, 0, sizeof(*out));
+  CGFloat primary_h = cropmark_primary_screen_height();
+  NSScreen *screen = cropmark_screen_for_display_id(display_id);
+  CGFloat scale = cropmark_backing_scale_for_display_id(display_id, cg_bounds);
+  if (scale <= 0.0) {
+    scale = 1.0;
+  }
+  NSRect appkit_frame =
+      screen ? screen.frame
+             : NSMakeRect(CGRectGetMinX(cg_bounds),
+                          primary_h - CGRectGetMaxY(cg_bounds),
+                          CGRectGetWidth(cg_bounds),
+                          CGRectGetHeight(cg_bounds));
+  out->display_id = (uint32_t)display_id;
+  out->logical_x = (int32_t)llround(NSMinX(appkit_frame));
+  out->logical_y = (int32_t)llround(NSMinY(appkit_frame));
+  out->logical_w = (uint32_t)llround(CGRectGetWidth(cg_bounds));
+  out->logical_h = (uint32_t)llround(CGRectGetHeight(cg_bounds));
+  out->cg_x = (int32_t)llround(CGRectGetMinX(cg_bounds));
+  out->cg_y = (int32_t)llround(CGRectGetMinY(cg_bounds));
+  out->scale = (double)scale;
+  out->physical_x = (int32_t)llround(CGRectGetMinX(cg_bounds) * scale);
+  out->physical_y = (int32_t)llround(CGRectGetMinY(cg_bounds) * scale);
+  out->physical_w = (uint32_t)llround(CGRectGetWidth(cg_bounds) * scale);
+  out->physical_h = (uint32_t)llround(CGRectGetHeight(cg_bounds) * scale);
+}
+
+static void cropmark_configure_display_capture(SCStreamConfiguration *config, SCDisplay *display,
+                                               CGFloat *out_scale) {
   CGFloat scale = cropmark_backing_scale_for_display(display);
+  if (scale <= 0.0) {
+    scale = 1.0;
+  }
   size_t width = (size_t)llround(CGRectGetWidth(display.frame) * scale);
   size_t height = (size_t)llround(CGRectGetHeight(display.frame) * scale);
   config.width = width > 0 ? width : 1;
   config.height = height > 0 ? height : 1;
+  if (out_scale) {
+    *out_scale = scale;
+  }
 }
 
 static bool cropmark_capture_chosen_display(SCShareableContent *content, SCDisplay *chosen,
@@ -341,10 +614,147 @@ static bool cropmark_capture_chosen_display(SCShareableContent *content, SCDispl
                                                excludingApplications:excluded
                                                     exceptingWindows:@[]];
   SCStreamConfiguration *config = [SCStreamConfiguration new];
-  cropmark_configure_display_capture(config, chosen);
+  CGFloat scale = 1.0;
+  cropmark_configure_display_capture(config, chosen, &scale);
   config.showsCursor = shows_cursor ? YES : NO;
   config.capturesAudio = NO;
-  return cropmark_capture_filter(filter, config, out);
+  out->scale = (double)scale;
+  bool ok = cropmark_capture_filter(filter, config, out);
+  if (ok) {
+    out->scale = (double)scale;
+  }
+  return ok;
+}
+
+// 结合 CGWindowListCopyWindowInfo 校准严格前→后 Z 序与 layer==0/alpha>0.01 过滤，
+// 并以 SCShareableContent.windows 验证可抓取性、补齐应用名/标题/归属显示器与 CG 逻辑坐标。
+static void cropmark_fill_windows_from_content(SCShareableContent *content, CropmarkSckWindow *out,
+                                               int32_t cap, int32_t *count) {
+  if (count) {
+    *count = 0;
+  }
+  if (!content || !out || cap <= 0) {
+    return;
+  }
+  pid_t selfPid = [[NSRunningApplication currentApplication] processIdentifier];
+  NSMutableDictionary<NSNumber *, SCWindow *> *scById =
+      [NSMutableDictionary dictionaryWithCapacity:content.windows.count];
+  for (SCWindow *window in content.windows) {
+    if (!window.isOnScreen || window.windowLayer != 0) {
+      continue;
+    }
+    if (window.owningApplication.processID == selfPid) {
+      continue;
+    }
+    scById[@(window.windowID)] = window;
+  }
+
+  CFArrayRef cgWindows = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+  int32_t n = 0;
+  if (cgWindows) {
+    CFIndex total = CFArrayGetCount(cgWindows);
+    for (CFIndex i = 0; i < total && n < cap; i++) {
+      CFTypeRef item = CFArrayGetValueAtIndex(cgWindows, i);
+      if (!item || CFGetTypeID(item) != CFDictionaryGetTypeID()) {
+        continue;
+      }
+      CFDictionaryRef info = (CFDictionaryRef)item;
+      int32_t layer = cropmark_cf_int_value(CFDictionaryGetValue(info, kCGWindowLayer), -1);
+      if (layer != 0) {
+        continue;
+      }
+      if (cropmark_cf_int_value(CFDictionaryGetValue(info, kCGWindowIsOnscreen), 1) == 0) {
+        continue;
+      }
+      if (cropmark_cf_double_value(CFDictionaryGetValue(info, kCGWindowAlpha), 1.0) <= 0.01) {
+        continue;
+      }
+      uint32_t winId = (uint32_t)cropmark_cf_int_value(CFDictionaryGetValue(info, kCGWindowNumber), 0);
+      if (winId == 0) {
+        continue;
+      }
+      int32_t pid = cropmark_cf_int_value(CFDictionaryGetValue(info, kCGWindowOwnerPID), 0);
+      if (pid == (int32_t)selfPid) {
+        continue;
+      }
+      SCWindow *scWin = scById[@(winId)];
+      if (!scWin) {
+        continue;
+      }
+      CGRect bounds = CGRectNull;
+      CFTypeRef boundsVal = CFDictionaryGetValue(info, kCGWindowBounds);
+      if (boundsVal && CFGetTypeID(boundsVal) == CFDictionaryGetTypeID()) {
+        (void)CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)boundsVal, &bounds);
+      }
+      CGRect frame = scWin.frame;
+      if (CGRectGetWidth(frame) < 1.0 || CGRectGetHeight(frame) < 1.0) {
+        frame = bounds;
+      }
+      if (CGRectIsNull(frame) || CGRectGetWidth(frame) < 1.0 || CGRectGetHeight(frame) < 1.0) {
+        continue;
+      }
+
+      CropmarkSckWindow *slot = &out[n];
+      memset(slot, 0, sizeof(*slot));
+
+      NSString *appName = scWin.owningApplication.applicationName ?: @"";
+      if (appName.length > 0) {
+        cropmark_copy_nsstring(appName, slot->app_name, sizeof(slot->app_name));
+      } else {
+        cropmark_copy_cfstring(CFDictionaryGetValue(info, kCGWindowOwnerName), slot->app_name,
+                               sizeof(slot->app_name));
+      }
+
+      NSString *title = scWin.title ?: @"";
+      if (title.length > 0) {
+        cropmark_copy_nsstring(title, slot->title, sizeof(slot->title));
+      } else {
+        cropmark_copy_cfstring(CFDictionaryGetValue(info, kCGWindowName), slot->title,
+                               sizeof(slot->title));
+      }
+
+      if (!cropmark_cstr_has_non_whitespace(slot->title) &&
+          !cropmark_cstr_has_non_whitespace(slot->app_name)) {
+        continue;
+      }
+
+      int32_t displayIdx = 0;
+      SCDisplay *display =
+          cropmark_choose_display_for_rect(content.displays, frame, &displayIdx);
+      CGDirectDisplayID displayId = display ? display.displayID : CGMainDisplayID();
+      CGFloat scale = display
+                          ? cropmark_backing_scale_for_display_id(display.displayID, display.frame)
+                          : cropmark_backing_scale_for_display_id(displayId, frame);
+      if (scale <= 0.0) {
+        scale = 1.0;
+      }
+      NSScreen *screen = cropmark_screen_for_display_id(displayId);
+      if (screen && screen.localizedName.length > 0) {
+        cropmark_copy_nsstring(screen.localizedName, slot->monitor_label,
+                               sizeof(slot->monitor_label));
+      }
+
+      slot->window_id = winId;
+      slot->pid = (uint32_t)scWin.owningApplication.processID;
+      slot->display_id = (uint32_t)displayId;
+      slot->display_index = displayIdx;
+      slot->logical_x = (double)CGRectGetMinX(frame);
+      slot->logical_y = (double)CGRectGetMinY(frame);
+      slot->logical_w = (double)CGRectGetWidth(frame);
+      slot->logical_h = (double)CGRectGetHeight(frame);
+      slot->scale = (double)scale;
+      slot->x = (int32_t)llround(slot->logical_x * scale);
+      slot->y = (int32_t)llround(slot->logical_y * scale);
+      slot->width = (uint32_t)llround(slot->logical_w * scale);
+      slot->height = (uint32_t)llround(slot->logical_h * scale);
+      n += 1;
+    }
+    CFRelease(cgWindows);
+  }
+  if (count) {
+    *count = n;
+  }
 }
 
 void cropmark_sck_free(CropmarkSckResult *out) {
@@ -357,8 +767,18 @@ void cropmark_sck_free(CropmarkSckResult *out) {
   out->error = NULL;
 }
 
+// 返回 CoreGraphics 顶原点全局逻辑指针坐标，与 SCDisplay.frame / SCWindow.frame 同基。
 int32_t cropmark_sck_pointer(int32_t *x, int32_t *y) {
-  NSPoint loc = [NSEvent mouseLocation];
+  CGPoint loc = CGPointZero;
+  CGEventRef ev = CGEventCreate(NULL);
+  if (ev) {
+    loc = CGEventGetLocation(ev);
+    CFRelease(ev);
+  } else {
+    CGFloat primary_h = cropmark_primary_screen_height();
+    NSPoint appkit = [NSEvent mouseLocation];
+    loc = CGPointMake(appkit.x, primary_h - appkit.y);
+  }
   if (x) {
     *x = (int32_t)llround(loc.x);
   }
@@ -376,21 +796,18 @@ int32_t cropmark_sck_monitor_at_pointer(CropmarkSckMonitor *out) {
   int32_t px = 0;
   int32_t py = 0;
   cropmark_sck_pointer(&px, &py);
-  NSScreen *screen = cropmark_screen_at(px, py);
-  if (!screen) {
+  CGDirectDisplayID display_id = 0;
+  uint32_t count = 0;
+  if (CGGetDisplaysWithPoint(CGPointMake((CGFloat)px, (CGFloat)py), 1, &display_id, &count) !=
+          kCGErrorSuccess ||
+      count == 0 || display_id == 0) {
+    display_id = CGMainDisplayID();
+  }
+  CGRect cg_bounds = CGDisplayBounds(display_id);
+  if (CGRectGetWidth(cg_bounds) <= 0.0 || CGRectGetHeight(cg_bounds) <= 0.0) {
     return -1;
   }
-  NSRect frame = screen.frame;
-  CGFloat scale = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 1.0;
-  out->logical_x = (int32_t)llround(NSMinX(frame));
-  out->logical_y = (int32_t)llround(NSMinY(frame));
-  out->logical_w = (uint32_t)llround(NSWidth(frame));
-  out->logical_h = (uint32_t)llround(NSHeight(frame));
-  out->scale = (double)scale;
-  out->physical_x = (int32_t)llround(NSMinX(frame) * scale);
-  out->physical_y = (int32_t)llround(NSMinY(frame) * scale);
-  out->physical_w = (uint32_t)llround(NSWidth(frame) * scale);
-  out->physical_h = (uint32_t)llround(NSHeight(frame) * scale);
+  cropmark_fill_monitor_from_cg(display_id, cg_bounds, out);
   return 0;
 }
 
@@ -415,19 +832,63 @@ int32_t cropmark_sck_capture_at_point(int32_t px, int32_t py, int32_t shows_curs
                                  : "ScreenCaptureKit 无法获取可共享内容。");
     return -1;
   }
-  SCDisplay *chosen = nil;
-  for (SCDisplay *display in content.displays) {
-    CGRect frame = display.frame;
-    if (px >= CGRectGetMinX(frame) && px < CGRectGetMaxX(frame) && py >= CGRectGetMinY(frame) &&
-        py < CGRectGetMaxY(frame)) {
-      chosen = display;
-      break;
-    }
-  }
-  if (!chosen) {
-    chosen = content.displays.firstObject;
-  }
+  SCDisplay *chosen = cropmark_choose_display_for_point(content.displays, (CGFloat)px, (CGFloat)py);
   if (!cropmark_capture_chosen_display(content, chosen, shows_cursor != 0, out)) {
+    return -1;
+  }
+  return 0;
+}
+
+// 单次 SCShareableContent 合并冻结当前指针屏 + 枚举全显示器窗口列表（R6 启动延迟优化）。
+int32_t cropmark_sck_capture_pointer_and_list_windows(int32_t shows_cursor,
+                                                      CropmarkSckMonitor *monitor_out,
+                                                      CropmarkSckResult *frame_out,
+                                                      CropmarkSckWindow *windows_out,
+                                                      int32_t windows_cap,
+                                                      int32_t *windows_count) {
+  if (frame_out) {
+    memset(frame_out, 0, sizeof(*frame_out));
+  }
+  if (monitor_out) {
+    memset(monitor_out, 0, sizeof(*monitor_out));
+  }
+  if (windows_count) {
+    *windows_count = 0;
+  }
+  if (!frame_out || !monitor_out) {
+    return -1;
+  }
+  if (cropmark_sck_ensure_permission() != 0) {
+    cropmark_set_error(frame_out, 1, "没有屏幕录制权限，未能截取。");
+    return -1;
+  }
+  NSError *contentError = nil;
+  SCShareableContent *content = nil;
+  int32_t contentStatus = cropmark_content(&content, &contentError);
+  if (contentStatus == 1) {
+    cropmark_set_error(frame_out, 5, "ScreenCaptureKit 获取可共享内容超时。");
+    return -1;
+  }
+  if (contentStatus != 0) {
+    int kind = cropmark_classify_error(contentError);
+    cropmark_set_error(frame_out, kind,
+                       kind == 1 ? "没有屏幕录制权限，未能截取。"
+                                 : "ScreenCaptureKit 无法获取可共享内容。");
+    return -1;
+  }
+  int32_t px = 0;
+  int32_t py = 0;
+  cropmark_sck_pointer(&px, &py);
+  SCDisplay *chosen = cropmark_choose_display_for_point(content.displays, (CGFloat)px, (CGFloat)py);
+  if (!chosen) {
+    cropmark_set_error(frame_out, 4, "没有可用的显示器。");
+    return -1;
+  }
+  cropmark_fill_monitor_from_cg(chosen.displayID, chosen.frame, monitor_out);
+  if (windows_out && windows_cap > 0) {
+    cropmark_fill_windows_from_content(content, windows_out, windows_cap, windows_count);
+  }
+  if (!cropmark_capture_chosen_display(content, chosen, shows_cursor != 0, frame_out)) {
     return -1;
   }
   return 0;
@@ -506,7 +967,8 @@ int32_t cropmark_sck_capture_display_frame(int32_t x, int32_t y, uint32_t w, uin
   return 0;
 }
 
-int32_t cropmark_sck_capture_window(uint32_t window_id, CropmarkSckResult *out) {
+int32_t cropmark_sck_capture_window(uint32_t window_id, int32_t include_shadow,
+                                    CropmarkSckResult *out) {
   memset(out, 0, sizeof(*out));
   if (cropmark_sck_ensure_permission() != 0) {
     cropmark_set_error(out, 1, "没有屏幕录制权限，未能截取。");
@@ -543,13 +1005,50 @@ int32_t cropmark_sck_capture_window(uint32_t window_id, CropmarkSckResult *out) 
     return -1;
   }
   SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:chosen];
+  CGFloat scale = 0.0;
+  CGRect targetRect = chosen.frame;
+  if (@available(macOS 14.0, *)) {
+    if (filter.pointPixelScale > 0.0f) {
+      scale = (CGFloat)filter.pointPixelScale;
+    }
+    if (include_shadow != 0) {
+      CGRect contentRect = filter.contentRect;
+      if (CGRectGetWidth(contentRect) >= 1.0 && CGRectGetHeight(contentRect) >= 1.0) {
+        targetRect = contentRect;
+      }
+    }
+  }
+  if (scale <= 0.0) {
+    int32_t unusedIdx = 0;
+    SCDisplay *owningDisplay =
+        cropmark_choose_display_for_rect(content.displays, chosen.frame, &unusedIdx);
+    if (owningDisplay) {
+      scale = cropmark_backing_scale_for_display_id(owningDisplay.displayID, owningDisplay.frame);
+    } else {
+      scale = cropmark_backing_scale_for_display_id(CGMainDisplayID(), chosen.frame);
+    }
+  }
+  if (scale <= 0.0) {
+    scale = 1.0;
+  }
+  size_t width = (size_t)llround(CGRectGetWidth(targetRect) * scale);
+  size_t height = (size_t)llround(CGRectGetHeight(targetRect) * scale);
   SCStreamConfiguration *config = [SCStreamConfiguration new];
-  config.width = (size_t)llround(CGRectGetWidth(chosen.frame) * [NSScreen mainScreen].backingScaleFactor);
-  config.height = (size_t)llround(CGRectGetHeight(chosen.frame) * [NSScreen mainScreen].backingScaleFactor);
+  config.width = width > 0 ? width : 1;
+  config.height = height > 0 ? height : 1;
   config.showsCursor = NO;
+  config.capturesAudio = NO;
+  config.backgroundColor = CGColorGetConstantColor(kCGColorClear);
+  if (@available(macOS 14.0, *)) {
+    if ([config respondsToSelector:@selector(setIgnoreShadowsSingleWindow:)]) {
+      config.ignoreShadowsSingleWindow = include_shadow != 0 ? NO : YES;
+    }
+  }
+  out->scale = (double)scale;
   if (!cropmark_capture_filter(filter, config, out)) {
     return -1;
   }
+  out->scale = (double)scale;
   return 0;
 }
 
@@ -569,39 +1068,7 @@ int32_t cropmark_sck_list_windows(CropmarkSckWindow *out, int32_t cap, int32_t *
   if (contentStatus != 0) {
     return cropmark_classify_error(contentError) == 1 ? 1 : 2;
   }
-  pid_t selfPid = [[NSRunningApplication currentApplication] processIdentifier];
-  int32_t n = 0;
-  for (SCWindow *window in content.windows) {
-    if (n >= cap) {
-      break;
-    }
-    if (!window.isOnScreen || window.owningApplication.processID == selfPid) {
-      continue;
-    }
-    NSString *title = window.title ?: @"";
-    if (title.length == 0) {
-      continue;
-    }
-    NSScreen *screen = cropmark_screen_at((int32_t)llround(CGRectGetMidX(window.frame)),
-                                          (int32_t)llround(CGRectGetMidY(window.frame)));
-    CGFloat scale = screen && screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 1.0;
-    CropmarkSckWindow *slot = &out[n];
-    slot->window_id = window.windowID;
-    slot->pid = (uint32_t)window.owningApplication.processID;
-    slot->x = (int32_t)llround(CGRectGetMinX(window.frame) * scale);
-    slot->y = (int32_t)llround(CGRectGetMinY(window.frame) * scale);
-    slot->width = (uint32_t)llround(CGRectGetWidth(window.frame) * scale);
-    slot->height = (uint32_t)llround(CGRectGetHeight(window.frame) * scale);
-    memset(slot->title, 0, sizeof(slot->title));
-    const char *utf8 = title.UTF8String;
-    if (utf8) {
-      strncpy(slot->title, utf8, sizeof(slot->title) - 1);
-    }
-    n += 1;
-  }
-  if (count) {
-    *count = n;
-  }
+  cropmark_fill_windows_from_content(content, out, cap, count);
   return 0;
 }
 

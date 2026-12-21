@@ -103,6 +103,14 @@ mod backend {
         capture_window(id).map(|frame| (frame, CursorOutcome::NotRequested))
     }
 
+    pub fn capture_window_with_options(
+        id: &str,
+        mode: CursorMode,
+        _include_shadow: bool,
+    ) -> Result<(Frame, CursorOutcome), CaptureError> {
+        capture_window_with_cursor(id, mode)
+    }
+
     pub fn list_windows(_self_pid: u32) -> Result<Vec<ListedWindow>, CaptureError> {
         Err(CaptureError::unavailable(
             "error.capture.platform_no_window_list",
@@ -156,18 +164,47 @@ pub fn list_windows(self_pid: u32) -> Result<Vec<ListedWindow>, CaptureError> {
     backend::list_windows(self_pid)
 }
 
+#[allow(dead_code)]
 pub fn capture_window(id: &str) -> Result<Frame, CaptureError> {
     backend::capture_window(id)
 }
 
+#[allow(dead_code)]
 pub fn capture_window_with_cursor(
     id: &str,
     mode: CursorMode,
 ) -> Result<(Frame, CursorOutcome), CaptureError> {
-    if mode == CursorMode::Off {
-        return capture_window(id).map(|frame| (frame, CursorOutcome::NotRequested));
+    capture_window_with_options(id, mode, true)
+}
+
+/// 抓取独立窗口并按 `include_shadow` 控制柔和外投影输出（macOS 走原生
+/// `ignoreShadowsSingleWindow`，Windows/Linux 走透明画布柔和投影合成）。
+pub fn capture_window_with_options(
+    id: &str,
+    mode: CursorMode,
+    include_shadow: bool,
+) -> Result<(Frame, CursorOutcome), CaptureError> {
+    backend::capture_window_with_options(id, mode, include_shadow)
+}
+
+/// 窗口模式单次合并入口：macOS 仅执行一次 `SCShareableContent` 同时返回
+/// 当前指针屏冻结帧、显示器几何、光标结果与全显示器可选窗口列表；其他平台顺序复用既有接口。
+#[allow(dead_code)]
+pub fn capture_pointer_screen_and_windows(
+    self_pid: u32,
+    mode: CursorMode,
+) -> Result<(Frame, MonitorGeom, CursorOutcome, Vec<ListedWindow>), CaptureError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::capture_pointer_screen_and_windows(self_pid, mode)
     }
-    backend::capture_window_with_cursor(id, mode)
+    #[cfg(not(target_os = "macos"))]
+    {
+        let windows = list_windows(self_pid)?;
+        let monitor = pointer_monitor()?;
+        let (frame, outcome) = capture_monitor_with_cursor(&monitor, mode)?;
+        Ok((frame, monitor, outcome, windows))
+    }
 }
 
 /// 多屏拼接时合并各屏的指针结果:画进任一屏就不提示;全都拿不到才降级。

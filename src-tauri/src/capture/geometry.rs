@@ -1,3 +1,5 @@
+use serde::Serialize;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorGeom {
     pub id: String,
@@ -12,7 +14,8 @@ pub struct MonitorGeom {
     pub scale: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LogicalRect {
     pub x: f64,
     pub y: f64,
@@ -98,6 +101,101 @@ impl MonitorGeom {
             && x < self.logical_x + self.logical_width as i32
             && y < self.logical_y + self.logical_height as i32
     }
+
+    /// 顶原点全局逻辑坐标下的显示器矩形（macOS 为 CoreGraphics 顶原点逻辑点空间）。
+    /// 在 macOS 上 `logical_x/y` 保留给 AppKit `NSScreen` 匹配，而 `physical_x/y`
+    /// 已按 CG 顶原点 × scale 统一，因此通过 `physical / scale` 还原顶原点逻辑原点。
+    pub fn top_origin_logical_rect(&self) -> LogicalRect {
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        LogicalRect {
+            x: (f64::from(self.physical_x) / scale).round(),
+            y: (f64::from(self.physical_y) / scale).round(),
+            width: f64::from(self.logical_width),
+            height: f64::from(self.logical_height),
+        }
+    }
+}
+
+/// AppKit 底原点全局点 → CoreGraphics 顶原点全局点（以主屏逻辑高度翻转 Y）。
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn appkit_point_to_cg(x: f64, y: f64, primary_height: f64) -> (f64, f64) {
+    (x, primary_height - y)
+}
+
+/// AppKit 底原点逻辑矩形 → CoreGraphics 顶原点逻辑矩形。
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn appkit_rect_to_cg(rect: LogicalRect, primary_height: f64) -> LogicalRect {
+    LogicalRect {
+        x: rect.x,
+        y: primary_height - (rect.y + rect.height),
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
+/// CoreGraphics 顶原点逻辑矩形 → AppKit 底原点逻辑矩形。
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn cg_rect_to_appkit(rect: LogicalRect, primary_height: f64) -> LogicalRect {
+    LogicalRect {
+        x: rect.x,
+        y: primary_height - (rect.y + rect.height),
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
+/// 将顶原点全局逻辑空间中的窗口矩形投影并裁剪到目标显示器的冻结帧物理像素内。
+/// 先在统一逻辑点空间求交，再按目标显示器的实际像素比（`frame / monitor_logical`）
+/// 换算帧内像素，彻底消除异构 DPI（如 1x 副屏 + 2x Retina 主屏）与上下排列错位。
+pub fn project_logical_rect_to_frame(
+    window: LogicalRect,
+    monitor_logical: LogicalRect,
+    frame_width: u32,
+    frame_height: u32,
+) -> Option<PhysicalRect> {
+    if !window.x.is_finite()
+        || !window.y.is_finite()
+        || !window.width.is_finite()
+        || !window.height.is_finite()
+        || window.width <= 0.0
+        || window.height <= 0.0
+        || !monitor_logical.x.is_finite()
+        || !monitor_logical.y.is_finite()
+        || !monitor_logical.width.is_finite()
+        || !monitor_logical.height.is_finite()
+        || monitor_logical.width <= 0.0
+        || monitor_logical.height <= 0.0
+        || frame_width == 0
+        || frame_height == 0
+    {
+        return None;
+    }
+    let rel_left = (window.x - monitor_logical.x).max(0.0);
+    let rel_top = (window.y - monitor_logical.y).max(0.0);
+    let rel_right = (window.x + window.width - monitor_logical.x).min(monitor_logical.width);
+    let rel_bottom = (window.y + window.height - monitor_logical.y).min(monitor_logical.height);
+    if rel_right - rel_left <= 0.0 || rel_bottom - rel_top <= 0.0 {
+        return None;
+    }
+    let scale_x = f64::from(frame_width) / monitor_logical.width;
+    let scale_y = f64::from(frame_height) / monitor_logical.height;
+    let px_left = (rel_left * scale_x).round().clamp(0.0, f64::from(frame_width)) as u32;
+    let px_top = (rel_top * scale_y).round().clamp(0.0, f64::from(frame_height)) as u32;
+    let px_right = (rel_right * scale_x).round().clamp(0.0, f64::from(frame_width)) as u32;
+    let px_bottom = (rel_bottom * scale_y).round().clamp(0.0, f64::from(frame_height)) as u32;
+    if px_right <= px_left || px_bottom <= px_top {
+        return None;
+    }
+    Some(PhysicalRect {
+        x: px_left,
+        y: px_top,
+        width: px_right - px_left,
+        height: px_bottom - px_top,
+    })
 }
 
 pub fn monitor_at_physical(monitors: &[MonitorGeom], x: i32, y: i32) -> Option<&MonitorGeom> {
@@ -899,5 +997,156 @@ mod tests {
         assert_eq!(image.y_hot, 2);
         assert_eq!(image.argb, vec![0xaabbccdd]);
         assert!(parse_xfixes_cursor_image(&[0, 1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn appkit_and_cg_rect_conversions_roundtrip_across_monitor_layouts() {
+        let primary_h = 900.0;
+        // 主屏 1440×900: AppKit (0,0) ↔ CG (0,0)
+        let primary = LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        assert_eq!(appkit_rect_to_cg(primary, primary_h), primary);
+        assert_eq!(cg_rect_to_appkit(primary, primary_h), primary);
+
+        // 右侧底对齐高屏 1920×1080: AppKit (1440, 0) → CG (1440, -180)
+        let right_appkit = LogicalRect {
+            x: 1440.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let right_cg = appkit_rect_to_cg(right_appkit, primary_h);
+        assert_eq!(
+            right_cg,
+            LogicalRect {
+                x: 1440.0,
+                y: -180.0,
+                width: 1920.0,
+                height: 1080.0,
+            }
+        );
+        assert_eq!(cg_rect_to_appkit(right_cg, primary_h), right_appkit);
+
+        // 上方副屏 1280×720: AppKit (0, 900) → CG (0, -720)
+        let above_appkit = LogicalRect {
+            x: 0.0,
+            y: 900.0,
+            width: 1280.0,
+            height: 720.0,
+        };
+        let above_cg = appkit_rect_to_cg(above_appkit, primary_h);
+        assert_eq!(
+            above_cg,
+            LogicalRect {
+                x: 0.0,
+                y: -720.0,
+                width: 1280.0,
+                height: 720.0,
+            }
+        );
+        assert_eq!(appkit_point_to_cg(1440.0, 1080.0, primary_h), (1440.0, -180.0));
+    }
+
+    #[test]
+    fn logical_projection_eliminates_heterogeneous_dpi_and_vertical_layout_mismatch() {
+        // 2x Retina 主屏 (0,0,1440,900) 与右侧 1x 副屏 (1440,-180,1920,1080)
+        let primary = LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let secondary = LogicalRect {
+            x: 1440.0,
+            y: -180.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        // 副屏上局部偏移 (100, 50) 的 800×600 窗口
+        let sec_win = LogicalRect {
+            x: 1540.0,
+            y: -130.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        // 绝不会误投到 2x 主屏(旧物理相减会因 1540 < 2880 而误投影)
+        assert_eq!(
+            project_logical_rect_to_frame(sec_win, primary, 2880, 1800),
+            None
+        );
+        // 精准投到 1x 副屏 (100, 50, 800, 600)
+        assert_eq!(
+            project_logical_rect_to_frame(sec_win, secondary, 1920, 1080),
+            Some(PhysicalRect {
+                x: 100,
+                y: 50,
+                width: 800,
+                height: 600,
+            })
+        );
+
+        // 跨屏窗口同时在 2x 主屏和 1x 副屏分别按各自 DPI 正确裁剪
+        let straddling = LogicalRect {
+            x: 1240.0,
+            y: 100.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        assert_eq!(
+            project_logical_rect_to_frame(straddling, primary, 2880, 1800),
+            Some(PhysicalRect {
+                x: 2480,
+                y: 200,
+                width: 400,
+                height: 600,
+            })
+        );
+        assert_eq!(
+            project_logical_rect_to_frame(straddling, secondary, 1920, 1080),
+            Some(PhysicalRect {
+                x: 0,
+                y: 280,
+                width: 200,
+                height: 300,
+            })
+        );
+
+        // 上方 2x 副屏: MonitorGeom 保留 AppKit logical_y=900 但 physical_y=-1440
+        let above_monitor = MonitorGeom {
+            id: "display-2".into(),
+            logical_x: 0,
+            logical_y: 900,
+            logical_width: 1280,
+            logical_height: 720,
+            physical_x: 0,
+            physical_y: -1440,
+            physical_width: 2560,
+            physical_height: 1440,
+            scale: 2.0,
+        };
+        let above_win = LogicalRect {
+            x: 100.0,
+            y: -670.0,
+            width: 500.0,
+            height: 400.0,
+        };
+        assert_eq!(
+            project_logical_rect_to_frame(
+                above_win,
+                above_monitor.top_origin_logical_rect(),
+                2560,
+                1440
+            ),
+            Some(PhysicalRect {
+                x: 200,
+                y: 100,
+                width: 1000,
+                height: 800,
+            })
+        );
     }
 }

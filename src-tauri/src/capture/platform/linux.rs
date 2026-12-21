@@ -6,7 +6,7 @@ use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::xproto::{self, ConnectionExt as XprotoExt, ImageFormat};
 
 use crate::capture::buffer::{
-    accept_buffer, crop_desktop_to_monitor, decode_png, Frame, RawBuffer,
+    accept_buffer, apply_window_shadow, crop_desktop_to_monitor, decode_png, Frame, RawBuffer,
 };
 use crate::capture::error::{classify_platform_failure, CaptureError, PlatformFailure};
 use crate::capture::geometry::{
@@ -94,19 +94,35 @@ pub fn list_windows(self_pid: u32) -> Result<Vec<ListedWindow>, CaptureError> {
     x11_list_windows(self_pid)
 }
 
+#[allow(dead_code)]
 pub fn capture_window(id: &str) -> Result<Frame, CaptureError> {
-    capture_window_with_cursor(id, CursorMode::Off).map(|(frame, _)| frame)
+    capture_window_with_options(id, CursorMode::Off, true).map(|(frame, _)| frame)
 }
 
+#[allow(dead_code)]
 pub fn capture_window_with_cursor(
     id: &str,
     mode: CursorMode,
+) -> Result<(Frame, CursorOutcome), CaptureError> {
+    capture_window_with_options(id, mode, true)
+}
+
+pub fn capture_window_with_options(
+    id: &str,
+    mode: CursorMode,
+    include_shadow: bool,
 ) -> Result<(Frame, CursorOutcome), CaptureError> {
     if uses_portal() {
         return Err(CaptureError::unavailable(PORTAL_WINDOW_CAPTURE_KEY));
     }
     let (frame, origin_x, origin_y) = x11_capture_window_at(id)?;
-    Ok(apply_x11_cursor(frame, origin_x, origin_y, mode))
+    let (frame, outcome) = apply_x11_cursor(frame, origin_x, origin_y, mode);
+    let frame = if include_shadow {
+        apply_window_shadow(&frame)?
+    } else {
+        frame
+    };
+    Ok((frame, outcome))
 }
 
 pub fn dismiss_tray_popup() {}
@@ -208,10 +224,10 @@ fn x11_pointer_monitor() -> Result<MonitorGeom, CaptureError> {
         .ok_or_else(x11_unavailable)
 }
 
-fn x11_monitors(
+fn x11_monitors_with_labels(
     conn: &impl Connection,
     root: xproto::Window,
-) -> Result<Vec<MonitorGeom>, CaptureError> {
+) -> Result<Vec<(MonitorGeom, String)>, CaptureError> {
     let reply = conn
         .randr_get_monitors(root, true)
         .map_err(|_| x11_unavailable())?
@@ -224,20 +240,38 @@ fn x11_monitors(
         if width == 0 || height == 0 {
             continue;
         }
-        monitors.push(MonitorGeom::from_physical(
+        let geom = MonitorGeom::from_physical(
             format!("x11-{index}"),
             monitor.x as i32,
             monitor.y as i32,
             width,
             height,
             1.0,
-        ));
+        );
+        let label = conn
+            .get_atom_name(monitor.name)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| String::from_utf8_lossy(&reply.name).trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("Display {}", index + 1));
+        monitors.push((geom, label));
     }
     if monitors.is_empty() {
         Err(x11_unavailable())
     } else {
         Ok(monitors)
     }
+}
+
+fn x11_monitors(
+    conn: &impl Connection,
+    root: xproto::Window,
+) -> Result<Vec<MonitorGeom>, CaptureError> {
+    Ok(x11_monitors_with_labels(conn, root)?
+        .into_iter()
+        .map(|(geom, _)| geom)
+        .collect())
 }
 
 fn x11_capture_rect(
@@ -448,24 +482,78 @@ fn read_xfixes_cursor() -> Result<Option<crate::capture::geometry::XFixesCursorI
     }
 }
 
+fn x11_window_list_property(
+    conn: &impl Connection,
+    root: xproto::Window,
+    atom_name: &[u8],
+) -> Result<Option<Vec<u32>>, CaptureError> {
+    let atom = intern(conn, atom_name)?;
+    let reply = conn
+        .get_property(false, root, atom, xproto::AtomEnum::WINDOW, 0, 4096)
+        .map_err(|_| CaptureError::api("error.capture.window_list"))?
+        .reply()
+        .map_err(|_| CaptureError::api("error.capture.window_list"))?;
+    if reply.type_ == xproto::Atom::from(xproto::AtomEnum::NONE) {
+        return Ok(None);
+    }
+    Ok(Some(reply.value32().into_iter().flatten().collect()))
+}
+
+fn resolve_x11_window_list(
+    stacking: Option<Vec<u32>>,
+    client_list: Option<Vec<u32>>,
+) -> Vec<u32> {
+    stacking.or(client_list).unwrap_or_default()
+}
+
+fn parse_wm_class(bytes: &[u8]) -> String {
+    let mut parts = bytes
+        .split(|&b| b == 0)
+        .map(|slice| String::from_utf8_lossy(slice).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let first = parts.next();
+    let second = parts.next();
+    second.or(first).unwrap_or_default()
+}
+
+fn match_x11_monitor(
+    monitors: &[(MonitorGeom, String)],
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> (String, String) {
+    let cx = x.saturating_add((width / 2) as i32);
+    let cy = y.saturating_add((height / 2) as i32);
+    if let Some((geom, label)) = monitors.iter().find(|(m, _)| m.contains_physical(cx, cy)) {
+        return (geom.id.clone(), label.clone());
+    }
+    monitors
+        .first()
+        .map(|(geom, label)| (geom.id.clone(), label.clone()))
+        .unwrap_or_default()
+}
+
 fn x11_list_windows(self_pid: u32) -> Result<Vec<ListedWindow>, CaptureError> {
     let (conn, screen_num) =
         x11rb::connect(None).map_err(|_| CaptureError::unavailable(PORTAL_WINDOW_LIST_KEY))?;
     let screen = &conn.setup().roots[screen_num];
-    let atom = intern(&conn, b"_NET_CLIENT_LIST")?;
-    let reply = conn
-        .get_property(false, screen.root, atom, xproto::AtomEnum::WINDOW, 0, 4096)
-        .map_err(|_| CaptureError::api("error.capture.window_list"))?
-        .reply()
-        .map_err(|_| CaptureError::api("error.capture.window_list"))?;
-    let ids: Vec<u32> = reply.value32().into_iter().flatten().collect();
+    // 优先使用 EWMH `_NET_CLIENT_LIST_STACKING`（自底向上真实 Z 序），缺失时回退 `_NET_CLIENT_LIST`。
+    let stacking = x11_window_list_property(&conn, screen.root, b"_NET_CLIENT_LIST_STACKING")?;
+    let fallback = if stacking.is_none() {
+        x11_window_list_property(&conn, screen.root, b"_NET_CLIENT_LIST")?
+    } else {
+        None
+    };
+    let ids = resolve_x11_window_list(stacking, fallback);
+    let monitors = x11_monitors_with_labels(&conn, screen.root).unwrap_or_default();
     let mut listed = Vec::new();
     for id in ids {
-        if let Some(window) = x11_window_info(&conn, screen.root, id, self_pid) {
+        if let Some(window) = x11_window_info(&conn, screen.root, id, self_pid, &monitors) {
             listed.push(window);
         }
     }
-    // _NET_CLIENT_LIST 按 stacking 自底向上;反转为契约要求的自顶向下。
+    // `_NET_CLIENT_LIST_STACKING` 自底向上；反转为契约要求的前→后（自顶向下）。
     listed.reverse();
     Ok(selectable_windows(&listed, self_pid))
 }
@@ -475,6 +563,7 @@ fn x11_window_info(
     root: xproto::Window,
     id: u32,
     self_pid: u32,
+    monitors: &[(MonitorGeom, String)],
 ) -> Option<ListedWindow> {
     let geom = conn.get_geometry(id).ok()?.reply().ok()?;
     let attrs = conn.get_window_attributes(id).ok()?.reply().ok()?;
@@ -487,19 +576,50 @@ fn x11_window_info(
         .reply()
         .ok()?;
     let (left, right, top, bottom) = frame_extents(conn, id);
+    let left = left.max(0);
+    let right = right.max(0);
+    let top = top.max(0);
+    let bottom = bottom.max(0);
+    let x = translated.dst_x as i32 - left;
+    let y = translated.dst_y as i32 - top;
+    let width = geom.width as u32 + (left + right) as u32;
+    let height = geom.height as u32 + (top + bottom) as u32;
     let title = window_title(conn, id).unwrap_or_default();
+    let app_name = window_wm_class(conn, id).unwrap_or_default();
     let pid = window_pid(conn, id).unwrap_or(0);
+    let (monitor_id, monitor_label) = match_x11_monitor(monitors, x, y, width, height);
     Some(ListedWindow {
         id: id.to_string(),
+        app_name,
         title,
         pid,
-        x: translated.dst_x as i32 - left,
-        y: translated.dst_y as i32 - top,
-        width: geom.width as u32 + (left + right) as u32,
-        height: geom.height as u32 + (top + bottom) as u32,
+        x,
+        y,
+        width,
+        height,
+        monitor_id,
+        monitor_label,
+        logical_bounds: None,
         visible: true,
         owner_is_self: pid == self_pid,
     })
+}
+
+fn window_wm_class(conn: &impl Connection, id: u32) -> Option<String> {
+    let reply = conn
+        .get_property(
+            false,
+            id,
+            xproto::AtomEnum::WM_CLASS,
+            xproto::AtomEnum::STRING,
+            0,
+            256,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let class = parse_wm_class(&reply.value);
+    (!class.is_empty()).then_some(class)
 }
 
 fn frame_extents(conn: &impl Connection, id: u32) -> (i32, i32, i32, i32) {
@@ -730,5 +850,45 @@ mod tests {
         truncated[0] = 1;
         truncated[4..8].copy_from_slice(&1u32.to_ne_bytes());
         assert!(XFixesVersionReply::try_parse(&truncated).is_err());
+    }
+
+    #[test]
+    fn parse_wm_class_prefers_class_name_and_falls_back_to_instance() {
+        assert_eq!(parse_wm_class(b"navigator\0Firefox\0"), "Firefox");
+        assert_eq!(parse_wm_class(b"alacritty\0\0"), "alacritty");
+        assert_eq!(parse_wm_class(b"\0Code\0"), "Code");
+        assert_eq!(parse_wm_class(b""), "");
+    }
+
+    #[test]
+    fn x11_window_list_prefers_stacking_and_matches_randr_monitors() {
+        assert_eq!(
+            resolve_x11_window_list(Some(vec![1, 2]), Some(vec![9])),
+            vec![1, 2]
+        );
+        assert_eq!(
+            resolve_x11_window_list(None, Some(vec![9, 10])),
+            vec![9, 10]
+        );
+        assert!(resolve_x11_window_list(None, None).is_empty());
+
+        let monitors = vec![
+            (
+                MonitorGeom::from_physical("x11-0", 0, 0, 1920, 1080, 1.0),
+                "eDP-1".to_string(),
+            ),
+            (
+                MonitorGeom::from_physical("x11-1", 1920, 0, 2560, 1440, 1.0),
+                "HDMI-1".to_string(),
+            ),
+        ];
+        assert_eq!(
+            match_x11_monitor(&monitors, 2000, 100, 800, 600),
+            ("x11-1".to_string(), "HDMI-1".to_string())
+        );
+        assert_eq!(
+            match_x11_monitor(&monitors, 100, 100, 800, 600),
+            ("x11-0".to_string(), "eDP-1".to_string())
+        );
     }
 }

@@ -17,7 +17,7 @@ mod text;
 pub use snap_worker::SnapWorker;
 
 use crate::annotate::{Annotation, Point, DEFAULT_COLOR};
-use crate::capture::geometry::PhysicalRect;
+use crate::capture::geometry::{project_logical_rect_to_frame, MonitorGeom, PhysicalRect};
 use crate::capture::snap::{
     SnapCapability, SnapContext, SnapKind, SnapRequest, SnapResult, SnapStack, SnapStep,
 };
@@ -781,6 +781,53 @@ impl WorkspaceRequest {
         }
     }
 
+    /// 按目标显示器几何把平台窗口列表投影为帧内物理像素候选。
+    /// 若窗口携带顶原点逻辑坐标 `logical_bounds`（macOS CG 空间），先在统一逻辑空间求交
+    /// 再按目标显示器像素比换算，彻底消除异构 DPI 副屏错位；否则按物理像素原点相减裁剪。
+    pub fn from_listed_on_monitor(
+        mode: WorkspaceMode,
+        listed: &[ListedWindow],
+        monitor: &MonitorGeom,
+        frame: (u32, u32),
+    ) -> Self {
+        let frame_w = i64::from(frame.0);
+        let frame_h = i64::from(frame.1);
+        let monitor_logical = monitor.top_origin_logical_rect();
+        let mut windows = Vec::with_capacity(listed.len());
+        for window in listed {
+            let rect = if let Some(bounds) = window.logical_bounds {
+                project_logical_rect_to_frame(bounds, monitor_logical, frame.0, frame.1)
+            } else {
+                let left = (i64::from(window.x) - i64::from(monitor.physical_x)).max(0);
+                let top = (i64::from(window.y) - i64::from(monitor.physical_y)).max(0);
+                let right = (i64::from(window.x) - i64::from(monitor.physical_x)
+                    + i64::from(window.width))
+                .min(frame_w);
+                let bottom = (i64::from(window.y) - i64::from(monitor.physical_y)
+                    + i64::from(window.height))
+                .min(frame_h);
+                if right - left < 1 || bottom - top < 1 {
+                    None
+                } else {
+                    Some(PhysicalRect {
+                        x: left as u32,
+                        y: top as u32,
+                        width: (right - left) as u32,
+                        height: (bottom - top) as u32,
+                    })
+                }
+            };
+            if let Some(rect) = rect {
+                windows.push(WorkspaceWindow {
+                    id: window.id.clone(),
+                    title: window.display_name().to_string(),
+                    rect,
+                });
+            }
+        }
+        Self { mode, windows }
+    }
+
     /// 把平台窗口列表(屏幕物理像素,z 序自顶向下)换算成帧坐标候选。
     /// 调用方应先经 `windows_list::selectable_windows` 过滤本进程/隐藏窗口。
     /// 完全在帧外的窗口丢弃;跨越帧边界的窗口按帧裁剪;顺序不变,首个命中
@@ -808,7 +855,7 @@ impl WorkspaceRequest {
             }
             windows.push(WorkspaceWindow {
                 id: window.id.clone(),
-                title: window.title.clone(),
+                title: window.display_name().to_string(),
                 rect: PhysicalRect {
                     x: left as u32,
                     y: top as u32,
@@ -6051,15 +6098,67 @@ mod tests {
     ) -> ListedWindow {
         ListedWindow {
             id: id.into(),
+            app_name: "App".into(),
             title: title.into(),
             pid: 10,
             x,
             y,
             width,
             height,
+            monitor_id: "display-1".into(),
+            monitor_label: "Display 1".into(),
+            logical_bounds: None,
             visible: true,
             owner_is_self: false,
         }
+    }
+
+    #[test]
+    fn workspace_request_from_listed_on_monitor_projects_cg_logical_windows_without_dpi_overlap() {
+        let primary = MonitorGeom {
+            id: "display-1".into(),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 1440,
+            logical_height: 900,
+            physical_x: 0,
+            physical_y: 0,
+            physical_width: 2880,
+            physical_height: 1800,
+            scale: 2.0,
+        };
+        let mut on_secondary = listed_window("sec", "", 1540, -130, 800, 600);
+        on_secondary.app_name = "Finder".into();
+        on_secondary.logical_bounds = Some(crate::capture::geometry::LogicalRect {
+            x: 1540.0,
+            y: -130.0,
+            width: 800.0,
+            height: 600.0,
+        });
+        let mut on_primary = listed_window("pri", "Notes", 200, 100, 1200, 800);
+        on_primary.logical_bounds = Some(crate::capture::geometry::LogicalRect {
+            x: 100.0,
+            y: 50.0,
+            width: 600.0,
+            height: 400.0,
+        });
+        let request = WorkspaceRequest::from_listed_on_monitor(
+            WorkspaceMode::Window,
+            &[on_secondary, on_primary],
+            &primary,
+            (2880, 1800),
+        );
+        assert_eq!(request.windows.len(), 1);
+        assert_eq!(request.windows[0].id, "pri");
+        assert_eq!(
+            request.windows[0].rect,
+            PhysicalRect {
+                x: 200,
+                y: 100,
+                width: 1200,
+                height: 800,
+            }
+        );
     }
 
     #[test]

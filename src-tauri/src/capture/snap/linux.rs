@@ -454,20 +454,36 @@ fn window_title(display: &SnapDisplay, id: u32) -> Result<Option<String>, HitFai
             return Ok(Some(String::from_utf8_lossy(&reply.value).into_owned()));
         }
     }
-    let Some(reply) = x11_reply!(display.conn.get_property(
+    if let Some(reply) = x11_reply!(display.conn.get_property(
         false,
         id,
         xproto::AtomEnum::WM_NAME,
         xproto::AtomEnum::STRING,
         0,
         1024,
+    )) {
+        if !reply.value.is_empty() {
+            return Ok(Some(String::from_utf8_lossy(&reply.value).into_owned()));
+        }
+    }
+    let Some(reply) = x11_reply!(display.conn.get_property(
+        false,
+        id,
+        xproto::AtomEnum::WM_CLASS,
+        xproto::AtomEnum::STRING,
+        0,
+        256,
     )) else {
         return Ok(None);
     };
-    if reply.value.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(String::from_utf8_lossy(&reply.value).into_owned()))
+    let mut parts = reply
+        .value
+        .split(|&b| b == 0)
+        .map(|slice| String::from_utf8_lossy(slice).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let first = parts.next();
+    let second = parts.next();
+    Ok(second.or(first))
 }
 
 fn window_pid(display: &SnapDisplay, id: u32) -> Result<Option<u32>, HitFailure> {

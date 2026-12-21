@@ -83,6 +83,8 @@ pub struct CaptureSettings {
     pub multi_monitor: bool,
     /// 长截图入口。默认关闭;关闭时托盘和选区都不出现长截图。
     pub long_capture: bool,
+    /// 窗口截图是否保留柔和外投影（macOS 原生投影 / Windows & Linux 透明画布投影）。默认开启。
+    pub window_shadow: bool,
 }
 
 impl Default for CaptureSettings {
@@ -92,6 +94,7 @@ impl Default for CaptureSettings {
             capture_cursor: false,
             multi_monitor: true,
             long_capture: false,
+            window_shadow: true,
         }
     }
 }
@@ -848,6 +851,7 @@ mod tests {
                 capture_cursor: true,
                 multi_monitor: false,
                 long_capture: true,
+                window_shadow: false,
             },
             history: HistorySettings {
                 enabled: false,
@@ -901,6 +905,7 @@ mod tests {
         // 五项普通选项按各自结构以 camelCase 持久化。
         assert!(text.contains("\"captureCursor\""));
         assert!(text.contains("\"multiMonitor\""));
+        assert!(text.contains("\"windowShadow\""));
         assert!(text.contains("\"applyBeautify\""));
         assert!(text.contains("\"useFilenameTemplate\""));
         assert!(text.contains("\"restore\""));
@@ -914,6 +919,7 @@ mod tests {
         assert_eq!(loaded.capture.delay_seconds, 5);
         assert!(loaded.capture.capture_cursor);
         assert!(!loaded.capture.multi_monitor);
+        assert!(!loaded.capture.window_shadow);
         assert!(!loaded.history.enabled);
         assert_eq!(loaded.history.limit, 50);
         assert_eq!(loaded.export.last_format, ExportFormat::Jpeg);
@@ -1201,6 +1207,22 @@ mod tests {
         let capture = CaptureSettings::default();
         assert_eq!(capture.delay_seconds, 0);
         assert_eq!(capture.delay_ms(), 0);
+        assert!(capture.window_shadow);
+    }
+
+    #[test]
+    fn legacy_capture_json_without_window_shadow_defaults_to_true() {
+        let parsed: CaptureSettings =
+            serde_json::from_str(r#"{"delaySeconds":3,"captureCursor":true,"multiMonitor":false}"#)
+                .unwrap();
+        assert_eq!(parsed.delay_seconds, 3);
+        assert!(parsed.capture_cursor);
+        assert!(!parsed.multi_monitor);
+        assert!(parsed.window_shadow);
+
+        let disabled: CaptureSettings =
+            serde_json::from_str(r#"{"windowShadow":false}"#).unwrap();
+        assert!(!disabled.window_shadow);
     }
 
     #[test]

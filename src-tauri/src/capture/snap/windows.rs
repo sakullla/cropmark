@@ -275,10 +275,11 @@ fn window_snap_hit(hwnd: HWND, window: &ListedWindow) -> SnapHit {
     if extended.is_err() || !rect_non_empty(&rect) {
         rect = listed_window_rect(window);
     }
+    let label = window.display_name();
     SnapHit {
         kind: SnapKind::Window,
         rect: snap_rect_from_win32(rect),
-        label: Some(window.title.clone()),
+        label: (!label.is_empty()).then(|| label.to_string()),
     }
 }
 

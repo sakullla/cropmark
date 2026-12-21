@@ -741,12 +741,16 @@ mod tests {
         // R7:会话能枚举窗口时,Web 覆盖层的窗口级吸附可用。
         let listed = ListedWindow {
             id: "w1".into(),
+            app_name: "Notes".into(),
             title: "Notes".into(),
             pid: 11,
             x: 0,
             y: 0,
             width: 400,
             height: 300,
+            monitor_id: "m".into(),
+            monitor_label: "Display 1".into(),
+            logical_bounds: None,
             visible: true,
             owner_is_self: false,
         };

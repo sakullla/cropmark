@@ -878,12 +878,14 @@ fn workspace_request_for(
     match kind {
         NativeWorkspaceMode::Region => super::selection::WorkspaceRequest::region(),
         NativeWorkspaceMode::Recording => super::selection::WorkspaceRequest::recording(),
-        NativeWorkspaceMode::Window(windows) => super::selection::WorkspaceRequest::from_listed(
-            super::selection::WorkspaceMode::Window,
-            windows,
-            (monitor.physical_x, monitor.physical_y),
-            (frame.width, frame.height),
-        ),
+        NativeWorkspaceMode::Window(windows) => {
+            super::selection::WorkspaceRequest::from_listed_on_monitor(
+                super::selection::WorkspaceMode::Window,
+                windows,
+                monitor,
+                (frame.width, frame.height),
+            )
+        }
     }
 }
 
@@ -2636,7 +2638,9 @@ pub fn confirm_window(app: &CaptureHost, window_id: String) -> Result<(), Captur
         return Err(CaptureError::cancelled());
     }
     let cursor = cursor_mode(app);
-    let (frame, outcome) = platform::capture_window_with_cursor(&window_id, cursor)?;
+    let include_shadow = super::capture_settings().window_shadow;
+    let (frame, outcome) =
+        platform::capture_window_with_options(&window_id, cursor, include_shadow)?;
     note_cursor(app, outcome);
     // 窗口截图的工作区覆盖层放在窗口所在显示器:落到指针屏会与用户刚选的
     // 窗口分屏错位。列表里找不到该窗口(理论外数据)时退回会话显示器。
@@ -2658,8 +2662,30 @@ fn window_monitor(app: &CaptureHost, window_id: &str) -> Option<MonitorGeom> {
     monitor_for_window(&listed, &host_monitors(app))
 }
 
-/// 窗口矩形中心命中的显示器;不在任何屏上时不猜。
+/// 窗口归属显示器：优先匹配 `monitor_id`，其次按顶原点逻辑中心（macOS 异构 DPI 安全），
+/// 最后回退物理像素中心；不在任何屏上时不猜。
 fn monitor_for_window(window: &ListedWindow, monitors: &[MonitorGeom]) -> Option<MonitorGeom> {
+    if !window.monitor_id.is_empty() {
+        if let Some(matched) = monitors
+            .iter()
+            .find(|monitor| monitor.id == window.monitor_id)
+        {
+            return Some(matched.clone());
+        }
+    }
+    if let Some(bounds) = window.logical_bounds {
+        let cx = bounds.x + bounds.width * 0.5;
+        let cy = bounds.y + bounds.height * 0.5;
+        if let Some(matched) = monitors.iter().find(|monitor| {
+            let rect = monitor.top_origin_logical_rect();
+            cx >= rect.x
+                && cy >= rect.y
+                && cx < rect.x + rect.width
+                && cy < rect.y + rect.height
+        }) {
+            return Some(matched.clone());
+        }
+    }
     let center_x = window
         .x
         .saturating_add(i32::try_from(window.width / 2).unwrap_or(0));
@@ -3964,12 +3990,16 @@ mod tests {
         ];
         let window = |x: i32, y: i32| ListedWindow {
             id: "w1".into(),
+            app_name: "Notes".into(),
             title: "Notes".into(),
             pid: 7,
             x,
             y,
             width: 400,
             height: 300,
+            monitor_id: String::new(),
+            monitor_label: String::new(),
+            logical_bounds: None,
             visible: true,
             owner_is_self: false,
         };
@@ -3985,6 +4015,20 @@ mod tests {
         );
         // 窗口跨屏时按中心归类;不在任何屏上时不猜。
         assert!(monitor_for_window(&window(-5000, -5000), &monitors).is_none());
+
+        // 异构 DPI 场景按顶原点 logical_bounds 归类，避免 2x 主屏物理宽度覆盖 1x 副屏坐标。
+        let mixed = vec![
+            MonitorGeom::from_logical("retina", 0, 0, 1440, 900, 2.0),
+            MonitorGeom::from_logical("ext-1x", 1440, 0, 1920, 1080, 1.0),
+        ];
+        let mut ext_win = window(1540, 100);
+        ext_win.logical_bounds = Some(crate::capture::geometry::LogicalRect {
+            x: 1540.0,
+            y: 100.0,
+            width: 600.0,
+            height: 400.0,
+        });
+        assert_eq!(monitor_for_window(&ext_win, &mixed).unwrap().id, "ext-1x");
     }
 
     #[test]
@@ -4428,12 +4472,16 @@ mod tests {
     fn listed_window(id: &str) -> ListedWindow {
         ListedWindow {
             id: id.into(),
+            app_name: "Notes".into(),
             title: "Notes".into(),
             pid: 11,
             x: 0,
             y: 0,
             width: 800,
             height: 600,
+            monitor_id: "display-1".into(),
+            monitor_label: "Display 1".into(),
+            logical_bounds: None,
             visible: true,
             owner_is_self: false,
         }
