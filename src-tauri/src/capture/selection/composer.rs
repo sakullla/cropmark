@@ -7106,7 +7106,7 @@ mod tests {
         assert_eq!(action_label(SelectionAction::More), i18n::t("selection.toolbar.more"));
         let metrics = metrics_1();
         let plain = [SelectionAction::Ocr, SelectionAction::Qr];
-        let with_keys = [SelectionAction::Ocr, SelectionAction::Redo];
+        let with_keys = [SelectionAction::Ocr, SelectionAction::Qr, SelectionAction::Redo];
         assert!(
             menu_row_width(metrics, &with_keys) > menu_row_width(metrics, &plain),
             "menu row width should reserve space for right-aligned shortcut hints"
