@@ -33,7 +33,7 @@ pub(crate) fn should_bridge_direct_commit(text: &str) -> bool {
     if text.is_empty() || text.chars().all(char::is_control) {
         return false;
     }
-    text.chars().any(|ch| !ch.is_ascii()) || text.chars().count() > 1
+    !text.is_ascii() || text.chars().count() > 1
 }
 
 #[cfg(target_os = "macos")]
