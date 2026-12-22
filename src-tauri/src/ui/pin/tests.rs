@@ -762,6 +762,97 @@ fn dragging_resize_handle_locks_original_aspect_ratio() {
 }
 
 #[test]
+fn dragging_resize_handle_continues_across_viewport_enlarge_and_shrink() {
+    // 200×120 (5:3)：每步拖动后真实更新 harness 视口尺寸与 PinState，验证连续放大（超出 14px 手柄）
+    // 与连续向内缩小（起点越出缩小后的窗口外）期间不会中途断拖，且每步严格锁比。
+    let expected_aspect = 200.0f32 / 120.0f32;
+    let mut harness = harness_with_size(state(), options(), Vec2::new(200.0, 120.0));
+    harness.run();
+
+    fn apply_last_resize(harness: &mut Harness<'static, TestState>, expected_aspect: f32) -> Vec2 {
+        let size = commands(harness)
+            .into_iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                PinCommand::Resize { size } => Some(size),
+                _ => None,
+            })
+            .expect("drag step must continue emitting PinCommand::Resize");
+        let actual_aspect = size.x / size.y;
+        assert!(
+            (actual_aspect - expected_aspect).abs() < 0.01,
+            "step size {size:?} must keep aspect {expected_aspect}, got {actual_aspect}"
+        );
+        let mut next = harness.state().0.state.clone();
+        next.window_width = f64::from(size.x);
+        next.window_height = f64::from(size.y);
+        harness.state_mut().0.set_state(next);
+        harness.state_mut().1.clear();
+        harness.set_size(size);
+        size
+    }
+
+    // 起点位于右下角 14×14 手柄内（build_ui_state 默认 8px 外边距，200×120 内 rect 为 8..192 × 8..112）。
+    let start = Pos2::new(186.0, 106.0);
+    harness.hover_at(start);
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: start,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+
+    // 第 1 步放大（+50px，远超 14px 手柄宽）
+    let p1 = Pos2::new(236.0, 130.0);
+    harness.hover_at(p1);
+    harness.step();
+    let s1 = apply_last_resize(&mut harness, expected_aspect);
+    assert!(s1.x > 240.0, "step 1 should enlarge beyond 240px, got {s1:?}");
+
+    // 第 2 步继续放大（press_origin 已远在移动后的手柄外）
+    let p2 = Pos2::new(286.0, 154.0);
+    harness.hover_at(p2);
+    harness.step();
+    let s2 = apply_last_resize(&mut harness, expected_aspect);
+    assert!(s2.x > s1.x + 30.0, "step 2 should continue enlarging: {s1:?} -> {s2:?}");
+
+    // 第 3 步向内缩小到原尺寸以内（press_origin 落在新窗口外部）
+    let p3 = Pos2::new(166.0, 96.0);
+    harness.hover_at(p3);
+    harness.step();
+    let s3 = apply_last_resize(&mut harness, expected_aspect);
+    assert!(s3.x < 190.0, "step 3 should shrink below 190px, got {s3:?}");
+
+    // 第 4 步继续向内缩小（起点已远离缩小后窗口的右下角）
+    let p4 = Pos2::new(126.0, 76.0);
+    harness.hover_at(p4);
+    harness.step();
+    let s4 = apply_last_resize(&mut harness, expected_aspect);
+    assert!(s4.x < s3.x - 20.0, "step 4 should continue shrinking: {s3:?} -> {s4:?}");
+
+    // 松开鼠标后不再产生 Resize 命令
+    harness.event(egui::Event::PointerButton {
+        pos: p4,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness.state_mut().1.clear();
+    harness.hover_at(Pos2::new(100.0, 60.0));
+    harness.run();
+    assert!(
+        !commands(&harness)
+            .iter()
+            .any(|cmd| matches!(cmd, PinCommand::Resize { .. })),
+        "moving pointer after release must not emit PinCommand::Resize: {:?}",
+        commands(&harness)
+    );
+}
+
+#[test]
 fn collapsed_thumbnail_hides_toolbar_and_ignores_wheel_zoom() {
     let mut pin = state();
     pin.collapsed = true;

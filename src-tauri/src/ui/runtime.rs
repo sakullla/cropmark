@@ -410,17 +410,25 @@ fn collect_visible_pins_for_capture_hide(
         .collect()
 }
 
-/// 取出本次截屏隐藏且仍存活的贴图集合，并清空追踪集。
+/// 取出本次截屏隐藏且仍存活的贴图集合，并清空追踪集；
+/// 若截屏期间用户主动切换为「隐藏全部贴图」（`pins_user_hidden == true`），
+/// 仅清空追踪集而不恢复可见，保持与托盘隐藏态同步。
 fn take_capture_hidden_pins_to_restore(
     capture_hidden: &mut HashSet<WindowKey>,
+    pins_user_hidden: bool,
     is_live: impl Fn(WindowKey) -> bool,
 ) -> Vec<WindowKey> {
     let mut restored: Vec<WindowKey> = capture_hidden
         .drain()
-        .filter(|&key| is_live(key))
+        .filter(|&key| !pins_user_hidden && is_live(key))
         .collect();
     restored.sort();
     restored
+}
+
+/// 判断贴图窗口当前逻辑尺寸是否偏离核心权威几何（任一轴超过 1.5px 需回正 OS 窗口尺寸）。
+fn pin_size_needs_correction(expected: (f64, f64), actual: (f64, f64)) -> bool {
+    (expected.0 - actual.0).abs() > 1.5 || (expected.1 - actual.1).abs() > 1.5
 }
 
 /// 规划用户主动「隐藏/显示全部贴图」动作，与截屏前自动隐藏集 `capture_hidden` 严格隔离：
@@ -1145,7 +1153,9 @@ impl NativeApp {
         if matches!(key, WindowKey::Pin(_)) {
             if let Some(pin) = crate::pin::native_pin(key.label().as_ref()) {
                 let (width, height) = crate::pin::pin_min_size_for_state(&pin.state);
-                attributes = attributes.with_min_inner_size(LogicalSize::new(width, height));
+                attributes = attributes
+                    .with_min_inner_size(LogicalSize::new(width, height))
+                    .with_resizable(!pin.state.collapsed);
             }
         }
         #[cfg(windows)]
@@ -1377,6 +1387,7 @@ impl NativeApp {
             return;
         };
         let window = renderer.window();
+        window.set_resizable(!pin.state.collapsed);
         window.set_outer_position(LogicalPosition::new(pin.position.0, pin.position.1));
         let (min_width, min_height) = crate::pin::pin_min_size_for_state(&pin.state);
         window.set_min_inner_size(Some(LogicalSize::new(min_width, min_height)));
@@ -4562,6 +4573,9 @@ impl NativeApp {
             }
             UiCommand::PinCaptureHide(hide) => {
                 if hide {
+                    if self.renderers.contains_key(&WindowKey::PinMenu) {
+                        self.close_window(event_loop, WindowKey::PinMenu);
+                    }
                     let to_hide = collect_visible_pins_for_capture_hide(
                         self.renderers.keys().copied(),
                         &self.manager,
@@ -4578,6 +4592,7 @@ impl NativeApp {
                 } else {
                     let to_restore = take_capture_hidden_pins_to_restore(
                         &mut self.capture_hidden_pins,
+                        self.pins_user_hidden,
                         |key| self.renderers.contains_key(&key),
                     );
                     for key in to_restore {
@@ -4963,6 +4978,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                     }
                 }
                 // 窗口边缘/缩放手柄改变贴图尺寸：严格锁定原始宽高比，偏差超过 1.5px 时回正 OS 窗口尺寸。
+                // 即使折叠态或触及 MIN_ZOOM/MAX_ZOOM 边界令 native_resize_pin 返回 None，也读权威尺寸回正。
                 if let WindowKey::Pin(_) = key {
                     let label = key.label().into_owned();
                     let scale = self
@@ -4972,12 +4988,16 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                         .unwrap_or(1.0)
                         .max(f64::EPSILON);
                     let logical = size.to_logical::<f64>(scale);
-                    if let Some(pin) =
-                        crate::pin::native_resize_pin(&label, (logical.width, logical.height))
-                    {
-                        if (pin.state.window_width - logical.width).abs() > 1.5
-                            || (pin.state.window_height - logical.height).abs() > 1.5
-                        {
+                    let updated =
+                        crate::pin::native_resize_pin(&label, (logical.width, logical.height));
+                    if updated.is_some() {
+                        self.refresh_pin_view(&label);
+                    }
+                    if let Some(pin) = updated.or_else(|| crate::pin::native_pin(&label)) {
+                        if pin_size_needs_correction(
+                            (pin.state.window_width, pin.state.window_height),
+                            (logical.width, logical.height),
+                        ) {
                             if let Some(renderer) = self.renderers.get(&key) {
                                 let _ = renderer.window().request_inner_size(LogicalSize::new(
                                     pin.state.window_width,
@@ -4985,7 +5005,6 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                                 ));
                             }
                         }
-                        self.refresh_pin_view(&label);
                     }
                 }
                 // 展开全文会改变窗口高度；保持底边不动重新贴回工作区右下。
@@ -6205,12 +6224,75 @@ mod tests {
         assert_eq!(capture_hidden.len(), 2);
 
         // 假设 Pin(3) 在截屏期间被销毁；恢复时仅还原存活且被本次截屏隐藏的 Pin(1)。
-        let restored = take_capture_hidden_pins_to_restore(&mut capture_hidden, |key| {
-            key != WindowKey::Pin(3)
-        });
+        let restored =
+            take_capture_hidden_pins_to_restore(&mut capture_hidden, false, |key| {
+                key != WindowKey::Pin(3)
+            });
         assert_eq!(restored, vec![WindowKey::Pin(1)]);
         assert!(capture_hidden.is_empty());
         assert_eq!(manager.status(WindowKey::Pin(2)), Some(WindowStatus::Hidden));
+    }
+
+    #[test]
+    fn pin_capture_hide_respects_user_hide_toggled_during_capture() {
+        let keys = [WindowKey::Pin(1), WindowKey::Pin(2)];
+        let mut manager = WindowManager::new();
+        let mut capture_hidden = HashSet::new();
+        for key in keys {
+            manager.created(key);
+        }
+
+        // 1. 截屏开始隐藏当前可见的 Pin(1)、Pin(2)。
+        for key in collect_visible_pins_for_capture_hide(keys, &manager) {
+            manager.hidden(key);
+            capture_hidden.insert(key);
+        }
+        assert_eq!(capture_hidden.len(), 2);
+
+        // 2. 截屏进行中用户点击托盘「隐藏全部贴图」，置 pins_user_hidden = true。
+        let (pins_user_hidden, _) = plan_toggle_all_pins(false, keys, &capture_hidden);
+        assert!(pins_user_hidden);
+
+        // 3. 截屏取消/结束：必须清空 capture_hidden，但因 pins_user_hidden 为 true 不得强行恢复贴图可见。
+        let restored =
+            take_capture_hidden_pins_to_restore(&mut capture_hidden, pins_user_hidden, |_| true);
+        assert!(restored.is_empty());
+        assert!(capture_hidden.is_empty());
+
+        // 4. 随后用户再点「显示全部贴图」，此时 capture_hidden 已空，两张贴图均可恢复。
+        let (hidden_after, shown) = plan_toggle_all_pins(pins_user_hidden, keys, &capture_hidden);
+        assert!(!hidden_after);
+        assert_eq!(shown, vec![WindowKey::Pin(1), WindowKey::Pin(2)]);
+
+        // 5. 反向交错：截屏隐藏后用户先隐藏再恢复，截屏期间不提前显示，截屏结束后正常恢复。
+        for key in keys {
+            manager.created(key);
+        }
+        for key in collect_visible_pins_for_capture_hide(keys, &manager) {
+            manager.hidden(key);
+            capture_hidden.insert(key);
+        }
+        let (hidden_mid, _) = plan_toggle_all_pins(false, keys, &capture_hidden);
+        assert!(hidden_mid);
+        let (hidden_mid_off, premature) = plan_toggle_all_pins(hidden_mid, keys, &capture_hidden);
+        assert!(!hidden_mid_off);
+        assert!(premature.is_empty());
+        let restored_end =
+            take_capture_hidden_pins_to_restore(&mut capture_hidden, hidden_mid_off, |_| true);
+        assert_eq!(restored_end, vec![WindowKey::Pin(1), WindowKey::Pin(2)]);
+        assert!(capture_hidden.is_empty());
+    }
+
+    #[test]
+    fn pin_size_correction_snaps_back_collapsed_and_zoom_boundary_stretches() {
+        // 折叠态 64×64 被 OS 拉伸至非 64×64 时必须触发回正。
+        assert!(pin_size_needs_correction((64.0, 64.0), (120.0, 64.0)));
+        assert!(pin_size_needs_correction((64.0, 64.0), (64.0, 90.0)));
+        // 触及 MAX_ZOOM 边界 (1000×500) 后被单轴拉到 1200×500 时必须触发回正。
+        assert!(pin_size_needs_correction((1000.0, 500.0), (1200.0, 500.0)));
+        // DPI 取整带来的 ≤1.5px 误差不触发重复回正，避免抖动。
+        assert!(!pin_size_needs_correction((64.0, 64.0), (64.5, 63.5)));
+        assert!(!pin_size_needs_correction((1000.0, 500.0), (1001.0, 499.0)));
     }
 
     #[test]

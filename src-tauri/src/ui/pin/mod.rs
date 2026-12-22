@@ -152,6 +152,8 @@ pub struct PinView {
     hover_pinned: bool,
     toolbar_visible: bool,
     toolbar_focused: bool,
+    /// 右下角缩放手柄持续拖拽态：跨帧窗口尺寸变化导致手柄矩形位移时保持不中断。
+    resizing_handle: bool,
     wheel: f32,
     wheel_at: Option<Instant>,
     dirty: bool,
@@ -178,6 +180,7 @@ impl PinView {
             hover_pinned: false,
             toolbar_visible: false,
             toolbar_focused: false,
+            resizing_handle: false,
             wheel: 0.0,
             wheel_at: None,
             dirty: true,
@@ -221,6 +224,7 @@ impl PinView {
         if self.state.collapsed {
             self.color_picker_active = false;
             self.menu_open = false;
+            self.resizing_handle = false;
         }
         if initialized && !self.state.collapsed && !was_collapsed {
             let new_opacity = (self.state.opacity * 100.0).round() as i32;
@@ -252,10 +256,12 @@ impl PinView {
     pub fn toggle_color_picker(&mut self) {
         if self.state.collapsed {
             self.color_picker_active = false;
+            self.resizing_handle = false;
         } else {
             self.color_picker_active = !self.color_picker_active;
             if self.color_picker_active {
                 self.menu_open = false;
+                self.resizing_handle = false;
             }
         }
         self.dirty = true;
@@ -707,6 +713,15 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                     .input(|input| input.pointer.press_origin())
                     .is_some_and(|origin| handle.contains(origin));
 
+            // 持久追踪角柄缩放态：窗口随拖拽放大或缩小时手柄矩形会移动，
+            // 不能在后续帧再用固定的 press_origin 判交，否则拖动超出 ~14px 或向内缩小时会中途断拖。
+            if !handle_enabled || !response.dragged_by(egui::PointerButton::Primary) {
+                view.resizing_handle = false;
+            } else if press_on_handle && response.drag_started_by(egui::PointerButton::Primary) {
+                view.resizing_handle = true;
+            }
+            let handle_claimed = view.resizing_handle || press_on_handle;
+
             if view.color_picker_active && !view.state.collapsed {
                 if response.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
@@ -758,17 +773,17 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                 // 拖动窗口：等 egui 判定为拖动后再交给系统移动循环。按下即
                 // `StartDrag` 会在 Windows/macOS 吞掉 release 事件，双击关闭
                 // 就再也收不到；判定拖动后交接既保留双击，也与旧壳手感一致。
-                if !press_on_handle && response.drag_started_by(egui::PointerButton::Primary) {
+                if !handle_claimed && response.drag_started_by(egui::PointerButton::Primary) {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-                if response.double_clicked() && !press_on_handle {
+                if response.double_clicked() && !handle_claimed {
                     if ui.input(|input| input.modifiers.shift) {
                         commands.push(PinCommand::ToggleThumbnail);
                     } else {
                         commands.push(PinCommand::Close);
                     }
                 }
-                if response.hovered() && !press_on_handle {
+                if response.hovered() && !handle_claimed {
                     ui.ctx().set_cursor_icon(CursorIcon::Grab);
                 }
             }
@@ -793,7 +808,7 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
 
             if handle_enabled {
                 let hover_on_handle = pointer_hover.is_some_and(|pos| handle.contains(pos));
-                let dragging_handle = press_on_handle && response.dragged();
+                let dragging_handle = view.resizing_handle;
                 if hover_on_handle || dragging_handle {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
                 }
