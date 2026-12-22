@@ -404,7 +404,7 @@ pub struct PreviewView {
     /// 窗口销毁时随视图自动释放。
     source_frame: Option<Frame>,
     frame_rev: u64,
-    baked_key: Option<(u64, Vec<Annotation>)>,
+    baked_key: Option<(u64, Vec<Annotation>, bool)>,
     baked_texture: Option<egui::TextureHandle>,
     pending_frame: Option<Frame>,
     pan_target: Option<Vec2>,
@@ -412,6 +412,7 @@ pub struct PreviewView {
     load_error: Option<String>,
     defaults: AnnotationDefaults,
     style_touched: bool,
+    defaults_dirty: bool,
     beautify_options_dirty: bool,
     tool_island_rect: Rect,
     transform_history: Vec<TransformRecord>,
@@ -462,6 +463,7 @@ impl PreviewView {
             load_error: None,
             defaults,
             style_touched: false,
+            defaults_dirty: false,
             beautify_options_dirty: false,
             tool_island_rect: Rect::NOTHING,
             transform_history: Vec::new(),
@@ -541,6 +543,9 @@ impl PreviewView {
 
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
+            | self.editor.take_dirty()
+            | self.ocr.take_dirty()
+            | self.qr.take_dirty()
     }
 
     /// 供运行时检查预览内美化参数（留白/圆角/阴影）是否有未持久化的更新。
@@ -828,49 +833,28 @@ impl PreviewView {
         self.dirty = true;
     }
 
-    /// 当存在像素类标注（马赛克/模糊/放大镜/擦除）或对应草稿时，使用 `annotate::raster`
-    /// 在原始帧副本上实时栅格化像素预览，保证画布所见与最终导出完全一致。
+    /// 当存在像素类标注（马赛克/模糊/放大镜/擦除）或对应草稿时，定位最后一个像素类图元，
+    /// 按原始 Z-order 将此前缀（含像素草稿）经 `annotate::raster` 烘焙到原始帧副本，
+    /// 保证画布层级与最终导出完全一致。
     fn update_pixel_preview(
         &mut self,
         ctx: &egui::Context,
         ops: &[Annotation],
         draft: Option<&Annotation>,
-    ) -> bool {
-        let mut pixel_ops: Vec<Annotation> = ops
-            .iter()
-            .filter(|op| is_pixel_effect(op))
-            .cloned()
-            .collect();
-        if let Some(draft) = draft {
-            if is_pixel_effect(draft) {
-                pixel_ops.push(draft.clone());
-            }
-        }
-        if pixel_ops.is_empty() {
+    ) -> Option<PixelPreviewBake> {
+        let Some((baked_prefix, draft_baked, baked_ops)) = pixel_bake_plan(ops, draft) else {
             if self.baked_texture.is_some() || self.baked_key.is_some() {
                 self.baked_texture = None;
                 self.baked_key = None;
             }
-            return false;
-        }
-        let Some(source) = self.source_frame.as_ref() else {
-            return false;
+            return None;
         };
-        let cache_hit = self
-            .baked_key
-            .as_ref()
-            .is_some_and(|(rev, prev)| *rev == self.frame_rev && prev == &pixel_ops);
+        let source = self.source_frame.as_ref()?;
+        let cache_hit = self.baked_key.as_ref().is_some_and(|(rev, prev, prev_draft)| {
+            *rev == self.frame_rev && *prev_draft == draft_baked && prev == &baked_ops
+        });
         if !cache_hit {
-            let mut rgba = source.rgba.clone();
-            for op in &pixel_ops {
-                let _ = crate::annotate::raster::apply_annotation(
-                    &mut rgba,
-                    source.width,
-                    source.height,
-                    source.scale,
-                    op,
-                );
-            }
+            let rgba = render_pixel_bake_rgba(source, &baked_ops, draft_baked);
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [source.width as usize, source.height as usize],
                 &rgba,
@@ -884,9 +868,12 @@ impl PreviewView {
                     egui::TextureOptions::LINEAR,
                 ));
             }
-            self.baked_key = Some((self.frame_rev, pixel_ops));
+            self.baked_key = Some((self.frame_rev, baked_ops, draft_baked));
         }
-        self.baked_texture.is_some()
+        self.baked_texture.is_some().then_some(PixelPreviewBake {
+            baked_prefix,
+            draft_baked,
+        })
     }
 
     fn upload_pending(&mut self, ctx: &egui::Context) {
@@ -1036,6 +1023,12 @@ impl PreviewView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PixelPreviewBake {
+    baked_prefix: usize,
+    draft_baked: bool,
+}
+
 fn is_pixel_effect(op: &Annotation) -> bool {
     matches!(
         op,
@@ -1044,6 +1037,58 @@ fn is_pixel_effect(op: &Annotation) -> bool {
             | Annotation::Magnifier { .. }
             | Annotation::Erase { .. }
     )
+}
+
+/// 计算需要按原始 Z-order 烘焙到预览底图的图元前缀。
+/// - 若存在像素类草稿：全部既有 `ops` + 该草稿均按顺序烘焙（`draft_baked = true`）；
+/// - 否则若 `ops` 含像素类图元：定位最后一个像素类图元 `last_pixel`，烘焙 `ops[..=last_pixel]`；
+/// - 其余情况无需烘焙，直接走零开销原图纹理 + 矢量叠加路径。
+fn pixel_bake_plan(
+    ops: &[Annotation],
+    draft: Option<&Annotation>,
+) -> Option<(usize, bool, Vec<Annotation>)> {
+    if let Some(draft_op) = draft {
+        if is_pixel_effect(draft_op) {
+            let mut baked = ops.to_vec();
+            baked.push(draft_op.clone());
+            return Some((ops.len(), true, baked));
+        }
+    }
+    let last_pixel = ops.iter().rposition(is_pixel_effect)?;
+    let prefix = last_pixel + 1;
+    Some((prefix, false, ops[..prefix].to_vec()))
+}
+
+fn render_pixel_bake_rgba(source: &Frame, baked_ops: &[Annotation], draft_baked: bool) -> Vec<u8> {
+    let mut rgba = source.rgba.clone();
+    let committed_end = if draft_baked {
+        baked_ops.len().saturating_sub(1)
+    } else {
+        baked_ops.len()
+    };
+    for op in &baked_ops[..committed_end] {
+        if op.is_exportable() {
+            let _ = crate::annotate::raster::apply_annotation(
+                &mut rgba,
+                source.width,
+                source.height,
+                source.scale,
+                op,
+            );
+        }
+    }
+    if draft_baked {
+        if let Some(draft_op) = baked_ops.last() {
+            let _ = crate::annotate::raster::apply_annotation(
+                &mut rgba,
+                source.width,
+                source.height,
+                source.scale,
+                draft_op,
+            );
+        }
+    }
+    rgba
 }
 
 /// 撤销一次变换所需的逆映射；`width`/`height` 是变换后的帧尺寸。
@@ -1177,6 +1222,15 @@ pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
             canvas(ui, view, &mut commands);
         });
 
+    if view.defaults_dirty && !view.editor.custom_color_dragging {
+        view.defaults_dirty = false;
+        let after_defaults = view.editor.style.to_defaults();
+        if after_defaults != view.defaults {
+            view.defaults = after_defaults.clone();
+            commands.push(PreviewCommand::SaveAnnotationDefaults(after_defaults));
+        }
+    }
+
     view.focused = root.ctx().memory(|memory| memory.focused());
 
     if close {
@@ -1214,6 +1268,8 @@ fn keyboard(
             view.dirty = true;
         } else if view.editor.custom_color_open {
             view.editor.custom_color_open = false;
+            view.editor.custom_color_dragging = false;
+            view.editor.commit_style_draft();
             view.dirty = true;
         } else if view.editor.selected_index().is_some() {
             view.editor.clear_selection();
@@ -2362,8 +2418,8 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
 
     let annotations = view.editor.annotations();
     let draft = view.editor.draft_annotation();
-    let pixel_baked = view.update_pixel_preview(ui.ctx(), &annotations, draft.as_ref());
-    let active_texture = if pixel_baked {
+    let pixel_bake = view.update_pixel_preview(ui.ctx(), &annotations, draft.as_ref());
+    let active_texture = if pixel_bake.is_some() {
         view.baked_texture.as_ref().or(view.texture.as_ref())
     } else {
         view.texture.as_ref()
@@ -2429,7 +2485,7 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         painter.galley(badge_rect.min + Vec2::new(6.0, 3.0), galley, palette.on_accent);
     }
 
-    // 标注与草稿（马赛克/模糊/放大镜/擦除已在底图纹理烘焙时跳过灰色占位块）。
+    // 标注与草稿：像素类前缀已按原始 Z-order 烘焙进底图纹理，此处仅叠加其后的非像素图元与选中框/手柄。
     paint_annotations_with_options(
         &painter,
         view_transform,
@@ -2439,7 +2495,7 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
             .selected_index()
             .map(|index| (index, palette.accent)),
         view_transform.scale,
-        pixel_baked,
+        pixel_bake.map_or((0, false), |bake| (bake.baked_prefix, bake.draft_baked)),
     );
     if view.ocr.open {
         super::ocr::paint_highlights(&painter, view_transform, &view.ocr, palette.accent);
@@ -2803,11 +2859,18 @@ fn floating_style_capsule(
                             view.style_touched = true;
                             let after_defaults = view.editor.style.to_defaults();
                             if after_defaults != before_defaults {
-                                commands
-                                    .push(PreviewCommand::SaveAnnotationDefaults(after_defaults));
+                                view.defaults_dirty = true;
                             }
                         }
                         view.dirty = true;
+                    }
+                    if view.defaults_dirty && !view.editor.custom_color_dragging {
+                        view.defaults_dirty = false;
+                        let after_defaults = view.editor.style.to_defaults();
+                        if after_defaults != view.defaults {
+                            view.defaults = after_defaults.clone();
+                            commands.push(PreviewCommand::SaveAnnotationDefaults(after_defaults));
+                        }
                     }
                 });
         });
@@ -3020,7 +3083,8 @@ fn interaction(
                 view.dirty = true;
             }
         }
-        if response.drag_stopped_by(egui::PointerButton::Primary) && view.ocr.finish_marquee() {
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            let _ = view.ocr.finish_marquee();
             view.dirty = true;
         }
         if response.clicked() {
@@ -3086,7 +3150,8 @@ fn interaction(
             view.editor.pointer_move_with_shift(x, y, shift);
         }
     }
-    if response.drag_stopped_by(egui::PointerButton::Primary) && view.editor.pointer_up() {
+    if response.drag_stopped_by(egui::PointerButton::Primary) {
+        let _ = view.editor.pointer_up();
         view.dirty = true;
     }
     if response.clicked() {
@@ -3098,6 +3163,7 @@ fn interaction(
             {
                 PointerFlow::Drafting => {
                     view.editor.pointer_up();
+                    view.dirty = true;
                 }
                 PointerFlow::Text | PointerFlow::Placed => view.dirty = true,
                 PointerFlow::Ignored => {

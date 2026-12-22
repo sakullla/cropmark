@@ -226,6 +226,7 @@ pub struct AnnotationEditor {
     pub rect_filled: bool,
     pub text_background: bool,
     pub custom_color_open: bool,
+    pub custom_color_dragging: bool,
     pub custom_color_input: String,
     pub text: Option<TextDraft>,
     /// 文本输入框上一帧是否持有焦点；用于失焦自动提交。
@@ -275,6 +276,7 @@ impl AnnotationEditor {
             rect_filled: false,
             text_background: false,
             custom_color_open: false,
+            custom_color_dragging: false,
             custom_color_input: style.color.clone(),
             text: None,
             text_focus: false,
@@ -382,6 +384,7 @@ impl AnnotationEditor {
         self.selected = None;
         self.more_open = false;
         self.custom_color_open = false;
+        self.custom_color_dragging = false;
         self.text = None;
         self.text_focus = false;
         self.dirty = true;
@@ -758,25 +761,13 @@ impl AnnotationEditor {
 
     /// 就地修改选中图元的颜色并推入单步撤销。
     pub fn set_selected_color(&mut self, next_color: &str) -> bool {
-        self.mutate_selected(|op| match op {
-            Annotation::Arrow { color, .. }
-            | Annotation::Line { color, .. }
-            | Annotation::Rect { color, .. }
-            | Annotation::Ellipse { color, .. }
-            | Annotation::Highlighter { color, .. }
-            | Annotation::Pen { color, .. }
-            | Annotation::Text { color, .. }
-            | Annotation::Number { color, .. }
-            | Annotation::Bubble { color, .. }
-            | Annotation::Magnifier { color, .. } => {
-                if color.eq_ignore_ascii_case(next_color) {
-                    false
-                } else {
-                    *color = next_color.to_owned();
-                    true
-                }
-            }
-            _ => false,
+        self.mutate_selected(|op| set_annotation_color(op, next_color))
+    }
+
+    /// 连续拖动自定义取色器时实时预览选中图元颜色，`commit` 为真时合并提交单步撤销。
+    pub fn edit_selected_color_live(&mut self, next_color: &str, commit: bool) -> bool {
+        self.edit_selected_slider(true, !commit, commit, |op| {
+            set_annotation_color(op, next_color)
         })
     }
 
@@ -1002,7 +993,7 @@ impl AnnotationEditor {
         applied
     }
 
-    fn commit_style_draft(&mut self) -> bool {
+    pub fn commit_style_draft(&mut self) -> bool {
         let Some((index, before)) = self.style_draft.take() else {
             return false;
         };
@@ -1346,6 +1337,7 @@ impl AnnotationEditor {
         }
         self.drag = None;
         self.more_open = false;
+        self.custom_color_dragging = false;
         self.dirty = true;
     }
 
@@ -2477,6 +2469,29 @@ pub fn bounds_of(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
+fn set_annotation_color(op: &mut Annotation, next_color: &str) -> bool {
+    match op {
+        Annotation::Arrow { color, .. }
+        | Annotation::Line { color, .. }
+        | Annotation::Rect { color, .. }
+        | Annotation::Ellipse { color, .. }
+        | Annotation::Highlighter { color, .. }
+        | Annotation::Pen { color, .. }
+        | Annotation::Text { color, .. }
+        | Annotation::Number { color, .. }
+        | Annotation::Bubble { color, .. }
+        | Annotation::Magnifier { color, .. } => {
+            if color.eq_ignore_ascii_case(next_color) {
+                false
+            } else {
+                *color = next_color.to_owned();
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3069,5 +3084,35 @@ mod tests {
         assert!(editor.select_at(105.0, 105.0));
         assert!(editor.set_selected_text_background(false));
         assert!(matches!(editor.ops[1], Annotation::Text { background: false, .. }));
+    }
+
+    #[test]
+    fn custom_color_live_drag_coalesces_into_single_undo_step() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Rect);
+        editor.pointer_down(10.0, 10.0);
+        editor.pointer_move(80.0, 60.0);
+        assert!(editor.pointer_up());
+        let original = match &editor.ops[0] {
+            Annotation::Rect { color, .. } => color.clone(),
+            other => panic!("expected rect, got {other:?}"),
+        };
+        assert!(editor.select_at(20.0, 20.0));
+        let undo_before = editor.undo.len();
+
+        // 拖动期间连续更新多种颜色，不得每帧推入撤销快照。
+        assert!(editor.edit_selected_color_live("#112233", false));
+        assert!(editor.edit_selected_color_live("#445566", false));
+        assert!(editor.edit_selected_color_live("#778899", false));
+        assert_eq!(editor.undo.len(), undo_before);
+
+        // 松手/确认提交单步撤销，撤销一次即还原到初始颜色。
+        assert!(editor.commit_style_draft());
+        assert_eq!(editor.undo.len(), undo_before + 1);
+        assert!(editor.undo());
+        match &editor.ops[0] {
+            Annotation::Rect { color, .. } => assert_eq!(color, &original),
+            other => panic!("expected rect, got {other:?}"),
+        }
     }
 }

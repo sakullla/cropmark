@@ -140,6 +140,8 @@ pub struct OcrPanel {
     pub selected: Option<usize>,
     /// 画布框选或点选命中的所有文本块下标（按阅读顺序排列）。
     pub selected_spans: Vec<usize>,
+    /// 右侧全文只读文本框内用户自由拖选的子串或跨行片段。
+    pub panel_selection: Option<String>,
     /// 画布框选进行中的拖拽矩形（帧坐标：起点与当前点）。
     pub marquee: Option<((f64, f64), (f64, f64))>,
     pub focus_search: bool,
@@ -185,6 +187,7 @@ impl OcrPanel {
         self.current = None;
         self.selected = None;
         self.selected_spans.clear();
+        self.panel_selection = None;
         self.marquee = None;
         self.dirty = true;
     }
@@ -209,6 +212,7 @@ impl OcrPanel {
         self.current = None;
         self.selected = None;
         self.selected_spans.clear();
+        self.panel_selection = None;
         self.marquee = None;
         self.dirty = true;
     }
@@ -228,6 +232,9 @@ impl OcrPanel {
                 OcrState::Idle
             };
             self.marquee = None;
+            if self.state == OcrState::Ready && !self.query.trim().is_empty() {
+                self.run_search();
+            }
             self.dirty = true;
         }
     }
@@ -253,6 +260,7 @@ impl OcrPanel {
         };
         self.selected = None;
         self.selected_spans.clear();
+        self.panel_selection = None;
         self.marquee = None;
         self.run_search();
         self.dirty = true;
@@ -264,6 +272,7 @@ impl OcrPanel {
         self.current = None;
         self.selected = None;
         self.selected_spans.clear();
+        self.panel_selection = None;
         self.marquee = None;
         self.dirty = true;
     }
@@ -283,6 +292,7 @@ impl OcrPanel {
         }
         self.selected = None;
         self.selected_spans.clear();
+        self.panel_selection = None;
         self.marquee = None;
         self.run_search();
         self.dirty = true;
@@ -309,6 +319,7 @@ impl OcrPanel {
 
     pub fn set_query(&mut self, query: String) {
         self.query = query;
+        self.panel_selection = None;
         self.run_search();
     }
 
@@ -320,6 +331,7 @@ impl OcrPanel {
             .current
             .map_or(0, |index| (index + 1) % self.matches.len());
         self.current = Some(next);
+        self.panel_selection = None;
         self.dirty = true;
     }
 
@@ -332,6 +344,7 @@ impl OcrPanel {
             .current
             .map_or(len - 1, |index| (index + len - 1) % len);
         self.current = Some(next);
+        self.panel_selection = None;
         self.dirty = true;
     }
 
@@ -341,8 +354,14 @@ impl OcrPanel {
             .map(|m| m.fragment.as_str())
     }
 
-    /// 复制所选：画布框选/点选的文本块优先（按阅读顺序拼接），其次是搜索命中的整行。
+    /// 复制所选：优先右侧全文框自由拖选子串，其次画布框选/点选文本块（按阅读顺序拼接），
+    /// 最后是搜索命中的整行。
     pub fn selected_text(&self) -> Option<String> {
+        if let Some(text) = self.panel_selection.as_deref() {
+            if !text.trim().is_empty() {
+                return Some(text.to_owned());
+            }
+        }
         if let Some(doc) = self.document.as_ref() {
             if !self.selected_spans.is_empty() {
                 let joined = hit::join_spans(&doc.spans, &self.selected_spans);
@@ -365,6 +384,28 @@ impl OcrPanel {
             .map(str::to_owned)
     }
 
+    /// 面板某一行是否应呈选中高亮（搜索当前命中，或命中画布单选/框选多块中的任一块）。
+    pub fn is_line_selected(&self, line: &str) -> bool {
+        if self
+            .current_fragment()
+            .is_some_and(|fragment| fragment.trim() == line.trim())
+        {
+            return true;
+        }
+        let Some(doc) = self.document.as_ref() else {
+            return false;
+        };
+        let matches_span = |idx: usize| {
+            doc.spans
+                .get(idx)
+                .map(|span| span.text.trim())
+                .filter(|text| !text.is_empty())
+                .is_some_and(|span_text| line.contains(span_text))
+        };
+        self.selected.is_some_and(matches_span)
+            || self.selected_spans.iter().copied().any(matches_span)
+    }
+
     pub fn all_text(&self) -> Option<String> {
         let text = self.full_text();
         let trimmed = text.trim();
@@ -380,6 +421,7 @@ impl OcrPanel {
         if valid {
             self.selected = Some(index);
             self.selected_spans = vec![index];
+            self.panel_selection = None;
             self.dirty = true;
         }
     }
@@ -389,6 +431,7 @@ impl OcrPanel {
         if self.document.is_none() {
             return;
         }
+        self.panel_selection = None;
         self.marquee = Some(((x, y), (x, y)));
         self.dirty = true;
     }
@@ -411,6 +454,7 @@ impl OcrPanel {
         let hits = hit::hit_rect(&document.spans, rect);
         self.selected = hits.first().copied();
         self.selected_spans = hits;
+        self.panel_selection = None;
         self.dirty = true;
     }
 
@@ -433,7 +477,8 @@ impl OcrPanel {
         };
         let hit = hit::hit_point(&document.spans, x, y);
         let next_spans: Vec<usize> = hit.into_iter().collect();
-        if hit != self.selected || next_spans != self.selected_spans {
+        let cleared_panel = self.panel_selection.take().is_some();
+        if hit != self.selected || next_spans != self.selected_spans || cleared_panel {
             self.selected = hit;
             self.selected_spans = next_spans;
             self.dirty = true;
@@ -849,20 +894,59 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
             .size(13.0)
             .color(palette.ink),
     );
-    let selected_span_text = panel
-        .selected
-        .and_then(|idx| panel.document.as_ref().and_then(|doc| doc.spans.get(idx)))
-        .map(|span| span.text.trim().to_owned())
-        .filter(|text| !text.is_empty());
+    // 全文只读可选文本区：支持光标拖选任意子串/跨行片段与 Ctrl/Cmd+C 直接复制。
+    let full_text = panel.full_text();
+    let full_text_height = (ui.available_height() * 0.4).clamp(72.0, 140.0);
+    EguiFrame::new()
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0, palette.line))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("ocr-full-text-scroll")
+                .auto_shrink([false, true])
+                .max_height(full_text_height)
+                .show(ui, |ui| {
+                    let mut read_only = full_text.as_str();
+                    let output = egui::TextEdit::multiline(&mut read_only)
+                        .id(ui.make_persistent_id("ocr-full-text"))
+                        .frame(EguiFrame::NONE)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(3)
+                        .hint_text(i18n::t("preview.ocr_panel.text"))
+                        .show(ui);
+                    if let Some(range) = output.cursor_range {
+                        let chars = range.as_sorted_char_range();
+                        let start: usize = chars.start.into();
+                        let end: usize = chars.end.into();
+                        if start < end {
+                            let picked: String = full_text
+                                .chars()
+                                .skip(start)
+                                .take(end - start)
+                                .collect();
+                            if !picked.trim().is_empty()
+                                && (output.response.has_focus()
+                                    || output.response.dragged()
+                                    || output.response.clicked())
+                                && panel.panel_selection.as_deref() != Some(picked.as_str())
+                            {
+                                panel.panel_selection = Some(picked);
+                                panel.dirty = true;
+                            }
+                        } else if output.response.has_focus() && panel.panel_selection.is_some() {
+                            panel.panel_selection = None;
+                            panel.dirty = true;
+                        }
+                    }
+                });
+        });
+
     design::results(ui, |ui| {
         let copy_tip = i18n::t("preview.action.copy");
         for line in &lines {
-            let selected = panel
-                .current_fragment()
-                .is_some_and(|fragment| fragment.trim() == line.trim())
-                || selected_span_text
-                    .as_deref()
-                    .is_some_and(|span_text| line.contains(span_text));
+            let selected = panel.is_line_selected(line);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let text_w = (ui.available_width() - 32.0).max(80.0);
@@ -1060,5 +1144,35 @@ mod tests {
         assert_eq!(panel.current_match_span_index(), Some(1));
         let second = panel.current_match_focus_point().unwrap();
         assert!(second.y > first.y);
+    }
+
+    #[test]
+    fn multi_span_marquee_highlights_every_covered_panel_line() {
+        let mut panel = OcrPanel::new();
+        panel.set_document(document());
+        panel.begin_marquee(5.0, 5.0);
+        panel.update_marquee(140.0, 65.0);
+        assert!(panel.finish_marquee());
+        let lines = panel.lines();
+        assert_eq!(lines.len(), 2);
+        assert!(panel.is_line_selected(&lines[0]));
+        assert!(
+            panel.is_line_selected(&lines[1]),
+            "框选跨越多行时右侧面板所有对应行均应高亮"
+        );
+    }
+
+    #[test]
+    fn cancel_restores_existing_document_search_matches() {
+        let mut panel = OcrPanel::new();
+        panel.set_document(document());
+        panel.set_query("world".into());
+        assert_eq!(panel.matches.len(), 1);
+        panel.start();
+        assert!(panel.matches.is_empty());
+        panel.cancel();
+        assert_eq!(panel.state, OcrState::Ready);
+        assert_eq!(panel.matches.len(), 1);
+        assert_eq!(panel.current, Some(0));
     }
 }

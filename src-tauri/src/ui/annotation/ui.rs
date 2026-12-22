@@ -70,11 +70,13 @@ pub fn paint_annotations(
     selection: Option<(usize, Color32)>,
     scale: f32,
 ) {
-    paint_annotations_with_options(painter, view, ops, draft, selection, scale, false);
+    paint_annotations_with_options(painter, view, ops, draft, selection, scale, (0, false));
 }
 
-/// 分层绘制图元列表：`skip_pixel_ops` 为真时跳过已由 `annotate::raster` 烘焙进底图纹理的
-/// 像素类图元（马赛克/模糊/放大镜/擦除），避免灰色占位块遮盖真实像素效果。
+/// 分层绘制图元列表：`baked = (baked_prefix, skip_draft_pixel_fill)` 指定
+/// `ops[..baked_prefix]` 已按原始 Z-order 由 `annotate::raster` 烘焙进底图纹理，
+/// 此处仅绘制其后的非像素图元；当 `skip_draft_pixel_fill` 为真时像素类草稿仅绘制轻量边框参考线，
+/// 选中框与手柄始终基于完整 `ops` 叠在最上层。
 pub fn paint_annotations_with_options(
     painter: &Painter,
     view: FrameView,
@@ -82,13 +84,15 @@ pub fn paint_annotations_with_options(
     draft: Option<&Annotation>,
     selection: Option<(usize, Color32)>,
     scale: f32,
-    skip_pixel_ops: bool,
+    baked: (usize, bool),
 ) {
-    for op in ops {
-        paint_annotation_ex(painter, view, op, scale, false, skip_pixel_ops);
+    let (baked_prefix, skip_draft_pixel_fill) = baked;
+    let start = baked_prefix.min(ops.len());
+    for op in &ops[start..] {
+        paint_annotation_ex(painter, view, op, scale, false, false);
     }
     if let Some(draft) = draft {
-        paint_annotation_ex(painter, view, draft, scale, true, skip_pixel_ops);
+        paint_annotation_ex(painter, view, draft, scale, true, skip_draft_pixel_fill);
     }
     if let Some((index, color)) = selection {
         if let Some(op) = ops.get(index) {
@@ -884,21 +888,175 @@ fn custom_color_trigger(
         .on_hover_text(label)
 }
 
+#[derive(Debug, Default)]
+struct CustomColorUpdate {
+    color: Option<String>,
+    dragging: bool,
+    committed: bool,
+}
+
+fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = f32::from(r) / 255.0;
+    let gf = f32::from(g) / 255.0;
+    let bf = f32::from(b) / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let h = if delta <= f32::EPSILON {
+        0.0
+    } else if (max - rf).abs() <= f32::EPSILON {
+        (((gf - bf) / delta).rem_euclid(6.0)) / 6.0
+    } else if (max - gf).abs() <= f32::EPSILON {
+        ((bf - rf) / delta + 2.0) / 6.0
+    } else {
+        ((rf - gf) / delta + 4.0) / 6.0
+    };
+    let s = if max <= f32::EPSILON { 0.0 } else { delta / max };
+    (h.clamp(0.0, 1.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (rf, gf, bf) = match h.floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        ((rf + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((gf + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((bf + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn paint_sv_square(ui: &mut Ui, hue: f32, sat: &mut f32, val: &mut f32) -> Response {
+    let palette = Palette::from_ui(ui);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(190.0, 108.0), Sense::click_and_drag());
+    let mut mesh = egui::Mesh::default();
+    const STEPS: usize = 8;
+    for iy in 0..=STEPS {
+        let vy = 1.0 - iy as f32 / STEPS as f32;
+        let y = egui::lerp(rect.top()..=rect.bottom(), iy as f32 / STEPS as f32);
+        for ix in 0..=STEPS {
+            let sx = ix as f32 / STEPS as f32;
+            let x = egui::lerp(rect.left()..=rect.right(), sx);
+            let [r, g, b] = hsv_to_rgb(hue, sx, vy);
+            mesh.colored_vertex(Pos2::new(x, y), Color32::from_rgb(r, g, b));
+        }
+    }
+    let stride = STEPS + 1;
+    for iy in 0..STEPS {
+        for ix in 0..STEPS {
+            let i00 = (iy * stride + ix) as u32;
+            let i10 = i00 + 1;
+            let i01 = i00 + stride as u32;
+            let i11 = i01 + 1;
+            mesh.add_triangle(i00, i10, i11);
+            mesh.add_triangle(i00, i11, i01);
+        }
+    }
+    ui.painter().add(mesh);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, palette.line_strong),
+        StrokeKind::Inside,
+    );
+    if response.clicked() || response.dragged() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            *sat = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            *val = (1.0 - (pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        }
+    }
+    let handle = Pos2::new(
+        rect.left() + *sat * rect.width(),
+        rect.top() + (1.0 - *val) * rect.height(),
+    );
+    ui.painter().circle_stroke(handle, 5.5, Stroke::new(2.0, Color32::WHITE));
+    ui.painter()
+        .circle_stroke(handle, 6.8, Stroke::new(1.0, Color32::from_black_alpha(150)));
+    response.on_hover_cursor(egui::CursorIcon::Crosshair)
+}
+
+fn paint_hue_bar(ui: &mut Ui, hue: &mut f32) -> Response {
+    let palette = Palette::from_ui(ui);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(190.0, 14.0), Sense::click_and_drag());
+    let mut mesh = egui::Mesh::default();
+    const STOPS: usize = 6;
+    for i in 0..=STOPS {
+        let t = i as f32 / STOPS as f32;
+        let x = egui::lerp(rect.left()..=rect.right(), t);
+        let [r, g, b] = hsv_to_rgb(t, 1.0, 1.0);
+        let c = Color32::from_rgb(r, g, b);
+        mesh.colored_vertex(Pos2::new(x, rect.top()), c);
+        mesh.colored_vertex(Pos2::new(x, rect.bottom()), c);
+    }
+    for i in 0..STOPS {
+        let base = (i * 2) as u32;
+        mesh.add_triangle(base, base + 2, base + 3);
+        mesh.add_triangle(base, base + 3, base + 1);
+    }
+    ui.painter().add(mesh);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, palette.line_strong),
+        StrokeKind::Inside,
+    );
+    if response.clicked() || response.dragged() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            *hue = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        }
+    }
+    let hx = rect.left() + *hue * rect.width();
+    let thumb = Rect::from_center_size(Pos2::new(hx, rect.center().y), Vec2::new(8.0, 16.0));
+    ui.painter().rect(
+        thumb,
+        CornerRadius::same(3),
+        Color32::WHITE,
+        Stroke::new(1.0, Color32::from_black_alpha(150)),
+        StrokeKind::Inside,
+    );
+    response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+}
+
 fn custom_color_popover(
     ui: &mut Ui,
     anchor: Rect,
     current_hex: &str,
     draft_hex: &mut String,
     open: &mut bool,
-) -> Option<String> {
+    was_dragging: bool,
+) -> CustomColorUpdate {
     if !*open {
-        return None;
+        return CustomColorUpdate {
+            color: None,
+            dragging: false,
+            committed: was_dragging,
+        };
     }
-    let mut picked: Option<String> = None;
+    let mut update = CustomColorUpdate::default();
     let palette = Palette::from_ui(ui);
-    let mut srgb = match crate::annotate::parse_hex_color(current_hex) {
+    let srgb = match crate::annotate::parse_hex_color(current_hex) {
         Some([r, g, b, _]) => [r, g, b],
         None => [0xe1, 0x1d, 0x48],
+    };
+    let (derived_h, mut sat, mut val) = rgb_to_hsv(srgb[0], srgb[1], srgb[2]);
+    let hue_id = egui::Id::unique("preview-custom-color-hue");
+    let mut hue = if sat <= 0.001 || val <= 0.001 {
+        ui.ctx()
+            .data(|data| data.get_temp::<f32>(hue_id))
+            .unwrap_or(derived_h)
+    } else {
+        derived_h
     };
     egui::Area::new(egui::Id::unique("preview-custom-color-popover"))
         .pivot(Align2::CENTER_BOTTOM)
@@ -910,7 +1068,7 @@ fn custom_color_popover(
                 .corner_radius(CornerRadius::same(11))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
-                    ui.set_width(210.0);
+                    ui.set_width(194.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
                     ui.horizontal(|ui| {
                         ui.label(
@@ -924,46 +1082,82 @@ fn custom_color_popover(
                                 .clicked()
                             {
                                 *open = false;
+                                update.committed = true;
                             }
                         });
                     });
-                    let mut rgb_f = Color32::from_rgb(srgb[0], srgb[1], srgb[2]);
-                    if egui::color_picker::color_picker_color32(
-                        ui,
-                        &mut rgb_f,
-                        egui::color_picker::Alpha::Opaque,
-                    ) {
-                        srgb = [rgb_f.r(), rgb_f.g(), rgb_f.b()];
-                        let hex = format!("#{:02x}{:02x}{:02x}", srgb[0], srgb[1], srgb[2]);
+                    let prev = (hue, sat, val);
+                    let sv_resp = paint_sv_square(ui, hue, &mut sat, &mut val);
+                    let hue_resp = paint_hue_bar(ui, &mut hue);
+                    ui.ctx().data_mut(|data| data.insert_temp(hue_id, hue));
+                    let pointer_down = ui.input(|input| input.pointer.primary_down());
+                    let picker_dragging = sv_resp.dragged() || hue_resp.dragged();
+                    let picker_stopped = sv_resp.drag_stopped() || hue_resp.drag_stopped();
+                    let picker_interacted =
+                        sv_resp.clicked() || hue_resp.clicked() || picker_dragging;
+                    if picker_interacted
+                        && ((hue - prev.0).abs() > 1e-4
+                            || (sat - prev.1).abs() > 1e-4
+                            || (val - prev.2).abs() > 1e-4)
+                    {
+                        let [r, g, b] = hsv_to_rgb(hue, sat, val);
+                        let hex = format!("#{r:02x}{g:02x}{b:02x}");
                         *draft_hex = hex.clone();
-                        picked = Some(hex);
+                        update.color = Some(hex);
+                    }
+                    if picker_dragging || (was_dragging && pointer_down) {
+                        update.dragging = true;
+                    } else if picker_stopped
+                        || (was_dragging && !pointer_down)
+                        || sv_resp.clicked()
+                        || hue_resp.clicked()
+                    {
+                        update.committed = true;
                     }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        let (swatch_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                        let live_color = color(draft_hex.trim());
+                        ui.painter().circle_filled(swatch_rect.center(), 8.0, live_color);
+                        ui.painter().circle_stroke(
+                            swatch_rect.center(),
+                            8.0,
+                            Stroke::new(1.0, palette.line_strong),
+                        );
                         let input = ui.add(
                             egui::TextEdit::singleline(draft_hex)
-                                .desired_width(110.0)
+                                .desired_width(88.0)
+                                .hint_text("#rrggbb")
                                 .font(egui::TextStyle::Monospace),
                         );
                         if input.changed() {
                             if let Some([r, g, b, _]) =
                                 crate::annotate::parse_hex_color(draft_hex.trim())
                             {
-                                picked = Some(format!("#{r:02x}{g:02x}{b:02x}"));
+                                update.color = Some(format!("#{r:02x}{g:02x}{b:02x}"));
+                                update.dragging = false;
+                                update.committed = true;
                             }
                         }
                         if ui.button(crate::i18n::t("preview.crop.confirm")).clicked() {
                             if let Some([r, g, b, _]) =
                                 crate::annotate::parse_hex_color(draft_hex.trim())
                             {
-                                picked = Some(format!("#{r:02x}{g:02x}{b:02x}"));
+                                update.color = Some(format!("#{r:02x}{g:02x}{b:02x}"));
                             }
+                            update.dragging = false;
+                            update.committed = true;
                             *open = false;
                         }
                     });
                 });
         });
-    picked
+    if !*open {
+        update.dragging = false;
+        update.committed = true;
+    }
+    update
 }
 
 fn capsule_divider(ui: &mut Ui) {
@@ -1143,25 +1337,39 @@ fn selected_style_panel_ui(
                     && editor.set_selected_color(preset)
                 {
                     editor.custom_color_open = false;
+                    editor.custom_color_dragging = false;
                     changed = true;
                 }
             }
             let trigger = custom_color_trigger(ui, current_color, editor.custom_color_open);
             if trigger.clicked() {
                 editor.custom_color_open = !editor.custom_color_open;
+                if !editor.custom_color_open {
+                    editor.custom_color_dragging = false;
+                    editor.commit_style_draft();
+                }
                 editor.custom_color_input = current_color.to_owned();
                 editor.mark_dirty();
             }
-            if let Some(hex) = custom_color_popover(
+            let was_open = editor.custom_color_open;
+            let update = custom_color_popover(
                 ui,
                 trigger.rect,
                 current_color,
                 &mut editor.custom_color_input,
                 &mut editor.custom_color_open,
-            ) {
-                if editor.set_selected_color(&hex) {
+                editor.custom_color_dragging,
+            );
+            editor.custom_color_dragging = update.dragging;
+            if let Some(hex) = update.color {
+                if editor.edit_selected_color_live(&hex, !update.dragging) {
                     changed = true;
                 }
+            }
+            if (update.committed || (was_open && !editor.custom_color_open))
+                && editor.commit_style_draft()
+            {
+                changed = true;
             }
         }
 
@@ -1432,6 +1640,7 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                 if color_swatch(ui, preset, selected, &color_prefix).clicked() {
                     editor.style.color = preset.to_owned();
                     editor.custom_color_open = false;
+                    editor.custom_color_dragging = false;
                     editor.mark_dirty();
                     changed = true;
                 }
@@ -1440,16 +1649,22 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
             let trigger = custom_color_trigger(ui, &current_color, editor.custom_color_open);
             if trigger.clicked() {
                 editor.custom_color_open = !editor.custom_color_open;
+                if !editor.custom_color_open {
+                    editor.custom_color_dragging = false;
+                }
                 editor.custom_color_input = current_color.clone();
                 editor.mark_dirty();
             }
-            if let Some(hex) = custom_color_popover(
+            let update = custom_color_popover(
                 ui,
                 trigger.rect,
                 &current_color,
                 &mut editor.custom_color_input,
                 &mut editor.custom_color_open,
-            ) {
+                editor.custom_color_dragging,
+            );
+            editor.custom_color_dragging = update.dragging;
+            if let Some(hex) = update.color {
                 if !editor.style.color.eq_ignore_ascii_case(&hex) {
                     editor.style.color = hex;
                     editor.mark_dirty();

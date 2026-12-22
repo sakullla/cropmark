@@ -1952,3 +1952,234 @@ fn style_panel_persists_annotation_defaults_and_exposes_pre_draw_mosaic_blur_sli
         )
         .is_some());
 }
+
+#[test]
+fn pixel_bake_preserves_annotation_z_order_identical_to_rasterize() {
+    let source = frame(120, 80);
+    let red_rect = Annotation::Rect {
+        x: 10.0,
+        y: 10.0,
+        width: 50.0,
+        height: 40.0,
+        color: "#ff0000".into(),
+        stroke_width: None,
+        filled: true,
+    };
+    let mosaic_over = Annotation::Mosaic {
+        x: 20.0,
+        y: 20.0,
+        width: 40.0,
+        height: 30.0,
+        block: 8,
+    };
+    let top_rect = rect(70.0, 10.0, 30.0, 30.0);
+    let ops = vec![red_rect.clone(), mosaic_over.clone(), top_rect];
+
+    let (baked_prefix, draft_baked, baked_ops) =
+        super::pixel_bake_plan(&ops, None).expect("应生成像素前缀烘焙计划");
+    assert_eq!(baked_prefix, 2);
+    assert!(!draft_baked);
+    assert_eq!(baked_ops, vec![red_rect, mosaic_over.clone()]);
+
+    let baked_rgba = super::render_pixel_bake_rgba(&source, &baked_ops, false);
+    let exported = crate::annotate::raster::rasterize(&source, &ops[..2]).unwrap();
+    assert_eq!(
+        baked_rgba, exported.rgba,
+        "前缀烘焙像素必须与 rasterize 导出逐字节一致"
+    );
+
+    let mosaic_only = crate::annotate::raster::rasterize(&source, &[mosaic_over]).unwrap();
+    assert_ne!(
+        baked_rgba, mosaic_only.rgba,
+        "马赛克之前的填充矩形必须已被烘焙并受马赛克作用，而非跳过后叠在最顶层"
+    );
+
+    // 像素草稿应把全部既有图元与该草稿按原顺序一并纳入前缀烘焙。
+    let draft_blur = Annotation::Blur {
+        x: 15.0,
+        y: 15.0,
+        width: 40.0,
+        height: 30.0,
+        sigma: 6.0,
+    };
+    let (draft_prefix, is_draft_baked, draft_baked_ops) =
+        super::pixel_bake_plan(&ops, Some(&draft_blur)).expect("像素草稿应生成烘焙计划");
+    assert_eq!(draft_prefix, ops.len());
+    assert!(is_draft_baked);
+    assert_eq!(draft_baked_ops.len(), ops.len() + 1);
+    assert_eq!(draft_baked_ops.last(), Some(&draft_blur));
+}
+
+#[test]
+fn preview_take_dirty_aggregates_subview_dirty_and_repaints_empty_ocr_marquee_release() {
+    let mut view = view_with(Vec::new());
+    view.show_ocr();
+    view.ocr.set_document(crate::ocr::OcrDocument {
+        spans: vec![crate::ocr::hit::TextSpan {
+            text: "左上角".into(),
+            x: 5.0,
+            y: 5.0,
+            width: 30.0,
+            height: 16.0,
+        }],
+        full_text: "左上角".into(),
+    });
+    let _ = view.take_dirty();
+    assert!(!view.take_dirty());
+
+    // 子视图单独置脏也必须通过 PreviewView::take_dirty() 上报。
+    view.editor.mark_dirty();
+    assert!(view.take_dirty());
+    assert!(!view.take_dirty());
+
+    view.qr.set_payload(crate::qr::QrPayload {
+        contents: vec!["https://example.com".into()],
+        codes: vec![crate::qr::QrCode {
+            text: "https://example.com".into(),
+            x: 10,
+            y: 10,
+            width: 30,
+            height: 30,
+        }],
+    });
+    assert!(view.take_dirty());
+    assert!(!view.take_dirty());
+
+    // 在 OCR 模式下于画布空白区域拖框并松手：marquee 清空且 take_dirty 必须返回 true。
+    let mut harness = harness(view);
+    harness.run_steps(2);
+    let canvas_rect = harness.state().0.canvas_rect;
+    let xform = harness.state().0.frame_view(canvas_rect);
+    let p0 = xform.to_screen(120.0, 70.0);
+    let p1 = xform.to_screen(180.0, 110.0);
+
+    harness.input_mut().events.push(egui::Event::PointerMoved(p0));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: p0,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerMoved(p1));
+    harness.step();
+    assert!(harness.state().0.ocr.marquee.is_some());
+    let _ = harness.state_mut().0.take_dirty();
+
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: p1,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    assert!(
+        harness.state().0.ocr.marquee.is_none(),
+        "空白处松手应清除半透明选框"
+    );
+    assert!(
+        harness.state_mut().0.take_dirty(),
+        "空白处结束框选必须触发重绘以擦除上一帧残留选框"
+    );
+}
+
+#[test]
+fn ocr_panel_provides_readonly_full_text_and_syncs_multiline_selection() {
+    let mut view = view_with(Vec::new());
+    view.show_ocr();
+    view.ocr.set_document(crate::ocr::OcrDocument {
+        spans: vec![
+            crate::ocr::hit::TextSpan {
+                text: "第一行 alpha".into(),
+                x: 10.0,
+                y: 10.0,
+                width: 90.0,
+                height: 18.0,
+            },
+            crate::ocr::hit::TextSpan {
+                text: "第二行 beta".into(),
+                x: 10.0,
+                y: 40.0,
+                width: 90.0,
+                height: 18.0,
+            },
+        ],
+        full_text: "第一行 alpha\n第二行 beta".into(),
+    });
+    // 模拟画布拖框跨两行选中。
+    view.ocr.begin_marquee(5.0, 5.0);
+    view.ocr.update_marquee(110.0, 65.0);
+    assert!(view.ocr.finish_marquee());
+    assert_eq!(view.ocr.selected_spans, vec![0, 1]);
+
+    let mut harness = harness(view);
+    harness.run_steps(2);
+    harness.check_accessibility();
+
+    // 右侧面板暴露只读多行全文文本框，允许拖选与复制但不可改写内容。
+    let full_text_box = harness.get_by_role(egui::accesskit::Role::MultilineTextInput);
+    assert_eq!(
+        full_text_box.value().as_deref(),
+        Some("第一行 alpha\n第二行 beta")
+    );
+    full_text_box.focus();
+    full_text_box.type_text("mutated");
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().0.ocr.full_text(),
+        "第一行 alpha\n第二行 beta",
+        "右侧全文选择区必须保持只读"
+    );
+
+    // 画布多行框选时，右侧面板两行均应呈选中高亮。
+    let lines = harness.state().0.ocr.lines();
+    assert!(lines.iter().all(|line| harness.state().0.ocr.is_line_selected(line)));
+}
+
+#[test]
+fn custom_color_drag_defers_defaults_persistence_until_commit() {
+    let mut harness = harness(view_with(Vec::new()));
+    harness.run_steps(2);
+
+    // 打开自定义取色弹窗并按住主键拖动色盘：视图标记待持久化，但拖动期间不得每帧落盘。
+    {
+        let view = &mut harness.state_mut().0;
+        view.editor.custom_color_open = true;
+        view.editor.custom_color_dragging = true;
+        view.editor.style.color = "#123456".into();
+        view.style_touched = true;
+        view.defaults_dirty = true;
+    }
+    let hold_pos = egui::pos2(10.0, 10.0);
+    harness.input_mut().events.push(egui::Event::PointerMoved(hold_pos));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: hold_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness.state_mut().0.editor.style.color = "#234567".into();
+    harness.step();
+    harness.check_accessibility();
+    assert!(
+        !commands(&harness)
+            .iter()
+            .any(|cmd| matches!(cmd, PreviewCommand::SaveAnnotationDefaults(_))),
+        "拖动自定义取色器过程中不得每帧触发 SaveAnnotationDefaults"
+    );
+
+    // 松开主键结束拖动后合并提交一次 SaveAnnotationDefaults（带最终颜色）。
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: hold_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run_steps(2);
+    let saves: Vec<_> = commands(&harness)
+        .into_iter()
+        .filter(|cmd| matches!(cmd, PreviewCommand::SaveAnnotationDefaults(d) if d.color == "#234567"))
+        .collect();
+    assert_eq!(saves.len(), 1, "松手后应合并发射一次 SaveAnnotationDefaults");
+}
