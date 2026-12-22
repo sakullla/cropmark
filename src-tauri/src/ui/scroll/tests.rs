@@ -370,3 +370,40 @@ fn scroll_preview_thumbnail_renders_cleanly_and_clears_on_reset() {
     assert_eq!(harness.state().0.preview_revision(), 0);
     assert!(harness.state().0.preview().is_none());
 }
+
+#[test]
+fn scroll_horizontal_preview_thumbnail_hugs_height_and_keeps_hint_visible() {
+    use crate::i18n::Language;
+
+    let mut view = ScrollView::new();
+    view.set_test_language(Language::En);
+    view.apply_status(Some(status(
+        "running",
+        CaptureAxis::Vertical,
+        1600,
+        240,
+        800,
+        true,
+    )));
+    // 矮宽横向缩略图（约 21px 高）：预览容器必须紧贴 draw_h，不得用 centered_and_justified 撑满
+    // ScrollArea 而把底部提示挤出可视区域。
+    view.apply_preview(Some(crate::capture::scroll::ScrollPreviewThumbnail {
+        revision: 4,
+        width: 320,
+        height: 24,
+        rgba: vec![160u8; 320 * 24 * 4],
+    }));
+    let mut harness = harness(view);
+    harness.run();
+
+    let finish_rect = harness
+        .get_by_label(&i18n::tr(Language::En, "scroll.finish"))
+        .rect();
+    let hint_rect = harness
+        .get_by_label(&i18n::tr(Language::En, "scroll.hint"))
+        .rect();
+    assert!(
+        hint_rect.max.y < finish_rect.min.y,
+        "horizontal preview must hug draw_h so hint {hint_rect:?} stays visible above footer {finish_rect:?}"
+    );
+}

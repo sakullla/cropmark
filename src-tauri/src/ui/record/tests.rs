@@ -1064,3 +1064,276 @@ fn border_recording_chrome_stays_outside_capture_rect() {
         }
     }
 }
+
+#[test]
+fn border_ready_drag_does_not_feedback_loop_when_overlay_origin_shifts() {
+    use crate::record::native_chrome::BORDER_LOGICAL;
+    use crate::record::RecordRegion;
+
+    let border = BORDER_LOGICAL as f32;
+    let run_frame = |ctx: &egui::Context,
+                     view: &mut BorderView,
+                     overlay_size: egui::Vec2,
+                     events: Vec<egui::Event>|
+     -> Vec<RecordCommand> {
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, overlay_size)),
+            events,
+            ..Default::default()
+        };
+        let mut emitted = Vec::new();
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    if let Some(commands) = border_ui(ui, view) {
+                        emitted.extend(commands);
+                    }
+                });
+        });
+        output.textures_delta.clear();
+        emitted
+    };
+
+    // 1. 无头/Wayland 路径（未注入 pointer_screen）：拖动 Move 后窗口原点随 place_record_overlay
+    // 平移，连续合成重绘在局部指针未变时绝不再发射 UpdateRegion。
+    {
+        let start = RecordRegion::new(200, 160, 400, 300);
+        let mut view = BorderView::new();
+        view.set_context(Some(crate::record::hud::HudRegion {
+            x: start.x,
+            y: start.y,
+            width: start.width,
+            height: start.height,
+            scale: 1.0,
+        }));
+        view.set_layout(
+            Some((1920, 1080)),
+            (f64::from(start.x) - f64::from(border), f64::from(start.y) - f64::from(border)),
+            (border, border, border, border),
+            true,
+        );
+        view.set_phase(Some(RecordingPhase::Ready));
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        let overlay_size = egui::vec2(start.width as f32 + border * 2.0, start.height as f32 + border * 2.0);
+        let center = egui::pos2(overlay_size.x * 0.5, overlay_size.y * 0.5);
+
+        // 首帧完成布局，把录制框矩形注册进 egui 命中树。
+        assert!(run_frame(&ctx, &mut view, overlay_size, Vec::new()).is_empty());
+
+        // 按下开始拖拽。
+        let cmds = run_frame(
+            &ctx,
+            &mut view,
+            overlay_size,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(cmds.is_empty(), "press alone should not move region");
+        assert!(view.is_ready_dragging());
+
+        // 指针右移 14px、下移 10px -> 发射一次 UpdateRegion。
+        let moved_local = center + egui::vec2(14.0, 10.0);
+        let cmds = run_frame(
+            &ctx,
+            &mut view,
+            overlay_size,
+            vec![egui::Event::PointerMoved(moved_local)],
+        );
+        let expected = RecordRegion::new(214, 170, 400, 300);
+        assert_eq!(cmds, vec![RecordCommand::UpdateRegion(expected)]);
+
+        // 模拟 place_record_overlay：窗口原点平移 (+14, +10)，随后两次合成重绘无新指针事件。
+        view.set_context(Some(crate::record::hud::HudRegion {
+            x: expected.x,
+            y: expected.y,
+            width: expected.width,
+            height: expected.height,
+            scale: 1.0,
+        }));
+        view.set_layout(
+            Some((1920, 1080)),
+            (
+                f64::from(expected.x) - f64::from(border),
+                f64::from(expected.y) - f64::from(border),
+            ),
+            (border, border, border, border),
+            true,
+        );
+        for frame in 0..3 {
+            let synthetic = run_frame(&ctx, &mut view, overlay_size, Vec::new());
+            assert!(
+                synthetic.is_empty(),
+                "synthetic redraw #{frame} after overlay_origin shift must not emit UpdateRegion, got {synthetic:?}"
+            );
+        }
+    }
+
+    // 2. 宿主事件同步屏幕坐标路径（set_pointer_screen）：拖拽 NorthWest 左上角既改变原点又改变尺寸；
+    // 合成重绘不发漂移命令，且在恒速拖动（局部坐标碰巧不变、仅屏幕坐标前进）时仍能持续平滑更新。
+    {
+        let start = RecordRegion::new(200, 160, 400, 300);
+        let origin0 = (
+            f64::from(start.x) - f64::from(border),
+            f64::from(start.y) - f64::from(border),
+        );
+        let mut view = BorderView::new();
+        view.set_context(Some(crate::record::hud::HudRegion {
+            x: start.x,
+            y: start.y,
+            width: start.width,
+            height: start.height,
+            scale: 1.0,
+        }));
+        view.set_layout(
+            Some((1920, 1080)),
+            origin0,
+            (border, border, border, border),
+            true,
+        );
+        view.set_phase(Some(RecordingPhase::Ready));
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        let overlay_size0 = egui::vec2(start.width as f32 + border * 2.0, start.height as f32 + border * 2.0);
+        let nw_local = egui::pos2(border, border);
+        let nw_screen0 = egui::pos2(origin0.0 as f32 + nw_local.x, origin0.1 as f32 + nw_local.y);
+        view.set_pointer_screen(Some(nw_screen0));
+
+        // 首帧完成布局，把录制框矩形注册进 egui 命中树。
+        assert!(run_frame(&ctx, &mut view, overlay_size0, Vec::new()).is_empty());
+
+        let cmds = run_frame(
+            &ctx,
+            &mut view,
+            overlay_size0,
+            vec![
+                egui::Event::PointerMoved(nw_local),
+                egui::Event::PointerButton {
+                    pos: nw_local,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(cmds.is_empty());
+
+        // 向右下方拖 20px, 12px 缩小左上角。
+        let step1_local = nw_local + egui::vec2(20.0, 12.0);
+        let step1_screen = nw_screen0 + egui::vec2(20.0, 12.0);
+        view.set_pointer_screen(Some(step1_screen));
+        let cmds = run_frame(
+            &ctx,
+            &mut view,
+            overlay_size0,
+            vec![egui::Event::PointerMoved(step1_local)],
+        );
+        let expected1 = RecordRegion::new(220, 172, 380, 288);
+        assert_eq!(cmds, vec![RecordCommand::UpdateRegion(expected1)]);
+
+        // 模拟 place_record_overlay 移窗并缩窗后触发合成重绘：无进一步 UpdateRegion。
+        let origin1 = (
+            f64::from(expected1.x) - f64::from(border),
+            f64::from(expected1.y) - f64::from(border),
+        );
+        let overlay_size1 = egui::vec2(
+            expected1.width as f32 + border * 2.0,
+            expected1.height as f32 + border * 2.0,
+        );
+        view.set_context(Some(crate::record::hud::HudRegion {
+            x: expected1.x,
+            y: expected1.y,
+            width: expected1.width,
+            height: expected1.height,
+            scale: 1.0,
+        }));
+        view.set_layout(
+            Some((1920, 1080)),
+            origin1,
+            (border, border, border, border),
+            true,
+        );
+        let synthetic = run_frame(&ctx, &mut view, overlay_size1, Vec::new());
+        assert!(
+            synthetic.is_empty(),
+            "synthetic redraw after NorthWest resize must not loop, got {synthetic:?}"
+        );
+
+        // 继续同速拖动 (+20, +12)：窗口局部坐标仍为 step1_local，但屏幕坐标前进。
+        let step2_screen = step1_screen + egui::vec2(20.0, 12.0);
+        view.set_pointer_screen(Some(step2_screen));
+        let cmds = run_frame(
+            &ctx,
+            &mut view,
+            overlay_size1,
+            vec![egui::Event::PointerMoved(step1_local)],
+        );
+        let expected2 = RecordRegion::new(240, 184, 360, 276);
+        assert_eq!(cmds, vec![RecordCommand::UpdateRegion(expected2)]);
+    }
+}
+
+#[test]
+fn ready_and_expanded_control_bounds_preserve_height_and_upward_placement_across_region_update() {
+    let _guard = lock_hud_context();
+    let monitor = crate::capture::geometry::MonitorGeom::from_physical("m", 0, 0, 1920, 640, 1.0);
+    // 区域贴近底部，控制条必须外置在区域上方并向上展开，绝不侵入捕获区。
+    let initial = crate::record::RecordRegion::new(240, 360, 600, 260);
+    set_hud_context(initial, monitor);
+
+    let settings = RecordingSettings::default();
+    let mut view = RecordView::new(settings);
+    view.sync(Some(status(RecordingPhase::Ready)), vec![], false, settings);
+    assert_eq!(view.desired_height(), READY_COMPACT_HEIGHT);
+
+    // 首次消费尺寸请求，缓存 last_requested_size = (420, 128)。
+    assert_eq!(
+        view.take_size_request(),
+        Some(egui::vec2(CONTROL_WIDTH, READY_COMPACT_HEIGHT))
+    );
+    assert_eq!(view.take_size_request(), None);
+
+    // 就绪态拖动/缩放录制框后，用 desired_height() 重新定位控制条应保留 128px 高度并向上贴合。
+    let resized = crate::record::RecordRegion::new(260, 340, 640, 280);
+    let plan = update_hud_region(resized).expect("updated plan");
+    assert_eq!(plan.capture, resized);
+    let (_, ready_y, ready_w, ready_h) =
+        control_bounds_for_height(view.desired_height()).expect("ready bounds");
+    assert_eq!(ready_w, f64::from(CONTROL_WIDTH));
+    assert_eq!(ready_h, f64::from(READY_COMPACT_HEIGHT));
+    assert!(
+        ready_y + ready_h <= f64::from(resized.y),
+        "ready control bar ({ready_y}..{}) must stay above resized capture top {}",
+        ready_y + ready_h,
+        resized.y
+    );
+
+    // 展开态下再次调整录制框：保留展开高度且依然向上对齐、不侵占捕获区。
+    view.set_expanded(true);
+    view.note("notice", false);
+    let expanded_h = view.desired_height();
+    assert!(expanded_h > READY_COMPACT_HEIGHT);
+    let resized2 = crate::record::RecordRegion::new(280, 350, 620, 260);
+    update_hud_region(resized2).expect("updated plan 2");
+    let (_, exp_y, _, exp_h) =
+        control_bounds_for_height(view.desired_height()).expect("expanded bounds");
+    assert_eq!(exp_h, f64::from(expanded_h));
+    assert!(
+        exp_y + exp_h <= f64::from(resized2.y),
+        "expanded control bar ({exp_y}..{}) must stay above capture top {}",
+        exp_y + exp_h,
+        resized2.y
+    );
+
+    clear_hud_context();
+}

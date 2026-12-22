@@ -515,7 +515,7 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::same(3))
                                     .show(ui, |ui| {
-                                        ui.centered_and_justified(|ui| {
+                                        ui.vertical_centered(|ui| {
                                             ui.add(
                                                 egui::Image::from_texture(handle)
                                                     .fit_to_exact_size(Vec2::new(draw_w, draw_h)),

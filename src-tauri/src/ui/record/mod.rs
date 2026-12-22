@@ -290,10 +290,16 @@ pub fn control_bounds_for_height(height: f32) -> Option<(f64, f64, f64, f64)> {
         return Some((mx, my, width, height));
     }
     let scale = context_monitor_scale(context);
+    let monitor_top = f64::from(context.monitor.physical_y) / scale;
+    let monitor_bottom =
+        f64::from(context.monitor.physical_y.saturating_add(context.monitor.physical_height as i32))
+            / scale;
     let display_top = (f64::from(context.monitor.physical_y) + f64::from(context.region.y)) / scale;
     let grow_up = y + planned_height <= display_top + 0.5;
     let y = if grow_up {
-        (y + planned_height - height).max(f64::from(context.monitor.physical_y) / scale)
+        (y + planned_height - height).max(monitor_top)
+    } else if y + height > monitor_bottom {
+        (monitor_bottom - height).max(monitor_top)
     } else {
         y
     };
@@ -696,7 +702,7 @@ impl RecordView {
         None
     }
 
-    fn desired_height(&self) -> f32 {
+    pub fn desired_height(&self) -> f32 {
         let base = if self.phase() == Some(RecordingPhase::Ready) {
             READY_COMPACT_HEIGHT
         } else {

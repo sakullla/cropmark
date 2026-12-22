@@ -1294,11 +1294,19 @@ impl NativeApp {
         if key == WindowKey::RecordControl {
             window_effects::set_content_protected(&window, true);
             self.record_control_user_moved = false;
-            place_record_control(&window);
             self.sync_record_view(key);
+            let desired_height = self.record_control_desired_height();
+            place_record_control(&window, desired_height);
         }
         if key == WindowKey::RecordOverlay {
             window_effects::set_content_protected(&window, true);
+            if let Some(view) = self
+                .views
+                .get_mut(&WindowKey::RecordOverlay)
+                .and_then(WindowView::record_border)
+            {
+                view.set_pointer_screen(None);
+            }
             place_record_overlay(&window);
             self.sync_record_border(key);
             let hittest = self.record_overlay_should_hit_test();
@@ -1692,14 +1700,22 @@ impl NativeApp {
             }
             if key == WindowKey::RecordControl {
                 window_effects::set_content_protected(&window, true);
-                place_record_control(&window);
                 self.sync_record_view(key);
+                let desired_height = self.record_control_desired_height();
+                place_record_control(&window, desired_height);
                 if self.record_control_needs_focus() {
                     window.focus_window();
                 }
             }
             if key == WindowKey::RecordOverlay {
                 window_effects::set_content_protected(&window, true);
+                if let Some(view) = self
+                    .views
+                    .get_mut(&WindowKey::RecordOverlay)
+                    .and_then(WindowView::record_border)
+                {
+                    view.set_pointer_screen(None);
+                }
                 place_record_overlay(&window);
                 self.sync_record_border(key);
                 let hittest = self.record_overlay_should_hit_test();
@@ -2256,6 +2272,15 @@ impl NativeApp {
         }
     }
 
+    fn record_control_desired_height(&self) -> Option<f32> {
+        self.views
+            .get(&WindowKey::RecordControl)
+            .and_then(|view| match view {
+                WindowView::Record(record) => Some(record.desired_height()),
+                _ => None,
+            })
+    }
+
     fn update_record_region(&mut self, region: crate::record::RecordRegion) {
         let Some(plan) = crate::ui::record::update_hud_region(region) else {
             return;
@@ -2268,8 +2293,9 @@ impl NativeApp {
             place_record_overlay(renderer.window());
         }
         if !self.record_control_user_moved {
+            let desired_height = self.record_control_desired_height();
             if let Some(renderer) = self.renderers.get(&WindowKey::RecordControl) {
-                place_record_control(renderer.window());
+                place_record_control(renderer.window(), desired_height);
             }
         }
         self.request_redraw(WindowKey::RecordOverlay);
@@ -5243,15 +5269,32 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             WindowEvent::RedrawRequested => self.redraw(event_loop, key),
             WindowEvent::CursorMoved { position, .. } => {
                 // 记录跨窗口的光标逻辑坐标：贴图沿光标位置创建，而 winit 的
-                // 事件循环没有全局光标查询接口。
-                if let Some(renderer) = self.renderers.get(&key) {
+                // 事件循环没有全局光标查询接口；同时向录屏边框同步事件时刻的
+                // 屏幕坐标，避免就绪态调框移动窗口后重绘出现坐标正反馈。
+                let screen = self.renderers.get(&key).and_then(|renderer| {
                     let window = renderer.window();
                     let scale = window.scale_factor().max(f64::EPSILON);
-                    if let Ok(origin) = window.outer_position() {
-                        self.last_cursor = Some((
+                    window.outer_position().ok().map(|origin| {
+                        (
                             (f64::from(origin.x) + position.x) / scale,
                             (f64::from(origin.y) + position.y) / scale,
-                        ));
+                        )
+                    })
+                });
+                if let Some(screen) = screen {
+                    self.last_cursor = Some(screen);
+                    if key == WindowKey::RecordOverlay {
+                        let pos = egui::pos2(screen.0 as f32, screen.1 as f32);
+                        let needs_redraw = self
+                            .views
+                            .get_mut(&WindowKey::RecordOverlay)
+                            .and_then(WindowView::record_border)
+                            .is_some_and(|view| {
+                                view.set_pointer_screen(Some(pos)) && view.is_ready_dragging()
+                            });
+                        if needs_redraw {
+                            self.request_redraw(WindowKey::RecordOverlay);
+                        }
                     }
                 }
             }
@@ -6034,9 +6077,13 @@ fn restore_scroll_focus(window: &Window) {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn restore_scroll_focus(_window: &Window) {}
 
-/// 录屏控制条优先停在录制区域下方，放不下时换到上方，并钳在显示器内。
-fn place_record_control(window: &Window) {
-    let Some((x, y, width, height)) = crate::ui::record::control_bounds() else {
+/// 录屏控制条优先停在录制区域下方，放不下时换到上方，并钳在显示器内；
+/// 传入当前视图所需高度以避免就绪态（128px）或展开态在调框/唤回时被压回 96px。
+fn place_record_control(window: &Window, desired_height: Option<f32>) {
+    let bounds = desired_height
+        .and_then(crate::ui::record::control_bounds_for_height)
+        .or_else(crate::ui::record::control_bounds);
+    let Some((x, y, width, height)) = bounds else {
         return;
     };
     window.set_outer_position(LogicalPosition::new(x, y));

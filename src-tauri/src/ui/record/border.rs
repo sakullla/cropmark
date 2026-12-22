@@ -74,6 +74,7 @@ struct ReadyDrag {
     start_global: Pos2,
     start_region: RecordRegion,
     last_emitted: RecordRegion,
+    last_local: Pos2,
 }
 
 enum Draft {
@@ -85,6 +86,7 @@ pub struct BorderView {
     region: Option<HudRegion>,
     monitor_size: Option<(u32, u32)>,
     overlay_origin: (f64, f64),
+    pointer_screen: Option<Pos2>,
     capture_insets: (f32, f32, f32, f32),
     capture_protected: bool,
     phase: Option<RecordingPhase>,
@@ -105,6 +107,7 @@ impl Default for BorderView {
             region: None,
             monitor_size: None,
             overlay_origin: (0.0, 0.0),
+            pointer_screen: None,
             capture_insets: (0.0, 0.0, 0.0, 0.0),
             capture_protected: crate::platform::window_effects::content_protection_supported(),
             phase: None,
@@ -132,6 +135,7 @@ impl BorderView {
             self.annotations.clear();
             self.draft = None;
             self.ready_drag = None;
+            self.pointer_screen = None;
             self.countdown_ms = None;
         }
         self.dirty = true;
@@ -151,10 +155,25 @@ impl BorderView {
         self.capture_protected = capture_protected;
     }
 
+    /// 记录在 `WindowEvent::CursorMoved` 时刻同步采集的屏幕逻辑光标坐标。
+    /// 返回值表示坐标是否发生变化。
+    pub fn set_pointer_screen(&mut self, pos: Option<Pos2>) -> bool {
+        if self.pointer_screen == pos {
+            return false;
+        }
+        self.pointer_screen = pos;
+        true
+    }
+
+    pub fn is_ready_dragging(&self) -> bool {
+        self.ready_drag.is_some()
+    }
+
     pub fn set_phase(&mut self, phase: Option<RecordingPhase>) {
         if self.phase != phase {
             if phase != Some(RecordingPhase::Ready) {
                 self.ready_drag = None;
+                self.pointer_screen = None;
             }
             if phase != Some(RecordingPhase::Countdown) {
                 self.countdown_ms = None;
@@ -464,6 +483,8 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
         let pointer_local = response
             .interact_pointer_pos()
             .or_else(|| response.hover_pos());
+        let pointer_delta = ui.input(|i| i.pointer.delta());
+        let pointer_any_down = ui.input(|i| i.pointer.any_down());
         if let Some(local) = pointer_local {
             let active_handle = view
                 .ready_drag
@@ -474,7 +495,7 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
                 ui.ctx()
                     .set_cursor_icon(handle.cursor(view.ready_drag.is_some()));
             }
-            let global = Pos2::new(
+            let local_to_global = Pos2::new(
                 view.overlay_origin.0 as f32 + local.x,
                 view.overlay_origin.1 as f32 + local.y,
             );
@@ -482,36 +503,52 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
                 if let Some(handle) = hit_ready_handle(capture_rect, local) {
                     let start_region =
                         RecordRegion::new(region.x, region.y, region.width, region.height);
+                    let start_global = view.pointer_screen.unwrap_or(local_to_global);
                     view.ready_drag = Some(ReadyDrag {
                         handle,
-                        start_global: global,
+                        start_global,
                         start_region,
                         last_emitted: start_region,
+                        last_local: local,
                     });
                     view.dirty = true;
                 }
             }
             if let Some(drag) = view.ready_drag.as_mut() {
-                let delta_logical = global - drag.start_global;
-                let delta_px = (
-                    (f64::from(delta_logical.x) * scale).round() as i32,
-                    (f64::from(delta_logical.y) * scale).round() as i32,
-                );
-                let next = apply_ready_drag(
-                    drag.start_region,
-                    drag.handle,
-                    delta_px,
-                    view.monitor_size,
-                    scale,
-                );
-                if next != drag.last_emitted {
-                    drag.last_emitted = next;
-                    commands.push(RecordCommand::UpdateRegion(next));
-                    view.dirty = true;
+                // 优先使用宿主在 CursorMoved 时刻采集的屏幕逻辑坐标，避免窗口
+                // set_outer_position 后触发的合成重绘把旧局部坐标叠加上新窗口原点
+                // 导致正反馈失控；无屏幕坐标时（无头测试 / Wayland）仅在真实指针位移帧更新。
+                let next_global = if let Some(screen_pos) = view.pointer_screen {
+                    drag.last_local = local;
+                    Some(screen_pos)
+                } else if pointer_delta != Vec2::ZERO || local != drag.last_local {
+                    drag.last_local = local;
+                    Some(local_to_global)
+                } else {
+                    None
+                };
+                if let Some(global) = next_global {
+                    let delta_logical = global - drag.start_global;
+                    let delta_px = (
+                        (f64::from(delta_logical.x) * scale).round() as i32,
+                        (f64::from(delta_logical.y) * scale).round() as i32,
+                    );
+                    let next = apply_ready_drag(
+                        drag.start_region,
+                        drag.handle,
+                        delta_px,
+                        view.monitor_size,
+                        scale,
+                    );
+                    if next != drag.last_emitted {
+                        drag.last_emitted = next;
+                        commands.push(RecordCommand::UpdateRegion(next));
+                        view.dirty = true;
+                    }
                 }
             }
         }
-        if response.drag_stopped() {
+        if response.drag_stopped() || (view.ready_drag.is_some() && !pointer_any_down) {
             view.ready_drag = None;
             view.dirty = true;
         }
