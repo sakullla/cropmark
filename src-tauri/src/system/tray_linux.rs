@@ -21,17 +21,24 @@ use ksni::Tray;
 
 use crate::system::menu::{self, MenuNode, MenuState};
 
-/// ksni 托盘本体。持有最近一次菜单状态,`menu()` 按需展开成 D-Bus 菜单。
+/// ksni 托盘本体。持有最近一次菜单状态,`menu()` 按需展开成 D-Bus 菜单；
+/// 录屏进行中时切换为带醒目红点的录制态图标（R8）。
 pub struct LinuxTray {
     state: MenuState,
-    icons: Vec<ksni::Icon>,
+    idle_icons: Vec<ksni::Icon>,
+    recording_icons: Vec<ksni::Icon>,
 }
 
 impl LinuxTray {
-    fn new(state: &MenuState, icons: Vec<ksni::Icon>) -> Self {
+    fn new(
+        state: &MenuState,
+        idle_icons: Vec<ksni::Icon>,
+        recording_icons: Vec<ksni::Icon>,
+    ) -> Self {
         Self {
             state: state.clone(),
-            icons,
+            idle_icons,
+            recording_icons,
         }
     }
 
@@ -49,11 +56,19 @@ impl Tray for LinuxTray {
     }
 
     fn title(&self) -> String {
-        "Cropmark".to_string()
+        if self.state.recording_active {
+            crate::i18n::t("tray.tooltip_recording")
+        } else {
+            "Cropmark".to_string()
+        }
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        self.icons.clone()
+        if self.state.recording_active {
+            self.recording_icons.clone()
+        } else {
+            self.idle_icons.clone()
+        }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -80,8 +95,9 @@ impl LinuxTrayHandle {
 
 /// 启动 StatusNotifierItem 服务。缺少 watcher 或 D-Bus 不可用时返回错误。
 pub fn install(state: &MenuState) -> Result<LinuxTrayHandle, String> {
-    let icons = tray_icons()?;
-    let tray = LinuxTray::new(state, icons);
+    let idle_icons = tray_icons(false)?;
+    let recording_icons = tray_icons(true)?;
+    let tray = LinuxTray::new(state, idle_icons, recording_icons);
     let handle = tray
         .spawn()
         .map_err(|error| format!("StatusNotifierItem: {error}"))?;
@@ -117,20 +133,17 @@ fn menu_item(node: &MenuNode) -> MenuItem<LinuxTray> {
     }
 }
 
-/// 托盘图标。StatusNotifierItem 使用 ARGB32（网络字节序）;PNG 解码后把每个
-/// 像素从 RGBA 旋转为 ARGB。与 tray-icon 路径使用同一份 32x32 资源。
-fn tray_icons() -> Result<Vec<ksni::Icon>, String> {
-    let bytes = include_bytes!("../../icons/v2/32x32.png").as_slice();
-    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
-    let mut rgba = image.to_rgba8();
+/// 托盘图标。StatusNotifierItem 使用 ARGB32（网络字节序）;与 `tray::compose_tray_rgba`
+/// 共享同一份常态/录制红点合成逻辑，再将每像素从 RGBA 旋转为 ARGB。
+fn tray_icons(recording_active: bool) -> Result<Vec<ksni::Icon>, String> {
+    let (mut rgba, width, height) = crate::tray::compose_tray_rgba(recording_active)?;
     for pixel in rgba.chunks_exact_mut(4) {
         pixel.rotate_right(1);
     }
-    let (width, height) = rgba.dimensions();
     Ok(vec![ksni::Icon {
         width: width as i32,
         height: height as i32,
-        data: rgba.into_raw(),
+        data: rgba,
     }])
 }
 
@@ -192,7 +205,7 @@ mod tests {
     #[test]
     fn menu_matches_the_shared_model_item_for_item() {
         let state = sample_state();
-        let tray = LinuxTray::new(&state, Vec::new());
+        let tray = LinuxTray::new(&state, Vec::new(), Vec::new());
         assert_eq!(
             describe_ksni(&tray.menu()),
             describe_nodes(&menu::tray_menu(&state))
@@ -201,9 +214,12 @@ mod tests {
 
     #[test]
     fn menu_rebuilds_after_a_state_change() {
-        let mut tray = LinuxTray::new(&MenuState::default(), Vec::new());
+        let idle = tray_icons(false).expect("idle icons");
+        let recording = tray_icons(true).expect("recording icons");
+        let mut tray = LinuxTray::new(&MenuState::default(), idle.clone(), recording.clone());
         let before = describe_ksni(&tray.menu());
         assert!(!before.iter().any(|entry| entry.contains("停止录屏")));
+        assert_eq!(tray.icon_pixmap()[0].data, idle[0].data);
 
         let next = MenuState {
             recording_active: true,
@@ -213,6 +229,8 @@ mod tests {
         let after = describe_ksni(&tray.menu());
         assert!(after.iter().any(|entry| entry.contains("停止录屏")));
         assert_ne!(before, after);
+        assert_eq!(tray.icon_pixmap()[0].data, recording[0].data);
+        assert_ne!(tray.icon_pixmap()[0].data, idle[0].data);
     }
 
     #[test]
@@ -240,7 +258,7 @@ mod tests {
 
     #[test]
     fn tray_icon_is_argb32_with_the_expected_dimensions() {
-        let icons = tray_icons().expect("bundled tray icon decodes");
+        let icons = tray_icons(false).expect("bundled tray icon decodes");
         assert_eq!(icons.len(), 1);
         let icon = &icons[0];
         assert_eq!(icon.width, 32);
@@ -250,5 +268,15 @@ mod tests {
             (icon.width as usize) * (icon.height as usize) * 4
         );
         assert!(icon.data.chunks_exact(4).any(|pixel| pixel[0] != 0));
+
+        let rec = tray_icons(true).expect("recording tray icon decodes");
+        assert_ne!(rec[0].data, icon.data);
+        // ARGB32: alpha >= 240, R >= 220, G <= 90, B <= 90
+        let red_pixels = rec[0]
+            .data
+            .chunks_exact(4)
+            .filter(|px| px[0] >= 240 && px[1] >= 220 && px[2] <= 90 && px[3] <= 90)
+            .count();
+        assert!(red_pixels >= 40, "expected red dot pixels, got {red_pixels}");
     }
 }

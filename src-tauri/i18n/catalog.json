@@ -60,8 +60,8 @@
     "en": "Last region (no record)"
   },
   "tray.delay": {
-    "zh-CN": "延时",
-    "en": "Delay"
+    "zh-CN": "延时截取（区域）",
+    "en": "Delayed capture (Region)"
   },
   "tray.delay_once": {
     "zh-CN": "{seconds} 秒",
@@ -3460,8 +3460,8 @@
     "en": "Search notes"
   },
   "history.filter.note_placeholder": {
-    "zh-CN": "搜索备注",
-    "en": "Search notes"
+    "zh-CN": "搜索备注、模式、尺寸或日期",
+    "en": "Search notes, mode, size, or date"
   },
   "history.filter.clear": {
     "zh-CN": "清除筛选",
@@ -4230,5 +4230,213 @@
   "scroll.preview.title": {
     "zh-CN": "实时拼接预览",
     "en": "Live stitch preview"
+  },
+  "history.ocr": {
+    "zh-CN": "取字",
+    "en": "OCR text"
+  },
+  "history.qr": {
+    "zh-CN": "二维码",
+    "en": "Scan QR"
+  },
+  "history.shortcuts_hint": {
+    "zh-CN": "{mod}+F 搜索 · {mod}+C 复制 · Enter 再编辑 · P 贴图 · Delete 删除 · 方向键切换",
+    "en": "{mod}+F Search · {mod}+C Copy · Enter Edit · P Pin · Delete Remove · Arrows Navigate"
+  },
+  "history.batch.selected": {
+    "zh-CN": "已选 {count} 项",
+    "en": "{count} selected"
+  },
+  "history.batch.select_all": {
+    "zh-CN": "全选当前",
+    "en": "Select all"
+  },
+  "history.batch.favorite": {
+    "zh-CN": "批量收藏",
+    "en": "Favorite"
+  },
+  "history.batch.unfavorite": {
+    "zh-CN": "取消收藏",
+    "en": "Unfavorite"
+  },
+  "history.batch.delete": {
+    "zh-CN": "批量删除",
+    "en": "Delete selected"
+  },
+  "history.batch.clear": {
+    "zh-CN": "取消选择",
+    "en": "Clear selection"
+  },
+  "history.batch.toggle_item": {
+    "zh-CN": "选择 {label}",
+    "en": "Select {label}"
+  },
+  "history.confirm_delete_batch": {
+    "zh-CN": "确认删除所选的 {count} 条历史记录？删除后 8 秒内可撤销。",
+    "en": "Delete the {count} selected history items? You can undo within 8 seconds."
+  },
+  "settings.hotkeys.repeat_last_region_label": {
+    "zh-CN": "重复上次区域",
+    "en": "Repeat last region"
+  },
+  "settings.hotkeys.direct_ocr_label": {
+    "zh-CN": "直接区域取字（OCR）",
+    "en": "Direct region OCR"
+  },
+  "settings.hotkeys.long_capture_label": {
+    "zh-CN": "长截图",
+    "en": "Scrolling capture"
+  },
+  "settings.hotkeys.recording_label": {
+    "zh-CN": "录屏",
+    "en": "Screen recording"
+  },
+  "settings.hotkeys.toggle_pins_label": {
+    "zh-CN": "隐藏 / 显示全部贴图",
+    "en": "Hide / show all pins"
+  },
+  "settings.annotation_defaults.title": {
+    "zh-CN": "默认标注样式",
+    "en": "Default annotation style"
+  },
+  "settings.annotation_defaults.hint": {
+    "zh-CN": "控制新截图在选区与预览编辑器里的初始标注颜色、线宽与字号。",
+    "en": "Initial color, stroke width, and text size used for new captures."
+  },
+  "settings.annotation_defaults.color_label": {
+    "zh-CN": "默认颜色",
+    "en": "Default color"
+  },
+  "settings.annotation_defaults.width_label": {
+    "zh-CN": "默认线宽",
+    "en": "Default stroke width"
+  },
+  "settings.annotation_defaults.text_size_label": {
+    "zh-CN": "默认字号",
+    "en": "Default text size"
+  },
+  "settings.annotation_defaults.auto": {
+    "zh-CN": "自动",
+    "en": "Auto"
+  },
+  "settings.export.defaults_title": {
+    "zh-CN": "默认导出设置",
+    "en": "Default export settings"
+  },
+  "settings.export.dir_label": {
+    "zh-CN": "默认保存目录",
+    "en": "Default save folder"
+  },
+  "settings.export.dir_hint": {
+    "zh-CN": "保存预览、历史与贴图时的默认起始目录。",
+    "en": "Initial folder when saving captures from preview, history, or pins."
+  },
+  "settings.export.dir_choose": {
+    "zh-CN": "选择目录",
+    "en": "Choose folder"
+  },
+  "settings.export.dir_clear": {
+    "zh-CN": "清除",
+    "en": "Clear"
+  },
+  "settings.export.dir_unset": {
+    "zh-CN": "未设置（保存时选择）",
+    "en": "Not set (ask on save)"
+  },
+  "settings.export.dir_dialog_title": {
+    "zh-CN": "选择默认保存目录",
+    "en": "Choose default save folder"
+  },
+  "settings.export.format_label": {
+    "zh-CN": "默认导出格式",
+    "en": "Default format"
+  },
+  "settings.export.format_hint": {
+    "zh-CN": "PNG 无损，JPEG / WebP 体积更小。",
+    "en": "PNG is lossless; JPEG/WebP are smaller."
+  },
+  "settings.export.quality_label": {
+    "zh-CN": "压缩质量",
+    "en": "Compression quality"
+  },
+  "settings.export.quality_hint": {
+    "zh-CN": "对 JPEG 与 WebP 导出生效，PNG 始终无损。",
+    "en": "Applies to JPEG and WebP exports; PNG is always lossless."
+  },
+  "settings.export.quality.high": {
+    "zh-CN": "高",
+    "en": "High"
+  },
+  "settings.export.quality.medium": {
+    "zh-CN": "中",
+    "en": "Medium"
+  },
+  "settings.export.quality.low": {
+    "zh-CN": "低",
+    "en": "Low"
+  },
+  "settings.tray_left_click.label": {
+    "zh-CN": "托盘左键点击",
+    "en": "Tray left-click action"
+  },
+  "settings.tray_left_click.hint": {
+    "zh-CN": "左键点击系统托盘图标时的动作；右键始终打开托盘菜单。",
+    "en": "Action when left-clicking the tray icon; right-click always opens the menu."
+  },
+  "settings.tray_left_click.menu": {
+    "zh-CN": "打开菜单",
+    "en": "Open menu"
+  },
+  "settings.tray_left_click.region": {
+    "zh-CN": "区域截图",
+    "en": "Capture region"
+  },
+  "settings.tray_left_click.hub": {
+    "zh-CN": "打开主中心",
+    "en": "Open Hub"
+  },
+  "settings.tray_left_click.linux_note": {
+    "zh-CN": "Linux 托盘由桌面环境托管，左键固定展开托盘菜单。",
+    "en": "On Linux, the desktop panel controls tray activation and opens the menu."
+  },
+  "hub.quick.title": {
+    "zh-CN": "快捷启动",
+    "en": "Quick launch"
+  },
+  "hub.quick.window": {
+    "zh-CN": "窗口",
+    "en": "Window"
+  },
+  "hub.quick.fullscreen": {
+    "zh-CN": "全屏",
+    "en": "Fullscreen"
+  },
+  "hub.quick.ocr": {
+    "zh-CN": "取字",
+    "en": "OCR"
+  },
+  "hub.quick.long_capture": {
+    "zh-CN": "长截图",
+    "en": "Scroll"
+  },
+  "hub.quick.recording": {
+    "zh-CN": "录屏",
+    "en": "Record"
+  },
+  "hub.quick.pin_clipboard": {
+    "zh-CN": "贴图",
+    "en": "Pin"
+  },
+  "tray.open_hub": {
+    "zh-CN": "打开 Cropmark 主中心",
+    "en": "Open Cropmark Hub"
+  },
+  "tray.direct_ocr": {
+    "zh-CN": "区域取字（OCR）",
+    "en": "Region OCR"
+  },
+  "tray.tooltip_recording": {
+    "zh-CN": "Cropmark — 正在录屏",
+    "en": "Cropmark — Recording"
   }
 }

@@ -10,16 +10,19 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::system::menu::{self, MenuNode, MenuState};
+use crate::hotkeys::CaptureMode;
+use crate::i18n;
+use crate::settings::TrayLeftClickAction;
+use crate::system::menu::{self, DelayChoice, MenuCommand, MenuNode, MenuState};
 
 #[allow(unused_imports)]
 pub use crate::system::menu::{
     fullscreen_menu_choice, fullscreen_monitor_id, fullscreen_screen_label,
     fullscreen_uses_submenu, last_region_label, menu_action, recording_item_id,
-    recording_item_label, recording_item_visible, unavailable_message, DelayChoice,
-    FullscreenMenuChoice, MenuAction, CHECK_UPDATES_ID, CLIPBOARD_PIN_ID, DOWNLOAD_UPDATE_ID,
+    recording_item_label, recording_item_visible, unavailable_message, FullscreenMenuChoice,
+    MenuAction, CHECK_UPDATES_ID, CLIPBOARD_PIN_ID, DIRECT_OCR_ID, DOWNLOAD_UPDATE_ID,
     EXIT_CLICK_THROUGH_ID, FIXED_DELAY_SECONDS, FULLSCREEN_ALL_ID, LAST_REGION_ID,
-    LONG_CAPTURE_ID, RECORDING_ID, RECORDING_STOP_ID, TRAY_ID,
+    LONG_CAPTURE_ID, OPEN_HUB_ID, RECORDING_ID, RECORDING_STOP_ID, TRAY_ID,
 };
 
 #[cfg(test)]
@@ -71,11 +74,97 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// 合成托盘图标 RGBA 像素：录屏进行中时在右下角叠加带白边的醒目红点指示（R8）。
+pub(crate) fn compose_tray_rgba(recording_active: bool) -> Result<(Vec<u8>, u32, u32), String> {
+    #[cfg(target_os = "macos")]
+    let bytes = if recording_active {
+        include_bytes!("../icons/v2/32x32.png").as_slice()
+    } else {
+        include_bytes!("../icons/v2/tray-template.png").as_slice()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let bytes = include_bytes!("../icons/v2/32x32.png").as_slice();
+    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
+    let mut rgba = image.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    if recording_active {
+        stamp_recording_dot(rgba.as_mut(), width, height);
+    }
+    Ok((rgba.into_raw(), width, height))
+}
+
+fn stamp_recording_dot(rgba: &mut [u8], width: u32, height: u32) {
+    let w = width as f32;
+    let h = height as f32;
+    let min_dim = w.min(h);
+    let dot_r = (min_dim * 0.21).max(4.0);
+    let halo_r = dot_r + (min_dim * 0.06).max(1.2);
+    let cx = w - halo_r - 0.5;
+    let cy = h - halo_r - 0.5;
+
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > halo_r + 0.8 {
+                continue;
+            }
+            let idx = ((y * width + x) * 4) as usize;
+            let halo_alpha = (halo_r + 0.5 - dist).clamp(0.0, 1.0);
+            blend_pixel(&mut rgba[idx..idx + 4], [255, 255, 255], halo_alpha);
+            if dist <= dot_r + 0.8 {
+                let dot_alpha = (dot_r + 0.5 - dist).clamp(0.0, 1.0);
+                blend_pixel(&mut rgba[idx..idx + 4], [239, 68, 68], dot_alpha);
+            }
+        }
+    }
+}
+
+fn blend_pixel(dst: &mut [u8], src_rgb: [u8; 3], src_alpha: f32) {
+    if src_alpha <= 0.0 {
+        return;
+    }
+    let dst_a = dst[3] as f32 / 255.0;
+    let out_a = src_alpha + dst_a * (1.0 - src_alpha);
+    if out_a <= 0.0 {
+        return;
+    }
+    for c in 0..3 {
+        let s = src_rgb[c] as f32 / 255.0;
+        let d = dst[c] as f32 / 255.0;
+        let out = (s * src_alpha + d * dst_a * (1.0 - src_alpha)) / out_a;
+        dst[c] = (out * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+/// 托盘左键点击偏好到菜单命令的映射（`Menu` 由系统直接弹出菜单，返回 `None`）。
+pub(crate) fn left_click_command(action: TrayLeftClickAction) -> Option<MenuCommand> {
+    match action {
+        TrayLeftClickAction::Menu => None,
+        TrayLeftClickAction::Region => Some(MenuCommand::Capture {
+            mode: CaptureMode::Region,
+            delay: DelayChoice::Configured,
+        }),
+        TrayLeftClickAction::Hub => Some(MenuCommand::OpenHub),
+    }
+}
+
+fn tray_tooltip(recording_active: bool) -> String {
+    if recording_active {
+        i18n::t("tray.tooltip_recording")
+    } else {
+        "Cropmark".to_string()
+    }
+}
+
 /// native 托盘。Windows/macOS 的 TrayIcon 是主线程对象，必须由事件循环
 /// 所在的线程持有；Linux 的 StatusNotifierItem 服务自带 D-Bus 线程。
 #[cfg(not(target_os = "linux"))]
 pub struct NativeTray {
     tray: tray_icon::TrayIcon,
+    recording_icon: AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
@@ -85,11 +174,24 @@ pub struct NativeTray {
 
 #[cfg(not(target_os = "linux"))]
 impl NativeTray {
-    /// 用同一份菜单模型重建内容；Linux AppIndicator 菜单不可替换时
-    /// tray-icon 会更新底层内容。
+    /// 用同一份菜单模型重建内容，并同步录制态红点图标与左键行为偏好（R8）。
     pub fn refresh(&self, state: &MenuState) -> Result<(), String> {
         let menu = native_menu(&menu::tray_menu(state))?;
         self.tray.set_menu(Some(Box::new(menu)));
+        self.tray
+            .set_show_menu_on_left_click(state.tray_left_click == TrayLeftClickAction::Menu);
+        let prev_recording = self
+            .recording_icon
+            .swap(state.recording_active, Ordering::AcqRel);
+        if prev_recording != state.recording_active {
+            let icon = native_icon(state.recording_active)?;
+            let _ = self.tray.set_icon(Some(icon));
+            #[cfg(target_os = "macos")]
+            self.tray.set_icon_as_template(!state.recording_active);
+            let _ = self
+                .tray
+                .set_tooltip(Some(tray_tooltip(state.recording_active)));
+        }
         Ok(())
     }
 }
@@ -122,17 +224,20 @@ fn install_native(state: &MenuState) -> Result<NativeTray, String> {
 fn install_native(state: &MenuState) -> Result<NativeTray, String> {
     ensure_menu_event_bridge();
     let menu = native_menu(&menu::tray_menu(state))?;
-    let icon = native_icon()?;
+    let icon = native_icon(state.recording_active)?;
     let tray = tray_icon::TrayIconBuilder::new()
         .with_id(TRAY_ID)
         .with_icon(icon)
-        .with_icon_as_template(cfg!(target_os = "macos"))
-        .with_tooltip("Cropmark")
+        .with_icon_as_template(cfg!(target_os = "macos") && !state.recording_active)
+        .with_tooltip(tray_tooltip(state.recording_active))
         .with_menu(Box::new(menu))
-        .with_menu_on_left_click(true)
+        .with_menu_on_left_click(state.tray_left_click == TrayLeftClickAction::Menu)
         .build()
         .map_err(|error| error.to_string())?;
-    Ok(NativeTray { tray })
+    Ok(NativeTray {
+        tray,
+        recording_icon: AtomicBool::new(state.recording_active),
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -143,6 +248,18 @@ fn ensure_menu_event_bridge() {
     }
     tray_icon::menu::MenuEvent::set_event_handler(Some(|event: tray_icon::menu::MenuEvent| {
         menu::dispatch_id(event.id.0.as_str());
+    }));
+    tray_icon::TrayIconEvent::set_event_handler(Some(|event: tray_icon::TrayIconEvent| {
+        if let tray_icon::TrayIconEvent::Click {
+            button: tray_icon::MouseButton::Left,
+            button_state: tray_icon::MouseButtonState::Up,
+            ..
+        } = event
+        {
+            if let Some(command) = left_click_command(menu::state().tray_left_click) {
+                menu::dispatch(command);
+            }
+        }
     }));
 }
 
@@ -186,15 +303,9 @@ fn native_items(nodes: &[MenuNode]) -> Result<Vec<Box<dyn tray_icon::menu::IsMen
 }
 
 #[cfg(not(target_os = "linux"))]
-fn native_icon() -> Result<tray_icon::Icon, String> {
-    #[cfg(target_os = "macos")]
-    let bytes = include_bytes!("../icons/v2/tray-template.png").as_slice();
-    #[cfg(not(target_os = "macos"))]
-    let bytes = include_bytes!("../icons/v2/32x32.png").as_slice();
-    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
-    let rgba = image.to_rgba8();
-    let (width, height) = (rgba.width(), rgba.height());
-    tray_icon::Icon::from_rgba(rgba.into_raw(), width, height).map_err(|error| error.to_string())
+fn native_icon(recording_active: bool) -> Result<tray_icon::Icon, String> {
+    let (rgba, width, height) = compose_tray_rgba(recording_active)?;
+    tray_icon::Icon::from_rgba(rgba, width, height).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -459,5 +570,37 @@ mod tests {
         assert!(!state.multi_monitor);
         assert!(state.recording_enabled);
         assert!(state.has_last_region);
+    }
+
+    #[test]
+    fn recording_tray_icon_adds_visible_red_dot_indicator() {
+        let (idle, iw, ih) = compose_tray_rgba(false).expect("idle icon");
+        let (rec, rw, rh) = compose_tray_rgba(true).expect("recording icon");
+        assert_eq!((iw, ih), (rw, rh));
+        assert_ne!(idle, rec, "recording icon must differ from idle icon");
+        let red_pixels = rec
+            .chunks_exact(4)
+            .filter(|px| px[0] >= 220 && px[1] <= 90 && px[2] <= 90 && px[3] >= 240)
+            .count();
+        assert!(
+            red_pixels >= 40,
+            "recording icon should contain a prominent red dot (found {red_pixels} red pixels)"
+        );
+    }
+
+    #[test]
+    fn left_click_command_maps_preferences() {
+        assert_eq!(left_click_command(TrayLeftClickAction::Menu), None);
+        assert_eq!(
+            left_click_command(TrayLeftClickAction::Region),
+            Some(MenuCommand::Capture {
+                mode: CaptureMode::Region,
+                delay: DelayChoice::Configured,
+            })
+        );
+        assert_eq!(
+            left_click_command(TrayLeftClickAction::Hub),
+            Some(MenuCommand::OpenHub)
+        );
     }
 }

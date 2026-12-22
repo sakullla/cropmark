@@ -33,6 +33,8 @@ pub enum ViewRequest {
     Open(WindowKey),
     Close(WindowKey),
     Capture(crate::hotkeys::CaptureMode),
+    DirectOcr,
+    ClipboardPin,
     FinishOnboarding,
     Quit,
     ApplyAppearance { mode: ThemeMode, accent: Accent },
@@ -412,6 +414,8 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
         WindowView::Hub(hub) => match hub::hub_ui(root, hub) {
             HubOutcome::None => None,
             HubOutcome::Capture(mode) => Some(ViewRequest::Capture(mode)),
+            HubOutcome::DirectOcr => Some(ViewRequest::DirectOcr),
+            HubOutcome::ClipboardPin => Some(ViewRequest::ClipboardPin),
             HubOutcome::Settings(commands) => Some(ViewRequest::Settings(commands)),
             HubOutcome::History(commands) => Some(ViewRequest::History(commands)),
             HubOutcome::FinishOnboarding => Some(ViewRequest::FinishOnboarding),

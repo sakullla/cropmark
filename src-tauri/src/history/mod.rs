@@ -626,6 +626,70 @@ pub(crate) fn set_favorite(dir: &Path, id: &str, favorite: bool) -> Result<(), S
     update_entry(dir, id, |entry| entry.favorite = favorite)
 }
 
+/// 批量修改多条记录的收藏状态（R7）；不支持/损坏的索引不覆盖。
+pub(crate) fn set_favorites(dir: &Path, ids: &[String], favorite: bool) -> Result<usize, String> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let _guard = lock_store();
+    let (mut entries, state) = load_index(dir);
+    match state {
+        IndexState::Corrupted => return Err(i18n::t("error.history.corrupted")),
+        IndexState::Unsupported => return Err(i18n::t("error.history.unsupported")),
+        IndexState::Ready | IndexState::Missing => {}
+    }
+    let mut updated = 0usize;
+    for entry in &mut entries {
+        if targets.contains(entry.id.as_str()) {
+            entry.favorite = favorite;
+            updated += 1;
+        }
+    }
+    if updated > 0 {
+        write_index(dir, &entries)?;
+    }
+    Ok(updated)
+}
+
+/// 批量删除多条记录（R7）：复用 `PendingDelete` 8 秒撤销窗口，
+/// 整体移出索引并保留原文件，窗口内一键撤销可完整恢复全部条目及元数据。
+pub fn delete_entries(dir: &Path, ids: &[String]) -> Result<usize, String> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let _guard = lock_store();
+    let (entries, _) = load_index(dir);
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut removed = Vec::new();
+    for entry in entries {
+        if targets.contains(entry.id.as_str()) {
+            removed.push(entry);
+        } else {
+            kept.push(entry);
+        }
+    }
+    if removed.is_empty() {
+        return Ok(0);
+    }
+    let count = removed.len();
+    finalize_pending_locked(dir);
+    write_index(dir, &kept)?;
+    match stage_pending(dir, "delete", removed.clone()) {
+        Ok(pending) => {
+            schedule_pending_expiry(dir.to_path_buf(), pending.id, pending.deadline);
+            Ok(count)
+        }
+        Err(error) => {
+            for entry in &removed {
+                remove_entry_files(dir, entry);
+            }
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn set_note(dir: &Path, id: &str, note: &str) -> Result<(), String> {
     let note = sanitize_note(note);
     update_entry(dir, id, move |entry| entry.note = note)
@@ -1381,6 +1445,63 @@ mod tests {
             fs::read_to_string(dir.join(INDEX_FILE)).unwrap(),
             "{not json"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_entries_stages_single_undo_batch_and_restores_all_with_metadata() {
+        let dir = temp_dir("batch-delete-undo");
+        let a = record(&dir, &solid(8, 8, [1, 0, 0, 255]), 20, 1_000).unwrap();
+        let b = record(&dir, &solid(8, 8, [0, 1, 0, 255]), 20, 2_000).unwrap();
+        let c = record(&dir, &solid(8, 8, [0, 0, 1, 255]), 20, 3_000).unwrap();
+        set_favorite(&dir, &a.id, true).unwrap();
+        set_note(&dir, &b.id, "batch note").unwrap();
+
+        let deleted = delete_entries(&dir, &[a.id.clone(), b.id.clone()]).unwrap();
+        assert_eq!(deleted, 2);
+        let payload = list_payload(&dir);
+        assert_eq!(payload.entries.len(), 1);
+        assert_eq!(payload.entries[0].id, c.id);
+        let undo = payload.pending_undo.expect("batch delete should be undoable");
+        assert_eq!(undo.kind, "delete");
+        assert_eq!(undo.count, 2);
+        assert!(dir.join(&a.file_name).is_file());
+        assert!(dir.join(&b.file_name).is_file());
+
+        assert!(undo_pending_delete(&dir).unwrap());
+        let restored = list_payload(&dir);
+        assert_eq!(restored.entries.len(), 3);
+        assert!(restored.pending_undo.is_none());
+        let restored_a = restored.entries.iter().find(|e| e.id == a.id).unwrap();
+        let restored_b = restored.entries.iter().find(|e| e.id == b.id).unwrap();
+        assert!(restored_a.favorite);
+        assert_eq!(restored_b.note, "batch note");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_favorites_updates_multiple_entries_at_once() {
+        let dir = temp_dir("batch-fav");
+        let a = record(&dir, &solid(4, 4, [1, 0, 0, 255]), 20, 1_000).unwrap();
+        let b = record(&dir, &solid(4, 4, [0, 1, 0, 255]), 20, 2_000).unwrap();
+        let c = record(&dir, &solid(4, 4, [0, 0, 1, 255]), 20, 3_000).unwrap();
+
+        assert_eq!(
+            set_favorites(&dir, &[a.id.clone(), c.id.clone()], true).unwrap(),
+            2
+        );
+        let (views, _) = list_views(&dir);
+        assert!(views.iter().find(|e| e.id == a.id).unwrap().favorite);
+        assert!(!views.iter().find(|e| e.id == b.id).unwrap().favorite);
+        assert!(views.iter().find(|e| e.id == c.id).unwrap().favorite);
+
+        assert_eq!(
+            set_favorites(&dir, std::slice::from_ref(&a.id), false).unwrap(),
+            1
+        );
+        let (views, _) = list_views(&dir);
+        assert!(!views.iter().find(|e| e.id == a.id).unwrap().favorite);
+        assert!(views.iter().find(|e| e.id == c.id).unwrap().favorite);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -278,7 +278,12 @@ enum RecordJob {
 /// 历史画廊后台任务结果：全图解码、复制、保存、贴图、再编辑与磁盘变更均不在 UI 线程阻塞。
 enum HistoryJob {
     StatusKey(&'static str),
-    StatusText(String),
+    Saved {
+        text: String,
+        format: crate::settings::ExportFormat,
+        quality: crate::settings::ExportQuality,
+        last_dir: Option<String>,
+    },
     Error(String),
     Payload {
         seq: u64,
@@ -293,8 +298,10 @@ enum HistoryJob {
 /// 避免连续快速标星/备注/删除/撤销产生乱序快照覆盖 UI。
 enum HistoryWriteAction {
     SetFavorite { id: String, favorite: bool },
+    SetFavoriteBatch { ids: Vec<String>, favorite: bool },
     SetNote { id: String, note: String },
     Delete { id: String },
+    DeleteBatch { ids: Vec<String> },
     Clear,
     Undo,
 }
@@ -358,11 +365,22 @@ fn drain_history_write_queue(
                 };
                 crate::history::set_favorite(&dir, &id, favorite).map(|()| Some(status_key))
             }
+            HistoryWriteAction::SetFavoriteBatch { ids, favorite } => {
+                let status_key = if favorite {
+                    "history.favorited"
+                } else {
+                    "history.unfavorited"
+                };
+                crate::history::set_favorites(&dir, &ids, favorite).map(|_| Some(status_key))
+            }
             HistoryWriteAction::SetNote { id, note } => {
                 crate::history::set_note(&dir, &id, &note).map(|()| Some("history.note_saved"))
             }
             HistoryWriteAction::Delete { id } => {
                 crate::history::delete_entry(&dir, &id).map(|()| None)
+            }
+            HistoryWriteAction::DeleteBatch { ids } => {
+                crate::history::delete_entries(&dir, &ids).map(|_| None)
             }
             HistoryWriteAction::Clear => crate::history::clear_entries(&dir).map(|()| None),
             HistoryWriteAction::Undo => crate::history::undo_pending_delete(&dir).map(|_| None),
@@ -635,6 +653,10 @@ struct NativeApp {
     ocr_cancel: Option<Arc<AtomicBool>>,
     /// 历史画廊后台任务结果队列。
     history_jobs: Arc<Mutex<Vec<HistoryJob>>>,
+    /// R8: 异步文件夹选择对话框回传的默认导出目录。
+    picked_export_dir: Arc<Mutex<Option<String>>>,
+    /// R8: 按窗口追踪 winit 原生键盘修饰键（含 Win/Super），用于设置页热键录制直通。
+    window_modifiers: HashMap<WindowId, winit::keyboard::ModifiersState>,
     /// 历史写命令按需串行队列（空时不驻留线程，保证 FIFO 落盘与单调快照序号）。
     history_writes: Arc<Mutex<HistoryWriteQueue>>,
     /// 最近已落到 UI 的历史快照序号：丢弃过期乱序快照。
@@ -719,6 +741,8 @@ impl NativeApp {
             ocr_job_id: 0,
             ocr_cancel: None,
             history_jobs: Arc::new(Mutex::new(Vec::new())),
+            picked_export_dir: Arc::new(Mutex::new(None)),
+            window_modifiers: HashMap::new(),
             history_writes: Arc::new(Mutex::new(HistoryWriteQueue::default())),
             last_history_payload_seq: 0,
             history_wake_pending: Arc::new(AtomicBool::new(false)),
@@ -2636,13 +2660,21 @@ impl NativeApp {
                 }
                 ViewRequest::Close(target) => self.close_window(event_loop, target),
                 ViewRequest::Capture(mode) => {
-                    self.handle_menu_command(
-                        event_loop,
+                    let command = if mode == crate::hotkeys::CaptureMode::Recording {
+                        MenuCommand::RecordingStart
+                    } else {
                         MenuCommand::Capture {
                             mode,
                             delay: crate::system::menu::DelayChoice::Configured,
-                        },
-                    );
+                        }
+                    };
+                    self.handle_menu_command(event_loop, command);
+                }
+                ViewRequest::DirectOcr => {
+                    self.handle_menu_command(event_loop, MenuCommand::DirectOcr);
+                }
+                ViewRequest::ClipboardPin => {
+                    self.handle_menu_command(event_loop, MenuCommand::ClipboardPin);
                 }
                 ViewRequest::FinishOnboarding => {
                     let first_time = !self.settings.onboarding_done;
@@ -2829,6 +2861,31 @@ impl NativeApp {
                         }
                     });
                 }
+            }
+            SettingsCommand::PickExportDirectory => {
+                let initial = self
+                    .settings
+                    .export
+                    .existing_directory()
+                    .map(std::path::Path::to_path_buf);
+                let slot = Arc::clone(&self.picked_export_dir);
+                let proxy = self.proxy.clone();
+                crate::host::spawn(async move {
+                    let mut dialog = rfd::AsyncFileDialog::new()
+                        .set_title(i18n::t("settings.export.dir_dialog_title"));
+                    if let Some(dir) = initial {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(folder) = dialog.pick_folder().await {
+                        let chosen = folder.path().to_string_lossy().into_owned();
+                        if !chosen.trim().is_empty() {
+                            if let Ok(mut guard) = slot.lock() {
+                                *guard = Some(chosen);
+                            }
+                            wake_event_loop(&proxy);
+                        }
+                    }
+                });
             }
             SettingsCommand::Open(target) => {
                 if let Err(error) = self.open_window(event_loop, target) {
@@ -4343,6 +4400,19 @@ impl NativeApp {
         wake_event_loop(proxy);
     }
 
+    fn poll_settings_jobs(&mut self) {
+        let picked = self
+            .picked_export_dir
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(dir) = picked {
+            let mut next = self.settings.clone();
+            next.export.last_dir = Some(dir);
+            self.apply_settings(next, true);
+        }
+    }
+
     /// 取回历史后台任务结果并定向重绘主中心/历史窗口。
     fn poll_history_jobs(&mut self, event_loop: &ActiveEventLoop) {
         let mut redraw = self.history_wake_pending.swap(false, Ordering::AcqRel);
@@ -4355,7 +4425,23 @@ impl NativeApp {
             redraw = true;
             match job {
                 HistoryJob::StatusKey(key) => self.set_history_status(key),
-                HistoryJob::StatusText(text) => self.set_history_status_text(text),
+                HistoryJob::Saved {
+                    text,
+                    format,
+                    quality,
+                    last_dir,
+                } => {
+                    let mut next = self.settings.clone();
+                    next.export.last_format = format;
+                    next.export.quality = quality;
+                    if let Some(dir) = last_dir {
+                        next.export.last_dir = Some(dir);
+                    }
+                    if next != self.settings {
+                        self.apply_settings(next, true);
+                    }
+                    self.set_history_status_text(text);
+                }
                 HistoryJob::Error(message) => self.set_history_error(message),
                 HistoryJob::Payload {
                     seq,
@@ -4460,11 +4546,7 @@ impl NativeApp {
         let dir = context.paths.history_dir();
         let cursor = self.last_cursor;
         let work = self.pin_work_area(event_loop);
-        let export_dir = self
-            .settings
-            .export
-            .existing_directory()
-            .map(std::path::Path::to_path_buf);
+        let export_settings = self.settings.export.clone();
         for command in commands {
             let dir = dir.clone();
             let jobs = self.history_jobs.clone();
@@ -4489,49 +4571,61 @@ impl NativeApp {
                     });
                 }
                 HistoryCommand::Save { id } => {
-                    let export_dir = export_dir.clone();
+                    let export = export_settings.clone();
+                    let entry_mode = self.history_view_mode(&id);
                     crate::host::spawn(async move {
-                        let name = crate::export::default_capture_file_name("png");
+                        let fallback = export.last_format;
+                        let name = crate::export::suggested_file_name(
+                            &export,
+                            entry_mode,
+                            crate::export::FileNaming::Preview,
+                            fallback.extension(),
+                        );
                         let mut dialog = rfd::AsyncFileDialog::new()
-                            .add_filter(i18n::t("dialog.images_filter"), &["png"])
+                            .add_filter(
+                                i18n::t("dialog.images_filter"),
+                                &["png", "jpg", "jpeg", "webp"],
+                            )
                             .set_file_name(name)
                             .set_title(i18n::t("dialog.save_capture_title"));
-                        if let Some(directory) = export_dir {
+                        if let Some(directory) = export.existing_directory() {
                             dialog = dialog.set_directory(directory);
                         }
                         let Some(file) = dialog.save_file().await else {
                             return;
                         };
-                        let path = file.path().to_path_buf();
+                        let target = file.path().to_path_buf();
+                        let quality = export.quality;
                         let job = match crate::host::spawn_blocking(move || {
-                            let (_, png) = crate::history::read_entry(&dir, &id)?;
-                            let frame = crate::capture::buffer::decode_png(&png)
-                                .map_err(|error| error.user_message())?;
-                            let bytes = crate::capture::buffer::encode_png(&frame)
-                                .map_err(|error| error.user_message())?;
-                            std::fs::write(&path, bytes).map_err(|error| {
-                                i18n::tp(
-                                    "error.capture.save_to_path",
-                                    &[
-                                        ("path", &path.display().to_string()),
-                                        ("error", &error.to_string()),
-                                    ],
-                                )
-                            })?;
+                            let frame = crate::history::load_entry_frame(&dir, &id)?;
+                            let output = crate::export::compose_output(frame, &export)?;
+                            let (path, format) = crate::export::resolve_target(target, fallback);
+                            let path = crate::filename_template::unique_path(&path);
+                            crate::export::write_export(&path, &output, format, quality.value())?;
                             let name = path
                                 .file_name()
                                 .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| i18n::t("dialog.save_capture_title"));
+                                .unwrap_or_else(|| {
+                                    crate::export::default_capture_file_name(format.extension())
+                                });
+                            let last_dir = path
+                                .parent()
+                                .map(|parent| parent.to_string_lossy().into_owned());
                             crate::capture::ui::show_saved_toast(
                                 &crate::capture::CaptureHost,
                                 &name,
                                 path,
                             );
-                            Ok::<String, String>(i18n::tp("toast.saved", &[("name", &name)]))
+                            Ok::<HistoryJob, String>(HistoryJob::Saved {
+                                text: i18n::tp("toast.saved", &[("name", &name)]),
+                                format,
+                                quality,
+                                last_dir,
+                            })
                         })
                         .await
                         {
-                            Ok(Ok(text)) => HistoryJob::StatusText(text),
+                            Ok(Ok(saved)) => saved,
                             Ok(Err(error)) => HistoryJob::Error(error),
                             Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
                         };
@@ -4571,10 +4665,58 @@ impl NativeApp {
                         Self::push_history_job(&jobs, &proxy, HistoryJob::OpenPreview(result));
                     });
                 }
+                HistoryCommand::Ocr { id } => {
+                    crate::host::spawn(async move {
+                        let result = match crate::host::spawn_blocking(move || {
+                            let frame = crate::history::load_entry_frame(&dir, &id)?;
+                            crate::capture::session::adopt_history_frame_with(
+                                &crate::capture::CaptureHost,
+                                frame,
+                                true,
+                                false,
+                            )
+                            .map_err(|error| error.user_message())?;
+                            Ok(())
+                        })
+                        .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(()) => Err(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, HistoryJob::OpenPreview(result));
+                    });
+                }
+                HistoryCommand::Qr { id } => {
+                    crate::host::spawn(async move {
+                        let result = match crate::host::spawn_blocking(move || {
+                            let frame = crate::history::load_entry_frame(&dir, &id)?;
+                            crate::capture::session::adopt_history_frame_with(
+                                &crate::capture::CaptureHost,
+                                frame,
+                                false,
+                                true,
+                            )
+                            .map_err(|error| error.user_message())?;
+                            Ok(())
+                        })
+                        .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(()) => Err(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, HistoryJob::OpenPreview(result));
+                    });
+                }
                 HistoryCommand::SetFavorite { id, favorite } => {
                     self.enqueue_history_write(HistoryWriteTask {
                         dir,
                         action: HistoryWriteAction::SetFavorite { id, favorite },
+                    });
+                }
+                HistoryCommand::SetFavoriteBatch { ids, favorite } => {
+                    self.enqueue_history_write(HistoryWriteTask {
+                        dir,
+                        action: HistoryWriteAction::SetFavoriteBatch { ids, favorite },
                     });
                 }
                 HistoryCommand::SetNote { id, note } => {
@@ -4587,6 +4729,12 @@ impl NativeApp {
                     self.enqueue_history_write(HistoryWriteTask {
                         dir,
                         action: HistoryWriteAction::Delete { id },
+                    });
+                }
+                HistoryCommand::DeleteBatch { ids } => {
+                    self.enqueue_history_write(HistoryWriteTask {
+                        dir,
+                        action: HistoryWriteAction::DeleteBatch { ids },
                     });
                 }
                 HistoryCommand::Clear => {
@@ -4604,6 +4752,22 @@ impl NativeApp {
             }
         }
         self.redraw_history_host();
+    }
+
+    fn history_view_mode(&mut self, id: &str) -> Option<crate::hotkeys::CaptureMode> {
+        let mode = self.history_view_mut().and_then(|view| {
+            view.entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| entry.mode.clone())
+        })?;
+        match mode.as_str() {
+            "region" => Some(crate::hotkeys::CaptureMode::Region),
+            "window" => Some(crate::hotkeys::CaptureMode::Window),
+            "fullscreen" => Some(crate::hotkeys::CaptureMode::Fullscreen),
+            "long" => Some(crate::hotkeys::CaptureMode::LongCapture),
+            _ => None,
+        }
     }
 
     fn set_history_status(&mut self, key: &str) {
@@ -4728,6 +4892,13 @@ impl NativeApp {
     fn handle_menu_command(&mut self, event_loop: &ActiveEventLoop, command: MenuCommand) {
         log::debug!("native menu command: {command:?}");
         match command {
+            MenuCommand::OpenHub => {
+                if self.renderers.contains_key(&WindowKey::Hub) {
+                    self.reveal_window(event_loop, WindowKey::Hub);
+                } else {
+                    let _ = self.open_hub(event_loop, HubTab::History);
+                }
+            }
             MenuCommand::OpenSettings => {
                 let _ = self.open_window(event_loop, WindowKey::Settings);
             }
@@ -4765,6 +4936,10 @@ impl NativeApp {
                     crate::capture::CaptureHost,
                     self.settings.capture.delay_ms(),
                 );
+            }
+            MenuCommand::DirectOcr => {
+                self.sync_monitors_if_changed(event_loop);
+                crate::capture::dispatch_direct_ocr(self.settings.capture.delay_ms());
             }
             MenuCommand::Fullscreen(choice) => {
                 self.sync_monitors_if_changed(event_loop);
@@ -4840,6 +5015,7 @@ impl NativeApp {
             }
             UiCommand::Task(task) => {
                 task();
+                self.poll_settings_jobs();
                 self.poll_pin_jobs();
                 self.poll_record_jobs(event_loop);
                 self.poll_preview_jobs(event_loop);
@@ -5169,7 +5345,69 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             return;
         };
 
+        if let WindowEvent::ModifiersChanged(modifiers) = &event {
+            let state = modifiers.state();
+            self.window_modifiers.insert(window_id, state);
+            if matches!(key, WindowKey::Hub | WindowKey::Settings) {
+                let native_mods = native_modifiers_from_winit(state);
+                let updated = match self.views.get_mut(&key) {
+                    Some(WindowView::Hub(hub))
+                        if hub.active_tab == HubTab::Settings
+                            && hub.settings.is_recording_hotkey() =>
+                    {
+                        hub.settings.update_native_modifiers(native_mods);
+                        true
+                    }
+                    Some(WindowView::Settings(view)) if view.is_recording_hotkey() => {
+                        view.update_native_modifiers(native_mods);
+                        true
+                    }
+                    _ => false,
+                };
+                if updated {
+                    self.request_redraw(key);
+                }
+            }
+        }
+
         if let WindowEvent::KeyboardInput { event: input, .. } = &event {
+            if matches!(key, WindowKey::Hub | WindowKey::Settings)
+                && input.state.is_pressed()
+                && !input.repeat
+            {
+                let recording = match self.views.get(&key) {
+                    Some(WindowView::Hub(hub)) => {
+                        hub.active_tab == HubTab::Settings && hub.settings.is_recording_hotkey()
+                    }
+                    Some(WindowView::Settings(view)) => view.is_recording_hotkey(),
+                    _ => false,
+                };
+                if recording {
+                    if let Some(name) =
+                        winit_hotkey_key_name(&input.logical_key, &input.physical_key)
+                    {
+                        let state = self
+                            .window_modifiers
+                            .get(&window_id)
+                            .copied()
+                            .unwrap_or_default();
+                        let native_mods = native_modifiers_from_winit(state);
+                        let consumed = match self.views.get_mut(&key) {
+                            Some(WindowView::Hub(hub)) => {
+                                hub.settings.handle_native_hotkey_input(native_mods, &name)
+                            }
+                            Some(WindowView::Settings(view)) => {
+                                view.handle_native_hotkey_input(native_mods, &name)
+                            }
+                            _ => false,
+                        };
+                        if consumed {
+                            self.request_redraw(key);
+                            return;
+                        }
+                    }
+                }
+            }
             if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay)
                 && input.state.is_pressed()
                 && !input.repeat
@@ -5406,6 +5644,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 self.renderers.remove(&key);
                 self.views.remove(&key);
                 self.window_keys.retain(|_, value| *value != key);
+                self.window_modifiers.remove(&window_id);
                 self.repaint_deadlines.remove(&key);
                 self.pin_placements.remove(&key);
         self.capture_hidden_pins.remove(&key);
@@ -5488,6 +5727,20 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                         delay: crate::system::menu::DelayChoice::Configured,
                     },
                     HotkeyTarget::ClipboardPin => MenuCommand::ClipboardPin,
+                    HotkeyTarget::RepeatLastRegion => MenuCommand::LastRegion,
+                    HotkeyTarget::DirectOcr => MenuCommand::DirectOcr,
+                    HotkeyTarget::LongCapture => MenuCommand::Capture {
+                        mode: crate::hotkeys::CaptureMode::LongCapture,
+                        delay: crate::system::menu::DelayChoice::Configured,
+                    },
+                    HotkeyTarget::Recording => {
+                        if crate::capture::session::recording_active(&crate::capture::CaptureHost) {
+                            MenuCommand::RecordingStop
+                        } else {
+                            MenuCommand::RecordingStart
+                        }
+                    }
+                    HotkeyTarget::TogglePins => MenuCommand::ToggleAllPins,
                 };
                 self.handle_menu_command(event_loop, command);
             }
@@ -5507,6 +5760,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
             }
             NativeEvent::RedrawAll => {
+                self.poll_settings_jobs();
                 self.poll_pin_jobs();
                 self.poll_record_jobs(event_loop);
                 self.poll_preview_jobs(event_loop);
@@ -5518,6 +5772,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // 事件循环醒来时的兜底：宿主也可能通过 `run_on_ui` 以外的路径投递。
+        self.poll_settings_jobs();
         self.poll_pin_jobs();
         self.poll_record_jobs(event_loop);
         self.poll_preview_jobs(event_loop);
@@ -6122,6 +6377,163 @@ pub fn centered_origin(
     (x.round(), y.round())
 }
 
+fn native_modifiers_from_winit(
+    state: winit::keyboard::ModifiersState,
+) -> super::settings::NativeModifiers {
+    super::settings::NativeModifiers {
+        ctrl: state.control_key(),
+        alt: state.alt_key(),
+        shift: state.shift_key(),
+        super_key: state.super_key(),
+    }
+}
+
+/// 将 winit 原生键盘事件映射为设置页热键规范键名（支持 PrintScreen、Insert、F13–F24 与符号键）。
+/// 纯修饰键返回 `None`，避免按下修饰键即结束录制。
+fn winit_hotkey_key_name(
+    logical: &winit::keyboard::Key,
+    physical: &winit::keyboard::PhysicalKey,
+) -> Option<String> {
+    use winit::keyboard::{Key as WKey, KeyCode, NamedKey, PhysicalKey};
+
+    if matches!(
+        logical,
+        WKey::Named(
+            NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Shift
+                | NamedKey::Super
+                | NamedKey::Meta
+        )
+    ) {
+        return None;
+    }
+
+    if let PhysicalKey::Code(code) = physical {
+        let name = match code {
+            KeyCode::ControlLeft
+            | KeyCode::ControlRight
+            | KeyCode::AltLeft
+            | KeyCode::AltRight
+            | KeyCode::ShiftLeft
+            | KeyCode::ShiftRight
+            | KeyCode::SuperLeft
+            | KeyCode::SuperRight => return None,
+            KeyCode::Escape => Some("Esc"),
+            KeyCode::PrintScreen => Some("PrintScreen"),
+            KeyCode::Insert => Some("Insert"),
+            KeyCode::Tab => Some("Tab"),
+            KeyCode::Enter => Some("Enter"),
+            KeyCode::Backspace => Some("Backspace"),
+            KeyCode::Delete => Some("Delete"),
+            KeyCode::Home => Some("Home"),
+            KeyCode::End => Some("End"),
+            KeyCode::PageUp => Some("PageUp"),
+            KeyCode::PageDown => Some("PageDown"),
+            KeyCode::ArrowUp => Some("Up"),
+            KeyCode::ArrowDown => Some("Down"),
+            KeyCode::ArrowLeft => Some("Left"),
+            KeyCode::ArrowRight => Some("Right"),
+            KeyCode::Space => Some("Space"),
+            KeyCode::Minus => Some("-"),
+            KeyCode::Equal => Some("="),
+            KeyCode::BracketLeft => Some("["),
+            KeyCode::BracketRight => Some("]"),
+            KeyCode::Backslash => Some("\\"),
+            KeyCode::Semicolon => Some(";"),
+            KeyCode::Quote => Some("'"),
+            KeyCode::Comma => Some(","),
+            KeyCode::Period => Some("."),
+            KeyCode::Slash => Some("/"),
+            KeyCode::Backquote => Some("`"),
+            KeyCode::KeyA => Some("A"),
+            KeyCode::KeyB => Some("B"),
+            KeyCode::KeyC => Some("C"),
+            KeyCode::KeyD => Some("D"),
+            KeyCode::KeyE => Some("E"),
+            KeyCode::KeyF => Some("F"),
+            KeyCode::KeyG => Some("G"),
+            KeyCode::KeyH => Some("H"),
+            KeyCode::KeyI => Some("I"),
+            KeyCode::KeyJ => Some("J"),
+            KeyCode::KeyK => Some("K"),
+            KeyCode::KeyL => Some("L"),
+            KeyCode::KeyM => Some("M"),
+            KeyCode::KeyN => Some("N"),
+            KeyCode::KeyO => Some("O"),
+            KeyCode::KeyP => Some("P"),
+            KeyCode::KeyQ => Some("Q"),
+            KeyCode::KeyR => Some("R"),
+            KeyCode::KeyS => Some("S"),
+            KeyCode::KeyT => Some("T"),
+            KeyCode::KeyU => Some("U"),
+            KeyCode::KeyV => Some("V"),
+            KeyCode::KeyW => Some("W"),
+            KeyCode::KeyX => Some("X"),
+            KeyCode::KeyY => Some("Y"),
+            KeyCode::KeyZ => Some("Z"),
+            KeyCode::Digit0 => Some("0"),
+            KeyCode::Digit1 => Some("1"),
+            KeyCode::Digit2 => Some("2"),
+            KeyCode::Digit3 => Some("3"),
+            KeyCode::Digit4 => Some("4"),
+            KeyCode::Digit5 => Some("5"),
+            KeyCode::Digit6 => Some("6"),
+            KeyCode::Digit7 => Some("7"),
+            KeyCode::Digit8 => Some("8"),
+            KeyCode::Digit9 => Some("9"),
+            KeyCode::F1 => Some("F1"),
+            KeyCode::F2 => Some("F2"),
+            KeyCode::F3 => Some("F3"),
+            KeyCode::F4 => Some("F4"),
+            KeyCode::F5 => Some("F5"),
+            KeyCode::F6 => Some("F6"),
+            KeyCode::F7 => Some("F7"),
+            KeyCode::F8 => Some("F8"),
+            KeyCode::F9 => Some("F9"),
+            KeyCode::F10 => Some("F10"),
+            KeyCode::F11 => Some("F11"),
+            KeyCode::F12 => Some("F12"),
+            KeyCode::F13 => Some("F13"),
+            KeyCode::F14 => Some("F14"),
+            KeyCode::F15 => Some("F15"),
+            KeyCode::F16 => Some("F16"),
+            KeyCode::F17 => Some("F17"),
+            KeyCode::F18 => Some("F18"),
+            KeyCode::F19 => Some("F19"),
+            KeyCode::F20 => Some("F20"),
+            KeyCode::F21 => Some("F21"),
+            KeyCode::F22 => Some("F22"),
+            KeyCode::F23 => Some("F23"),
+            KeyCode::F24 => Some("F24"),
+            _ => None,
+        };
+        if let Some(name) = name {
+            return Some(name.to_string());
+        }
+    }
+
+    match logical {
+        WKey::Named(NamedKey::Escape) => Some("Esc".into()),
+        WKey::Named(NamedKey::PrintScreen) => Some("PrintScreen".into()),
+        WKey::Named(NamedKey::Insert) => Some("Insert".into()),
+        WKey::Named(NamedKey::F13) => Some("F13".into()),
+        WKey::Named(NamedKey::F14) => Some("F14".into()),
+        WKey::Named(NamedKey::F15) => Some("F15".into()),
+        WKey::Named(NamedKey::F16) => Some("F16".into()),
+        WKey::Named(NamedKey::F17) => Some("F17".into()),
+        WKey::Named(NamedKey::F18) => Some("F18".into()),
+        WKey::Named(NamedKey::F19) => Some("F19".into()),
+        WKey::Named(NamedKey::F20) => Some("F20".into()),
+        WKey::Named(NamedKey::F21) => Some("F21".into()),
+        WKey::Named(NamedKey::F22) => Some("F22".into()),
+        WKey::Named(NamedKey::F23) => Some("F23".into()),
+        WKey::Named(NamedKey::F24) => Some("F24".into()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6711,6 +7123,52 @@ mod tests {
         assert_eq!(
             clamp_menu_origin((-2000.0, -40.0), (256.0, 460.0), left_work),
             (-1920.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn winit_hotkey_key_name_covers_print_screen_insert_f13_to_f24_and_ignores_modifiers() {
+        use winit::keyboard::{Key as WKey, KeyCode, NamedKey, PhysicalKey};
+
+        assert_eq!(
+            winit_hotkey_key_name(
+                &WKey::Named(NamedKey::PrintScreen),
+                &PhysicalKey::Code(KeyCode::PrintScreen),
+            )
+            .as_deref(),
+            Some("PrintScreen")
+        );
+        assert_eq!(
+            winit_hotkey_key_name(
+                &WKey::Named(NamedKey::Insert),
+                &PhysicalKey::Code(KeyCode::Insert),
+            )
+            .as_deref(),
+            Some("Insert")
+        );
+        assert_eq!(
+            winit_hotkey_key_name(
+                &WKey::Named(NamedKey::F13),
+                &PhysicalKey::Code(KeyCode::F13),
+            )
+            .as_deref(),
+            Some("F13")
+        );
+        assert_eq!(
+            winit_hotkey_key_name(
+                &WKey::Named(NamedKey::F24),
+                &PhysicalKey::Code(KeyCode::F24),
+            )
+            .as_deref(),
+            Some("F24")
+        );
+        assert_eq!(
+            winit_hotkey_key_name(
+                &WKey::Named(NamedKey::Super),
+                &PhysicalKey::Code(KeyCode::SuperLeft),
+            ),
+            None,
+            "pure modifier press must not complete hotkey recording"
         );
     }
 }

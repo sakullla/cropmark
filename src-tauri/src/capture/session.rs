@@ -125,6 +125,8 @@ struct ActiveSession {
     pending_ocr: bool,
     /// 选区「识别二维码」打开工作区后由前端消费一次,自动开始识别。
     pending_qr: bool,
+    /// R8: 通过「直接区域 OCR」热键/入口启动时，选区确认后自动进入预览离线 OCR。
+    direct_ocr: bool,
     /// R6:预览会话级旋转/裁剪快照(帧由基准帧重放,标注与取字随步保存)。
     preview_transforms: PreviewTransforms,
     /// 全屏目标;非全屏会话保持指针屏。
@@ -158,6 +160,7 @@ impl ActiveSession {
             writeback: None,
             pending_ocr: false,
             pending_qr: false,
+            direct_ocr: false,
             preview_transforms: PreviewTransforms::default(),
             fullscreen_target: FullscreenTarget::Pointer,
             is_last_region: false,
@@ -304,6 +307,27 @@ pub enum QuietAction {
 pub const DEFAULT_FRAME_TTL: Duration = Duration::from_secs(30);
 
 pub fn begin(app: &CaptureHost, mode: CaptureMode, delay_ms: u64, target: FullscreenTarget) {
+    begin_inner(app, mode, delay_ms, target, false);
+}
+
+/// R8: 直接区域 OCR 入口：框选确认后自动直达预览离线 OCR 检视器。
+pub fn begin_direct_ocr(app: &CaptureHost, delay_ms: u64) {
+    begin_inner(
+        app,
+        CaptureMode::Region,
+        delay_ms,
+        FullscreenTarget::Pointer,
+        true,
+    );
+}
+
+fn begin_inner(
+    app: &CaptureHost,
+    mode: CaptureMode,
+    delay_ms: u64,
+    target: FullscreenTarget,
+    direct_ocr: bool,
+) {
     let app = app.clone();
     let fallback_retry = super::error::RetryRequest::Capture {
         mode,
@@ -311,7 +335,7 @@ pub fn begin(app: &CaptureHost, mode: CaptureMode, delay_ms: u64, target: Fullsc
         target: target.clone(),
     };
     host::spawn(async move {
-        if let Err(mut error) = run(app.clone(), mode, delay_ms, target).await {
+        if let Err(mut error) = run(app.clone(), mode, delay_ms, target, direct_ocr).await {
             if !error.is_cancelled() {
                 if error.retry.is_none() {
                     error.retry = Some(fallback_retry);
@@ -363,10 +387,18 @@ async fn run(
     mode: CaptureMode,
     delay_ms: u64,
     target: FullscreenTarget,
+    direct_ocr: bool,
 ) -> Result<(), CaptureError> {
     let Some(generation) = try_begin_with_delay(&app, mode, delay_ms, target).await else {
         return Ok(());
     };
+    if direct_ocr {
+        with_session_mut(&app, |session| {
+            if let Some(current) = session.as_mut().filter(|s| s.generation == generation) {
+                current.direct_ocr = true;
+            }
+        });
+    }
     if capture_timing_enabled() {
         eprintln!(
             "Cropmark capture: trigger mode={mode:?} delay_ms={delay_ms} generation={generation}"
@@ -1140,6 +1172,12 @@ async fn capture_region_native_with(
             .as_ref()
             .is_some_and(|current| current.mode == CaptureMode::Recording)
     });
+    // R8:以「直接区域 OCR」热键/入口进入时，确认选区自动进入预览离线 OCR。
+    let direct_ocr = with_session(app, |session| {
+        session
+            .as_ref()
+            .is_some_and(|current| current.generation == generation && current.direct_ocr)
+    });
     let shell_returned = picked.is_ok();
     let mut quiet_result = false;
     let dispatched = match picked {
@@ -1192,7 +1230,8 @@ async fn capture_region_native_with(
             }
             RegionOutcome::Preview(rect, annotations)
             | RegionOutcome::Annotate(rect, annotations) => {
-                commit_region_to_workspace(app, rect, annotations, false, false, generation).await
+                commit_region_to_workspace(app, rect, annotations, direct_ocr, false, generation)
+                    .await
             }
             // R2:壳上的「取字」不再静默复制;提交区域并置 `pending_ocr`,工作区
             // 覆盖层打开后自动进入取字。取字前不写剪贴板(含不再先写 PNG)。
@@ -2589,22 +2628,42 @@ pub fn adopt_external_frame(
     frame: Frame,
     writeback: String,
 ) -> Result<(), CaptureError> {
-    adopt_frame(app, frame, Some(writeback), false, "error.capture.pin_busy")
+    adopt_frame(
+        app,
+        frame,
+        Some(writeback),
+        false,
+        false,
+        "error.capture.pin_busy",
+    )
 }
 
 /// 贴图直接离线 OCR(R4):保留原贴图（无 writeback），直接打开预览并自动触发离线取字。
 pub fn adopt_pin_ocr_frame(app: &CaptureHost, frame: Frame) -> Result<(), CaptureError> {
-    adopt_frame(app, frame, None, true, "error.capture.pin_busy")
+    adopt_frame(app, frame, None, true, false, "error.capture.pin_busy")
 }
 
 /// 历史再编辑:把该条图像装入预览会话,不记录贴图回写,预览仍可复制、保存和贴图。
 /// 进行中的截取会话不允许被覆盖。
 pub fn adopt_history_frame(host: &impl HostArg, frame: Frame) -> Result<(), CaptureError> {
-    adopt_history_frame_core(&host.capture_host(), frame)
+    adopt_history_frame_with(host, frame, false, false)
 }
 
-fn adopt_history_frame_core(app: &CaptureHost, frame: Frame) -> Result<(), CaptureError> {
-    adopt_frame(app, frame, None, false, "error.history.reedit_busy")
+/// 历史直达再编辑/OCR/QR（R7）：装载原图帧并按需预设 `pending_ocr` 或 `pending_qr`。
+pub fn adopt_history_frame_with(
+    host: &impl HostArg,
+    frame: Frame,
+    pending_ocr: bool,
+    pending_qr: bool,
+) -> Result<(), CaptureError> {
+    adopt_frame(
+        &host.capture_host(),
+        frame,
+        None,
+        pending_ocr,
+        pending_qr,
+        "error.history.reedit_busy",
+    )
 }
 
 fn adopt_frame(
@@ -2612,6 +2671,7 @@ fn adopt_frame(
     frame: Frame,
     writeback: Option<String>,
     pending_ocr: bool,
+    pending_qr: bool,
     busy_key: &str,
 ) -> Result<(), CaptureError> {
     let busy = with_session(app, |session| {
@@ -2630,6 +2690,7 @@ fn adopt_frame(
         current.preview = Some(preview);
         current.writeback = writeback;
         current.pending_ocr = pending_ocr;
+        current.pending_qr = pending_qr;
         *session = Some(current);
     });
     Ok(())
@@ -2675,10 +2736,10 @@ pub fn confirm_region(
     selection: RegionSelection,
     annotations: Vec<Annotation>,
 ) -> Result<(), CaptureError> {
-    let recording = with_session(app, |session| {
-        session
-            .as_ref()
-            .is_some_and(|current| current.mode == CaptureMode::Recording)
+    let (recording, direct_ocr) = with_session(app, |session| {
+        session.as_ref().map_or((false, false), |current| {
+            (current.mode == CaptureMode::Recording, current.direct_ocr)
+        })
     });
     if recording {
         let format = super::recording_settings().format;
@@ -2695,6 +2756,13 @@ pub fn confirm_region(
             }
         }
         return start_recording_from_selection(app, selection, annotations, None);
+    }
+    if direct_ocr {
+        with_session_mut(app, |session| {
+            if let Some(current) = session.as_mut() {
+                current.pending_ocr = true;
+            }
+        });
     }
     finish_selection(app, selection, annotations, None)
 }
@@ -6318,6 +6386,30 @@ mod tests {
         assert!(writeback_target(&CaptureHost).is_none());
         assert!(take_pending_preview_ocr(&CaptureHost));
         assert!(!take_pending_preview_ocr(&CaptureHost));
+        with_session_mut(&CaptureHost, |slot| *slot = None);
+    }
+
+    #[test]
+    fn adopt_history_frame_with_sets_pending_ocr_or_qr() {
+        let _guard = GLOBAL_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        with_session_mut(&CaptureHost, |slot| *slot = None);
+        let frame = Frame {
+            width: 8,
+            height: 6,
+            rgba: vec![200u8; 8 * 6 * 4],
+            scale: 1.0,
+        };
+        adopt_history_frame_with(&CaptureHost, frame.clone(), true, false)
+            .expect("history OCR frame should be adopted");
+        assert!(take_pending_preview_ocr(&CaptureHost));
+        assert!(!take_pending_preview_qr(&CaptureHost));
+
+        adopt_history_frame_with(&CaptureHost, frame, false, true)
+            .expect("history QR frame should be adopted");
+        assert!(!take_pending_preview_ocr(&CaptureHost));
+        assert!(take_pending_preview_qr(&CaptureHost));
         with_session_mut(&CaptureHost, |slot| *slot = None);
     }
 }

@@ -107,6 +107,13 @@ pub fn dispatch_mode(mode: CaptureMode, delay_ms: u64, target: FullscreenTarget)
     begin_with_target(CaptureHost, mode, delay_ms, target);
 }
 
+/// R8: 直接区域 OCR 调度入口（框选完成后自动进入预览离线 OCR）。
+pub fn dispatch_direct_ocr(delay_ms: u64) {
+    crate::host::finish_pin_edit();
+    scroll::interrupt(&CaptureHost);
+    session::begin_direct_ocr(&CaptureHost, delay_ms);
+}
+
 /// R3 托盘录屏入口:受录屏开关门控(关闭时不产生任何行为);延时与热键/
 /// 托盘截取同源,随后进入现有区域选区,确认后启动录制会话。
 pub fn dispatch_recording(host: &impl HostArg) {

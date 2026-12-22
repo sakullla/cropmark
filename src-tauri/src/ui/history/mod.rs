@@ -105,9 +105,13 @@ pub enum HistoryCommand {
     Save { id: String },
     Pin { id: String },
     Reedit { id: String },
+    Ocr { id: String },
+    Qr { id: String },
     SetFavorite { id: String, favorite: bool },
+    SetFavoriteBatch { ids: Vec<String>, favorite: bool },
     SetNote { id: String, note: String },
     Delete { id: String },
+    DeleteBatch { ids: Vec<String> },
     Clear,
     Undo,
 }
@@ -128,6 +132,7 @@ impl HistoryOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfirmKind {
     Delete,
+    DeleteBatch,
     Clear,
 }
 
@@ -135,6 +140,7 @@ enum ConfirmKind {
 struct Confirm {
     kind: ConfirmKind,
     id: Option<String>,
+    ids: Vec<String>,
 }
 
 struct Status {
@@ -297,6 +303,7 @@ struct FilteredCache {
 enum IoRequest {
     Load { dir: PathBuf, limit: u32 },
     Thumb { dir: PathBuf, id: String },
+    Full { dir: PathBuf, id: String },
 }
 
 enum IoResponse {
@@ -305,17 +312,22 @@ enum IoResponse {
         id: String,
         frame: Result<CaptureFrame, String>,
     },
+    Full {
+        id: String,
+        frame: Result<CaptureFrame, String>,
+    },
 }
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// 单线程 IO 服务：索引与缩略图按请求顺序读取，结果回到 UI 线程再建纹理。
+/// 单线程 IO 服务：索引、缩略图与详情原图按请求顺序读取，结果回到 UI 线程再建纹理。
 /// 接入 EventLoopProxy 唤醒回调后由 IO 线程精准唤醒 UI，取消 50ms 盲轮询。
 struct IoService {
     requests: Sender<IoRequest>,
     responses: Receiver<IoResponse>,
     loading: bool,
     requested_thumbs: HashSet<String>,
+    requested_full: Option<String>,
 }
 
 impl IoService {
@@ -361,6 +373,13 @@ impl IoService {
                             }
                             notify();
                         }
+                        IoRequest::Full { dir, id } => {
+                            let frame = history::load_entry_frame(&dir, &id);
+                            if response_tx.send(IoResponse::Full { id, frame }).is_err() {
+                                break;
+                            }
+                            notify();
+                        }
                     }
                 }
             })
@@ -370,11 +389,16 @@ impl IoService {
             responses,
             loading: false,
             requested_thumbs: HashSet::new(),
+            requested_full: None,
         })
     }
 
     fn clear_pending_thumbs(&mut self) {
         self.requested_thumbs.clear();
+    }
+
+    fn clear_pending_full(&mut self) {
+        self.requested_full = None;
     }
 
     fn request_load(&mut self, dir: PathBuf, limit: u32) {
@@ -403,6 +427,22 @@ impl IoService {
         }
     }
 
+    fn request_full(&mut self, dir: PathBuf, id: String) {
+        if self.requested_full.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        if self
+            .requests
+            .send(IoRequest::Full {
+                dir,
+                id: id.clone(),
+            })
+            .is_ok()
+        {
+            self.requested_full = Some(id);
+        }
+    }
+
     fn poll(&mut self) -> Vec<IoResponse> {
         let mut responses = Vec::new();
         while let Ok(response) = self.responses.try_recv() {
@@ -410,6 +450,11 @@ impl IoService {
                 IoResponse::Loaded(_) => self.loading = false,
                 IoResponse::Thumb { id, .. } => {
                     self.requested_thumbs.remove(id);
+                }
+                IoResponse::Full { id, .. } => {
+                    if self.requested_full.as_deref() == Some(id.as_str()) {
+                        self.requested_full = None;
+                    }
                 }
             }
             responses.push(response);
@@ -432,6 +477,9 @@ pub struct HistoryView {
     pub loading: bool,
     pub load_error: Option<String>,
     pub selected: Option<String>,
+    /// R7: 多选集合（复选框 / Ctrl+Click / Shift+Click），筛选变化自动清理不可见项。
+    pub selected_ids: HashSet<String>,
+    selection_anchor: Option<String>,
     pub focused: Option<Id>,
     had_text_edit_focus: bool,
     focus_search: bool,
@@ -453,7 +501,10 @@ pub struct HistoryView {
     /// 记录当前处于 IME 组合态的历史条目 ID，切换条目或取消选中时立即复位。
     note_ime_entry: Option<String>,
     thumbs: ThumbCache,
+    /// R7: 详情抽屉单槽位全分辨率原图纹理，切走条目或关窗立即释放避免显存堆积。
+    detail_full: Option<(String, ThumbSlot)>,
     requested_thumb_ids: HashSet<String>,
+    requested_full_ids: HashSet<String>,
     status: Option<Status>,
     dirty: bool,
 }
@@ -476,6 +527,8 @@ impl HistoryView {
             loading: io.is_some(),
             load_error: None,
             selected: None,
+            selected_ids: HashSet::new(),
+            selection_anchor: None,
             focused: None,
             had_text_edit_focus: false,
             focus_search: false,
@@ -495,7 +548,9 @@ impl HistoryView {
             note_ime_composing: false,
             note_ime_entry: None,
             thumbs: ThumbCache::new(THUMB_CACHE_CAPACITY),
+            detail_full: None,
             requested_thumb_ids: HashSet::new(),
+            requested_full_ids: HashSet::new(),
             status: None,
             dirty: false,
         };
@@ -521,6 +576,8 @@ impl HistoryView {
             loading: false,
             load_error: None,
             selected: None,
+            selected_ids: HashSet::new(),
+            selection_anchor: None,
             focused: None,
             had_text_edit_focus: false,
             focus_search: false,
@@ -540,7 +597,9 @@ impl HistoryView {
             note_ime_composing: false,
             note_ime_entry: None,
             thumbs: ThumbCache::new(THUMB_CACHE_CAPACITY),
+            detail_full: None,
             requested_thumb_ids: HashSet::new(),
+            requested_full_ids: HashSet::new(),
             status: None,
             dirty: false,
         };
@@ -561,11 +620,13 @@ impl HistoryView {
         std::mem::take(&mut self.dirty)
     }
 
-    /// 切离历史页签或关闭主中心时主动释放所有缩略图 GPU 纹理，下次滚动到视口再按需加载。
+    /// 切离历史页签或关闭主中心时主动释放所有缩略图与详情原图 GPU 纹理，下次按需加载。
     #[allow(dead_code)]
     pub fn release_thumbnails(&mut self) {
         self.thumbs.clear();
+        self.detail_full = None;
         self.requested_thumb_ids.clear();
+        self.requested_full_ids.clear();
         self.dirty = true;
     }
 
@@ -576,6 +637,14 @@ impl HistoryView {
         self.thumbs.retain_ids(&current);
         self.requested_thumb_ids
             .retain(|id| current.contains(id.as_str()));
+        self.selected_ids.retain(|id| current.contains(id.as_str()));
+        if self
+            .selection_anchor
+            .as_ref()
+            .is_some_and(|id| !current.contains(id.as_str()))
+        {
+            self.selection_anchor = None;
+        }
         self.notice = payload.notice;
         self.pending_undo = payload.pending_undo;
         self.tools_enabled = payload.tools_enabled;
@@ -596,6 +665,7 @@ impl HistoryView {
         {
             self.selected = None;
         }
+        self.reconcile_detail_full();
         self.dirty = true;
     }
 
@@ -655,12 +725,71 @@ impl HistoryView {
             .is_some_and(|guard| guard.is_some())
     }
 
-    /// 切离历史页或窗口闲置时主动释放缩略图 GPU 纹理，回到历史页后按视口透明重载。
+    /// 切离历史页或窗口闲置时主动释放缩略图与详情原图 GPU 纹理，回到历史页后按需透明重载。
     pub fn release_textures(&mut self) {
         self.thumbs.clear();
+        self.detail_full = None;
         self.requested_thumb_ids.clear();
+        self.requested_full_ids.clear();
         if let Some(io) = self.io.as_mut() {
             io.clear_pending_thumbs();
+            io.clear_pending_full();
+        }
+    }
+
+    fn reconcile_detail_full(&mut self) {
+        let keep = self.selected.as_deref();
+        if self
+            .detail_full
+            .as_ref()
+            .is_some_and(|(id, _)| Some(id.as_str()) != keep)
+        {
+            self.detail_full = None;
+            if let Some(io) = self.io.as_mut() {
+                io.clear_pending_full();
+            }
+        }
+    }
+
+    fn prune_invisible_selected_ids(&mut self) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let visible: HashSet<&str> = self
+            .filtered_cache
+            .indices
+            .iter()
+            .map(|&idx| self.entries[idx].id.as_str())
+            .collect();
+        self.selected_ids.retain(|id| visible.contains(id.as_str()));
+        if self
+            .selection_anchor
+            .as_deref()
+            .is_some_and(|id| !visible.contains(id))
+        {
+            self.selection_anchor = None;
+        }
+    }
+
+    fn ensure_detail_full(&mut self, idx: usize) {
+        let Some(entry) = self.entries.get(idx) else {
+            return;
+        };
+        if entry.image_missing {
+            return;
+        }
+        if self
+            .detail_full
+            .as_ref()
+            .is_some_and(|(id, _)| id == &entry.id)
+        {
+            return;
+        }
+        let id = entry.id.clone();
+        self.requested_full_ids.insert(id.clone());
+        if let Some(io) = self.io.as_mut() {
+            io.request_full(self.dir.clone(), id.clone());
+            self.detail_full = Some((id, ThumbSlot::Pending));
         }
     }
 
@@ -719,6 +848,18 @@ impl HistoryView {
                         }
                     }
                 }
+                IoResponse::Full { id, frame } => {
+                    if self.selected.as_deref() != Some(id.as_str())
+                        || !self.entries.iter().any(|entry| entry.id == id)
+                    {
+                        continue;
+                    }
+                    let slot = match frame {
+                        Ok(frame) => ThumbSlot::Ready(full_texture(ctx, &id, &frame)),
+                        Err(_) => ThumbSlot::Missing,
+                    };
+                    self.detail_full = Some((id, slot));
+                }
             }
         }
         self.dirty = true;
@@ -748,21 +889,13 @@ impl HistoryView {
             mode_filter: self.mode_filter,
             favorites_only: self.favorites_only,
             note_query: self.note_query.clone(),
-            time_bucket: if self.time_range == TimeRange::All {
-                0
-            } else {
-                now / 1_000
-            },
+            time_bucket: filter_time_bucket(self.time_range, &self.note_query, now),
         }
     }
 
     /// 缓存筛选与排序结果（索引切片），仅在数据或条件变化时重算。
     fn ensure_filtered_cache(&mut self, now: u64) {
-        let bucket = if self.time_range == TimeRange::All {
-            0
-        } else {
-            now / 1_000
-        };
+        let bucket = filter_time_bucket(self.time_range, &self.note_query, now);
         let cache_hit = self.filtered_cache.key.as_ref().is_some_and(|key| {
             key.entries_version == self.entries_version
                 && key.entries_len == self.entries.len()
@@ -787,6 +920,7 @@ impl HistoryView {
         );
         self.filtered_cache.key = Some(self.filter_cache_key(now));
         self.filtered_cache.rebuilds = self.filtered_cache.rebuilds.wrapping_add(1);
+        self.prune_invisible_selected_ids();
     }
 
     /// 当前筛选 + 收藏置顶后的条目快照（供外部/测试只读检查）。
@@ -823,6 +957,18 @@ impl HistoryView {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_detail_full(&self, id: &str) -> bool {
+        self.detail_full
+            .as_ref()
+            .is_some_and(|(cur, slot)| cur == id && matches!(slot, ThumbSlot::Ready(_)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_any_detail_full(&self) -> bool {
+        self.detail_full.is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn insert_test_thumb(&mut self, ctx: &egui::Context, id: &str) {
         let frame = CaptureFrame {
             width: 4,
@@ -834,6 +980,16 @@ impl HistoryView {
         let pinned = self.selected.as_deref().map(str::to_owned);
         self.thumbs
             .insert_ready(id.to_owned(), texture, pinned.as_deref());
+    }
+}
+
+fn filter_time_bucket(time_range: TimeRange, note_query: &str, now: u64) -> u64 {
+    if time_range != TimeRange::All {
+        now / 1_000
+    } else if !note_query.trim().is_empty() {
+        now / 86_400_000
+    } else {
+        0
     }
 }
 
@@ -858,7 +1014,7 @@ fn compute_visible_indices(
                     .token()
                     .is_none_or(|mode| entry.mode.as_deref() == Some(mode))
                 && (!favorites_only || entry.favorite)
-                && note_matches(&entry.note, note_query);
+                && entry_matches(entry, note_query, now);
             keep.then_some(idx)
         })
         .collect();
@@ -880,6 +1036,18 @@ fn thumb_texture(ctx: &egui::Context, id: &str, frame: &CaptureFrame) -> egui::T
     );
     ctx.load_texture(
         format!("cropmark-history-thumb-{id}"),
+        image,
+        egui::TextureOptions::LINEAR,
+    )
+}
+
+fn full_texture(ctx: &egui::Context, id: &str, frame: &CaptureFrame) -> egui::TextureHandle {
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [frame.width as usize, frame.height as usize],
+        &frame.rgba,
+    );
+    ctx.load_texture(
+        format!("cropmark-history-full-{id}"),
         image,
         egui::TextureOptions::LINEAR,
     )
@@ -912,9 +1080,41 @@ fn normalize_note(value: &str) -> String {
     cleaned.trim().to_string()
 }
 
-fn note_matches(note: &str, query: &str) -> bool {
-    let needle = query.trim().to_lowercase();
-    needle.is_empty() || note.to_lowercase().contains(&needle)
+/// R7: 扩展搜索覆盖备注文本、采集模式（中英文/token）、尺寸（WxH）与日期（YYYY-MM-DD/YYYY/MM/DD/本地标签）。
+fn entry_matches(entry: &HistoryEntryView, query: &str, now: u64) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let note_lower = entry.note.to_lowercase();
+    let mode_token = entry.mode.as_deref().unwrap_or_default().to_lowercase();
+    let mode_label = entry
+        .mode
+        .as_deref()
+        .and_then(mode_label_key)
+        .map(|key| i18n::t(key).to_lowercase())
+        .unwrap_or_default();
+    let dims_x = format!("{}x{}", entry.width, entry.height);
+    let dims_mul = format!("{}×{}", entry.width, entry.height);
+    let civil = time::local_from_millis(entry.created_at);
+    let date_iso = format!("{:04}-{:02}-{:02}", civil.year, civil.month, civil.day);
+    let date_slash = format!("{:04}/{:02}/{:02}", civil.year, civil.month, civil.day);
+    let formatted = time::format_millis(entry.created_at, now, i18n::current());
+    let label_lower = formatted.label.to_lowercase();
+    let title_lower = formatted.title.to_lowercase();
+
+    trimmed.split_whitespace().all(|raw| {
+        let needle = raw.to_lowercase();
+        note_lower.contains(&needle)
+            || mode_token.contains(&needle)
+            || mode_label.contains(&needle)
+            || dims_x.contains(&needle)
+            || dims_mul.contains(&needle)
+            || date_iso.contains(&needle)
+            || date_slash.contains(&needle)
+            || label_lower.contains(&needle)
+            || title_lower.contains(&needle)
+    })
 }
 
 fn mode_label_key(mode: &str) -> Option<&'static str> {
@@ -989,10 +1189,9 @@ pub fn history_content_ui(ui: &mut Ui, view: &mut HistoryView, embedded: bool) -
     // 仅在无 EventLoopProxy 唤醒回调（如无头单测）时退回轻量轮询；
     // 生产运行由 IoService 完成 IO 后主动唤醒事件循环，零盲轮询。
     if !view.has_wake_callback()
-        && view
-            .io
-            .as_ref()
-            .is_some_and(|io| io.loading || !io.requested_thumbs.is_empty())
+        && view.io.as_ref().is_some_and(|io| {
+            io.loading || !io.requested_thumbs.is_empty() || io.requested_full.is_some()
+        })
     {
         ui.ctx().request_repaint_after(Duration::from_millis(50));
     }
@@ -1030,6 +1229,7 @@ fn handle_keys(
     });
     if view.selected.is_some() && selected_visible_idx.is_none() {
         view.selected = None;
+        view.reconcile_detail_full();
     }
 
     if ui.ctx().text_edit_focused() {
@@ -1039,10 +1239,16 @@ fn handle_keys(
     if ui.input(|input| input.key_pressed(Key::Escape)) {
         if view.had_text_edit_focus {
             let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
-        } else if view.confirm.take().is_some()
-            || (selected_visible_idx.is_some() && view.selected.take().is_some())
-        {
+        } else if view.confirm.take().is_some() {
             let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+            view.dirty = true;
+        } else if !view.selected_ids.is_empty() {
+            let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+            view.selected_ids.clear();
+            view.dirty = true;
+        } else if selected_visible_idx.is_some() && view.selected.take().is_some() {
+            let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+            view.reconcile_detail_full();
             view.dirty = true;
         } else if !embedded {
             close = true;
@@ -1056,6 +1262,25 @@ fn handle_keys(
 
     if ui.ctx().text_edit_focused() || view.confirm.is_some() {
         return close;
+    }
+
+    if !view.selected_ids.is_empty()
+        && ui.input(|input| {
+            input.modifiers.is_none()
+                && (input.key_pressed(Key::Delete) || input.key_pressed(Key::Backspace))
+        })
+    {
+        let ids = ordered_selected_ids(view);
+        if !ids.is_empty() {
+            view.confirm = Some(Confirm {
+                kind: ConfirmKind::DeleteBatch,
+                id: None,
+                ids,
+            });
+            view.confirm_focus = true;
+            view.dirty = true;
+            return close;
+        }
     }
 
     // 选中条目且当前可见时支持快捷键：Ctrl/Cmd+C 复制、Enter 再编辑、P 贴图、Delete/Backspace 删除。
@@ -1089,6 +1314,7 @@ fn handle_keys(
             view.confirm = Some(Confirm {
                 kind: ConfirmKind::Delete,
                 id: Some(entry.id.clone()),
+                ids: Vec::new(),
             });
             view.confirm_focus = true;
             view.dirty = true;
@@ -1151,11 +1377,24 @@ fn handle_keys(
             ),
         };
         let id = view.entries[next_entry_idx].id.clone();
-        view.selected = Some(id);
+        view.selected = Some(id.clone());
+        view.selection_anchor = Some(id);
+        view.reconcile_detail_full();
         view.scroll_to_selected = true;
         view.dirty = true;
     }
     close
+}
+
+fn ordered_selected_ids(view: &HistoryView) -> Vec<String> {
+    view.filtered_cache
+        .indices
+        .iter()
+        .filter_map(|&idx| {
+            let id = &view.entries[idx].id;
+            view.selected_ids.contains(id).then(|| id.clone())
+        })
+        .collect()
 }
 
 fn step_visual_vertical(
@@ -1228,6 +1467,7 @@ fn content(
     }
 
     confirm_bar(ui, view, commands);
+    batch_bar(ui, view, commands);
     undo_bar(ui, view, now, commands);
 
     if view.loading && !view.loaded {
@@ -1254,13 +1494,16 @@ fn content(
             .copied()
             .find(|&idx| view.entries[idx].id == sel_id)
     });
+    view.reconcile_detail_full();
 
     if let Some(idx) = selected_idx {
         view.ensure_thumbnail_for_index(idx);
+        view.ensure_detail_full(idx);
     }
 
+    let hint_h = 22.0;
     let total_w = ui.available_width();
-    let total_h = ui.available_height().max(120.0);
+    let total_h = (ui.available_height() - hint_h - 4.0).max(120.0);
     let drawer_gap = 16.0;
     let drawer_w = selected_idx.map(|_| {
         if total_w < 680.0 {
@@ -1299,10 +1542,126 @@ fn content(
             }
         },
     );
+    ui.add_space(4.0);
+    shortcuts_hint_strip(ui, palette);
 
     if view.pending_undo.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
+}
+
+fn shortcuts_hint_strip(ui: &mut Ui, palette: Palette) {
+    #[cfg(target_os = "macos")]
+    let mod_label = "Cmd";
+    #[cfg(not(target_os = "macos"))]
+    let mod_label = "Ctrl";
+    let text = i18n::tp("history.shortcuts_hint", &[("mod", mod_label)]);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(text)
+                    .size(11.5)
+                    .color(palette.muted.gamma_multiply(0.85)),
+            )
+            .truncate()
+            .selectable(false),
+        );
+    });
+}
+
+fn batch_bar(ui: &mut Ui, view: &mut HistoryView, commands: &mut Vec<HistoryCommand>) {
+    if view.selected_ids.is_empty() {
+        return;
+    }
+    let ids = ordered_selected_ids(view);
+    if ids.is_empty() {
+        view.selected_ids.clear();
+        return;
+    }
+    let palette = Palette::from_ui(ui);
+    let all_fav = ids.iter().all(|id| {
+        view.entries
+            .iter()
+            .find(|e| &e.id == id)
+            .is_some_and(|e| e.favorite)
+    });
+    let all_visible_selected = ids.len() >= view.filtered_cache.indices.len();
+    design::floating_island(ui)
+        .inner_margin(egui::Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                design::status_badge(
+                    ui,
+                    &i18n::tp(
+                        "history.batch.selected",
+                        &[("count", &ids.len().to_string())],
+                    ),
+                    BadgeTone::Accent,
+                );
+                if !all_visible_selected
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(i18n::t("history.batch.select_all"))
+                                    .size(12.5)
+                                    .color(palette.ink),
+                            )
+                            .fill(palette.panel)
+                            .stroke(Stroke::new(1.0, palette.line))
+                            .corner_radius(7),
+                        )
+                        .clicked()
+                {
+                    for &idx in &view.filtered_cache.indices {
+                        view.selected_ids.insert(view.entries[idx].id.clone());
+                    }
+                    view.dirty = true;
+                }
+                let fav_label = i18n::t(if all_fav {
+                    "history.batch.unfavorite"
+                } else {
+                    "history.batch.favorite"
+                });
+                if design::action(ui, "star", &fav_label, false).clicked() {
+                    commands.push(HistoryCommand::SetFavoriteBatch {
+                        ids: ids.clone(),
+                        favorite: !all_fav,
+                    });
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(i18n::t("history.batch.delete"))
+                                .size(12.5)
+                                .color(palette.danger)
+                                .strong(),
+                        )
+                        .fill(palette.danger_soft)
+                        .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.4)))
+                        .corner_radius(8),
+                    )
+                    .clicked()
+                {
+                    view.confirm = Some(Confirm {
+                        kind: ConfirmKind::DeleteBatch,
+                        id: None,
+                        ids: ids.clone(),
+                    });
+                    view.confirm_focus = true;
+                    view.dirty = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if design::action(ui, "close", &i18n::t("history.batch.clear"), false)
+                        .clicked()
+                    {
+                        view.selected_ids.clear();
+                        view.dirty = true;
+                    }
+                });
+            });
+        });
+    ui.add_space(8.0);
 }
 
 fn banner(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
@@ -1430,6 +1789,7 @@ fn toolbar(ui: &mut Ui, view: &mut HistoryView, embedded: bool, close: &mut bool
                 view.confirm = Some(Confirm {
                     kind: ConfirmKind::Clear,
                     id: None,
+                    ids: Vec::new(),
                 });
                 view.confirm_focus = true;
                 view.dirty = true;
@@ -1564,6 +1924,10 @@ fn confirm_bar(ui: &mut Ui, view: &mut HistoryView, commands: &mut Vec<HistoryCo
             ui.horizontal_wrapped(|ui| {
                 let text = match confirm.kind {
                     ConfirmKind::Delete => i18n::t("history.confirm_delete"),
+                    ConfirmKind::DeleteBatch => i18n::tp(
+                        "history.confirm_delete_batch",
+                        &[("count", &confirm.ids.len().to_string())],
+                    ),
                     ConfirmKind::Clear => i18n::t("history.confirm_clear"),
                 };
                 ui.label(
@@ -1574,7 +1938,9 @@ fn confirm_bar(ui: &mut Ui, view: &mut HistoryView, commands: &mut Vec<HistoryCo
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let accept_label = match confirm.kind {
-                        ConfirmKind::Delete => i18n::t("history.confirm_delete_accept"),
+                        ConfirmKind::Delete | ConfirmKind::DeleteBatch => {
+                            i18n::t("history.confirm_delete_accept")
+                        }
                         ConfirmKind::Clear => i18n::t("history.confirm_clear_accept"),
                     };
                     if ui
@@ -1596,8 +1962,17 @@ fn confirm_bar(ui: &mut Ui, view: &mut HistoryView, commands: &mut Vec<HistoryCo
                                     commands.push(HistoryCommand::Delete { id });
                                 }
                             }
+                            ConfirmKind::DeleteBatch => {
+                                if !confirm.ids.is_empty() {
+                                    commands.push(HistoryCommand::DeleteBatch {
+                                        ids: confirm.ids.clone(),
+                                    });
+                                    view.selected_ids.clear();
+                                }
+                            }
                             ConfirmKind::Clear => {
                                 view.note_drafts.clear();
+                                view.selected_ids.clear();
                                 commands.push(HistoryCommand::Clear);
                             }
                         }
@@ -1785,6 +2160,8 @@ fn gallery_card(
 ) {
     let palette = Palette::from_ui(ui);
     let selected = view.selected.as_deref() == Some(entry.id.as_str());
+    let checked = view.selected_ids.contains(&entry.id);
+    let multi_mode = !view.selected_ids.is_empty();
     let formatted = time::format_millis(entry.created_at, now, i18n::current());
 
     ui.push_id(("cropmark-history-card", entry.id.as_str()), |ui| {
@@ -1805,7 +2182,7 @@ fn gallery_card(
             egui::WidgetInfo::selected(
                 egui::accesskit::Role::Button,
                 ui.is_enabled(),
-                selected,
+                selected || checked,
                 card_label.clone(),
             )
         });
@@ -1816,12 +2193,12 @@ fn gallery_card(
             .ctx()
             .animate_bool(card_response.id.with("gallery-card-hover"), hovered);
 
-        let card_fill = if selected {
+        let card_fill = if selected || checked {
             palette.card.lerp_to_gamma(palette.accent_soft, 0.35)
         } else {
             palette.card
         };
-        let card_stroke = if selected || card_response.has_focus() {
+        let card_stroke = if selected || checked || card_response.has_focus() {
             Stroke::new(1.5, palette.accent)
         } else if hovered {
             Stroke::new(1.0, palette.line_strong)
@@ -1857,7 +2234,59 @@ fn gallery_card(
         let slot = view.thumbs.get_and_touch(&entry.id);
         paint_thumbnail_stage(ui, thumb_rect, entry, slot);
 
-        // 左上角模式微标
+        let mut quick_action_clicked = false;
+        let show_checkbox = hovered || checked || multi_mode;
+        if show_checkbox {
+            let cb_rect = Rect::from_min_size(thumb_rect.left_top() + vec2(6.0, 6.0), Vec2::splat(20.0));
+            let cb_resp = ui.interact(cb_rect, card_response.id.with("select-cb"), Sense::click());
+            let cb_label = i18n::tp(
+                "history.batch.toggle_item",
+                &[("label", &card_label)],
+            );
+            cb_resp.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::accesskit::Role::CheckBox,
+                    ui.is_enabled(),
+                    checked,
+                    cb_label.clone(),
+                )
+            });
+            let (cb_fill, cb_stroke) = if checked {
+                (palette.accent, Stroke::new(1.0, palette.accent))
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(
+                        palette.elevated.r(),
+                        palette.elevated.g(),
+                        palette.elevated.b(),
+                        236,
+                    ),
+                    Stroke::new(1.2, palette.line_strong),
+                )
+            };
+            ui.painter().rect(
+                cb_rect,
+                CornerRadius::same(5),
+                cb_fill,
+                cb_stroke,
+                StrokeKind::Inside,
+            );
+            if checked {
+                design::paint(ui, "check", cb_rect.center(), Vec2::splat(13.0), palette.on_accent);
+            }
+            if cb_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                quick_action_clicked = true;
+                if checked {
+                    view.selected_ids.remove(&entry.id);
+                } else {
+                    view.selected_ids.insert(entry.id.clone());
+                }
+                view.selection_anchor = Some(entry.id.clone());
+                view.dirty = true;
+            }
+        }
+
+        // 左上角模式微标（复选框可见时右移避免重叠）
         if view.tools_enabled {
             if let Some(mode_key) = entry.mode.as_deref().and_then(mode_label_key) {
                 let mode_text = i18n::t(mode_key);
@@ -1866,8 +2295,9 @@ fn gallery_card(
                     egui::FontId::proportional(11.0),
                     palette.ink,
                 );
+                let badge_x = if show_checkbox { 30.0 } else { 6.0 };
                 let badge_rect = Rect::from_min_size(
-                    thumb_rect.left_top() + vec2(6.0, 6.0),
+                    thumb_rect.left_top() + vec2(badge_x, 6.0),
                     vec2(galley.size().x + 12.0, 20.0),
                 );
                 let badge_bg = Color32::from_rgba_unmultiplied(
@@ -1903,11 +2333,10 @@ fn gallery_card(
             design::paint(ui, "star", star_center, Vec2::splat(13.0), palette.favorite);
         }
 
-        // 悬停快捷操作胶囊条（复制 / 贴图 / 再编辑 / 标星）
-        let mut quick_action_clicked = false;
+        // 悬停快捷操作胶囊条（复制 / 贴图 / 再编辑 / 取字 / 二维码 / 标星）
         if hovered || hover_t > 0.05 {
-            let bar_w = 128.0f32.min(thumb_rect.width() - 8.0);
-            let bar_h = 32.0;
+            let bar_w = 166.0f32.min(thumb_rect.width() - 6.0);
+            let bar_h = 30.0;
             let bar_rect = Rect::from_center_size(
                 egui::pos2(thumb_rect.center().x, thumb_rect.bottom() - bar_h * 0.5 - 6.0),
                 vec2(bar_w, bar_h),
@@ -1921,7 +2350,7 @@ fn gallery_card(
             );
             ui.painter().rect(
                 bar_rect,
-                CornerRadius::same(16),
+                CornerRadius::same(15),
                 bar_bg,
                 Stroke::new(1.0, palette.line_strong.gamma_multiply(alpha)),
                 StrokeKind::Inside,
@@ -1929,7 +2358,7 @@ fn gallery_card(
 
             ui.scope_builder(
                 egui::UiBuilder::new()
-                    .max_rect(bar_rect.shrink2(vec2(6.0, 2.0)))
+                    .max_rect(bar_rect.shrink2(vec2(5.0, 2.0)))
                     .layout(Layout::left_to_right(Align::Center)),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -1952,6 +2381,20 @@ fn gallery_card(
                             "edit",
                             "history.reedit",
                             HistoryCommand::Reedit {
+                                id: entry.id.clone(),
+                            },
+                        ),
+                        (
+                            "ocr",
+                            "history.ocr",
+                            HistoryCommand::Ocr {
+                                id: entry.id.clone(),
+                            },
+                        ),
+                        (
+                            "qr",
+                            "history.qr",
+                            HistoryCommand::Qr {
                                 id: entry.id.clone(),
                             },
                         ),
@@ -2051,12 +2494,53 @@ fn gallery_card(
         }
 
         if !quick_action_clicked {
-            if card_response.double_clicked() && !entry.image_missing {
+            let modifiers = ui.input(|input| input.modifiers);
+            if card_response.double_clicked() && !entry.image_missing && !modifiers.shift && !modifiers.command {
                 commands.push(HistoryCommand::Reedit {
                     id: entry.id.clone(),
                 });
             } else if card_response.clicked() {
-                view.selected = Some(entry.id.clone());
+                if modifiers.shift {
+                    let anchor_id = view
+                        .selection_anchor
+                        .as_deref()
+                        .or(view.selected.as_deref())
+                        .unwrap_or(entry.id.as_str());
+                    let anchor_pos = view
+                        .filtered_cache
+                        .indices
+                        .iter()
+                        .position(|&idx| view.entries[idx].id == anchor_id);
+                    let target_pos = view
+                        .filtered_cache
+                        .indices
+                        .iter()
+                        .position(|&idx| view.entries[idx].id == entry.id);
+                    if let (Some(a), Some(b)) = (anchor_pos, target_pos) {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        for &idx in &view.filtered_cache.indices[lo..=hi] {
+                            view.selected_ids.insert(view.entries[idx].id.clone());
+                        }
+                    } else {
+                        view.selected_ids.insert(entry.id.clone());
+                    }
+                    view.selected = Some(entry.id.clone());
+                    view.reconcile_detail_full();
+                } else if modifiers.command {
+                    if checked {
+                        view.selected_ids.remove(&entry.id);
+                    } else {
+                        view.selected_ids.insert(entry.id.clone());
+                    }
+                    view.selection_anchor = Some(entry.id.clone());
+                    view.selected = Some(entry.id.clone());
+                    view.reconcile_detail_full();
+                } else {
+                    view.selected_ids.clear();
+                    view.selected = Some(entry.id.clone());
+                    view.selection_anchor = Some(entry.id.clone());
+                    view.reconcile_detail_full();
+                }
                 view.dirty = true;
             }
         }
@@ -2075,14 +2559,14 @@ fn compact_overlay_icon(
 ) -> egui::Response {
     let palette = Palette::from_ui(ui);
     ui.add_enabled(enabled, |ui: &mut Ui| {
-        let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), label)
         });
         let active = response.hovered() || response.has_focus();
         if active {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(13), palette.accent_soft);
+                .rect_filled(rect, CornerRadius::same(12), palette.accent_soft);
         }
         let color = if !enabled {
             palette.muted.gamma_multiply(0.5)
@@ -2093,7 +2577,7 @@ fn compact_overlay_icon(
         } else {
             palette.ink
         };
-        design::paint(ui, icon, rect.center(), Vec2::splat(15.0), color);
+        design::paint(ui, icon, rect.center(), Vec2::splat(14.0), color);
         response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(label)
@@ -2171,7 +2655,7 @@ fn detail_drawer(
         .stroke(Stroke::new(1.0, palette.line))
         .corner_radius(CornerRadius::same(14))
         .shadow(palette.card_shadow())
-        .inner_margin(egui::Margin::same(16))
+        .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_height((ui.available_height()).max(100.0));
@@ -2190,12 +2674,14 @@ fn detail_drawer(
                     if design::icon_button(ui, "close", &i18n::t("history.detail.close")).clicked()
                     {
                         view.selected = None;
+                        view.reconcile_detail_full();
                         view.dirty = true;
                     }
                     if design::icon_button(ui, "trash", &i18n::t("history.delete")).clicked() {
                         view.confirm = Some(Confirm {
                             kind: ConfirmKind::Delete,
                             id: Some(entry.id.clone()),
+                            ids: Vec::new(),
                         });
                         view.confirm_focus = true;
                         view.dirty = true;
@@ -2203,15 +2689,15 @@ fn detail_drawer(
                     favorite_button(ui, &entry, commands);
                 });
             });
-            ui.add_space(10.0);
+            ui.add_space(6.0);
 
             egui::ScrollArea::vertical()
                 .id_salt(("cropmark-history-detail", entry.id.as_str()))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // 大图预览舞台
+                    // 大图预览舞台（异步加载全分辨率原图，加载完成前以缩略图占位）
                     let stage_w = ui.available_width().max(120.0);
-                    let stage_h = (stage_w * 0.64).clamp(136.0, 224.0);
+                    let stage_h = (stage_w * 0.46).clamp(96.0, 156.0);
                     let stage_sense = if entry.image_missing {
                         Sense::hover()
                     } else {
@@ -2235,7 +2721,12 @@ fn detail_drawer(
                         Stroke::new(1.0, palette.line),
                         StrokeKind::Inside,
                     );
-                    let slot = view.thumbs.get_and_touch(&entry.id);
+                    let full_slot = view
+                        .detail_full
+                        .as_ref()
+                        .filter(|(id, slot)| id == &entry.id && matches!(slot, ThumbSlot::Ready(_)))
+                        .map(|(_, slot)| slot.clone());
+                    let slot = full_slot.or_else(|| view.thumbs.get_and_touch(&entry.id));
                     paint_thumbnail_stage(ui, stage_rect.shrink(6.0), &entry, slot);
                     if stage_resp.clicked() && !entry.image_missing {
                         commands.push(HistoryCommand::Reedit {
@@ -2249,7 +2740,7 @@ fn detail_drawer(
                     }
 
                     if entry.image_missing {
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         design::status_badge(
                             ui,
                             &i18n::t("history.image_missing"),
@@ -2257,15 +2748,15 @@ fn detail_drawer(
                         );
                     }
 
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
 
-                    // 2×2 清晰动作矩阵：复制 / 保存 + 再编辑 / 贴图
-                    let gap = 8.0;
+                    // 3×2 清晰动作矩阵：复制 / 保存 + 再编辑 / 贴图 + 取字 / 二维码
+                    let gap = 6.0;
                     let col_w = ((ui.available_width() - gap) * 0.5).max(80.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         ui.allocate_ui_with_layout(
-                            vec2(col_w, 34.0),
+                            vec2(col_w, 30.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 if ui
@@ -2281,7 +2772,7 @@ fn detail_drawer(
                             },
                         );
                         ui.allocate_ui_with_layout(
-                            vec2(col_w, 34.0),
+                            vec2(col_w, 30.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 if ui
@@ -2302,11 +2793,11 @@ fn detail_drawer(
                             },
                         );
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         ui.allocate_ui_with_layout(
-                            vec2(col_w, 34.0),
+                            vec2(col_w, 30.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 if ui
@@ -2327,7 +2818,7 @@ fn detail_drawer(
                             },
                         );
                         ui.allocate_ui_with_layout(
-                            vec2(col_w, 34.0),
+                            vec2(col_w, 30.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 if ui
@@ -2343,18 +2834,54 @@ fn detail_drawer(
                             },
                         );
                     });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 30.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_enabled(!entry.image_missing, |ui: &mut Ui| {
+                                        design::action(ui, "ocr", &i18n::t("history.ocr"), false)
+                                    })
+                                    .clicked()
+                                {
+                                    commands.push(HistoryCommand::Ocr {
+                                        id: entry.id.clone(),
+                                    });
+                                }
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 30.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_enabled(!entry.image_missing, |ui: &mut Ui| {
+                                        design::action(ui, "qr", &i18n::t("history.qr"), false)
+                                    })
+                                    .clicked()
+                                {
+                                    commands.push(HistoryCommand::Qr {
+                                        id: entry.id.clone(),
+                                    });
+                                }
+                            },
+                        );
+                    });
 
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
 
                     // 元信息卡片
                     Frame::new()
                         .fill(palette.panel)
                         .stroke(Stroke::new(1.0, palette.line))
                         .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             let dims = i18n::tp(
                                 "preview.zoom.dimensions",
                                 &[
@@ -2385,14 +2912,14 @@ fn detail_drawer(
 
                     // 内联备注编辑
                     if view.tools_enabled {
-                        ui.add_space(12.0);
+                        ui.add_space(8.0);
                         let note_label = ui.label(
                             RichText::new(i18n::t("history.note_label"))
                                 .size(12.5)
                                 .strong()
                                 .color(palette.muted),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
                         note_editor(ui, view, &entry, note_label.id, commands);
                     }
                 });

@@ -2,18 +2,20 @@
 
 use egui::{
     vec2, Align, Button, Color32, CornerRadius, Frame, Id, Layout, Rect, RichText, Sense, Slider,
-    Stroke, StrokeKind, TextEdit, Ui,
+    Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 
+use crate::annotate::parse_hex_color;
 use crate::beautify::{MAX_PADDING, MAX_RADIUS};
 use crate::filename_template::NameParts;
 use crate::hotkeys::Hotkeys;
 use crate::i18n;
 use crate::record::RecordFormat;
 use crate::settings::{
-    sanitize_language, PinSettings, RegionTools, MAX_DELAY_SECONDS, MAX_HISTORY_LIMIT,
-    MIN_HISTORY_LIMIT,
+    sanitize_language, ExportFormat, ExportQuality, PinSettings, RegionTools,
+    TrayLeftClickAction, MAX_DELAY_SECONDS, MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT,
 };
+use crate::ui::annotation::registry;
 use crate::ui::design::{self, BadgeTone};
 use crate::ui::theme::{Accent, Palette, ThemeMode};
 use crate::ui::window::WindowKey;
@@ -66,6 +68,22 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
                 "settings.capture.window_shadow_label",
                 "settings.capture.window_shadow_hint",
             ),
+            (
+                "settings.annotation_defaults.title",
+                "settings.annotation_defaults.hint",
+            ),
+            (
+                "settings.annotation_defaults.color_label",
+                "settings.annotation_defaults.hint",
+            ),
+            (
+                "settings.annotation_defaults.width_label",
+                "settings.annotation_defaults.hint",
+            ),
+            (
+                "settings.annotation_defaults.text_size_label",
+                "settings.annotation_defaults.hint",
+            ),
             ("settings.region_tools.title", "settings.region_tools.hint"),
             ("selection.tool.arrow", ""),
             ("selection.tool.rect", ""),
@@ -88,6 +106,26 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
             ("settings.mode.fullscreen", "settings.hotkeys.hint"),
             (
                 "settings.hotkeys.clipboard_pin_label",
+                "settings.hotkeys.hint",
+            ),
+            (
+                "settings.hotkeys.repeat_last_region_label",
+                "settings.hotkeys.hint",
+            ),
+            (
+                "settings.hotkeys.direct_ocr_label",
+                "settings.hotkeys.hint",
+            ),
+            (
+                "settings.hotkeys.long_capture_label",
+                "settings.hotkeys.hint",
+            ),
+            (
+                "settings.hotkeys.recording_label",
+                "settings.hotkeys.hint",
+            ),
+            (
+                "settings.hotkeys.toggle_pins_label",
                 "settings.hotkeys.hint",
             ),
         ],
@@ -120,6 +158,12 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
             ("settings.history.open_label", "settings.history.open_hint"),
         ],
         Section::Export => &[
+            ("settings.export.dir_label", "settings.export.dir_hint"),
+            ("settings.export.format_label", "settings.export.format_hint"),
+            (
+                "settings.export.quality_label",
+                "settings.export.quality_hint",
+            ),
             (
                 "settings.export.apply_label",
                 "settings.export.beautify_hint",
@@ -168,6 +212,13 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
                 "settings.update.startup_hint",
             ),
             ("settings.pin.restore_label", "settings.pin.restore_hint"),
+            (
+                "settings.tray_left_click.label",
+                "settings.tray_left_click.hint",
+            ),
+            ("settings.tray_left_click.menu", ""),
+            ("settings.tray_left_click.region", ""),
+            ("settings.tray_left_click.hub", ""),
             ("settings.help.label", "settings.help.hint"),
             ("settings.logs.label", "settings.logs.hint"),
             ("settings.appearance.system", ""),
@@ -388,6 +439,7 @@ impl SettingsView {
         match section {
             Section::Capture => {
                 self.capture_section(ui, filter);
+                self.annotation_defaults_section(ui, filter);
                 self.region_tools(ui, filter);
             }
             Section::Shortcuts => self.shortcuts_section(ui, filter),
@@ -583,6 +635,181 @@ impl SettingsView {
         }
     }
 
+    fn annotation_defaults_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
+        let show_title = filter.row(
+            "settings.annotation_defaults.title",
+            "settings.annotation_defaults.hint",
+        );
+        let show_color = show_title
+            || filter.row(
+                "settings.annotation_defaults.color_label",
+                "settings.annotation_defaults.hint",
+            );
+        let show_width = show_title
+            || filter.row(
+                "settings.annotation_defaults.width_label",
+                "settings.annotation_defaults.hint",
+            );
+        let show_text_size = show_title
+            || filter.row(
+                "settings.annotation_defaults.text_size_label",
+                "settings.annotation_defaults.hint",
+            );
+        if !(show_color || show_width || show_text_size) {
+            return;
+        }
+        let palette = Palette::from_ui(ui);
+        let mut defaults = self.settings.annotation_defaults.clone();
+        design::sheet(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(
+                RichText::new(i18n::t("settings.annotation_defaults.title"))
+                    .size(16.0)
+                    .strong()
+                    .variation("wght", 625.0)
+                    .color(palette.ink),
+            );
+            ui.label(
+                RichText::new(i18n::t("settings.annotation_defaults.hint"))
+                    .size(13.0)
+                    .color(palette.muted),
+            );
+            let mut drew = false;
+
+            if show_color {
+                drew = true;
+                let mut selected_color = defaults.color.clone();
+                labeled_row(
+                    ui,
+                    "annotation-default-color",
+                    "settings.annotation_defaults.color_label",
+                    "",
+                    |ui, _label| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for hex in registry::STYLE_COLORS {
+                                let is_selected = selected_color.eq_ignore_ascii_case(hex);
+                                let swatch = parse_hex_color(hex)
+                                    .map(|[r, g, b, _]| Color32::from_rgb(r, g, b))
+                                    .unwrap_or(palette.accent);
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::accesskit::Role::RadioButton,
+                                        ui.is_enabled(),
+                                        is_selected,
+                                        hex.to_string(),
+                                    )
+                                });
+                                let stroke = if is_selected {
+                                    Stroke::new(2.0, palette.accent)
+                                } else {
+                                    Stroke::new(1.0, palette.line_strong)
+                                };
+                                ui.painter().circle(rect.center(), 11.0, swatch, stroke);
+                                if is_selected {
+                                    let tick_color =
+                                        Palette::on_accent_for(swatch, palette.is_dark);
+                                    design::paint(
+                                        ui,
+                                        "check",
+                                        rect.center(),
+                                        Vec2::splat(12.0),
+                                        tick_color,
+                                    );
+                                }
+                                if resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(hex)
+                                    .clicked()
+                                {
+                                    selected_color = hex.to_string();
+                                }
+                            }
+                        });
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
+                if selected_color != defaults.color {
+                    defaults.color = selected_color;
+                }
+            }
+
+            if show_width {
+                if drew {
+                    ui.separator();
+                }
+                drew = true;
+                let mut width_choice = defaults.width.map(|w| w.round() as u32);
+                let mut options = vec![(None, i18n::t("settings.annotation_defaults.auto"))];
+                for width in registry::STYLE_WIDTHS {
+                    let px = width.round() as u32;
+                    options.push((Some(px), format!("{px} px")));
+                }
+                labeled_row(
+                    ui,
+                    "annotation-default-width",
+                    "settings.annotation_defaults.width_label",
+                    "",
+                    |ui, _label| {
+                        radio_group(
+                            ui,
+                            "annotation-default-width-group",
+                            &mut width_choice,
+                            &options,
+                            true,
+                        );
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
+                let next_width = width_choice.map(f64::from);
+                if next_width != defaults.width {
+                    defaults.width = next_width;
+                }
+            }
+
+            if show_text_size {
+                if drew {
+                    ui.separator();
+                }
+                let mut size_choice = defaults.text_size.map(|s| s.round() as u32);
+                let mut options = vec![(None, i18n::t("settings.annotation_defaults.auto"))];
+                for size in registry::STYLE_TEXT_SIZES {
+                    let px = size.round() as u32;
+                    options.push((Some(px), format!("{px} px")));
+                }
+                labeled_row(
+                    ui,
+                    "annotation-default-text-size",
+                    "settings.annotation_defaults.text_size_label",
+                    "",
+                    |ui, _label| {
+                        radio_group(
+                            ui,
+                            "annotation-default-text-size-group",
+                            &mut size_choice,
+                            &options,
+                            true,
+                        );
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
+                let next_size = size_choice.map(f64::from);
+                if next_size != defaults.text_size {
+                    defaults.text_size = next_size;
+                }
+            }
+        });
+        ui.add_space(12.0);
+
+        if defaults != self.settings.annotation_defaults {
+            self.settings.annotation_defaults = defaults.sanitized();
+            self.mark_dirty();
+        }
+    }
+
     fn region_tools(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
         let tool_hit = REGION_TOOL_FIELDS
             .iter()
@@ -702,7 +929,33 @@ impl SettingsView {
         }
         design::sheet(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 7.0;
+            if self.settings.hotkeys != Hotkeys::default() {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(i18n::t("settings.hotkeys.reset"))
+                                        .size(12.5)
+                                        .color(palette.accent),
+                                )
+                                .fill(palette.accent_soft)
+                                .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.35)))
+                                .corner_radius(8),
+                            )
+                            .clicked()
+                        {
+                            self.settings.hotkeys = Hotkeys::default();
+                            self.recording = None;
+                            self.held.clear();
+                            self.refresh_hotkey_errors();
+                            self.mark_dirty();
+                        }
+                    });
+                });
+                ui.separator();
+            }
             for (idx, slot) in visible_slots.into_iter().enumerate() {
                 if idx > 0 {
                     ui.separator();
@@ -808,30 +1061,6 @@ impl SettingsView {
                 if let Some(error) = error {
                     error_label(ui, &error);
                 }
-            }
-
-            if self.settings.hotkeys != Hotkeys::default() {
-                ui.separator();
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(i18n::t("settings.hotkeys.reset"))
-                                    .color(palette.accent),
-                            )
-                            .fill(palette.accent_soft)
-                            .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.35)))
-                            .corner_radius(8),
-                        )
-                        .clicked()
-                    {
-                        self.settings.hotkeys = Hotkeys::default();
-                        self.recording = None;
-                        self.held.clear();
-                        self.refresh_hotkey_errors();
-                        self.mark_dirty();
-                    }
-                });
             }
         });
     }
@@ -1452,6 +1681,164 @@ impl SettingsView {
                     }
                 }
             });
+            ui.add_space(12.0);
+        }
+
+        let show_dir = filter.row("settings.export.dir_label", "settings.export.dir_hint");
+        let show_format = filter.row(
+            "settings.export.format_label",
+            "settings.export.format_hint",
+        );
+        let show_quality = filter.row(
+            "settings.export.quality_label",
+            "settings.export.quality_hint",
+        );
+        if show_dir || show_format || show_quality {
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new(i18n::t("settings.export.defaults_title"))
+                        .size(16.0)
+                        .strong()
+                        .variation("wght", 625.0)
+                        .color(palette.ink),
+                );
+                let mut drew = false;
+
+                if show_dir {
+                    drew = true;
+                    let current_dir = export.last_dir.clone();
+                    labeled_row(
+                        ui,
+                        "export-default-dir",
+                        "settings.export.dir_label",
+                        "settings.export.dir_hint",
+                        |ui, _label| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if design::action(
+                                    ui,
+                                    "folder",
+                                    &i18n::t("settings.export.dir_choose"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    self.commands.push(SettingsCommand::PickExportDirectory);
+                                }
+                                if current_dir.is_some()
+                                    && ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(i18n::t("settings.export.dir_clear"))
+                                                    .size(12.5)
+                                                    .color(palette.muted),
+                                            )
+                                            .fill(palette.panel)
+                                            .stroke(Stroke::new(1.0, palette.line))
+                                            .corner_radius(7),
+                                        )
+                                        .clicked()
+                                {
+                                    export.last_dir = None;
+                                }
+                            });
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    let display_dir = current_dir
+                        .as_deref()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| i18n::t("settings.export.dir_unset"));
+                    Frame::new()
+                        .fill(palette.panel)
+                        .stroke(Stroke::new(1.0, palette.line))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&display_dir)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(palette.muted),
+                                )
+                                .truncate(),
+                            );
+                            if current_dir.is_some() {
+                                resp.on_hover_text(&display_dir);
+                            }
+                        });
+                }
+
+                if show_format {
+                    if drew {
+                        ui.separator();
+                    }
+                    drew = true;
+                    let mut format = export.last_format;
+                    let options = [
+                        (ExportFormat::Png, ExportFormat::Png.label().to_string()),
+                        (ExportFormat::Jpeg, ExportFormat::Jpeg.label().to_string()),
+                        (ExportFormat::Webp, ExportFormat::Webp.label().to_string()),
+                    ];
+                    labeled_row(
+                        ui,
+                        "export-default-format",
+                        "settings.export.format_label",
+                        "settings.export.format_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "export-default-format-group",
+                                &mut format,
+                                &options,
+                                true,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if format != export.last_format {
+                        export.last_format = format;
+                    }
+                }
+
+                if show_quality {
+                    if drew {
+                        ui.separator();
+                    }
+                    let mut quality = export.quality;
+                    let options = [
+                        (ExportQuality::High, i18n::t("settings.export.quality.high")),
+                        (
+                            ExportQuality::Medium,
+                            i18n::t("settings.export.quality.medium"),
+                        ),
+                        (ExportQuality::Low, i18n::t("settings.export.quality.low")),
+                    ];
+                    labeled_row(
+                        ui,
+                        "export-default-quality",
+                        "settings.export.quality_label",
+                        "settings.export.quality_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "export-default-quality-group",
+                                &mut quality,
+                                &options,
+                                true,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if quality != export.quality {
+                        export.quality = quality;
+                    }
+                }
+            });
         }
 
         if export != self.settings.export {
@@ -1613,7 +2000,14 @@ impl SettingsView {
         );
         let show_pin_restore =
             filter.row("settings.pin.restore_label", "settings.pin.restore_hint");
-        if show_autostart || show_update_startup || show_pin_restore {
+        let show_tray_left_click = filter.row_with(&[
+            "settings.tray_left_click.label",
+            "settings.tray_left_click.hint",
+            "settings.tray_left_click.menu",
+            "settings.tray_left_click.region",
+            "settings.tray_left_click.hub",
+        ]);
+        if show_autostart || show_update_startup || show_pin_restore || show_tray_left_click {
             design::sheet(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 8.0;
@@ -1684,6 +2078,7 @@ impl SettingsView {
                     if drew {
                         ui.separator();
                     }
+                    drew = true;
                     let mut pin: PinSettings = self.settings.pin;
                     let mut value = pin.restore;
                     let response = labeled_row(
@@ -1700,6 +2095,55 @@ impl SettingsView {
                     if response.changed() {
                         pin.restore = value;
                         self.settings.pin = pin;
+                        self.mark_dirty();
+                    }
+                }
+
+                if show_tray_left_click {
+                    if drew {
+                        ui.separator();
+                    }
+                    let mut action = self.settings.tray_left_click;
+                    let options = [
+                        (
+                            TrayLeftClickAction::Menu,
+                            i18n::t("settings.tray_left_click.menu"),
+                        ),
+                        (
+                            TrayLeftClickAction::Region,
+                            i18n::t("settings.tray_left_click.region"),
+                        ),
+                        (
+                            TrayLeftClickAction::Hub,
+                            i18n::t("settings.tray_left_click.hub"),
+                        ),
+                    ];
+                    let enabled = self.tray_available && !cfg!(target_os = "linux");
+                    labeled_row(
+                        ui,
+                        "general-tray-left-click",
+                        "settings.tray_left_click.label",
+                        "settings.tray_left_click.hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "general-tray-left-click-group",
+                                &mut action,
+                                &options,
+                                enabled,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if cfg!(target_os = "linux") {
+                        ui.label(
+                            RichText::new(i18n::t("settings.tray_left_click.linux_note"))
+                                .size(12.5)
+                                .color(palette.muted),
+                        );
+                    }
+                    if action != self.settings.tray_left_click {
+                        self.settings.tray_left_click = action;
                         self.mark_dirty();
                     }
                 }

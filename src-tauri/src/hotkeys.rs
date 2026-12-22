@@ -39,6 +39,21 @@ pub struct Hotkeys {
     /// R8 剪贴板贴图全局快捷键:可选绑定,默认空串(未绑定),不参与冲突检查。
     #[serde(default)]
     pub pin_clipboard: String,
+    /// R8 重复上次选区全局快捷键:可选绑定,默认空串。
+    #[serde(default)]
+    pub repeat_last_region: String,
+    /// R8 直接区域 OCR 取字全局快捷键:可选绑定,默认空串。
+    #[serde(default)]
+    pub direct_ocr: String,
+    /// R8 长截图全局快捷键:可选绑定,默认空串。
+    #[serde(default)]
+    pub long_capture: String,
+    /// R8 录屏全局快捷键:可选绑定,默认空串。
+    #[serde(default)]
+    pub recording: String,
+    /// R8 隐藏/显示全部贴图全局快捷键:可选绑定,默认空串。
+    #[serde(default)]
+    pub toggle_pins: String,
 }
 
 impl Default for Hotkeys {
@@ -48,6 +63,11 @@ impl Default for Hotkeys {
             window: "Alt+Shift+W".to_string(),
             fullscreen: "Alt+Shift+S".to_string(),
             pin_clipboard: String::new(),
+            repeat_last_region: String::new(),
+            direct_ocr: String::new(),
+            long_capture: String::new(),
+            recording: String::new(),
+            toggle_pins: String::new(),
         }
     }
 }
@@ -58,7 +78,8 @@ impl Hotkeys {
             CaptureMode::Region => &self.region,
             CaptureMode::Window => &self.window,
             CaptureMode::Fullscreen => &self.fullscreen,
-            CaptureMode::LongCapture | CaptureMode::Recording => "",
+            CaptureMode::LongCapture => &self.long_capture,
+            CaptureMode::Recording => &self.recording,
         }
     }
 
@@ -67,7 +88,8 @@ impl Hotkeys {
             CaptureMode::Region => self.region = value,
             CaptureMode::Window => self.window = value,
             CaptureMode::Fullscreen => self.fullscreen = value,
-            CaptureMode::LongCapture | CaptureMode::Recording => {}
+            CaptureMode::LongCapture => self.long_capture = value.trim().to_string(),
+            CaptureMode::Recording => self.recording = value.trim().to_string(),
         }
     }
 
@@ -79,13 +101,58 @@ impl Hotkeys {
     pub fn set_pin_clipboard(&mut self, value: String) {
         self.pin_clipboard = value.trim().to_string();
     }
+
+    pub fn repeat_last_region(&self) -> &str {
+        &self.repeat_last_region
+    }
+
+    pub fn set_repeat_last_region(&mut self, value: String) {
+        self.repeat_last_region = value.trim().to_string();
+    }
+
+    pub fn direct_ocr(&self) -> &str {
+        &self.direct_ocr
+    }
+
+    pub fn set_direct_ocr(&mut self, value: String) {
+        self.direct_ocr = value.trim().to_string();
+    }
+
+    pub fn long_capture(&self) -> &str {
+        &self.long_capture
+    }
+
+    pub fn set_long_capture(&mut self, value: String) {
+        self.long_capture = value.trim().to_string();
+    }
+
+    pub fn recording(&self) -> &str {
+        &self.recording
+    }
+
+    pub fn set_recording(&mut self, value: String) {
+        self.recording = value.trim().to_string();
+    }
+
+    pub fn toggle_pins(&self) -> &str {
+        &self.toggle_pins
+    }
+
+    pub fn set_toggle_pins(&mut self, value: String) {
+        self.toggle_pins = value.trim().to_string();
+    }
 }
 
-/// 热键计划与错误的动作目标:三种采集模式 + R8 剪贴板贴图(可选)。
+/// 热键计划与错误的动作目标:三种采集模式 + 6 个可选全局效率动作(R8)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyTarget {
     Capture(CaptureMode),
     ClipboardPin,
+    RepeatLastRegion,
+    DirectOcr,
+    LongCapture,
+    Recording,
+    TogglePins,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +162,18 @@ pub struct HotkeyErrors {
     pub window: Option<String>,
     pub fullscreen: Option<String>,
     /// R8:仅在已绑定但无法注册时出现(未绑定不报错)。
+    #[serde(default)]
     pub pin_clipboard: Option<String>,
+    #[serde(default)]
+    pub repeat_last_region: Option<String>,
+    #[serde(default)]
+    pub direct_ocr: Option<String>,
+    #[serde(default)]
+    pub long_capture: Option<String>,
+    #[serde(default)]
+    pub recording: Option<String>,
+    #[serde(default)]
+    pub toggle_pins: Option<String>,
 }
 
 impl HotkeyErrors {
@@ -104,9 +182,16 @@ impl HotkeyErrors {
             HotkeyTarget::Capture(CaptureMode::Region) => self.region = message,
             HotkeyTarget::Capture(CaptureMode::Window) => self.window = message,
             HotkeyTarget::Capture(CaptureMode::Fullscreen) => self.fullscreen = message,
-            HotkeyTarget::Capture(CaptureMode::LongCapture)
-            | HotkeyTarget::Capture(CaptureMode::Recording) => {}
+            HotkeyTarget::Capture(CaptureMode::LongCapture) | HotkeyTarget::LongCapture => {
+                self.long_capture = message
+            }
+            HotkeyTarget::Capture(CaptureMode::Recording) | HotkeyTarget::Recording => {
+                self.recording = message
+            }
             HotkeyTarget::ClipboardPin => self.pin_clipboard = message,
+            HotkeyTarget::RepeatLastRegion => self.repeat_last_region = message,
+            HotkeyTarget::DirectOcr => self.direct_ocr = message,
+            HotkeyTarget::TogglePins => self.toggle_pins = message,
         }
     }
 
@@ -118,6 +203,11 @@ impl HotkeyErrors {
             window: self.window.as_deref().map(i18n::t),
             fullscreen: self.fullscreen.as_deref().map(i18n::t),
             pin_clipboard: self.pin_clipboard.as_deref().map(i18n::t),
+            repeat_last_region: self.repeat_last_region.as_deref().map(i18n::t),
+            direct_ocr: self.direct_ocr.as_deref().map(i18n::t),
+            long_capture: self.long_capture.as_deref().map(i18n::t),
+            recording: self.recording.as_deref().map(i18n::t),
+            toggle_pins: self.toggle_pins.as_deref().map(i18n::t),
         }
     }
 
@@ -127,6 +217,11 @@ impl HotkeyErrors {
             self.window.is_some(),
             self.fullscreen.is_some(),
             self.pin_clipboard.is_some(),
+            self.repeat_last_region.is_some(),
+            self.direct_ocr.is_some(),
+            self.long_capture.is_some(),
+            self.recording.is_some(),
+            self.toggle_pins.is_some(),
         ]
         .iter()
         .filter(|failed| **failed)
@@ -207,6 +302,19 @@ fn code_for_key(key: &str) -> Option<Code> {
         "`" => Code::Backquote,
         "Space" => Code::Space,
         "PrintScreen" => Code::PrintScreen,
+        "Insert" => Code::Insert,
+        "F13" => Code::F13,
+        "F14" => Code::F14,
+        "F15" => Code::F15,
+        "F16" => Code::F16,
+        "F17" => Code::F17,
+        "F18" => Code::F18,
+        "F19" => Code::F19,
+        "F20" => Code::F20,
+        "F21" => Code::F21,
+        "F22" => Code::F22,
+        "F23" => Code::F23,
+        "F24" => Code::F24,
         "Esc" => Code::Escape,
         "Up" => Code::ArrowUp,
         "Down" => Code::ArrowDown,
@@ -270,10 +378,27 @@ pub fn parse_hotkey(input: &str) -> Result<ParsedHotkey, String> {
     Ok(parsed)
 }
 
+/// PrintScreen 及 F13-F24 允许作为无修饰键的单键全局热键绑定（R8）。
+fn allows_standalone_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("PrintScreen")
+        || matches!(
+            key,
+            "F13"
+                | "F14"
+                | "F15"
+                | "F16"
+                | "F17"
+                | "F18"
+                | "F19"
+                | "F20"
+                | "F21"
+                | "F22"
+                | "F23"
+                | "F24"
+        )
+}
+
 pub fn is_system_screenshot(hotkey: &ParsedHotkey) -> bool {
-    if hotkey.key.eq_ignore_ascii_case("PrintScreen") {
-        return true;
-    }
     if hotkey.meta && hotkey.shift && hotkey.key.eq_ignore_ascii_case("S") && !hotkey.alt {
         return true;
     }
@@ -291,13 +416,18 @@ pub fn plan_bindings(hotkeys: &Hotkeys) -> Vec<PlannedBinding> {
             &mut seen,
         ));
     }
-    // R8:剪贴板贴图热键默认未绑定;空值既不注册也不产生错误提示。
-    if !hotkeys.pin_clipboard.trim().is_empty() {
-        planned.push(plan_binding(
-            HotkeyTarget::ClipboardPin,
-            hotkeys.pin_clipboard(),
-            &mut seen,
-        ));
+    // R8: 可选全局热键默认未绑定; 空值既不注册也不产生错误提示。
+    for (target, raw) in [
+        (HotkeyTarget::ClipboardPin, hotkeys.pin_clipboard()),
+        (HotkeyTarget::RepeatLastRegion, hotkeys.repeat_last_region()),
+        (HotkeyTarget::DirectOcr, hotkeys.direct_ocr()),
+        (HotkeyTarget::LongCapture, hotkeys.long_capture()),
+        (HotkeyTarget::Recording, hotkeys.recording()),
+        (HotkeyTarget::TogglePins, hotkeys.toggle_pins()),
+    ] {
+        if !raw.trim().is_empty() {
+            planned.push(plan_binding(target, raw, &mut seen));
+        }
     }
 
     planned
@@ -324,12 +454,14 @@ fn plan_binding(
             hotkey: None,
             error: Some("error.hotkey.system".to_string()),
         },
-        Ok(parsed) if !parsed.has_modifier() => PlannedBinding {
-            target,
-            display,
-            hotkey: None,
-            error: Some(modifier_error_key().to_string()),
-        },
+        Ok(parsed) if !parsed.has_modifier() && !allows_standalone_key(&parsed.key) => {
+            PlannedBinding {
+                target,
+                display,
+                hotkey: None,
+                error: Some(modifier_error_key().to_string()),
+            }
+        }
         Ok(parsed) => {
             if seen.contains_key(&parsed) {
                 return PlannedBinding {
@@ -474,6 +606,7 @@ fn normalize_key(token: &str) -> String {
     }
     match upper.as_str() {
         "PRINTSCREEN" | "PRTSC" | "PRTSCN" => "PrintScreen".to_string(),
+        "INSERT" | "INS" => "Insert".to_string(),
         "ESC" | "ESCAPE" => "Esc".to_string(),
         "ARROWUP" | "UP" => "Up".to_string(),
         "ARROWDOWN" | "DOWN" => "Down".to_string(),
@@ -525,12 +658,16 @@ pub fn menu_shortcut(hotkey: &str) -> Option<String> {
     Some(symbols)
 }
 
-/// macOS 托盘项用制表符把热键顶到右侧,不注册菜单快捷键,避免和全局热键触发两次。
+/// 三端托盘菜单项均以制表符将快捷键排到右侧展示，不注册原生菜单加速器，
+/// 避免与全局热键重复触发（R8）：macOS 用 ⌃⌥⇧⌘ 符号，Windows/Linux 用可读组合名。
 pub fn menu_item_title(title: &str, shortcut: &str) -> String {
-    #[cfg(not(target_os = "macos"))]
-    let _ = shortcut;
     #[cfg(target_os = "macos")]
-    if let Some(shown) = menu_shortcut(shortcut) {
+    let shown = menu_shortcut(shortcut);
+    #[cfg(not(target_os = "macos"))]
+    let shown = parse_hotkey(shortcut)
+        .ok()
+        .map(|parsed| parsed.to_display());
+    if let Some(shown) = shown {
         return format!("{title}\t{shown}");
     }
     title.to_string()
@@ -555,13 +692,14 @@ mod tests {
     }
 
     #[test]
-    fn menu_item_title_shows_shortcut_only_on_macos() {
+    fn menu_item_title_shows_shortcut_on_all_platforms() {
         let title = menu_item_title("区域", "Alt+Shift+A");
         #[cfg(target_os = "macos")]
         assert_eq!(title, "区域\t⌥⇧A");
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(title, "区域");
+        assert_eq!(title, "区域\tAlt+Shift+A");
         assert_eq!(menu_item_title("贴图", ""), "贴图");
+        assert_eq!(menu_item_title("贴图", "   "), "贴图");
     }
 
     #[test]
@@ -605,13 +743,15 @@ mod tests {
             "Meta+Shift+3",
             "Cmd+Shift+4",
             "Command+Shift+5",
-            "PrintScreen",
-            "Shift+PrintScreen",
-            "Alt+PrintScreen",
             "Win+Shift+S",
         ] {
             let parsed = parse_hotkey(forbidden).expect(forbidden);
             assert!(is_system_screenshot(&parsed), "{forbidden}");
+        }
+        // R8: PrintScreen（含单键与组合键）不再被硬拒绝，由 OS 注册结果决定。
+        for allowed in ["PrintScreen", "Shift+PrintScreen", "Alt+PrintScreen"] {
+            let parsed = parse_hotkey(allowed).expect(allowed);
+            assert!(!is_system_screenshot(&parsed), "{allowed}");
         }
     }
 
@@ -778,7 +918,7 @@ mod tests {
         assert!(i18n::t(item.error.as_deref().unwrap()).contains("冲突"));
         assert!(item.hotkey.is_none());
 
-        hotkeys.set_pin_clipboard("PrintScreen".into());
+        hotkeys.set_pin_clipboard("Win+Shift+S".into());
         let item = plan_bindings(&hotkeys)
             .into_iter()
             .find(|item| item.target == HotkeyTarget::ClipboardPin)
@@ -794,6 +934,82 @@ mod tests {
     }
 
     #[test]
+    fn print_screen_insert_and_f13_to_f24_plan_cleanly() {
+        let mut hotkeys = Hotkeys::default();
+        hotkeys.set_repeat_last_region("PrintScreen".into());
+        hotkeys.set_direct_ocr("Super+PrintScreen".into());
+        hotkeys.set_long_capture("Ctrl+Insert".into());
+        hotkeys.set_recording("Alt+F13".into());
+        hotkeys.set_toggle_pins("F24".into());
+
+        let plan = plan_bindings(&hotkeys);
+        let check = |target: HotkeyTarget, expected_key: Code, expected_mods: Modifiers| {
+            let item = plan
+                .iter()
+                .find(|entry| entry.target == target)
+                .unwrap_or_else(|| panic!("missing planned target {target:?}"));
+            assert!(
+                item.error.is_none(),
+                "unexpected error for {target:?}: {:?}",
+                item.error
+            );
+            assert_eq!(
+                item.hotkey,
+                Some(HotKey::new(Some(expected_mods), expected_key)),
+                "{target:?}"
+            );
+        };
+        check(
+            HotkeyTarget::RepeatLastRegion,
+            Code::PrintScreen,
+            Modifiers::empty(),
+        );
+        check(
+            HotkeyTarget::DirectOcr,
+            Code::PrintScreen,
+            Modifiers::SUPER,
+        );
+        check(
+            HotkeyTarget::LongCapture,
+            Code::Insert,
+            Modifiers::CONTROL,
+        );
+        check(HotkeyTarget::Recording, Code::F13, Modifiers::ALT);
+        check(HotkeyTarget::TogglePins, Code::F24, Modifiers::empty());
+    }
+
+    #[test]
+    fn extended_optional_slots_are_unbound_by_default_and_localize_errors() {
+        let hotkeys = Hotkeys::default();
+        assert!(hotkeys.repeat_last_region().is_empty());
+        assert!(hotkeys.direct_ocr().is_empty());
+        assert!(hotkeys.long_capture().is_empty());
+        assert!(hotkeys.recording().is_empty());
+        assert!(hotkeys.toggle_pins().is_empty());
+
+        let plan = plan_bindings(&hotkeys);
+        assert_eq!(plan.len(), 3, "only required capture slots plan by default");
+
+        let mut errors = HotkeyErrors::default();
+        for target in [
+            HotkeyTarget::RepeatLastRegion,
+            HotkeyTarget::DirectOcr,
+            HotkeyTarget::LongCapture,
+            HotkeyTarget::Recording,
+            HotkeyTarget::TogglePins,
+        ] {
+            errors.set(target, Some("error.hotkey.conflict".into()));
+        }
+        assert_eq!(errors.failed_count(), 5);
+        let localized = errors.localized();
+        assert!(localized.repeat_last_region.as_deref().unwrap().contains("冲突"));
+        assert!(localized.direct_ocr.as_deref().unwrap().contains("冲突"));
+        assert!(localized.long_capture.as_deref().unwrap().contains("冲突"));
+        assert!(localized.recording.as_deref().unwrap().contains("冲突"));
+        assert!(localized.toggle_pins.as_deref().unwrap().contains("冲突"));
+    }
+
+    #[test]
     fn hotkey_errors_localize_clipboard_pin_field() {
         let mut errors = HotkeyErrors::default();
         errors.set(
@@ -805,28 +1021,23 @@ mod tests {
         assert!(localized.region.is_none());
     }
 
-    /// R3:录屏入口没有热键槽位,也不进入热键计划/错误表。
+    /// R8: 录屏与长截图支持可选热键，默认未绑定，不占 CaptureMode::ALL 必填集合。
     #[test]
-    fn recording_mode_has_no_hotkey_slot() {
+    fn recording_and_long_capture_are_optional_hotkey_slots() {
         let mut hotkeys = Hotkeys::default();
         assert_eq!(hotkeys.get(CaptureMode::Recording), "");
-        hotkeys.set(CaptureMode::Recording, "Ctrl+Alt+R".into());
-        assert_eq!(hotkeys.region, "Alt+Shift+A");
-        assert_eq!(hotkeys.window, "Alt+Shift+W");
-        assert_eq!(hotkeys.fullscreen, "Alt+Shift+S");
+        assert_eq!(hotkeys.get(CaptureMode::LongCapture), "");
         assert!(!CaptureMode::ALL.contains(&CaptureMode::Recording));
+        assert!(!CaptureMode::ALL.contains(&CaptureMode::LongCapture));
         assert!(plan_bindings(&hotkeys)
             .iter()
-            .all(|item| item.target != HotkeyTarget::Capture(CaptureMode::Recording)));
+            .all(|item| item.target != HotkeyTarget::Recording));
 
-        let mut errors = HotkeyErrors::default();
-        errors.set(
-            HotkeyTarget::Capture(CaptureMode::Recording),
-            Some("error.hotkey.conflict".into()),
-        );
-        assert!(errors.region.is_none());
-        assert!(errors.window.is_none());
-        assert!(errors.fullscreen.is_none());
-        assert!(errors.pin_clipboard.is_none());
+        hotkeys.set(CaptureMode::Recording, "Ctrl+Alt+R".into());
+        assert_eq!(hotkeys.recording(), "Ctrl+Alt+R");
+        let plan = plan_bindings(&hotkeys);
+        assert!(plan
+            .iter()
+            .any(|item| item.target == HotkeyTarget::Recording && item.error.is_none()));
     }
 }

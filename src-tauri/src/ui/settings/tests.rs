@@ -971,3 +971,171 @@ fn window_shadow_toggle_is_visible_searchable_and_persists() {
     harness.run();
     assert!(harness.query_by_label(&label).is_some());
 }
+
+#[test]
+fn sync_refreshes_draft_inputs_and_clears_stale_errors() {
+    let mut view = SettingsView::new(StoredSettings::default(), autostart());
+    view.delay_draft = "999".into();
+    view.delay_error = Some("invalid".into());
+    view.history_draft = "1".into();
+    view.history_error = Some("invalid".into());
+    view.template_draft = "old_{date}".into();
+
+    let mut updated = StoredSettings::default();
+    updated.capture.delay_seconds = 5;
+    updated.history.limit = 80;
+    updated.export.filename_template = "shot_{mode}".into();
+    view.sync(&updated);
+
+    assert_eq!(view.delay_draft, "5");
+    assert!(view.delay_error.is_none());
+    assert_eq!(view.history_draft, "80");
+    assert!(view.history_error.is_none());
+    assert_eq!(view.template_draft, "shot_{mode}");
+}
+
+#[test]
+fn native_hotkey_passthrough_records_super_print_screen_insert_and_f13() {
+    let mut view = SettingsView::new(StoredSettings::default(), autostart());
+
+    view.recording = Some(HotkeySlot::RepeatLastRegion);
+    assert!(view.is_recording_hotkey());
+    assert!(view.handle_native_hotkey_input(super::NativeModifiers::default(), "PrintScreen"));
+    assert_eq!(view.settings.hotkeys.repeat_last_region(), "PrintScreen");
+    assert!(view.hotkey_errors.repeat_last_region.is_none());
+    assert!(!view.is_recording_hotkey());
+
+    view.recording = Some(HotkeySlot::DirectOcr);
+    assert!(view.handle_native_hotkey_input(
+        super::NativeModifiers {
+            super_key: true,
+            ..Default::default()
+        },
+        "PrintScreen",
+    ));
+    assert_eq!(view.settings.hotkeys.direct_ocr(), "Super+PrintScreen");
+    assert!(view.hotkey_errors.direct_ocr.is_none());
+
+    view.recording = Some(HotkeySlot::LongCapture);
+    assert!(view.handle_native_hotkey_input(
+        super::NativeModifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        "Insert",
+    ));
+    assert_eq!(view.settings.hotkeys.long_capture(), "Ctrl+Insert");
+    assert!(view.hotkey_errors.long_capture.is_none());
+
+    view.recording = Some(HotkeySlot::TogglePins);
+    assert!(view.handle_native_hotkey_input(
+        super::NativeModifiers {
+            alt: true,
+            ..Default::default()
+        },
+        "F13",
+    ));
+    assert_eq!(view.settings.hotkeys.toggle_pins(), "Alt+F13");
+    assert!(view.hotkey_errors.toggle_pins.is_none());
+
+    // Esc 取消录制不修改热键。
+    view.recording = Some(HotkeySlot::Recording);
+    assert!(view.handle_native_hotkey_input(super::NativeModifiers::default(), "Esc"));
+    assert!(!view.is_recording_hotkey());
+    assert!(view.settings.hotkeys.recording().is_empty());
+}
+
+#[test]
+fn export_defaults_directory_format_and_quality_controls_work() {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(960.0, 1400.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = settings_ui(ui, &mut state.view);
+                if !outcome.is_empty() {
+                    state.outcomes.push(outcome);
+                }
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        );
+    harness.state_mut().view.section = Section::Export;
+    harness.state_mut().view.settings.export.last_dir = Some("C:/Captures".into());
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("settings.export.dir_choose"))
+        .click();
+    harness.run();
+    assert!(all_commands(harness.state()).contains(&SettingsCommand::PickExportDirectory));
+
+    harness
+        .get_by_label(&i18n::t("settings.export.dir_clear"))
+        .click();
+    harness.run();
+    assert!(harness.state().view.settings.export.last_dir.is_none());
+
+    harness.get_by_label("WebP").click();
+    harness
+        .get_by_label(&i18n::t("settings.export.quality.low"))
+        .click();
+    harness.run();
+
+    let saved = last_save(harness.state()).expect("export changes should save");
+    assert_eq!(
+        saved.export.last_format,
+        crate::settings::ExportFormat::Webp
+    );
+    assert_eq!(saved.export.quality, crate::settings::ExportQuality::Low);
+    harness.check_accessibility();
+}
+
+#[test]
+fn capture_annotation_defaults_and_tray_left_click_persist() {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(960.0, 1100.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = settings_ui(ui, &mut state.view);
+                if !outcome.is_empty() {
+                    state.outcomes.push(outcome);
+                }
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        );
+    harness.state_mut().view.section = Section::Capture;
+    harness.run();
+
+    harness.get_by_label("#2563eb").click();
+    harness.get_by_label("5 px").click();
+    harness.get_by_label("32 px").click();
+    harness.run();
+
+    let saved = last_save(harness.state()).expect("annotation defaults should save");
+    assert_eq!(saved.annotation_defaults.color, "#2563eb");
+    assert_eq!(saved.annotation_defaults.width, Some(5.0));
+    assert_eq!(saved.annotation_defaults.text_size, Some(32.0));
+    harness.check_accessibility();
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        harness.state_mut().view.section = Section::General;
+        harness.run();
+        harness
+            .get_by_label(&i18n::t("settings.tray_left_click.region"))
+            .click();
+        harness.run();
+        let saved = last_save(harness.state()).expect("tray left click should save");
+        assert_eq!(
+            saved.tray_left_click,
+            crate::settings::TrayLeftClickAction::Region
+        );
+    }
+}

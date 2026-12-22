@@ -93,7 +93,7 @@ impl Default for CaptureSettings {
             delay_seconds: 0,
             capture_cursor: false,
             multi_monitor: true,
-            long_capture: false,
+            long_capture: true,
             window_shadow: true,
         }
     }
@@ -306,7 +306,7 @@ fn legacy_recording_format() -> crate::record::RecordFormat {
 impl Default for RecordingSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             format: crate::record::RecordFormat::Mp4,
             fps: None,
         }
@@ -390,6 +390,16 @@ impl LastRegion {
     }
 }
 
+/// 托盘图标左键点击行为偏好（R8）：默认打开托盘菜单，可选立即区域截图或打开主中心。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrayLeftClickAction {
+    #[default]
+    Menu,
+    Region,
+    Hub,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredSettings {
@@ -423,6 +433,9 @@ pub struct StoredSettings {
     /// 主题强调色：`cobalt | iris | amber | jade | graphite`；未知值按 cobalt。
     #[serde(default = "default_accent_setting")]
     pub accent: String,
+    /// 托盘图标左键点击行为偏好（R8）。
+    #[serde(default)]
+    pub tray_left_click: TrayLeftClickAction,
     /// 首次引导窗口已关闭。默认 false;关闭引导后写 true,之后不再自动打开。
     /// 旧配置缺少该字段时按未完成处理(R9:引导开关移除,只看该标记)。
     #[serde(default)]
@@ -537,6 +550,7 @@ pub struct UiSettings {
     pub language: String,
     pub theme: String,
     pub accent: String,
+    pub tray_left_click: TrayLeftClickAction,
     pub resolved_language: Language,
 }
 
@@ -558,6 +572,7 @@ pub struct SessionState {
     pub language: Mutex<String>,
     pub theme: Mutex<String>,
     pub accent: Mutex<String>,
+    pub tray_left_click: Mutex<TrayLeftClickAction>,
     pub onboarding_done: Mutex<bool>,
     pub chrome_revision: Mutex<u32>,
 }
@@ -584,6 +599,7 @@ impl SessionState {
             language: Mutex::new(sanitize_language(&stored.language)),
             theme: Mutex::new(sanitize_theme(&stored.theme)),
             accent: Mutex::new(sanitize_accent(&stored.accent)),
+            tray_left_click: Mutex::new(stored.tray_left_click),
             onboarding_done: Mutex::new(stored.onboarding_done),
             chrome_revision: Mutex::new(stored.chrome_revision),
         }
@@ -782,6 +798,7 @@ fn stored_from_state(state: &SessionState) -> StoredSettings {
         language: lock(&state.language).clone(),
         theme: lock(&state.theme).clone(),
         accent: lock(&state.accent).clone(),
+        tray_left_click: *lock(&state.tray_left_click),
         onboarding_done: *lock(&state.onboarding_done),
         chrome_revision: *lock(&state.chrome_revision),
     }
@@ -839,6 +856,11 @@ mod tests {
                 window: "Alt+Shift+W".into(),
                 fullscreen: "Alt+Shift+S".into(),
                 pin_clipboard: "Ctrl+Alt+P".into(),
+                repeat_last_region: "PrintScreen".into(),
+                direct_ocr: "Alt+Shift+O".into(),
+                long_capture: "Alt+Shift+L".into(),
+                recording: "Alt+Shift+R".into(),
+                toggle_pins: "Alt+Shift+P".into(),
             },
             annotation_defaults: AnnotationDefaults {
                 color: "#2563eb".into(),
@@ -890,6 +912,7 @@ mod tests {
             language: "en".into(),
             theme: "dark".into(),
             accent: "jade".into(),
+            tray_left_click: TrayLeftClickAction::Region,
             onboarding_done: true,
             chrome_revision: CHROME_REVISION,
         };
@@ -912,6 +935,12 @@ mod tests {
         let loaded = load_from_path(&path);
         assert_eq!(loaded.hotkeys.region, "Ctrl+Alt+R");
         assert_eq!(loaded.hotkeys.pin_clipboard, "Ctrl+Alt+P");
+        assert_eq!(loaded.hotkeys.repeat_last_region, "PrintScreen");
+        assert_eq!(loaded.hotkeys.direct_ocr, "Alt+Shift+O");
+        assert_eq!(loaded.hotkeys.long_capture, "Alt+Shift+L");
+        assert_eq!(loaded.hotkeys.recording, "Alt+Shift+R");
+        assert_eq!(loaded.hotkeys.toggle_pins, "Alt+Shift+P");
+        assert_eq!(loaded.tray_left_click, TrayLeftClickAction::Region);
         assert_eq!(loaded.annotation_defaults.color, "#2563eb");
         assert_eq!(loaded.annotation_defaults.width, Some(5.0));
         assert_eq!(loaded.annotation_defaults.text_size, Some(22.0));
@@ -1066,34 +1095,65 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_options_keep_the_old_switch_defaults() {
+    fn ordinary_options_keep_defaults_and_new_install_enables_discoverable_features() {
         let capture = CaptureSettings::default();
         assert_eq!(capture.delay_seconds, 0);
         assert!(!capture.capture_cursor);
         assert!(capture.multi_monitor);
+        assert!(capture.long_capture);
         let export = ExportSettings::default();
         assert!(!export.apply_beautify);
         assert!(!export.use_filename_template);
         assert!(!PinSettings::default().restore);
-        // 录屏开关默认关闭。新安装格式是 MP4,帧率未单独选过。
-        assert!(!RecordingSettings::default().enabled);
+        // R8: 新安装默认开启长截图与录屏提升可发现性；格式默认 MP4，帧率未单独选过。
+        assert!(RecordingSettings::default().enabled);
         assert_eq!(
             RecordingSettings::default().format,
             crate::record::RecordFormat::Mp4
         );
         assert_eq!(RecordingSettings::default().fps, None);
+        assert_eq!(
+            StoredSettings::default().tray_left_click,
+            TrayLeftClickAction::Menu
+        );
     }
 
     #[test]
-    fn recording_setting_roundtrips_and_defaults_to_disabled() {
+    fn recording_and_long_capture_preserve_explicit_disabled_legacy_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "cropmark-settings-preserve-off-{}",
+            std::process::id()
+        ));
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{"capture":{"longCapture":false},"recording":{"enabled":false,"format":"mp4"},"chromeRevision":1}"#,
+        )
+        .unwrap();
+        let loaded = load_from_path(&path);
+        assert!(
+            !loaded.capture.long_capture,
+            "explicitly disabled longCapture must not be overwritten"
+        );
+        assert!(
+            !loaded.recording.enabled,
+            "explicitly disabled recording.enabled must not be overwritten"
+        );
+        assert_eq!(loaded.tray_left_click, TrayLeftClickAction::Menu);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_setting_roundtrips_and_new_install_defaults_enabled() {
         let missing: StoredSettings = serde_json::from_str("{}").unwrap();
-        assert!(!missing.recording.enabled);
+        assert!(missing.recording.enabled);
         // 整段 recording 缺失时用新默认 MP4;启动迁移不会把它改回 GIF。
         assert_eq!(missing.recording.format, crate::record::RecordFormat::Mp4);
         // 旧文件只有 enabled(格式字段加入前):字段默认仍是 GIF,交给修订号迁移。
         let legacy: StoredSettings =
-            serde_json::from_str(r#"{"recording":{"enabled":true}}"#).unwrap();
-        assert!(legacy.recording.enabled);
+            serde_json::from_str(r#"{"recording":{"enabled":false}}"#).unwrap();
+        assert!(!legacy.recording.enabled);
         assert_eq!(legacy.recording.format, crate::record::RecordFormat::Gif);
         let parsed: StoredSettings =
             serde_json::from_str(r#"{"recording":{"enabled":true,"format":"webp"}}"#).unwrap();
@@ -1185,6 +1245,7 @@ mod tests {
             language: i18n::SYSTEM_LANGUAGE.to_string(),
             theme: DEFAULT_THEME.to_string(),
             accent: DEFAULT_ACCENT.to_string(),
+            tray_left_click: TrayLeftClickAction::Menu,
             resolved_language: Language::ZhCn,
         };
         ui.autostart = result.clone();

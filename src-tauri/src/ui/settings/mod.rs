@@ -80,21 +80,31 @@ impl Section {
     }
 }
 
-/// 可编辑的热键槽位。前三个是采集模式，最后一个是可选的剪贴板贴图。
+/// 可编辑的热键槽位。前三个是必填采集模式，后六个为可选全局效率热键（R8）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeySlot {
     Region,
     Window,
     Fullscreen,
     ClipboardPin,
+    RepeatLastRegion,
+    DirectOcr,
+    LongCapture,
+    Recording,
+    TogglePins,
 }
 
 impl HotkeySlot {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 9] = [
         Self::Region,
         Self::Window,
         Self::Fullscreen,
         Self::ClipboardPin,
+        Self::RepeatLastRegion,
+        Self::DirectOcr,
+        Self::LongCapture,
+        Self::Recording,
+        Self::TogglePins,
     ];
 
     pub fn label_key(self) -> &'static str {
@@ -103,11 +113,16 @@ impl HotkeySlot {
             Self::Window => "settings.mode.window",
             Self::Fullscreen => "settings.mode.fullscreen",
             Self::ClipboardPin => "settings.hotkeys.clipboard_pin_label",
+            Self::RepeatLastRegion => "settings.hotkeys.repeat_last_region_label",
+            Self::DirectOcr => "settings.hotkeys.direct_ocr_label",
+            Self::LongCapture => "settings.hotkeys.long_capture_label",
+            Self::Recording => "settings.hotkeys.recording_label",
+            Self::TogglePins => "settings.hotkeys.toggle_pins_label",
         }
     }
 
     pub fn optional(self) -> bool {
-        self == Self::ClipboardPin
+        !matches!(self, Self::Region | Self::Window | Self::Fullscreen)
     }
 
     pub fn get(self, hotkeys: &Hotkeys) -> &str {
@@ -116,6 +131,11 @@ impl HotkeySlot {
             Self::Window => &hotkeys.window,
             Self::Fullscreen => &hotkeys.fullscreen,
             Self::ClipboardPin => hotkeys.pin_clipboard(),
+            Self::RepeatLastRegion => hotkeys.repeat_last_region(),
+            Self::DirectOcr => hotkeys.direct_ocr(),
+            Self::LongCapture => hotkeys.long_capture(),
+            Self::Recording => hotkeys.recording(),
+            Self::TogglePins => hotkeys.toggle_pins(),
         }
     }
 
@@ -125,6 +145,11 @@ impl HotkeySlot {
             Self::Window => hotkeys.window = accelerator,
             Self::Fullscreen => hotkeys.fullscreen = accelerator,
             Self::ClipboardPin => hotkeys.set_pin_clipboard(accelerator),
+            Self::RepeatLastRegion => hotkeys.set_repeat_last_region(accelerator),
+            Self::DirectOcr => hotkeys.set_direct_ocr(accelerator),
+            Self::LongCapture => hotkeys.set_long_capture(accelerator),
+            Self::Recording => hotkeys.set_recording(accelerator),
+            Self::TogglePins => hotkeys.set_toggle_pins(accelerator),
         }
     }
 
@@ -134,7 +159,40 @@ impl HotkeySlot {
             Self::Window => errors.window.as_ref(),
             Self::Fullscreen => errors.fullscreen.as_ref(),
             Self::ClipboardPin => errors.pin_clipboard.as_ref(),
+            Self::RepeatLastRegion => errors.repeat_last_region.as_ref(),
+            Self::DirectOcr => errors.direct_ocr.as_ref(),
+            Self::LongCapture => errors.long_capture.as_ref(),
+            Self::Recording => errors.recording.as_ref(),
+            Self::TogglePins => errors.toggle_pins.as_ref(),
         }
+    }
+}
+
+/// winit 原生键盘修饰键快照，供热键录制直通 `Win/Super` 修饰键（R8）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativeModifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub super_key: bool,
+}
+
+impl NativeModifiers {
+    fn labels(self) -> Vec<String> {
+        let mut labels = Vec::new();
+        if self.ctrl {
+            labels.push("Ctrl".to_string());
+        }
+        if self.alt {
+            labels.push("Alt".to_string());
+        }
+        if self.shift {
+            labels.push("Shift".to_string());
+        }
+        if self.super_key {
+            labels.push("Super".to_string());
+        }
+        labels
     }
 }
 
@@ -146,6 +204,8 @@ pub enum SettingsCommand {
     Save(StoredSettings),
     Autostart(bool),
     PruneHistory(u32),
+    /// R8: 异步弹出系统文件夹选择器设置默认导出目录。
+    PickExportDirectory,
     Open(crate::ui::window::WindowKey),
     /// 触发统一状态机检查更新。
     CheckUpdates,
@@ -335,27 +395,66 @@ impl SettingsView {
         merge_hotkey_errors(plan, &applied.errors)
     }
 
-    /// 外部设置变更（语言、主题、其它窗口/托盘）同步到视图。
+    /// 外部设置变更（语言、主题、其它窗口/托盘）同步到视图，并联动刷新输入草稿与清除过期错误（R8）。
     pub fn sync(&mut self, settings: &StoredSettings) {
         if self.settings == *settings {
             return;
         }
         let language_changed = self.settings.language != settings.language;
         self.settings = settings.clone();
+        self.delay_draft = settings.capture.delay_seconds.to_string();
+        self.delay_error = None;
+        self.history_draft = settings.history.limit.to_string();
+        self.history_error = None;
+        self.template_draft = settings.export.filename_template.clone();
         if language_changed {
             self.autostart = crate::autostart::merge_autostart_ui(
                 crate::autostart::current_state(),
                 self.autostart_rejection.clone(),
             );
-            if self.delay_error.is_some() {
-                self.delay_error = Some(i18n::t("settings.capture.delay_error"));
-            }
-            if self.history_error.is_some() {
-                self.history_error = Some(i18n::t("settings.history.limit_error"));
-            }
         }
         self.refresh_hotkey_errors();
         self.dirty = true;
+    }
+
+    /// 当前是否处于热键录制态（供 runtime.rs 决定是否拦截 winit 原生键盘直通）。
+    pub fn is_recording_hotkey(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    /// winit `ModifiersChanged` 直通更新录制态已按住的修饰键（含 Win/Super）。
+    pub fn update_native_modifiers(&mut self, mods: NativeModifiers) {
+        if self.recording.is_none() {
+            return;
+        }
+        let held = mods.labels();
+        if held != self.held {
+            self.held = held;
+            self.dirty = true;
+        }
+    }
+
+    /// winit 原生键盘事件直通热键录制（完整支持 Win/Super、PrintScreen、Insert、F13–F24）。
+    /// 返回 `true` 表示已消费该按键，调用方不再转发给 egui。
+    pub fn handle_native_hotkey_input(&mut self, mods: NativeModifiers, key_name: &str) -> bool {
+        let Some(slot) = self.recording else {
+            return false;
+        };
+        if key_name == "Esc" {
+            self.recording = None;
+            self.held.clear();
+            self.dirty = true;
+            return true;
+        }
+        let mut parts = mods.labels();
+        parts.push(key_name.to_string());
+        let accelerator = parts.join("+");
+        slot.set(&mut self.settings.hotkeys, accelerator);
+        self.recording = None;
+        self.held.clear();
+        self.refresh_hotkey_errors();
+        self.mark_dirty();
+        true
     }
 
     fn mark_dirty(&mut self) {
@@ -886,6 +985,11 @@ fn merge_hotkey_errors(plan: HotkeyErrors, registration: &HotkeyErrors) -> Hotke
         window: plan.window.or(registration.window),
         fullscreen: plan.fullscreen.or(registration.fullscreen),
         pin_clipboard: plan.pin_clipboard.or(registration.pin_clipboard),
+        repeat_last_region: plan.repeat_last_region.or(registration.repeat_last_region),
+        direct_ocr: plan.direct_ocr.or(registration.direct_ocr),
+        long_capture: plan.long_capture.or(registration.long_capture),
+        recording: plan.recording.or(registration.recording),
+        toggle_pins: plan.toggle_pins.or(registration.toggle_pins),
     }
 }
 
@@ -976,6 +1080,19 @@ pub fn key_name(key: Key) -> Option<String> {
         K::F10 => "F10",
         K::F11 => "F11",
         K::F12 => "F12",
+        K::F13 => "F13",
+        K::F14 => "F14",
+        K::F15 => "F15",
+        K::F16 => "F16",
+        K::F17 => "F17",
+        K::F18 => "F18",
+        K::F19 => "F19",
+        K::F20 => "F20",
+        K::F21 => "F21",
+        K::F22 => "F22",
+        K::F23 => "F23",
+        K::F24 => "F24",
+        K::Insert => "Insert",
         K::Escape => "Esc",
         K::Tab => "Tab",
         K::Enter => "Enter",

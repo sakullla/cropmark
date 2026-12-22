@@ -712,6 +712,7 @@ fn poll_io_ignores_late_thumbnail_for_deleted_entry() {
         responses: resp_rx,
         loading: false,
         requested_thumbs: std::collections::HashSet::new(),
+        requested_full: None,
     });
 
     let frame = crate::capture::buffer::Frame {
@@ -955,5 +956,223 @@ fn note_ime_composing_resets_when_focus_moves_to_another_control() {
             .as_deref()
             .is_some_and(|note| note.starts_with("draft") && note.contains('2')),
         "re-focusing note after blur must submit on Enter, got: {saved_after_refocus:?}"
+    );
+}
+
+#[test]
+fn detail_drawer_loads_full_resolution_async_and_releases_on_switch_and_close() {
+    use crate::capture::buffer::Frame;
+
+    let dir = std::env::temp_dir().join(format!("cropmark-ui-history-full-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let big = Frame {
+        width: 640,
+        height: 400,
+        rgba: [40u8, 80, 120, 255].repeat(640 * 400),
+        scale: 2.0,
+    };
+    let rec = crate::history::record_frame(&dir, &big, 20, 1, Some("region"), None).unwrap();
+
+    // IoService::request_full 异步解码原图，保留原始全分辨率尺寸而非 320px 缩略图。
+    let mut io = IoService::start().expect("history io thread");
+    io.request_full(dir.clone(), rec.id.clone());
+    let mut loaded_full = None;
+    for _ in 0..200 {
+        for resp in io.poll() {
+            if let IoResponse::Full { id, frame } = resp {
+                loaded_full = Some((id, frame));
+            }
+        }
+        if loaded_full.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (id, frame) = loaded_full.expect("full image response");
+    assert_eq!(id, rec.id);
+    let frame = frame.expect("full image decodes");
+    assert_eq!((frame.width, frame.height), (640, 400));
+
+    // 切走选中条目或 release_textures() 时立即释放单槽位高分辨率纹理。
+    let ctx = egui::Context::default();
+    let now = now();
+    let mut view = HistoryView::from_payload(
+        payload(vec![
+            entry("a", now, Some("region"), false, ""),
+            entry("b", now - 1_000, Some("window"), false, ""),
+        ]),
+        20,
+    );
+    let (req_tx, _req_rx) = std::sync::mpsc::channel();
+    let (resp_tx, resp_rx) = std::sync::mpsc::channel();
+    view.io = Some(IoService {
+        requests: req_tx,
+        responses: resp_rx,
+        loading: false,
+        requested_thumbs: std::collections::HashSet::new(),
+        requested_full: Some("a".into()),
+    });
+    view.selected = Some("a".into());
+    resp_tx
+        .send(IoResponse::Full {
+            id: "a".into(),
+            frame: Ok(frame),
+        })
+        .unwrap();
+    view.poll_io(&ctx);
+    assert!(view.has_detail_full("a"));
+
+    // 切到 b：a 的高分辨率纹理立即释放。
+    view.selected = Some("b".into());
+    view.reconcile_detail_full();
+    assert!(!view.has_any_detail_full());
+
+    // release_textures 也清空原图纹理。
+    view.selected = Some("b".into());
+    resp_tx
+        .send(IoResponse::Full {
+            id: "b".into(),
+            frame: Ok(Frame {
+                width: 4,
+                height: 4,
+                rgba: [1u8, 2, 3, 255].repeat(16),
+                scale: 1.0,
+            }),
+        })
+        .unwrap();
+    view.poll_io(&ctx);
+    assert!(view.has_detail_full("b"));
+    view.release_textures();
+    assert!(!view.has_any_detail_full());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn detail_drawer_and_hover_bar_emit_direct_ocr_and_qr_commands() {
+    let mut harness = harness(payload(vec![entry(
+        "a",
+        now(),
+        Some("region"),
+        false,
+        "ocr qr card",
+    )]));
+    harness.state_mut().view.selected = Some("a".into());
+    harness.run();
+
+    harness.get_by_label(&i18n::t("history.ocr")).click();
+    harness.get_by_label(&i18n::t("history.qr")).click();
+    harness.run();
+
+    let emitted = commands(harness.state());
+    assert!(emitted.contains(&HistoryCommand::Ocr { id: "a".into() }));
+    assert!(emitted.contains(&HistoryCommand::Qr { id: "a".into() }));
+}
+
+#[test]
+fn multi_select_batch_favorite_delete_and_filter_pruning() {
+    let now = now();
+    let mut harness = harness(payload(vec![
+        entry("a", now, Some("region"), false, "first"),
+        entry("b", now - 1_000, Some("region"), false, "second"),
+        entry("c", now - 2_000, Some("window"), false, "third"),
+    ]));
+    harness.run();
+
+    // Shift 区间多选模拟（从 a 到 c）。
+    harness.state_mut().view.selected_ids.insert("a".into());
+    harness.state_mut().view.selected_ids.insert("b".into());
+    harness.state_mut().view.selected_ids.insert("c".into());
+    harness.run();
+
+    // 切换筛选条件隐藏 "c"（window），不可见选中项应自动清理避免误删。
+    harness.state_mut().view.mode_filter = ModeFilter::Region;
+    harness.run();
+    assert_eq!(harness.state().view.selected_ids.len(), 2);
+    assert!(!harness.state().view.selected_ids.contains("c"));
+
+    // 批量收藏按钮发出 SetFavoriteBatch。
+    harness
+        .get_by_label(&i18n::t("history.batch.favorite"))
+        .click();
+    harness.run();
+    assert!(commands(harness.state()).contains(&HistoryCommand::SetFavoriteBatch {
+        ids: vec!["a".into(), "b".into()],
+        favorite: true,
+    }));
+
+    // 批量删除按钮打开确认条（初始焦点在取消），确认后发出 DeleteBatch。
+    harness
+        .get_by_label(&i18n::t("history.batch.delete"))
+        .click();
+    harness.run();
+    assert!(harness
+        .get_by_label(&i18n::t("history.cancel"))
+        .is_focused());
+    harness
+        .get_by_label(&i18n::t("history.confirm_delete_accept"))
+        .click();
+    harness.run();
+    assert!(commands(harness.state()).contains(&HistoryCommand::DeleteBatch {
+        ids: vec!["a".into(), "b".into()],
+    }));
+    assert!(harness.state().view.selected_ids.is_empty());
+}
+
+#[test]
+fn extended_search_matches_mode_dimensions_and_date() {
+    let now = now();
+    let mut e1 = entry("a", now, Some("window"), false, "meeting");
+    e1.width = 1920;
+    e1.height = 1080;
+    let mut e2 = entry("b", now - 2 * DAY_MS, Some("long"), false, "doc");
+    e2.width = 800;
+    e2.height = 3600;
+    let mut view = HistoryView::from_payload(payload(vec![e1, e2]), 20);
+
+    // 按模式名搜索（英文 token 与本地化标签均可命中）。
+    view.note_query = "window".into();
+    assert_eq!(
+        view.visible_entries(now)
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a"]
+    );
+    view.note_query = i18n::t("history.mode.long");
+    assert_eq!(
+        view.visible_entries(now)
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b"]
+    );
+
+    // 按分辨率 WxH 搜索。
+    view.note_query = "1920x1080".into();
+    assert_eq!(
+        view.visible_entries(now)
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a"]
+    );
+    view.note_query = "800×3600".into();
+    assert_eq!(
+        view.visible_entries(now)
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b"]
+    );
+
+    // 按日期关键词搜索。
+    let civil = super::time::local_from_millis(now);
+    view.note_query = format!("{:04}-{:02}-{:02}", civil.year, civil.month, civil.day);
+    assert_eq!(
+        view.visible_entries(now)
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a"]
     );
 }

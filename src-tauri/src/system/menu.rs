@@ -14,6 +14,12 @@ pub const TRAY_ID: &str = "cropmark-tray";
 /// 托盘"上次区域"直取(R6)的菜单 id。
 pub const LAST_REGION_ID: &str = "capture-last-region";
 
+/// R8 托盘「直接区域取字（OCR）」入口的菜单 id。
+pub const DIRECT_OCR_ID: &str = "capture-direct-ocr";
+
+/// R8 托盘「打开 Cropmark 主中心」入口的菜单 id。
+pub const OPEN_HUB_ID: &str = "open-hub";
+
 /// R1 托盘长截图入口的菜单 id(R9 去门控常开)。
 pub const LONG_CAPTURE_ID: &str = "capture-long";
 
@@ -80,8 +86,10 @@ pub enum MenuCommand {
     },
     Fullscreen(FullscreenMenuChoice),
     LastRegion,
+    DirectOcr,
     RecordingStart,
     RecordingStop,
+    OpenHub,
     OpenSettings,
     OpenHistory,
     ClipboardPin,
@@ -119,6 +127,7 @@ pub struct MenuState {
     pub pin_count: usize,
     pub pins_hidden: bool,
     pub known_update: Option<String>,
+    pub tray_left_click: crate::settings::TrayLeftClickAction,
 }
 
 impl MenuState {
@@ -137,6 +146,7 @@ impl MenuState {
             pin_count: 0,
             pins_hidden: false,
             known_update: None,
+            tray_left_click: settings.tray_left_click,
         }
     }
 
@@ -324,9 +334,11 @@ pub fn menu_action(id: &str) -> Option<MenuAction> {
 /// 菜单 id → 宿主无关动作。托盘、Dock 与测试共用同一解析。
 pub fn parse_command(id: &str) -> Option<MenuCommand> {
     match id {
+        OPEN_HUB_ID => return Some(MenuCommand::OpenHub),
         "settings" => return Some(MenuCommand::OpenSettings),
         "history" => return Some(MenuCommand::OpenHistory),
         LAST_REGION_ID => return Some(MenuCommand::LastRegion),
+        DIRECT_OCR_ID => return Some(MenuCommand::DirectOcr),
         EXIT_CLICK_THROUGH_ID => return Some(MenuCommand::ExitClickThrough),
         RESTORE_CLOSED_PIN_ID => return Some(MenuCommand::RestoreClosedPin),
         TOGGLE_ALL_PINS_ID => return Some(MenuCommand::ToggleAllPins),
@@ -347,20 +359,16 @@ pub fn parse_command(id: &str) -> Option<MenuCommand> {
     })
 }
 
-/// 托盘主菜单结构。`recording_visible` 与 `click_through` 等动态项按当前状态
-/// 出现/消失；菜单 id 是重建后的唯一分发依据。
+/// 托盘主菜单结构（R8 扁平化布局）：高频截屏/取字/录屏、贴图管理与主中心直达，
+/// 三端一致展示已绑定快捷键；`recording_visible`、`has_closed_pins`、`pin_count`
+/// 与 `click_through` 等动态项按当前状态出现/消失；菜单 id 是重建后的唯一分发依据。
 pub fn tray_menu(state: &MenuState) -> Vec<MenuNode> {
     let hotkeys = &state.hotkeys;
-    let mut capture_items = vec![
+    let mut items = vec![
         item(
             "capture-region",
             hotkeys::menu_item_title(&i18n::t("tray.region"), &hotkeys.region),
             true,
-        ),
-        item(
-            LAST_REGION_ID,
-            last_region_label(state.has_last_region),
-            state.has_last_region,
         ),
         item(
             "capture-window",
@@ -369,47 +377,52 @@ pub fn tray_menu(state: &MenuState) -> Vec<MenuNode> {
         ),
     ];
     if fullscreen_uses_submenu(state.multi_monitor) {
-        capture_items.push(fullscreen_submenu(state));
+        items.push(fullscreen_submenu(state));
     } else {
-        capture_items.push(item(
+        items.push(item(
             "capture-fullscreen",
             hotkeys::menu_item_title(&i18n::t("tray.fullscreen"), &hotkeys.fullscreen),
             true,
         ));
     }
-    if state.long_capture {
-        capture_items.push(item(LONG_CAPTURE_ID, i18n::t("tray.long_capture"), true));
-    }
-    capture_items.push(delay_submenu());
-
-    let mut items = vec![MenuNode::Submenu(MenuSubmenu::new(
-        i18n::t("tray.capture"),
+    items.push(item(
+        LAST_REGION_ID,
+        hotkeys::menu_item_title(
+            &last_region_label(state.has_last_region),
+            hotkeys.repeat_last_region(),
+        ),
+        state.has_last_region,
+    ));
+    items.push(item(
+        DIRECT_OCR_ID,
+        hotkeys::menu_item_title(&i18n::t("tray.direct_ocr"), hotkeys.direct_ocr()),
         true,
-        capture_items,
-    ))];
-    if state.recording_visible() {
+    ));
+    if state.long_capture {
         items.push(item(
-            recording_item_id(state.recording_active),
-            recording_item_label(state.recording_active),
+            LONG_CAPTURE_ID,
+            hotkeys::menu_item_title(&i18n::t("tray.long_capture"), hotkeys.long_capture()),
             true,
         ));
     }
+    if state.recording_visible() {
+        items.push(item(
+            recording_item_id(state.recording_active),
+            hotkeys::menu_item_title(
+                &recording_item_label(state.recording_active),
+                hotkeys.recording(),
+            ),
+            true,
+        ));
+    }
+    items.push(delay_submenu());
+
     items.push(separator());
-    items.push(item("settings", i18n::t("tray.settings"), true));
-    items.push(item("history", i18n::t("tray.history"), true));
     items.push(item(
         CLIPBOARD_PIN_ID,
         hotkeys::menu_item_title(&i18n::t("tray.pin_from_clipboard"), &hotkeys.pin_clipboard),
         true,
     ));
-    items.push(item(CHECK_UPDATES_ID, i18n::t("updates.tray_check"), true));
-    if let Some(version) = state.known_update.as_deref() {
-        items.push(item(
-            DOWNLOAD_UPDATE_ID,
-            download_update_label(version),
-            true,
-        ));
-    }
     if state.has_closed_pins {
         items.push(item(
             RESTORE_CLOSED_PIN_ID,
@@ -420,11 +433,14 @@ pub fn tray_menu(state: &MenuState) -> Vec<MenuNode> {
     if state.pin_count > 0 {
         items.push(item(
             TOGGLE_ALL_PINS_ID,
-            i18n::t(if state.pins_hidden {
-                "tray.show_all_pins"
-            } else {
-                "tray.hide_all_pins"
-            }),
+            hotkeys::menu_item_title(
+                &i18n::t(if state.pins_hidden {
+                    "tray.show_all_pins"
+                } else {
+                    "tray.hide_all_pins"
+                }),
+                hotkeys.toggle_pins(),
+            ),
             true,
         ));
     }
@@ -432,6 +448,19 @@ pub fn tray_menu(state: &MenuState) -> Vec<MenuNode> {
         items.push(item(
             EXIT_CLICK_THROUGH_ID,
             i18n::t("tray.exit_click_through"),
+            true,
+        ));
+    }
+
+    items.push(separator());
+    items.push(item(OPEN_HUB_ID, i18n::t("tray.open_hub"), true));
+    items.push(item("history", i18n::t("tray.history"), true));
+    items.push(item("settings", i18n::t("tray.settings"), true));
+    items.push(item(CHECK_UPDATES_ID, i18n::t("updates.tray_check"), true));
+    if let Some(version) = state.known_update.as_deref() {
+        items.push(item(
+            DOWNLOAD_UPDATE_ID,
+            download_update_label(version),
             true,
         ));
     }
@@ -646,47 +675,32 @@ mod tests {
     }
 
     #[test]
-    fn tray_menu_has_the_legacy_main_structure() {
+    fn tray_menu_is_flattened_for_high_frequency_entries_and_hub() {
         let state = MenuState::default();
         let menu = tray_menu(&state);
         assert_eq!(
             ids(&menu),
             vec![
-                i18n::t("tray.capture"),
+                "capture-region".to_string(),
+                "capture-window".to_string(),
+                "capture-fullscreen".to_string(),
+                LAST_REGION_ID.to_string(),
+                DIRECT_OCR_ID.to_string(),
+                i18n::t("tray.delay"),
                 "---".to_string(),
-                "settings".to_string(),
-                "history".to_string(),
                 CLIPBOARD_PIN_ID.to_string(),
+                "---".to_string(),
+                OPEN_HUB_ID.to_string(),
+                "history".to_string(),
+                "settings".to_string(),
                 CHECK_UPDATES_ID.to_string(),
                 "---".to_string(),
                 "quit".to_string(),
             ]
         );
-        let capture = menu
-            .iter()
-            .find_map(|node| match node {
-                MenuNode::Submenu(submenu) if submenu.label == i18n::t("tray.capture") => {
-                    Some(submenu)
-                }
-                _ => None,
-            })
-            .expect("capture submenu");
-        assert_eq!(
-            capture
-                .items
-                .iter()
-                .filter_map(|node| match node {
-                    MenuNode::Item(item) => Some(item.id.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            vec![
-                "capture-region",
-                LAST_REGION_ID,
-                "capture-window",
-                "capture-fullscreen"
-            ]
-        );
+        // 顶层高频入口直接展示快捷键提示。
+        let region = find(&menu, "capture-region").unwrap();
+        assert!(region.label.contains('\t'), "region shortcut hint missing: {}", region.label);
         assert!(find(&menu, "quit").is_some_and(|entry| entry.enabled));
     }
 
@@ -718,17 +732,7 @@ mod tests {
             ..MenuState::default()
         };
         let menu = tray_menu(&state);
-        let capture = menu
-            .iter()
-            .find_map(|node| match node {
-                MenuNode::Submenu(submenu) if submenu.label == i18n::t("tray.capture") => {
-                    Some(submenu)
-                }
-                _ => None,
-            })
-            .unwrap();
-        let fullscreen = capture
-            .items
+        let fullscreen = menu
             .iter()
             .find_map(|node| match node {
                 MenuNode::Submenu(submenu) if submenu.label == i18n::t("tray.fullscreen") => {
@@ -822,6 +826,8 @@ mod tests {
 
     #[test]
     fn parse_command_maps_tray_and_dock_ids() {
+        assert_eq!(parse_command(OPEN_HUB_ID), Some(MenuCommand::OpenHub));
+        assert_eq!(parse_command(DIRECT_OCR_ID), Some(MenuCommand::DirectOcr));
         assert_eq!(parse_command("settings"), Some(MenuCommand::OpenSettings));
         assert_eq!(parse_command("history"), Some(MenuCommand::OpenHistory));
         assert_eq!(parse_command("quit"), Some(MenuCommand::Quit));
