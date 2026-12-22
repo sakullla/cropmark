@@ -255,6 +255,7 @@ pub struct SettingsView {
     save_needed: bool,
     recording: Option<HotkeySlot>,
     held: Vec<String>,
+    native_modifiers: Option<NativeModifiers>,
     delay_draft: String,
     delay_error: Option<String>,
     history_draft: String,
@@ -295,6 +296,7 @@ impl SettingsView {
             save_needed: false,
             recording: None,
             held: Vec::new(),
+            native_modifiers: None,
             delay_error: None,
             history_error: None,
             error: None,
@@ -417,6 +419,18 @@ impl SettingsView {
         self.dirty = true;
     }
 
+    fn start_recording(&mut self, slot: HotkeySlot) {
+        self.recording = Some(slot);
+        self.held.clear();
+        self.native_modifiers = None;
+    }
+
+    fn stop_recording(&mut self) {
+        self.recording = None;
+        self.held.clear();
+        self.native_modifiers = None;
+    }
+
     /// 当前是否处于热键录制态（供 runtime.rs 决定是否拦截 winit 原生键盘直通）。
     pub fn is_recording_hotkey(&self) -> bool {
         self.recording.is_some()
@@ -427,6 +441,7 @@ impl SettingsView {
         if self.recording.is_none() {
             return;
         }
+        self.native_modifiers = Some(mods);
         let held = mods.labels();
         if held != self.held {
             self.held = held;
@@ -441,8 +456,7 @@ impl SettingsView {
             return false;
         };
         if key_name == "Esc" {
-            self.recording = None;
-            self.held.clear();
+            self.stop_recording();
             self.dirty = true;
             return true;
         }
@@ -450,8 +464,7 @@ impl SettingsView {
         parts.push(key_name.to_string());
         let accelerator = parts.join("+");
         slot.set(&mut self.settings.hotkeys, accelerator);
-        self.recording = None;
-        self.held.clear();
+        self.stop_recording();
         self.refresh_hotkey_errors();
         self.mark_dirty();
         true
@@ -549,8 +562,7 @@ impl SettingsView {
             }
             if key == Key::Escape {
                 let _ = ui.input_mut(|input| input.consume_key(modifiers, Key::Escape));
-                self.recording = None;
-                self.held.clear();
+                self.stop_recording();
                 self.dirty = true;
                 return;
             }
@@ -558,16 +570,27 @@ impl SettingsView {
                 continue;
             };
             if let Some(slot) = self.recording {
-                let accelerator = accelerator_from(modifiers, &name);
+                let accelerator = match self.native_modifiers {
+                    Some(native_mods) => {
+                        let mut parts = native_mods.labels();
+                        parts.push(name);
+                        parts.join("+")
+                    }
+                    None => accelerator_from(modifiers, &name),
+                };
                 slot.set(&mut self.settings.hotkeys, accelerator);
-                self.recording = None;
-                self.held.clear();
+                self.stop_recording();
                 self.refresh_hotkey_errors();
                 self.mark_dirty();
             }
             return;
         }
-        let held = modifier_labels(modifiers);
+        // 已启用 winit 原生修饰键直通时不再用 egui::Modifiers 覆盖 self.held，
+        // 避免 Windows/Linux 下 egui 抹除 Win/Super 录制提示。
+        let held = self
+            .native_modifiers
+            .map(NativeModifiers::labels)
+            .unwrap_or_else(|| modifier_labels(modifiers));
         if held != self.held {
             self.held = held;
             self.dirty = true;

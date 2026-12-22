@@ -1831,9 +1831,18 @@ impl NativeApp {
                 .get(&WindowKey::Hub)
                 .is_some_and(|view| matches!(view, WindowView::Hub(hub) if hub.should_finish_onboarding()));
         crate::host::set_native_window_visible(key, false);
-        self.renderers.remove(&key);
+        if let Some(renderer) = self.renderers.remove(&key) {
+            self.window_modifiers.remove(&renderer.window().id());
+        }
         self.views.remove(&key);
-        self.window_keys.retain(|_, value| *value != key);
+        self.window_keys.retain(|window_id, value| {
+            if *value == key {
+                self.window_modifiers.remove(window_id);
+                false
+            } else {
+                true
+            }
+        });
         self.repaint_deadlines.remove(&key);
         self.pin_placements.remove(&key);
         self.capture_hidden_pins.remove(&key);
@@ -5371,10 +5380,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         }
 
         if let WindowEvent::KeyboardInput { event: input, .. } = &event {
-            if matches!(key, WindowKey::Hub | WindowKey::Settings)
-                && input.state.is_pressed()
-                && !input.repeat
-            {
+            if matches!(key, WindowKey::Hub | WindowKey::Settings) {
                 let recording = match self.views.get(&key) {
                     Some(WindowView::Hub(hub)) => {
                         hub.active_tab == HubTab::Settings && hub.settings.is_recording_hotkey()
@@ -5383,9 +5389,12 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                     _ => false,
                 };
                 if recording {
-                    if let Some(name) =
-                        winit_hotkey_key_name(&input.logical_key, &input.physical_key)
-                    {
+                    if let Some(name) = winit_hotkey_record_key_name(
+                        &input.logical_key,
+                        &input.physical_key,
+                        input.state,
+                        input.repeat,
+                    ) {
                         let state = self
                             .window_modifiers
                             .get(&window_id)
@@ -5831,6 +5840,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         self.renderers.clear();
         self.views.clear();
         self.window_keys.clear();
+        self.window_modifiers.clear();
         self.repaint_deadlines.clear();
         self.pin_placements.clear();
     }
@@ -6385,6 +6395,27 @@ fn native_modifiers_from_winit(
         alt: state.alt_key(),
         shift: state.shift_key(),
         super_key: state.super_key(),
+    }
+}
+
+/// 根据 winit 键盘事件状态决定热键录制直通键名。
+/// Windows 对 `VK_SNAPSHOT`（PrintScreen）仅派发 `WM_KEYUP`/`WM_SYSKEYUP`（`ElementState::Released`）
+/// 而不发 `WM_KEYDOWN`，因此对非重复 `PrintScreen` 同时接受 `Pressed` 与 `Released`；
+/// 支持 `Pressed` 的平台在 `Pressed` 时即退出录制态，后续 `Released` 不会重复触发。
+fn winit_hotkey_record_key_name(
+    logical: &winit::keyboard::Key,
+    physical: &winit::keyboard::PhysicalKey,
+    state: winit::event::ElementState,
+    repeat: bool,
+) -> Option<String> {
+    if repeat {
+        return None;
+    }
+    let name = winit_hotkey_key_name(logical, physical)?;
+    if state.is_pressed() || name == "PrintScreen" {
+        Some(name)
+    } else {
+        None
     }
 }
 
@@ -7169,6 +7200,82 @@ mod tests {
             ),
             None,
             "pure modifier press must not complete hotkey recording"
+        );
+    }
+
+    #[test]
+    fn winit_hotkey_record_accepts_print_screen_on_release_for_windows_vk_snapshot() {
+        use winit::event::ElementState;
+        use winit::keyboard::{Key as WKey, KeyCode, NamedKey, PhysicalKey};
+
+        // Windows 下 PrintScreen (VK_SNAPSHOT) 仅发 WM_KEYUP/WM_SYSKEYUP (Released)。
+        assert_eq!(
+            winit_hotkey_record_key_name(
+                &WKey::Named(NamedKey::PrintScreen),
+                &PhysicalKey::Code(KeyCode::PrintScreen),
+                ElementState::Released,
+                false,
+            )
+            .as_deref(),
+            Some("PrintScreen")
+        );
+        assert_eq!(
+            winit_hotkey_record_key_name(
+                &WKey::Named(NamedKey::PrintScreen),
+                &PhysicalKey::Code(KeyCode::PrintScreen),
+                ElementState::Pressed,
+                false,
+            )
+            .as_deref(),
+            Some("PrintScreen")
+        );
+        assert_eq!(
+            winit_hotkey_record_key_name(
+                &WKey::Named(NamedKey::PrintScreen),
+                &PhysicalKey::Code(KeyCode::PrintScreen),
+                ElementState::Released,
+                true,
+            ),
+            None
+        );
+
+        // 非 PrintScreen 按键仅在 Pressed 触发，释放不误录。
+        assert_eq!(
+            winit_hotkey_record_key_name(
+                &WKey::Character("a".into()),
+                &PhysicalKey::Code(KeyCode::KeyA),
+                ElementState::Pressed,
+                false,
+            )
+            .as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            winit_hotkey_record_key_name(
+                &WKey::Character("a".into()),
+                &PhysicalKey::Code(KeyCode::KeyA),
+                ElementState::Released,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            winit_hotkey_record_key_name(
+                &WKey::Named(NamedKey::Insert),
+                &PhysicalKey::Code(KeyCode::Insert),
+                ElementState::Released,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            winit_hotkey_record_key_name(
+                &WKey::Named(NamedKey::Super),
+                &PhysicalKey::Code(KeyCode::SuperLeft),
+                ElementState::Released,
+                false,
+            ),
+            None
         );
     }
 }

@@ -1046,6 +1046,75 @@ fn native_hotkey_passthrough_records_super_print_screen_insert_and_f13() {
 }
 
 #[test]
+fn native_super_modifier_survives_settings_ui_render_frame() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::Shortcuts;
+    harness.run();
+
+    // 进入录制态后，runtime.rs 通过 ModifiersChanged 注入原生 Super 修饰键。
+    harness
+        .state_mut()
+        .view
+        .start_recording(HotkeySlot::DirectOcr);
+    harness
+        .state_mut()
+        .view
+        .update_native_modifiers(super::NativeModifiers {
+            super_key: true,
+            ..Default::default()
+        });
+    harness.run();
+
+    let super_hint = i18n::tp("settings.hotkey.recording_partial", &[("keys", "Super")]);
+    assert_eq!(harness.state().view.held, vec!["Super".to_string()]);
+    assert!(
+        harness.query_by_label(&super_hint).is_some(),
+        "Super modifier prompt must stay visible after settings_ui runs capture_hotkey"
+    );
+
+    // 叠加 Ctrl+Super 时同步更新实时提示。
+    harness
+        .state_mut()
+        .view
+        .update_native_modifiers(super::NativeModifiers {
+            ctrl: true,
+            super_key: true,
+            ..Default::default()
+        });
+    harness.run();
+    let ctrl_super_hint = i18n::tp(
+        "settings.hotkey.recording_partial",
+        &[("keys", "Ctrl+Super")],
+    );
+    assert!(harness.query_by_label(&ctrl_super_hint).is_some());
+
+    // 松开所有修饰键后回到基础录制提示。
+    harness
+        .state_mut()
+        .view
+        .update_native_modifiers(super::NativeModifiers::default());
+    harness.run();
+    assert!(harness.state().view.held.is_empty());
+    assert!(harness
+        .query_by_label(&i18n::t("settings.hotkey.recording"))
+        .is_some());
+
+    // 完成录制后清空原生修饰键缓存，确保后续无原生注入路径仍可用。
+    assert!(harness.state_mut().view.handle_native_hotkey_input(
+        super::NativeModifiers {
+            super_key: true,
+            ..Default::default()
+        },
+        "PrintScreen",
+    ));
+    assert!(harness.state().view.native_modifiers.is_none());
+    assert_eq!(
+        harness.state().view.settings.hotkeys.direct_ocr(),
+        "Super+PrintScreen"
+    );
+}
+
+#[test]
 fn export_defaults_directory_format_and_quality_controls_work() {
     let mut harness = Harness::builder()
         .with_size(egui::vec2(960.0, 1400.0))

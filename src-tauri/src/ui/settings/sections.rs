@@ -947,8 +947,7 @@ impl SettingsView {
                             .clicked()
                         {
                             self.settings.hotkeys = Hotkeys::default();
-                            self.recording = None;
-                            self.held.clear();
+                            self.stop_recording();
                             self.refresh_hotkey_errors();
                             self.mark_dirty();
                         }
@@ -1048,13 +1047,12 @@ impl SettingsView {
                     });
                 });
                 if start {
-                    self.recording = Some(slot);
-                    self.held.clear();
+                    self.start_recording(slot);
                     ui.ctx().request_repaint();
                 }
                 if clear {
                     slot.set(&mut self.settings.hotkeys, String::new());
-                    self.recording = None;
+                    self.stop_recording();
                     self.refresh_hotkey_errors();
                     self.mark_dirty();
                 }
