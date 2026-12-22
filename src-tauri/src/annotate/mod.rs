@@ -67,6 +67,8 @@ pub enum Annotation {
         color: String,
         #[serde(default)]
         stroke_width: Option<f64>,
+        #[serde(default)]
+        filled: bool,
     },
     Mosaic {
         x: f64,
@@ -84,6 +86,8 @@ pub enum Annotation {
         size: f64,
         #[serde(default = "default_color")]
         color: String,
+        #[serde(default)]
+        background: bool,
     },
     Ellipse {
         x: f64,
@@ -94,6 +98,8 @@ pub enum Annotation {
         color: String,
         #[serde(default)]
         stroke_width: Option<f64>,
+        #[serde(default)]
+        filled: bool,
     },
     Line {
         from: Point,
@@ -313,6 +319,7 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             height,
             color,
             stroke_width,
+            filled,
         } => Annotation::Rect {
             x: x + dx,
             y: y + dy,
@@ -320,6 +327,7 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             height: *height,
             color: color.clone(),
             stroke_width: *stroke_width,
+            filled: *filled,
         },
         Annotation::Mosaic {
             x,
@@ -340,12 +348,14 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             text,
             size,
             color,
+            background,
         } => Annotation::Text {
             x: x + dx,
             y: y + dy,
             text: text.clone(),
             size: *size,
             color: color.clone(),
+            background: *background,
         },
         Annotation::Ellipse {
             x,
@@ -354,6 +364,7 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             height,
             color,
             stroke_width,
+            filled,
         } => Annotation::Ellipse {
             x: x + dx,
             y: y + dy,
@@ -361,6 +372,7 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             height: *height,
             color: color.clone(),
             stroke_width: *stroke_width,
+            filled: *filled,
         },
         Annotation::Line {
             from,
@@ -553,6 +565,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
             height,
             color,
             stroke_width,
+            filled,
         } => {
             let (x, y, width, height) = bounds(*x, *y, *width, *height);
             Annotation::Rect {
@@ -562,6 +575,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
                 height,
                 color: color.clone(),
                 stroke_width: *stroke_width,
+                filled: *filled,
             }
         }
         Annotation::Mosaic {
@@ -586,6 +600,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
             text,
             size,
             color,
+            background,
         } => {
             let (x, y) = transform.map_point(*x, *y);
             Annotation::Text {
@@ -594,6 +609,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
                 text: text.clone(),
                 size: *size,
                 color: color.clone(),
+                background: *background,
             }
         }
         Annotation::Ellipse {
@@ -603,6 +619,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
             height,
             color,
             stroke_width,
+            filled,
         } => {
             let (x, y, width, height) = bounds(*x, *y, *width, *height);
             Annotation::Ellipse {
@@ -612,6 +629,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
                 height,
                 color: color.clone(),
                 stroke_width: *stroke_width,
+                filled: *filled,
             }
         }
         Annotation::Line {
@@ -768,6 +786,30 @@ pub fn transformed_all(ops: &[Annotation], transform: FrameTransform) -> Vec<Ann
     ops.iter().map(|op| transformed(op, transform)).collect()
 }
 
+/// 计算文字背景底板的高对比底色：按 WCAG 相对亮度自动在深墨底与亮白底中取对比度更高者，
+/// 预览画布与最终光栅导出共用同一底色，保证复杂背景上可读且所见即所得。
+pub(crate) fn text_background_color(fg: [u8; 4]) -> [u8; 4] {
+    fn channel_linear(c: u8) -> f64 {
+        let s = f64::from(c) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let lum = 0.2126 * channel_linear(fg[0])
+        + 0.7152 * channel_linear(fg[1])
+        + 0.0722 * channel_linear(fg[2]);
+    let contrast_white = (1.0 + 0.05) / (lum + 0.05);
+    let dark_lum = 0.0086; // #111827
+    let contrast_dark = (lum + 0.05) / (dark_lum + 0.05);
+    if contrast_dark > contrast_white {
+        [0x11, 0x18, 0x27, 228]
+    } else {
+        [0xff, 0xff, 0xff, 236]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,6 +823,7 @@ mod tests {
                 text: String::new(),
                 size: 18.0,
                 color: default_color(),
+                background: false,
             },
             Annotation::Text {
                 x: 8.0,
@@ -788,6 +831,7 @@ mod tests {
                 text: " \n\t ".into(),
                 size: 18.0,
                 color: default_color(),
+                background: false,
             },
             Annotation::Rect {
                 x: 1.0,
@@ -796,6 +840,7 @@ mod tests {
                 height: 6.0,
                 color: default_color(),
                 stroke_width: None,
+                filled: false,
             },
         ];
         let kept = exportable(&ops);
@@ -880,6 +925,7 @@ mod tests {
                 height: 6.0,
                 color: "#2563eb".into(),
                 stroke_width: Some(5.0),
+                filled: true,
             },
             Annotation::Line {
                 from: Point { x: 1.0, y: 2.0 },
@@ -984,6 +1030,7 @@ mod tests {
             height: 10.0,
             color: default_color(),
             stroke_width: None,
+            filled: false,
         }
         .is_exportable());
         assert!(!Annotation::Number {
@@ -1319,6 +1366,7 @@ mod tests {
             height: 5.0,
             color: default_color(),
             stroke_width: None,
+            filled: true,
         };
         match transformed(&rect, transform) {
             Annotation::Rect {
@@ -1326,8 +1374,12 @@ mod tests {
                 y,
                 width,
                 height,
+                filled,
                 ..
-            } => assert_eq!((x, y, width, height), (20.0 - 3.0 - 5.0, 2.0, 5.0, 4.0)),
+            } => {
+                assert_eq!((x, y, width, height), (20.0 - 3.0 - 5.0, 2.0, 5.0, 4.0));
+                assert!(filled);
+            }
             other => panic!("rect changed variant: {other:?}"),
         }
 
@@ -1365,10 +1417,18 @@ mod tests {
             text: "字".into(),
             size: 20.0,
             color: default_color(),
+            background: true,
         };
         match transformed(&text, transform) {
-            Annotation::Text { x, y, text, .. } => {
+            Annotation::Text {
+                x,
+                y,
+                text,
+                background,
+                ..
+            } => {
                 assert_eq!((x, y, text), (14.0, 5.0, "字".to_string()));
+                assert!(background);
             }
             other => panic!("text changed variant: {other:?}"),
         }

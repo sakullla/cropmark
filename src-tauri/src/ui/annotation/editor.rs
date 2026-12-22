@@ -59,14 +59,39 @@ impl AnnotationStyle {
     pub fn width_value(&self) -> Option<f64> {
         self.width.filter(|value| value.is_finite() && *value > 0.0)
     }
+
+    pub fn to_defaults(&self) -> AnnotationDefaults {
+        AnnotationDefaults {
+            color: self.color.clone(),
+            width: self.width,
+            text_size: self.text_size,
+            number_start: self
+                .number_start
+                .clamp(registry::MIN_NUMBER_START, registry::MAX_NUMBER_START),
+        }
+        .sanitized()
+    }
+}
+
+/// 选中图元的可拖拽缩放手柄。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHandle {
+    Nw,
+    Ne,
+    Se,
+    Sw,
+    Start,
+    End,
 }
 
 /// 创建图元时读取的当前工具参数。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DraftSettings {
     pub block: u32,
+    pub blur_sigma: f64,
     pub color: String,
     pub stroke_width: Option<f64>,
+    pub rect_filled: bool,
     pub text_size: f64,
     pub spotlight_dim: f64,
     pub magnifier_zoom: f64,
@@ -90,6 +115,7 @@ pub struct TextDraft {
     pub text: String,
     pub size: f64,
     pub color: String,
+    pub background: bool,
     pub request_focus: bool,
 }
 
@@ -131,6 +157,15 @@ struct MoveDraft {
     before: Annotation,
     grab: (f64, f64),
     moved: bool,
+}
+
+/// 拖拽缩放手柄的草稿：保留按下前图元，松手时一次性计入单步撤销。
+#[derive(Debug, Clone)]
+struct ResizeDraft {
+    index: usize,
+    handle: ResizeHandle,
+    before: Annotation,
+    resized: bool,
 }
 
 impl DragDraft {
@@ -187,6 +222,11 @@ pub struct AnnotationEditor {
     pub magnifier_zoom: f64,
     pub erase_fill: Option<String>,
     pub block: u32,
+    pub blur_sigma: f64,
+    pub rect_filled: bool,
+    pub text_background: bool,
+    pub custom_color_open: bool,
+    pub custom_color_input: String,
     pub text: Option<TextDraft>,
     /// 文本输入框上一帧是否持有焦点；用于失焦自动提交。
     pub text_focus: bool,
@@ -195,6 +235,7 @@ pub struct AnnotationEditor {
     pub more_open: bool,
     drag: Option<DragDraft>,
     move_state: Option<MoveDraft>,
+    resize_state: Option<ResizeDraft>,
     /// 选中图元通过滑块连续调节时的拖拽前快照，松手时一次性推入单步撤销。
     style_draft: Option<(usize, Annotation)>,
     selected: Option<usize>,
@@ -230,6 +271,11 @@ impl AnnotationEditor {
             sticker_size: DEFAULT_STICKER_SIZE,
             erase_fill: None,
             block: 12,
+            blur_sigma: 12.0,
+            rect_filled: false,
+            text_background: false,
+            custom_color_open: false,
+            custom_color_input: style.color.clone(),
             text: None,
             text_focus: false,
             enabled,
@@ -237,6 +283,7 @@ impl AnnotationEditor {
             style,
             drag: None,
             move_state: None,
+            resize_state: None,
             style_draft: None,
             selected: None,
             next_number: registry::MIN_NUMBER_START,
@@ -261,6 +308,24 @@ impl AnnotationEditor {
 
     pub fn frame_size(&self) -> (f64, f64) {
         self.frame
+    }
+
+    pub fn next_number(&self) -> u32 {
+        self.next_number
+    }
+
+    /// 冻帧文字/气泡缩放倍率（与选区覆盖层 `SelectionEngine::resolved_text_size` 统一）：
+    /// 取 `max(frame_scale, 1.0, longest / 1920.0)`，确保 HiDPI/4K 截图字号比例一致。
+    pub fn text_scale_factor(&self) -> f64 {
+        let longest = self.frame.0.max(self.frame.1);
+        self.frame_scale.max(1.0).max(longest / 1920.0)
+    }
+
+    /// 按冻帧缩放后的实际物理像素字号。
+    pub fn resolved_text_size(&self) -> f64 {
+        (self.style.text_size_value() * self.text_scale_factor())
+            .round()
+            .clamp(10.0, 256.0)
     }
 
     pub fn take_dirty(&mut self) -> bool {
@@ -312,9 +377,11 @@ impl AnnotationEditor {
         self.redo.clear();
         self.drag = None;
         self.move_state = None;
+        self.resize_state = None;
         self.style_draft = None;
         self.selected = None;
         self.more_open = false;
+        self.custom_color_open = false;
         self.text = None;
         self.text_focus = false;
         self.dirty = true;
@@ -339,6 +406,7 @@ impl AnnotationEditor {
         self.redo.push(std::mem::replace(&mut self.ops, previous));
         self.drag = None;
         self.move_state = None;
+        self.resize_state = None;
         self.style_draft = None;
         self.selected = None;
         self.dirty = true;
@@ -356,6 +424,7 @@ impl AnnotationEditor {
         self.undo.push(std::mem::replace(&mut self.ops, next));
         self.drag = None;
         self.move_state = None;
+        self.resize_state = None;
         self.style_draft = None;
         self.selected = None;
         self.dirty = true;
@@ -497,18 +566,73 @@ impl AnnotationEditor {
         true
     }
 
-    /// 命中最小包围盒的图元下标（用于右键删除与选择）。
+    /// 命中测试：箭头/直线按点到线段距离判定，荧光笔/画笔按折线段最小距离判定，
+    /// 其余图元按包围盒面积最小优先命中（用于选择与右键删除）。
     pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
+        let scale = self.frame_scale.max(1.0);
         self.ops
             .iter()
             .enumerate()
-            .filter_map(|(index, op)| {
-                let (bx, by, width, height) = bounds_of(op)?;
-                let inside = x >= bx && x <= bx + width && y >= by && y <= by + height;
-                inside.then_some((index, width * height))
+            .filter_map(|(index, op)| match op {
+                Annotation::Arrow {
+                    from,
+                    to,
+                    stroke_width,
+                    ..
+                }
+                | Annotation::Line {
+                    from,
+                    to,
+                    stroke_width,
+                    ..
+                } => {
+                    let tol = (stroke_width.unwrap_or(3.0) * scale * 0.5 + 8.0).max(10.0);
+                    let dist = point_segment_distance((x, y), *from, *to);
+                    let len = (to.x - from.x).hypot(to.y - from.y).max(1.0);
+                    (dist <= tol).then_some((index, len * tol))
+                }
+                Annotation::Highlighter {
+                    points,
+                    stroke_width,
+                    ..
+                } => {
+                    let tol = (stroke_width.unwrap_or(3.0) * scale * 1.2 + 8.0).max(12.0);
+                    let dist = point_polyline_distance((x, y), points)?;
+                    let len = polyline_span(points).max(1.0);
+                    (dist <= tol).then_some((index, len * tol))
+                }
+                Annotation::Pen {
+                    points,
+                    stroke_width,
+                    ..
+                } => {
+                    let tol = (stroke_width.unwrap_or(3.0) * scale * 0.5 + 8.0).max(10.0);
+                    let dist = point_polyline_distance((x, y), points)?;
+                    let len = polyline_span(points).max(1.0);
+                    (dist <= tol).then_some((index, len * tol))
+                }
+                _ => {
+                    let (bx, by, width, height) = bounds_of(op)?;
+                    let inside = x >= bx && x <= bx + width && y >= by && y <= by + height;
+                    inside.then_some((index, width * height))
+                }
             })
             .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(index, _)| index)
+    }
+
+    /// 命中当前选中图元的缩放手柄（帧坐标容差）。
+    pub fn hit_handle(&self, x: f64, y: f64, tolerance_frame: f64) -> Option<ResizeHandle> {
+        let op = self.selected_annotation()?;
+        let tol = tolerance_frame.max(4.0);
+        handle_points(op)
+            .into_iter()
+            .filter_map(|(handle, (hx, hy))| {
+                let dist = (x - hx).hypot(y - hy);
+                (dist <= tol).then_some((handle, dist))
+            })
+            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(handle, _)| handle)
     }
 
     pub fn set_style(&mut self, style: AnnotationStyle) {
@@ -538,7 +662,9 @@ impl AnnotationEditor {
         self.selected = None;
         self.drag = None;
         self.move_state = None;
+        self.resize_state = None;
         self.more_open = false;
+        self.custom_color_open = false;
         self.dirty = true;
     }
 
@@ -591,6 +717,7 @@ impl AnnotationEditor {
             self.dirty = true;
         }
         self.move_state = None;
+        self.resize_state = None;
     }
 
     /// 命中并选中一个图元；返回是否命中。
@@ -676,19 +803,52 @@ impl AnnotationEditor {
         })
     }
 
-    /// 就地修改选中文字/序号/气泡的字号并推入单步撤销。
+    /// 就地修改选中文字/序号/气泡的字号并推入单步撤销（按冻帧缩放同步放大）。
     pub fn set_selected_text_size(&mut self, next_size: f64) -> bool {
         if !next_size.is_finite() || next_size < 8.0 {
             return false;
         }
+        let resolved = (next_size * self.text_scale_factor())
+            .round()
+            .clamp(10.0, 256.0);
         self.mutate_selected(|op| match op {
             Annotation::Text { size, .. }
             | Annotation::Number { size, .. }
             | Annotation::Bubble { size, .. } => {
-                if (*size - next_size).abs() < f64::EPSILON {
+                if (*size - resolved).abs() < f64::EPSILON {
                     false
                 } else {
-                    *size = next_size;
+                    *size = resolved;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地切换选中矩形/椭圆的实心填充样式并推入单步撤销。
+    pub fn set_selected_filled(&mut self, next_filled: bool) -> bool {
+        self.mutate_selected(|op| match op {
+            Annotation::Rect { filled, .. } | Annotation::Ellipse { filled, .. } => {
+                if *filled == next_filled {
+                    false
+                } else {
+                    *filled = next_filled;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地切换选中文字的高对比背景底板并推入单步撤销。
+    pub fn set_selected_text_background(&mut self, next_bg: bool) -> bool {
+        self.mutate_selected(|op| match op {
+            Annotation::Text { background, .. } => {
+                if *background == next_bg {
+                    false
+                } else {
+                    *background = next_bg;
                     true
                 }
             }
@@ -892,9 +1052,13 @@ impl AnnotationEditor {
     fn draft_settings(&self) -> DraftSettings {
         DraftSettings {
             block: self.block.max(2),
+            blur_sigma: self
+                .blur_sigma
+                .clamp(crate::annotate::MIN_BLUR_SIGMA, crate::annotate::MAX_BLUR_SIGMA),
             color: self.style.color.clone(),
             stroke_width: self.style.width_value(),
-            text_size: self.style.text_size_value(),
+            rect_filled: self.rect_filled,
+            text_size: self.resolved_text_size(),
             spotlight_dim: self.spotlight_dim.clamp(0.05, 0.95),
             magnifier_zoom: self.magnifier_zoom.clamp(
                 crate::annotate::MIN_MAGNIFIER_ZOOM,
@@ -938,22 +1102,59 @@ impl AnnotationEditor {
         (self.sticker_size * factor).max(24.0)
     }
 
-    /// 指针按下：先命中已有图元进入选中+拖移，否则按当前工具开始拖拽、
-    /// 文字输入或点击放置。文字工具保持旧语义：单击总是放置新文字框。
+    /// 指针按下（默认画布缩放 1.0）。
     pub fn pointer_down(&mut self, x: f64, y: f64) -> PointerFlow {
+        self.pointer_down_with_scale(x, y, 1.0)
+    }
+
+    /// 指针按下：优先命中选中图元的缩放手柄；其次命中已有图元进入选中+拖移；
+    /// 文字工具点击已有文字/气泡先选中，点击空白处才新建文本框。
+    pub fn pointer_down_with_scale(&mut self, x: f64, y: f64, view_scale: f32) -> PointerFlow {
         if !self.is_editable() {
             return PointerFlow::Ignored;
         }
         self.commit_style_draft();
         self.more_open = false;
         let (x, y) = self.clamp_point(x, y);
+        let handle_tol = 10.0 / f64::from(view_scale.max(0.1));
+        if let (Some(index), Some(handle)) = (self.selected_index(), self.hit_handle(x, y, handle_tol)) {
+            self.drag = None;
+            self.move_state = None;
+            self.resize_state = Some(ResizeDraft {
+                index,
+                handle,
+                before: self.ops[index].clone(),
+                resized: false,
+            });
+            self.dirty = true;
+            return PointerFlow::Drafting;
+        }
         if self.tool.kind() == ToolKind::Text {
+            if let Some(index) = self.hit(x, y) {
+                if matches!(
+                    self.ops.get(index),
+                    Some(Annotation::Text { .. } | Annotation::Bubble { .. })
+                ) {
+                    self.selected = Some(index);
+                    self.drag = None;
+                    self.resize_state = None;
+                    self.move_state = Some(MoveDraft {
+                        index,
+                        before: self.ops[index].clone(),
+                        grab: (x, y),
+                        moved: false,
+                    });
+                    self.dirty = true;
+                    return PointerFlow::Drafting;
+                }
+            }
             self.begin_text(x, y);
             return PointerFlow::Text;
         }
         if let Some(index) = self.hit(x, y) {
             self.selected = Some(index);
             self.drag = None;
+            self.resize_state = None;
             self.move_state = Some(MoveDraft {
                 index,
                 before: self.ops[index].clone(),
@@ -975,7 +1176,7 @@ impl AnnotationEditor {
                     x,
                     y,
                     value,
-                    size: self.style.text_size_value(),
+                    size: self.resolved_text_size(),
                     color: self.style.color.clone(),
                 };
                 if self.push(op) {
@@ -1016,9 +1217,31 @@ impl AnnotationEditor {
         }
     }
 
-    /// 拖拽中的指针移动；选中图元时平移而不是继续画新图元。
+    /// 拖拽中的指针移动（无 Shift 约束）。
     pub fn pointer_move(&mut self, x: f64, y: f64) {
+        self.pointer_move_with_shift(x, y, false);
+    }
+
+    /// 拖拽中的指针移动：支持缩放手柄拖拽、选中图元平移与 `Shift` 几何约束
+    ///（矩形/椭圆锁定 1:1，箭头/直线 45° 步进吸附）。
+    pub fn pointer_move_with_shift(&mut self, x: f64, y: f64, shift: bool) {
         let (x, y) = self.clamp_point(x, y);
+        if let Some(mut state) = self.resize_state.take() {
+            if state.index >= self.ops.len() {
+                self.selected = None;
+                return;
+            }
+            if let Some(updated) = resize_op(&state.before, state.handle, (x, y), shift, self.frame)
+            {
+                if updated != state.before {
+                    state.resized = true;
+                }
+                self.ops[state.index] = updated;
+            }
+            self.resize_state = Some(state);
+            self.dirty = true;
+            return;
+        }
         if let Some(mut state) = self.move_state.take() {
             if state.index >= self.ops.len() {
                 self.selected = None;
@@ -1052,20 +1275,41 @@ impl AnnotationEditor {
         let Some(drag) = self.drag.as_mut() else {
             return;
         };
-        drag.current = (x, y);
+        let target = if shift {
+            constrain_drag_point(drag.kind, drag.start, (x, y), self.frame)
+        } else {
+            (x, y)
+        };
+        drag.current = target;
         if matches!(drag.kind, DragKind::Highlighter | DragKind::Pen)
             && drag
                 .points
                 .last()
-                .is_none_or(|last| (last.x - x).hypot(last.y - y) >= 1.0)
+                .is_none_or(|last| (last.x - target.0).hypot(last.y - target.1) >= 1.0)
         {
-            drag.points.push(Point { x, y });
+            drag.points.push(Point {
+                x: target.0,
+                y: target.1,
+            });
         }
         self.dirty = true;
     }
 
-    /// 指针抬起：完成拖移或拖拽并发图元。返回是否改变了图元列表。
+    /// 指针抬起：完成缩放、拖移或拖拽并发图元。返回是否改变了图元列表。
     pub fn pointer_up(&mut self) -> bool {
+        if let Some(state) = self.resize_state.take() {
+            if state.resized && state.index < self.ops.len() {
+                let after = self.ops[state.index].clone();
+                self.ops[state.index] = state.before;
+                self.snapshot();
+                self.ops[state.index] = after;
+                self.selected = Some(state.index);
+                self.dirty = true;
+                return true;
+            }
+            self.dirty = true;
+            return false;
+        }
         if let Some(state) = self.move_state.take() {
             if state.moved && state.index < self.ops.len() {
                 let after = self.ops[state.index].clone();
@@ -1090,6 +1334,11 @@ impl AnnotationEditor {
 
     pub fn cancel_draft(&mut self) {
         self.commit_style_draft();
+        if let Some(state) = self.resize_state.take() {
+            if state.index < self.ops.len() {
+                self.ops[state.index] = state.before;
+            }
+        }
         if let Some(state) = self.move_state.take() {
             if state.index < self.ops.len() {
                 self.ops[state.index] = state.before;
@@ -1142,6 +1391,7 @@ impl AnnotationEditor {
                 height,
                 color: settings.color,
                 stroke_width: settings.stroke_width,
+                filled: settings.rect_filled,
             },
             DragKind::Ellipse => Annotation::Ellipse {
                 x,
@@ -1150,6 +1400,7 @@ impl AnnotationEditor {
                 height,
                 color: settings.color,
                 stroke_width: settings.stroke_width,
+                filled: settings.rect_filled,
             },
             DragKind::Mosaic => Annotation::Mosaic {
                 x,
@@ -1163,7 +1414,7 @@ impl AnnotationEditor {
                 y,
                 width,
                 height,
-                sigma: (width.min(height) / 6.0).clamp(3.0, 48.0),
+                sigma: settings.blur_sigma,
             },
             DragKind::Spotlight => Annotation::Spotlight {
                 x,
@@ -1242,6 +1493,7 @@ impl AnnotationEditor {
         self.commit_style_draft();
         self.selected = None;
         self.move_state = None;
+        self.resize_state = None;
         self.more_open = false;
         self.text_focus = false;
         self.text = Some(TextDraft {
@@ -1249,8 +1501,9 @@ impl AnnotationEditor {
             x,
             y,
             text: String::new(),
-            size: self.style.text_size_value(),
+            size: self.resolved_text_size(),
             color: self.style.color.clone(),
+            background: self.text_background,
             request_focus: true,
         });
         self.dirty = true;
@@ -1262,13 +1515,14 @@ impl AnnotationEditor {
         let Some(op) = self.ops.get(index) else {
             return false;
         };
-        let (target, x, y, text, size, color) = match op {
+        let (target, x, y, text, size, color, background) = match op {
             Annotation::Text {
                 x,
                 y,
                 text,
                 size,
                 color,
+                background,
             } => (
                 TextTarget::Text(index),
                 *x,
@@ -1276,6 +1530,7 @@ impl AnnotationEditor {
                 text.clone(),
                 *size,
                 color.clone(),
+                *background,
             ),
             Annotation::Bubble {
                 x,
@@ -1291,11 +1546,13 @@ impl AnnotationEditor {
                 text.clone(),
                 *size,
                 color.clone(),
+                false,
             ),
             _ => return false,
         };
         self.selected = None;
         self.move_state = None;
+        self.resize_state = None;
         self.drag = None;
         self.text_focus = false;
         self.text = Some(TextDraft {
@@ -1305,6 +1562,7 @@ impl AnnotationEditor {
             text,
             size,
             color,
+            background,
             request_focus: true,
         });
         self.dirty = true;
@@ -1330,6 +1588,7 @@ impl AnnotationEditor {
                     text: trimmed,
                     size: text.size,
                     color: text.color,
+                    background: text.background,
                 };
                 if self.push(op) {
                     self.dirty = true;
@@ -1495,6 +1754,7 @@ fn translate_op(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             height,
             color,
             stroke_width,
+            filled,
         } => Annotation::Rect {
             x: x + dx,
             y: y + dy,
@@ -1502,6 +1762,7 @@ fn translate_op(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             height: *height,
             color: color.clone(),
             stroke_width: *stroke_width,
+            filled: *filled,
         },
         Annotation::Ellipse {
             x,
@@ -1510,6 +1771,7 @@ fn translate_op(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             height,
             color,
             stroke_width,
+            filled,
         } => Annotation::Ellipse {
             x: x + dx,
             y: y + dy,
@@ -1517,6 +1779,7 @@ fn translate_op(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             height: *height,
             color: color.clone(),
             stroke_width: *stroke_width,
+            filled: *filled,
         },
         Annotation::Mosaic {
             x,
@@ -1578,12 +1841,14 @@ fn translate_op(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             text,
             size,
             color,
+            background,
         } => Annotation::Text {
             x: x + dx,
             y: y + dy,
             text: text.clone(),
             size: *size,
             color: color.clone(),
+            background: *background,
         },
         Annotation::Number {
             x,
@@ -1651,6 +1916,454 @@ fn next_number(current: u32) -> u32 {
     } else {
         next
     }
+}
+
+/// 返回图元可拖拽缩放手柄的帧坐标（四角或起止端点），供命中检测与绘制共用。
+pub fn handle_points(op: &Annotation) -> Vec<(ResizeHandle, (f64, f64))> {
+    match op {
+        Annotation::Arrow { from, to, .. } | Annotation::Line { from, to, .. } => vec![
+            (ResizeHandle::Start, (from.x, from.y)),
+            (ResizeHandle::End, (to.x, to.y)),
+        ],
+        Annotation::Rect {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | Annotation::Ellipse {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | Annotation::Mosaic {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | Annotation::Blur {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | Annotation::Spotlight {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | Annotation::Magnifier {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | Annotation::Bubble {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | Annotation::Sticker {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | Annotation::Erase {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => {
+            let x0 = x.min(x + width);
+            let y0 = y.min(y + height);
+            let x1 = x.max(x + width);
+            let y1 = y.max(y + height);
+            vec![
+                (ResizeHandle::Nw, (x0, y0)),
+                (ResizeHandle::Ne, (x1, y0)),
+                (ResizeHandle::Se, (x1, y1)),
+                (ResizeHandle::Sw, (x0, y1)),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn snap_angle_45(anchor: (f64, f64), target: (f64, f64), frame: (f64, f64)) -> (f64, f64) {
+    let dx = target.0 - anchor.0;
+    let dy = target.1 - anchor.1;
+    let len = dx.hypot(dy);
+    if len < 1e-6 {
+        return target;
+    }
+    let step = std::f64::consts::FRAC_PI_4;
+    let angle = (dy.atan2(dx) / step).round() * step;
+    let nx = (anchor.0 + len * angle.cos()).clamp(0.0, frame.0.max(0.0));
+    let ny = (anchor.1 + len * angle.sin()).clamp(0.0, frame.1.max(0.0));
+    (nx, ny)
+}
+
+fn snap_square(anchor: (f64, f64), target: (f64, f64), frame: (f64, f64)) -> (f64, f64) {
+    let dx = target.0 - anchor.0;
+    let dy = target.1 - anchor.1;
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+    let max_x = if sx < 0.0 {
+        anchor.0
+    } else {
+        (frame.0 - anchor.0).max(0.0)
+    };
+    let max_y = if sy < 0.0 {
+        anchor.1
+    } else {
+        (frame.1 - anchor.1).max(0.0)
+    };
+    let side = dx.abs().max(dy.abs()).min(max_x.min(max_y));
+    (anchor.0 + sx * side, anchor.1 + sy * side)
+}
+
+fn constrain_drag_point(
+    kind: DragKind,
+    start: (f64, f64),
+    target: (f64, f64),
+    frame: (f64, f64),
+) -> (f64, f64) {
+    match kind {
+        DragKind::Rect | DragKind::Ellipse => snap_square(start, target, frame),
+        DragKind::Arrow | DragKind::Line => snap_angle_45(start, target, frame),
+        _ => target,
+    }
+}
+
+fn resize_box(
+    bounds: (f64, f64, f64, f64),
+    handle: ResizeHandle,
+    target: (f64, f64),
+    shift: bool,
+    frame: (f64, f64),
+    min_size: (f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    let (x, y, width, height) = bounds;
+    let (min_w, min_h) = min_size;
+    let x0 = x.min(x + width);
+    let y0 = y.min(y + height);
+    let x1 = x.max(x + width);
+    let y1 = y.max(y + height);
+    let anchor = match handle {
+        ResizeHandle::Nw => (x1, y1),
+        ResizeHandle::Ne => (x0, y1),
+        ResizeHandle::Se => (x0, y0),
+        ResizeHandle::Sw => (x1, y0),
+        ResizeHandle::Start | ResizeHandle::End => return None,
+    };
+    let (tx, ty) = if shift {
+        snap_square(anchor, target, frame)
+    } else {
+        (
+            target.0.clamp(0.0, frame.0.max(0.0)),
+            target.1.clamp(0.0, frame.1.max(0.0)),
+        )
+    };
+    let nx0 = anchor.0.min(tx);
+    let ny0 = anchor.1.min(ty);
+    let nw = (anchor.0 - tx).abs().max(min_w);
+    let nh = (anchor.1 - ty).abs().max(min_h);
+    let clamped_x = nx0.clamp(0.0, (frame.0 - nw).max(0.0));
+    let clamped_y = ny0.clamp(0.0, (frame.1 - nh).max(0.0));
+    Some((
+        clamped_x,
+        clamped_y,
+        nw.min(frame.0.max(min_w)),
+        nh.min(frame.1.max(min_h)),
+    ))
+}
+
+fn resize_op(
+    before: &Annotation,
+    handle: ResizeHandle,
+    target: (f64, f64),
+    shift: bool,
+    frame: (f64, f64),
+) -> Option<Annotation> {
+    match before {
+        Annotation::Arrow {
+            from,
+            to,
+            color,
+            stroke_width,
+        } => {
+            let (next_from, next_to) = match handle {
+                ResizeHandle::Start => {
+                    let pos = if shift {
+                        snap_angle_45((to.x, to.y), target, frame)
+                    } else {
+                        target
+                    };
+                    (Point { x: pos.0, y: pos.1 }, *to)
+                }
+                ResizeHandle::End => {
+                    let pos = if shift {
+                        snap_angle_45((from.x, from.y), target, frame)
+                    } else {
+                        target
+                    };
+                    (*from, Point { x: pos.0, y: pos.1 })
+                }
+                _ => return None,
+            };
+            Some(Annotation::Arrow {
+                from: next_from,
+                to: next_to,
+                color: color.clone(),
+                stroke_width: *stroke_width,
+            })
+        }
+        Annotation::Line {
+            from,
+            to,
+            color,
+            stroke_width,
+        } => {
+            let (next_from, next_to) = match handle {
+                ResizeHandle::Start => {
+                    let pos = if shift {
+                        snap_angle_45((to.x, to.y), target, frame)
+                    } else {
+                        target
+                    };
+                    (Point { x: pos.0, y: pos.1 }, *to)
+                }
+                ResizeHandle::End => {
+                    let pos = if shift {
+                        snap_angle_45((from.x, from.y), target, frame)
+                    } else {
+                        target
+                    };
+                    (*from, Point { x: pos.0, y: pos.1 })
+                }
+                _ => return None,
+            };
+            Some(Annotation::Line {
+                from: next_from,
+                to: next_to,
+                color: color.clone(),
+                stroke_width: *stroke_width,
+            })
+        }
+        Annotation::Rect {
+            x,
+            y,
+            width,
+            height,
+            color,
+            stroke_width,
+            filled,
+        } => {
+            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            Some(Annotation::Rect {
+                x: nx,
+                y: ny,
+                width: nw,
+                height: nh,
+                color: color.clone(),
+                stroke_width: *stroke_width,
+                filled: *filled,
+            })
+        }
+        Annotation::Ellipse {
+            x,
+            y,
+            width,
+            height,
+            color,
+            stroke_width,
+            filled,
+        } => {
+            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            Some(Annotation::Ellipse {
+                x: nx,
+                y: ny,
+                width: nw,
+                height: nh,
+                color: color.clone(),
+                stroke_width: *stroke_width,
+                filled: *filled,
+            })
+        }
+        Annotation::Mosaic {
+            x,
+            y,
+            width,
+            height,
+            block,
+        } => {
+            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            Some(Annotation::Mosaic {
+                x: nx,
+                y: ny,
+                width: nw,
+                height: nh,
+                block: *block,
+            })
+        }
+        Annotation::Blur {
+            x,
+            y,
+            width,
+            height,
+            sigma,
+        } => {
+            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            Some(Annotation::Blur {
+                x: nx,
+                y: ny,
+                width: nw,
+                height: nh,
+                sigma: *sigma,
+            })
+        }
+        Annotation::Spotlight {
+            x,
+            y,
+            width,
+            height,
+            dim,
+        } => {
+            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            Some(Annotation::Spotlight {
+                x: nx,
+                y: ny,
+                width: nw,
+                height: nh,
+                dim: *dim,
+            })
+        }
+        Annotation::Magnifier {
+            x,
+            y,
+            width,
+            height,
+            zoom,
+            color,
+        } => {
+            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (8.0, 8.0))?;
+            Some(Annotation::Magnifier {
+                x: nx,
+                y: ny,
+                width: nw,
+                height: nh,
+                zoom: *zoom,
+                color: color.clone(),
+            })
+        }
+        Annotation::Bubble {
+            x,
+            y,
+            width,
+            height,
+            text,
+            size,
+            color,
+        } => {
+            let (nx, ny, nw, nh) = resize_box(
+                (*x, *y, *width, *height),
+                handle,
+                target,
+                shift,
+                frame,
+                (MIN_BUBBLE_WIDTH, MIN_BUBBLE_HEIGHT),
+            )?;
+            Some(Annotation::Bubble {
+                x: nx,
+                y: ny,
+                width: nw,
+                height: nh,
+                text: text.clone(),
+                size: *size,
+                color: color.clone(),
+            })
+        }
+        Annotation::Sticker {
+            x,
+            y,
+            width,
+            height,
+            sticker,
+        } => {
+            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (12.0, 12.0))?;
+            Some(Annotation::Sticker {
+                x: nx,
+                y: ny,
+                width: nw,
+                height: nh,
+                sticker: sticker.clone(),
+            })
+        }
+        Annotation::Erase {
+            x,
+            y,
+            width,
+            height,
+            color,
+        } => {
+            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            Some(Annotation::Erase {
+                x: nx,
+                y: ny,
+                width: nw,
+                height: nh,
+                color: color.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn point_segment_distance(p: (f64, f64), a: Point, b: Point) -> f64 {
+    let abx = b.x - a.x;
+    let aby = b.y - a.y;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-12 {
+        return (p.0 - a.x).hypot(p.1 - a.y);
+    }
+    let t = (((p.0 - a.x) * abx + (p.1 - a.y) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a.x + t * abx;
+    let proj_y = a.y + t * aby;
+    (p.0 - proj_x).hypot(p.1 - proj_y)
+}
+
+fn point_polyline_distance(p: (f64, f64), points: &[Point]) -> Option<f64> {
+    if points.is_empty() {
+        return None;
+    }
+    if points.len() == 1 {
+        return Some((p.0 - points[0].x).hypot(p.1 - points[0].y));
+    }
+    points
+        .windows(2)
+        .map(|pair| point_segment_distance(p, pair[0], pair[1]))
+        .reduce(f64::min)
+}
+
+fn polyline_span(points: &[Point]) -> f64 {
+    points
+        .windows(2)
+        .map(|pair| (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y))
+        .sum()
 }
 
 /// 图元的近似包围盒（帧坐标）：用于命中测试与选择。
@@ -2201,5 +2914,160 @@ mod tests {
             }
             other => panic!("expected spotlight, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resize_handles_scale_rect_and_arrow_with_single_undo_step() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Rect);
+        editor.pointer_down(20.0, 20.0);
+        editor.pointer_move(80.0, 60.0);
+        assert!(editor.pointer_up());
+        assert!(editor.select_at(40.0, 40.0));
+        // 拖拽右下角手柄到 (140, 120)。
+        assert_eq!(editor.hit_handle(80.0, 60.0, 10.0), Some(ResizeHandle::Se));
+        assert_eq!(editor.pointer_down(80.0, 60.0), PointerFlow::Drafting);
+        editor.pointer_move(110.0, 90.0);
+        editor.pointer_move(140.0, 120.0);
+        assert!(editor.pointer_up());
+        match &editor.ops[0] {
+            Annotation::Rect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                assert!((*x - 20.0).abs() < 0.01);
+                assert!((*y - 20.0).abs() < 0.01);
+                assert!((*width - 120.0).abs() < 0.01);
+                assert!((*height - 100.0).abs() < 0.01);
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+        // 单步撤销直接回到原始尺寸 (60 x 40)。
+        assert!(editor.undo());
+        match &editor.ops[0] {
+            Annotation::Rect { width, height, .. } => {
+                assert!((*width - 60.0).abs() < 0.01);
+                assert!((*height - 40.0).abs() < 0.01);
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+
+        // 箭头端点拖拽并按 Shift 吸附 45°。
+        editor.select_tool(ToolId::Arrow);
+        editor.pointer_down(100.0, 100.0);
+        editor.pointer_move(200.0, 100.0);
+        assert!(editor.pointer_up());
+        assert!(editor.select_at(150.0, 100.0));
+        assert_eq!(editor.hit_handle(200.0, 100.0, 10.0), Some(ResizeHandle::End));
+        assert_eq!(editor.pointer_down(200.0, 100.0), PointerFlow::Drafting);
+        editor.pointer_move_with_shift(190.0, 175.0, true);
+        assert!(editor.pointer_up());
+        match &editor.ops[1] {
+            Annotation::Arrow { from, to, .. } => {
+                let dx = (to.x - from.x).abs();
+                let dy = (to.y - from.y).abs();
+                assert!((dx - dy).abs() < 0.5, "Shift resize should snap to 45 deg: dx={dx}, dy={dy}");
+            }
+            other => panic!("expected arrow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shift_constrains_rect_to_square_and_line_to_45_degrees() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Rect);
+        editor.pointer_down(40.0, 40.0);
+        editor.pointer_move_with_shift(140.0, 90.0, true);
+        assert!(editor.pointer_up());
+        match &editor.ops[0] {
+            Annotation::Rect { width, height, .. } => {
+                assert!((width - height).abs() < 0.01, "expected square, got {width}x{height}");
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+
+        editor.select_tool(ToolId::Arrow);
+        editor.set_mode(ToolMode::Line);
+        editor.pointer_down(200.0, 150.0);
+        editor.pointer_move_with_shift(300.0, 162.0, true);
+        assert!(editor.pointer_up());
+        match &editor.ops[1] {
+            Annotation::Line { from, to, .. } => {
+                assert!((to.y - from.y).abs() < 0.01, "expected horizontal snap");
+            }
+            other => panic!("expected line, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn diagonal_arrow_and_pen_use_segment_distance_for_hit_testing() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Arrow);
+        editor.pointer_down(20.0, 20.0);
+        editor.pointer_move(220.0, 220.0);
+        assert!(editor.pointer_up());
+
+        // 斜线中点应命中，但包围盒远离线段的空角不得截胡点击。
+        assert_eq!(editor.hit(120.0, 120.0), Some(0));
+        assert_eq!(editor.hit(200.0, 30.0), None);
+        assert_eq!(editor.hit(30.0, 200.0), None);
+    }
+
+    #[test]
+    fn text_tool_clicks_existing_text_to_select_before_creating_new_text() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Text);
+        assert_eq!(editor.pointer_down(40.0, 40.0), PointerFlow::Text);
+        editor.text.as_mut().unwrap().text = "标题".into();
+        assert!(editor.commit_text());
+
+        // 点击已有文字应先选中而非叠放新文本框。
+        assert_eq!(editor.pointer_down(45.0, 45.0), PointerFlow::Drafting);
+        assert_eq!(editor.selected_index(), Some(0));
+        assert!(editor.text.is_none());
+        editor.pointer_up();
+
+        // 点击空白处新建文字。
+        assert_eq!(editor.pointer_down(220.0, 180.0), PointerFlow::Text);
+        assert!(editor.text.is_some());
+    }
+
+    #[test]
+    fn hidpi_and_4k_frames_scale_new_text_size_consistently() {
+        let mut editor = editor();
+        editor.set_frame_size(3840, 2160);
+        editor.set_frame_scale(2.0);
+        editor.select_tool(ToolId::Text);
+        editor.pointer_down(100.0, 100.0);
+        assert!((editor.text.as_ref().unwrap().size - 44.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn filled_and_text_background_toggles_push_single_undo_steps() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Rect);
+        editor.rect_filled = true;
+        editor.pointer_down(10.0, 10.0);
+        editor.pointer_move(60.0, 50.0);
+        assert!(editor.pointer_up());
+        assert!(matches!(editor.ops[0], Annotation::Rect { filled: true, .. }));
+        assert!(editor.select_at(20.0, 20.0));
+        assert!(editor.set_selected_filled(false));
+        assert!(matches!(editor.ops[0], Annotation::Rect { filled: false, .. }));
+        assert!(editor.undo());
+        assert!(matches!(editor.ops[0], Annotation::Rect { filled: true, .. }));
+
+        editor.select_tool(ToolId::Text);
+        editor.text_background = true;
+        editor.pointer_down(100.0, 100.0);
+        editor.text.as_mut().unwrap().text = "说明".into();
+        assert!(editor.commit_text());
+        assert!(matches!(editor.ops[1], Annotation::Text { background: true, .. }));
+        assert!(editor.select_at(105.0, 105.0));
+        assert!(editor.set_selected_text_background(false));
+        assert!(matches!(editor.ops[1], Annotation::Text { background: false, .. }));
     }
 }

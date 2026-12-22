@@ -42,6 +42,8 @@ pub struct QrPanel {
     pub codes: Vec<QrCode>,
     pub selected: usize,
     pub failure: Option<String>,
+    /// 待用户二次确认后打开的 http(s) 链接（绝不自动跳转）。
+    pub confirm_open_url: Option<String>,
     dirty: bool,
 }
 
@@ -50,6 +52,7 @@ pub enum QrOutcome {
     None,
     Close,
     Copy(String),
+    OpenUrl(String),
     Retry,
 }
 
@@ -73,6 +76,7 @@ impl QrPanel {
         self.codes.clear();
         self.selected = 0;
         self.failure = None;
+        self.confirm_open_url = None;
         self.dirty = true;
     }
 
@@ -83,6 +87,7 @@ impl QrPanel {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.confirm_open_url = None;
         self.dirty = true;
     }
 
@@ -92,6 +97,7 @@ impl QrPanel {
         self.codes.clear();
         self.selected = 0;
         self.failure = None;
+        self.confirm_open_url = None;
         self.dirty = true;
     }
 
@@ -99,6 +105,7 @@ impl QrPanel {
         self.codes = payload.codes;
         self.state = QrState::Ready;
         self.selected = 0;
+        self.confirm_open_url = None;
         self.failure = if self.codes.is_empty() {
             Some(core::QrError::NoCode.user_message())
         } else {
@@ -111,6 +118,7 @@ impl QrPanel {
         self.state = QrState::Ready;
         self.codes.clear();
         self.failure = Some(message.into());
+        self.confirm_open_url = None;
         self.dirty = true;
     }
 
@@ -120,6 +128,7 @@ impl QrPanel {
         self.codes.clear();
         self.failure = None;
         self.selected = 0;
+        self.confirm_open_url = None;
         self.dirty = true;
     }
 
@@ -130,7 +139,38 @@ impl QrPanel {
     pub fn select(&mut self, index: usize) {
         if index < self.codes.len() {
             self.selected = index;
+            self.confirm_open_url = None;
             self.dirty = true;
+        }
+    }
+
+    /// 画布点选命中检测（帧坐标）：选中包含该点的最小二维码框，返回是否命中。
+    pub fn hit_at(&mut self, x: f64, y: f64) -> bool {
+        let hit = self
+            .codes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, code)| {
+                if code.width <= 0 || code.height <= 0 {
+                    return None;
+                }
+                let x0 = f64::from(code.x);
+                let y0 = f64::from(code.y);
+                let w = f64::from(code.width);
+                let h = f64::from(code.height);
+                (x >= x0 && x <= x0 + w && y >= y0 && y <= y0 + h).then_some((index, w * h))
+            })
+            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(index, _)| index);
+        if let Some(index) = hit {
+            if self.selected != index {
+                self.selected = index;
+                self.confirm_open_url = None;
+                self.dirty = true;
+            }
+            true
+        } else {
+            false
         }
     }
 }
@@ -282,16 +322,90 @@ pub fn qr_panel_body_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
             }
         });
     }
+    if let Some(url) = panel.confirm_open_url.clone() {
+        EguiFrame::new()
+            .fill(palette.panel)
+            .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.45)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(
+                    RichText::new(i18n::t("preview.qr_panel.open_confirm_title"))
+                        .strong()
+                        .size(12.5)
+                        .color(palette.ink),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&url)
+                            .monospace()
+                            .size(12.0)
+                            .color(palette.accent),
+                    )
+                    .wrap(),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .add(
+                            design::primary(ui, i18n::t("preview.qr_panel.open_confirm"))
+                                .min_size(egui::vec2(68.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        panel.confirm_open_url = None;
+                        panel.dirty = true;
+                        outcome = QrOutcome::OpenUrl(url.clone());
+                    }
+                    if ui.button(i18n::t("preview.crop.cancel")).clicked() {
+                        panel.confirm_open_url = None;
+                        panel.dirty = true;
+                    }
+                });
+            });
+    }
+
     design::results(ui, |ui| {
         let codes = panel.codes.clone();
+        let copy_tip = i18n::t("preview.qr_panel.copy");
+        let open_tip = i18n::t("preview.qr_panel.open_url");
         for (index, code) in codes.iter().enumerate() {
             let selected = panel.selected == index;
-            if ui
-                .selectable_label(selected && codes.len() > 1, &code.text)
-                .clicked()
-            {
-                panel.select(index);
-            }
+            let valid_url = crate::system::opener::validate_url(&code.text)
+                .ok()
+                .map(str::to_owned);
+            let buttons_w = if valid_url.is_some() { 64.0 } else { 32.0 };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let text_w = (ui.available_width() - buttons_w).max(60.0);
+                let response = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(text_w, 22.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| ui.selectable_label(selected && codes.len() > 1, &code.text),
+                    )
+                    .inner;
+                if response.clicked() {
+                    panel.select(index);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if design::icon_button_with_tip(ui, "copy", &copy_tip, &copy_tip).clicked() {
+                        panel.select(index);
+                        outcome = QrOutcome::Copy(code.text.clone());
+                    }
+                    if let Some(url) = valid_url {
+                        if design::icon_button_with_tip(ui, "export", &open_tip, &open_tip)
+                            .clicked()
+                        {
+                            panel.select(index);
+                            panel.confirm_open_url = Some(url);
+                            panel.dirty = true;
+                        }
+                    }
+                });
+            });
         }
     });
 
@@ -341,5 +455,22 @@ mod tests {
         panel.invalidate();
         assert_eq!(panel.state, QrState::Idle);
         assert!(panel.failure.is_none());
+    }
+
+    #[test]
+    fn hit_at_selects_matching_qr_box_and_ignores_outside_clicks() {
+        let mut panel = QrPanel::new();
+        panel.set_payload(QrPayload {
+            contents: vec!["https://a.example".into(), "plain".into()],
+            codes: vec![
+                code("https://a.example", 10, 20),
+                code("plain", 200, 20),
+            ],
+        });
+        assert_eq!(panel.selected, 0);
+        assert!(panel.hit_at(240.0, 60.0));
+        assert_eq!(panel.selected, 1);
+        assert!(!panel.hit_at(5.0, 5.0));
+        assert_eq!(panel.selected, 1);
     }
 }

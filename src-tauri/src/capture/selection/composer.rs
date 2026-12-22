@@ -6390,6 +6390,7 @@ mod tests {
                 height: 200.0,
                 color: "#e11d48".into(),
                 stroke_width: Some(4.0),
+                filled: false,
             }];
             let overlay = annotation_overlay(&annotations, None, None, 1);
             let mut output = frame.rgba.clone();
@@ -6499,6 +6500,7 @@ mod tests {
                 height: 30.0,
                 color: "#e11d48".into(),
                 stroke_width: None,
+                filled: false,
             },
             Annotation::Ellipse {
                 x: 40.0,
@@ -6507,6 +6509,7 @@ mod tests {
                 height: 20.0,
                 color: "#2563eb".into(),
                 stroke_width: Some(3.0),
+                filled: false,
             },
             Annotation::Mosaic {
                 x: 60.0,
@@ -6575,6 +6578,7 @@ mod tests {
             height: 100.0,
             color: "#e11d48".into(),
             stroke_width: Some(4.0),
+            filled: false,
         }];
         let read = |bytes: &[u8], x: i32, y: i32| {
             let i = ((y as u32 * w + x as u32) * 4) as usize;
@@ -6674,6 +6678,7 @@ mod tests {
             height: 1.0,
             color: "#e11d48".into(),
             stroke_width: None,
+            filled: false,
         };
         let with_draft = composer
             .compose_with_overlay(&scene, &annotation_overlay(&empty, Some(&draft), None, 0));
@@ -7988,6 +7993,7 @@ mod tests {
             height: 50.0,
             color: "#e11d48".into(),
             stroke_width: Some(4.0),
+            filled: false,
         }];
         let overlay = annotation_overlay(&annotations, None, None, 1);
         let flags = no_magnifier_flags();

@@ -207,11 +207,19 @@ enum PreviewJob {
         direction: TransformDirection,
         note_key: &'static str,
     },
-    Ocr(Result<crate::ocr::OcrDocument, String>),
+    OcrStage {
+        job_id: u64,
+        stage: crate::ocr::OcrStage,
+    },
+    Ocr {
+        job_id: u64,
+        result: Result<crate::ocr::OcrDocument, crate::ocr::OcrError>,
+    },
     Qr(Result<crate::qr::QrPayload, String>),
     Copy {
         result: Result<(), String>,
         annotated: bool,
+        close_after: bool,
     },
     Save(Result<Option<PreviewSaveOutcome>, String>),
     Pin(Result<crate::pin::NativePin, String>),
@@ -542,6 +550,9 @@ struct NativeApp {
     capture_hidden_pins: HashSet<WindowKey>,
     /// 预览后台任务结果队列（每项附带会话 generation 校验，避免跨会话覆写）。
     preview_jobs: Arc<Mutex<Vec<PreviewJobEntry>>>,
+    /// OCR 后台识别代际与取消标志：取消或重启识别后忽略过期阶段与结果。
+    ocr_job_id: u64,
+    ocr_cancel: Option<Arc<AtomicBool>>,
     /// 历史画廊后台任务结果队列。
     history_jobs: Arc<Mutex<Vec<HistoryJob>>>,
     /// 历史写命令按需串行队列（空时不驻留线程，保证 FIFO 落盘与单调快照序号）。
@@ -612,6 +623,8 @@ impl NativeApp {
             pin_placements: HashMap::new(),
             capture_hidden_pins: HashSet::new(),
             preview_jobs: Arc::new(Mutex::new(Vec::new())),
+            ocr_job_id: 0,
+            ocr_cancel: None,
             history_jobs: Arc::new(Mutex::new(Vec::new())),
             history_writes: Arc::new(Mutex::new(HistoryWriteQueue::default())),
             last_history_payload_seq: 0,
@@ -1639,6 +1652,7 @@ impl NativeApp {
         // 预览关闭：再标注来源贴图恢复置顶；内容由确认路径决定（取消不改图）。
         // 关闭后清空会话，避免保留帧/标注在托盘常驻期间驻留内存。
         if key == WindowKey::Preview {
+            self.cancel_preview_ocr_job();
             self.finish_native_pin_edit();
             session::close_preview(&crate::capture::CaptureHost);
         }
@@ -2602,6 +2616,7 @@ impl NativeApp {
             .preview_view()
             .is_some_and(|view| view.is_loaded() && view.generation() == snapshot.generation);
         if !same_session {
+            self.cancel_preview_ocr_job();
             let input = PreviewInput {
                 frame: snapshot.frame.clone(),
                 annotations: snapshot.annotations.clone(),
@@ -2698,7 +2713,7 @@ impl NativeApp {
         Some((generation, annotations, export))
     }
 
-    fn start_preview_copy(&mut self) {
+    fn start_preview_copy(&mut self, close_after: bool) {
         let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
             return;
         };
@@ -2722,7 +2737,11 @@ impl NativeApp {
                     &queue,
                     &proxy,
                     generation,
-                    PreviewJob::Copy { result, annotated },
+                    PreviewJob::Copy {
+                        result,
+                        annotated,
+                        close_after,
+                    },
                 );
             });
         if spawned.is_err() {
@@ -2975,6 +2994,13 @@ impl NativeApp {
         }
     }
 
+    fn cancel_preview_ocr_job(&mut self) {
+        self.ocr_job_id = self.ocr_job_id.wrapping_add(1);
+        if let Some(flag) = self.ocr_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
     fn start_preview_ocr(&mut self) {
         let Some(view) = self.preview_view() else {
             return;
@@ -2987,20 +3013,43 @@ impl NativeApp {
         view.ocr.start();
         view.set_busy(true);
         self.request_redraw(WindowKey::Preview);
+        self.cancel_preview_ocr_job();
+        let job_id = self.ocr_job_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ocr_cancel = Some(Arc::clone(&cancel));
         let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("cropmark-preview-ocr".into())
             .spawn(move || {
-                let result = session::current_preview_frame_for_generation(
+                let result = match session::current_preview_frame_for_generation(
                     &crate::capture::CaptureHost,
                     generation,
-                )
-                .map_err(|error| error.user_message())
-                .and_then(|frame| super::ocr::recognize(&frame));
-                Self::push_preview_job(&queue, &proxy, generation, PreviewJob::Ocr(result));
+                ) {
+                    Ok(frame) => {
+                        let stage_queue = queue.clone();
+                        let stage_proxy = proxy.clone();
+                        let mut on_stage = |stage: crate::ocr::OcrStage| {
+                            Self::push_preview_job(
+                                &stage_queue,
+                                &stage_proxy,
+                                generation,
+                                PreviewJob::OcrStage { job_id, stage },
+                            );
+                        };
+                        super::ocr::recognize_with_progress(&frame, &mut on_stage, &cancel)
+                    }
+                    Err(_) => Err(crate::ocr::OcrError::NoPreview),
+                };
+                Self::push_preview_job(
+                    &queue,
+                    &proxy,
+                    generation,
+                    PreviewJob::Ocr { job_id, result },
+                );
             });
         if spawned.is_err() {
+            self.cancel_preview_ocr_job();
             let message = i18n::t("error.capture.thread_failed");
             if let Some(view) = self.preview_view() {
                 view.set_busy(false);
@@ -3127,9 +3176,31 @@ impl NativeApp {
                         }
                     }
                 },
-                PreviewJob::Ocr(result) => {
+                PreviewJob::OcrStage { job_id, stage } => {
+                    if job_id != self.ocr_job_id {
+                        continue;
+                    }
                     if let Some(view) = self.preview_view() {
-                        view.apply_ocr(result);
+                        view.ocr.set_stage(stage);
+                    }
+                }
+                PreviewJob::Ocr { job_id, result } => {
+                    if job_id != self.ocr_job_id {
+                        continue;
+                    }
+                    self.ocr_cancel = None;
+                    match result {
+                        Err(crate::ocr::OcrError::Cancelled) => {
+                            if let Some(view) = self.preview_view() {
+                                view.ocr.cancel();
+                                view.set_busy(false);
+                            }
+                        }
+                        other => {
+                            if let Some(view) = self.preview_view() {
+                                view.apply_ocr(other.map_err(|error| error.user_message()));
+                            }
+                        }
                     }
                 }
                 PreviewJob::Qr(result) => {
@@ -3137,13 +3208,30 @@ impl NativeApp {
                         view.apply_qr(result);
                     }
                 }
-                PreviewJob::Copy { result, annotated } => {
+                PreviewJob::Copy {
+                    result,
+                    annotated,
+                    close_after,
+                } => {
                     if let Some(view) = self.preview_view() {
                         view.set_busy(false);
                     }
                     match result {
                         Ok(()) => {
-                            if annotated {
+                            if close_after {
+                                let toast_key = if annotated {
+                                    "preview.copied_annotated"
+                                } else {
+                                    "toast.copied"
+                                };
+                                crate::capture::ui::show_toast_with_tone(
+                                    &crate::capture::CaptureHost,
+                                    &i18n::t(toast_key),
+                                    super::toast::ToastTone::Success,
+                                );
+                                self.close_window(event_loop, WindowKey::Preview);
+                                redraw_preview = false;
+                            } else if annotated {
                                 self.preview_note("preview.copied_annotated");
                             } else {
                                 self.preview_note("preview.copied_clean");
@@ -3240,7 +3328,11 @@ impl NativeApp {
                 true
             }
             PreviewCommand::Copy => {
-                self.start_preview_copy();
+                self.start_preview_copy(false);
+                false
+            }
+            PreviewCommand::CopyAndClose => {
+                self.start_preview_copy(true);
                 false
             }
             PreviewCommand::Save => {
@@ -3289,6 +3381,14 @@ impl NativeApp {
             }
             PreviewCommand::RecognizeOcr => {
                 self.start_preview_ocr();
+                false
+            }
+            PreviewCommand::CancelOcr => {
+                self.cancel_preview_ocr_job();
+                if let Some(view) = self.preview_view() {
+                    view.ocr.cancel();
+                    view.set_busy(false);
+                }
                 false
             }
             PreviewCommand::RecognizeQr => {
@@ -3348,6 +3448,29 @@ impl NativeApp {
                 }
                 false
             }
+            PreviewCommand::OpenQrUrl(url) => {
+                let known = self
+                    .preview_view()
+                    .is_some_and(|view| view.qr.codes.iter().any(|code| code.text.trim() == url.trim()));
+                if !known {
+                    self.preview_error(crate::qr::QrError::NoResult.user_message());
+                } else {
+                    match crate::system::opener::open_url(&url) {
+                        Ok(()) => self.preview_note("preview.note.qr_opened"),
+                        Err(message) => self.preview_error(message),
+                    }
+                }
+                false
+            }
+            PreviewCommand::SaveAnnotationDefaults(defaults) => {
+                let sanitized = defaults.sanitized();
+                if self.settings.annotation_defaults != sanitized {
+                    let mut next = self.settings.clone();
+                    next.annotation_defaults = sanitized;
+                    self.apply_settings(next, true);
+                }
+                false
+            }
             PreviewCommand::SetQuality(quality) => {
                 let mut next = self.settings.clone();
                 next.export.quality = quality;
@@ -3376,6 +3499,7 @@ impl NativeApp {
                 false
             }
             PreviewCommand::Reload => {
+                self.cancel_preview_ocr_job();
                 if let Some(view) = self.preview_view() {
                     view.invalidate_session();
                 }
@@ -4481,6 +4605,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
                 // R10: 外部/系统销毁预览窗时同样补齐贴图置顶恢复与 ActiveSession/OCR/QR 清理。
                 if key == WindowKey::Preview {
+                    self.cancel_preview_ocr_job();
                     self.finish_native_pin_edit();
                     session::close_preview(&crate::capture::CaptureHost);
                 }

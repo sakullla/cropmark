@@ -8,9 +8,11 @@ pub mod registry;
 mod ui;
 
 pub use editor::{
-    bounds_of, AnnotationEditor, AnnotationStyle, PointerFlow, TextDraft, TextTarget,
+    bounds_of, handle_points, AnnotationEditor, AnnotationStyle, PointerFlow, ResizeHandle,
+    TextDraft, TextTarget,
 };
 pub use registry::{ToolId, ToolKind, ToolMode};
 pub use ui::{
-    annotation_toolbar_ui, color, note_label, paint_annotations, style_panel_ui, FrameView,
+    annotation_toolbar_ui, color, note_label, paint_annotations, paint_annotations_with_options,
+    style_panel_ui, FrameView,
 };

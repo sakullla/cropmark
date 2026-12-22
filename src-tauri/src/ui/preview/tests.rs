@@ -31,6 +31,7 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> Annotation {
         height,
         color: crate::annotate::DEFAULT_COLOR.into(),
         stroke_width: None,
+        filled: false,
     }
 }
 
@@ -344,7 +345,7 @@ fn ocr_retry_does_not_preset_busy_and_failure_clears_it() {
     assert!(!harness.state().0.busy);
     assert!(matches!(
         harness.state().0.ocr.state,
-        crate::ui::ocr::OcrState::Running
+        crate::ui::ocr::OcrState::Running(_)
     ));
 
     let mut failed = harness.state_mut().0.clone_for_test();
@@ -467,7 +468,7 @@ fn busy_disables_context_bar_edits_and_rail_recognition() {
         "busy 时样式不应被改写"
     );
     assert!(
-        !matches!(state.0.ocr.state, crate::ui::ocr::OcrState::Running),
+        !matches!(state.0.ocr.state, crate::ui::ocr::OcrState::Running(_)),
         "busy 时点击 OCR 不得进入识别中"
     );
     assert!(
@@ -713,10 +714,7 @@ fn text_tool_commits_and_shows_in_export_list() {
 #[test]
 fn crop_smaller_than_the_minimum_reports_and_emits_nothing() {
     let mut view = view_with(Vec::new());
-    view.crop = Some(super::CropState {
-        start: (10.0, 10.0),
-        current: (12.0, 12.0),
-    });
+    view.crop = Some(super::CropState::from_bounds(10.0, 10.0, 2.0, 2.0));
     let mut harness = harness(view);
     harness.run();
     harness
@@ -1102,6 +1100,7 @@ fn selected_annotation_in_place_style_editing_pushes_single_undo_step() {
             text: "标注".into(),
             size: 22.0,
             color: crate::annotate::DEFAULT_COLOR.into(),
+            background: false,
         },
     ]);
     let mut harness = harness(view);
@@ -1632,4 +1631,324 @@ fn selected_annotation_supports_keyboard_nudge_and_duplicate() {
     harness.step();
     assert_eq!(harness.state().0.editor.annotations().len(), 2);
     assert_eq!(harness.state().0.editor.selected_index(), Some(1));
+}
+
+#[test]
+fn ctrl_enter_emits_copy_and_close_without_dropping_copy() {
+    let mut harness = harness(view_with(vec![rect(10.0, 10.0, 40.0, 30.0)]));
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    harness.run();
+    assert!(
+        commands(&harness).contains(&PreviewCommand::CopyAndClose),
+        "Ctrl/Cmd+Enter 必须发出 CopyAndClose 而非直接关闭丢弃复制"
+    );
+    assert_ne!(
+        harness.state().1.last(),
+        Some(&PreviewOutcome::Close),
+        "复制完成前不得立即返回 Close 丢弃命令"
+    );
+}
+
+#[test]
+fn escape_clears_selected_annotation_before_closing_preview() {
+    let view = view_with(vec![rect(10.0, 10.0, 60.0, 40.0)]);
+    let mut harness = harness(view);
+    harness.run();
+    assert!(harness.state_mut().0.editor.select_at(25.0, 25.0));
+    harness.run();
+
+    // 第一次按 Esc 先取消选中，不关闭窗口。
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().0.editor.selected_index(), None);
+    assert_ne!(harness.state().1.last(), Some(&PreviewOutcome::Close));
+
+    // 第二次按 Esc 关闭预览窗。
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().1.last(), Some(&PreviewOutcome::Close));
+}
+
+#[test]
+fn qr_mode_canvas_click_selects_qr_and_never_creates_annotations() {
+    let mut view = view_with(Vec::new());
+    view.editor.select_tool(ToolId::Text);
+    view.show_qr();
+    view.apply_qr(Ok(crate::qr::QrPayload {
+        contents: vec!["https://a.example".into(), "https://b.example".into()],
+        codes: vec![
+            crate::qr::QrCode {
+                text: "https://a.example".into(),
+                x: 10,
+                y: 10,
+                width: 40,
+                height: 40,
+            },
+            crate::qr::QrCode {
+                text: "https://b.example".into(),
+                x: 100,
+                y: 20,
+                width: 50,
+                height: 50,
+            },
+        ],
+    }));
+    let mut harness = harness(view);
+    harness.run_steps(2);
+    let canvas_rect = harness.state().0.canvas_rect;
+    let view_xform = harness.state().0.frame_view(canvas_rect);
+    let second_qr_screen = view_xform.to_screen(120.0, 40.0);
+
+    harness.input_mut().events.push(egui::Event::PointerMoved(second_qr_screen));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: second_qr_screen,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: second_qr_screen,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+
+    assert_eq!(harness.state().0.qr.selected, 1, "点击画布二维码框应选中对应项");
+    assert!(
+        harness.state().0.editor.is_empty() && harness.state().0.editor.text.is_none(),
+        "QR 模式下点击画布绝不得穿透创建标注或文本框"
+    );
+}
+
+#[test]
+fn qr_panel_exposes_inline_copy_and_safe_http_url_confirmation_only() {
+    let mut view = view_with(Vec::new());
+    view.show_qr();
+    view.apply_qr(Ok(crate::qr::QrPayload {
+        contents: vec!["https://safe.example/doc".into(), "javascript:alert(1)".into()],
+        codes: vec![
+            crate::qr::QrCode {
+                text: "https://safe.example/doc".into(),
+                x: 10,
+                y: 10,
+                width: 50,
+                height: 50,
+            },
+            crate::qr::QrCode {
+                text: "javascript:alert(1)".into(),
+                x: 80,
+                y: 10,
+                width: 50,
+                height: 50,
+            },
+        ],
+    }));
+    let mut harness = harness(view);
+    harness.run_steps(2);
+    harness.check_accessibility();
+
+    // 仅 https 链接有「打开链接」入口（共 1 个，javascript: 不得提供打开按钮）。
+    let open_label = i18n::t("preview.qr_panel.open_url");
+    let open_buttons: Vec<_> = harness.get_all_by_label(&open_label).collect();
+    assert_eq!(open_buttons.len(), 1);
+    open_buttons[0].click();
+    harness.run_steps(2);
+
+    // 点击打开后必须先呈现内联二次确认条，尚未发出 OpenQrUrl。
+    assert_eq!(
+        harness.state().0.qr.confirm_open_url.as_deref(),
+        Some("https://safe.example/doc")
+    );
+    assert!(!commands(&harness)
+        .iter()
+        .any(|c| matches!(c, PreviewCommand::OpenQrUrl(_))));
+
+    // 点击确认打开后才下发 OpenQrUrl。
+    harness
+        .get_by_label(&i18n::t("preview.qr_panel.open_confirm"))
+        .click();
+    harness.run_steps(2);
+    assert!(commands(&harness).contains(&PreviewCommand::OpenQrUrl(
+        "https://safe.example/doc".into()
+    )));
+    assert!(harness.state().0.qr.confirm_open_url.is_none());
+}
+
+#[test]
+fn ocr_running_shows_stage_and_cancel_emits_cancel_ocr() {
+    let mut view = view_with(Vec::new());
+    view.show_ocr();
+    view.ocr.start();
+    view.ocr.set_stage(crate::ocr::OcrStage::Recognizing);
+    view.set_busy(true);
+    let mut harness = harness(view);
+    harness.run_steps(2);
+    harness.check_accessibility();
+
+    let stage_text = i18n::t("preview.note.ocr_stage.recognizing");
+    assert!(harness.get_all_by_label(&stage_text).count() >= 1);
+
+    harness
+        .get_by_label(&i18n::t("preview.ocr_panel.cancel"))
+        .click();
+    harness.run_steps(2);
+    assert!(commands(&harness).contains(&PreviewCommand::CancelOcr));
+    assert!(!harness.state().0.busy);
+    assert_eq!(harness.state().0.ocr.state, crate::ui::ocr::OcrState::Idle);
+}
+
+#[test]
+fn ocr_copy_selected_is_disabled_when_empty_and_search_enter_focuses_canvas() {
+    let settings = StoredSettings::default();
+    let mut view = PreviewView::with_frame(&settings, frame(1600, 1200), Vec::new());
+    view.show_ocr();
+    view.ocr.set_document(crate::ocr::OcrDocument {
+        spans: vec![
+            crate::ocr::hit::TextSpan {
+                text: "top keyword".into(),
+                x: 80.0,
+                y: 80.0,
+                width: 140.0,
+                height: 24.0,
+            },
+            crate::ocr::hit::TextSpan {
+                text: "bottom keyword".into(),
+                x: 1300.0,
+                y: 1050.0,
+                width: 180.0,
+                height: 24.0,
+            },
+        ],
+        full_text: "top keyword\nbottom keyword".into(),
+    });
+    let mut harness = harness(view);
+    harness.run_steps(2);
+
+    // 尚未选中任何文本块且无搜索命中时，「复制所选」按钮必须禁用。
+    let copy_selected_label = i18n::t("preview.ocr_panel.copy_selected");
+    let copy_sel = harness.get_by_label(&copy_selected_label);
+    assert!(copy_sel.accesskit_node().is_disabled());
+
+    // 放大至 200% 后搜索关键词并按 Enter 跳转，画布视口应自动跟随平移。
+    let canvas_rect = harness.state().0.canvas_rect;
+    harness.state_mut().0.set_scale(canvas_rect, 2.0, None);
+    harness.run_steps(1);
+
+    let search = harness.get_by_role(egui::accesskit::Role::TextInput);
+    search.focus();
+    search.type_text("keyword");
+    harness.run_steps(3);
+    assert!(
+        !harness
+            .get_by_label(&i18n::t("preview.ocr_panel.copy_selected"))
+            .accesskit_node()
+            .is_disabled(),
+        "有搜索命中时「复制所选」应启用"
+    );
+    let pan_first = harness.state().0.pan;
+
+    harness.key_press(Key::Enter);
+    harness.run_steps(4);
+    assert_eq!(harness.state().0.ocr.current, Some(1));
+    let pan_second = harness.state().0.pan;
+    assert!(
+        (pan_second - pan_first).length() > 10.0,
+        "按 Enter 切换搜索命中应驱动放大画布平移定位: first={pan_first:?}, second={pan_second:?}"
+    );
+
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+    harness.run_steps(4);
+    assert_eq!(harness.state().0.ocr.current, Some(0));
+}
+
+#[test]
+fn crop_state_supports_edge_resize_move_and_shift_square() {
+    let mut crop = super::CropState::from_bounds(20.0, 20.0, 100.0, 80.0);
+    let frame_sz = (400.0, 300.0);
+
+    // 拖拽右边缘手柄微调宽度。
+    crop.begin_drag(120.0, 60.0, 8.0, frame_sz);
+    crop.update_drag(180.0, 60.0, false, frame_sz);
+    crop.end_drag();
+    assert!((crop.width - 160.0).abs() < 0.01);
+    assert!((crop.height - 80.0).abs() < 0.01);
+
+    // 框内拖动整体平移。
+    crop.begin_drag(100.0, 60.0, 8.0, frame_sz);
+    crop.update_drag(140.0, 90.0, false, frame_sz);
+    crop.end_drag();
+    assert!((crop.x - 60.0).abs() < 0.01);
+    assert!((crop.y - 50.0).abs() < 0.01);
+
+    // Shift 拖角锁定正方形。
+    crop.begin_drag(60.0 + 160.0, 50.0 + 80.0, 8.0, frame_sz);
+    crop.update_drag(60.0 + 140.0, 50.0 + 90.0, true, frame_sz);
+    crop.end_drag();
+    assert!((crop.width - crop.height).abs() < 0.01);
+}
+
+#[test]
+fn pixel_effect_annotations_bake_real_pixels_into_preview_texture() {
+    let view = view_with(vec![Annotation::Mosaic {
+        x: 10.0,
+        y: 10.0,
+        width: 40.0,
+        height: 40.0,
+        block: 8,
+    }]);
+    let mut harness = harness(view);
+    harness.run_steps(2);
+    assert!(
+        harness.state().0.baked_texture.is_some(),
+        "存在马赛克等像素图元时应烘焙真实像素预览纹理"
+    );
+
+    // 移除像素图元后自动释放烘焙纹理，恢复零开销原图路径。
+    harness.state_mut().0.editor.set_annotations(Vec::new());
+    harness.run_steps(2);
+    assert!(harness.state().0.baked_texture.is_none());
+}
+
+#[test]
+fn style_panel_persists_annotation_defaults_and_exposes_pre_draw_mosaic_blur_sliders() {
+    let mut harness = harness(view_with(Vec::new()));
+    harness.run_steps(2);
+
+    // 修改默认颜色应发出 SaveAnnotationDefaults 跨会话持久化命令。
+    let blue = crate::ui::annotation::registry::STYLE_COLORS[1];
+    let blue_label = format!("{} {blue}", i18n::t("preview.style.color"));
+    harness.get_by_label(&blue_label).click();
+    harness.run_steps(2);
+    assert!(
+        commands(&harness)
+            .iter()
+            .any(|cmd| matches!(cmd, PreviewCommand::SaveAnnotationDefaults(d) if d.color == blue)),
+        "调整工具默认颜色应触发 SaveAnnotationDefaults 持久化"
+    );
+
+    // 切到马赛克/模糊工具时，画前样式条应暴露块大小与模糊强度滑块。
+    harness
+        .get_by_label(&i18n::t("preview.tool.mosaic"))
+        .click();
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_role_and_label(
+            egui::accesskit::Role::Slider,
+            &i18n::t("preview.tool.mosaic"),
+        )
+        .is_some());
+
+    harness
+        .get_by_label(&i18n::t("preview.tool.blur_title"))
+        .click();
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_role_and_label(
+            egui::accesskit::Role::Slider,
+            &i18n::t("preview.tool.blur"),
+        )
+        .is_some());
 }

@@ -2,6 +2,7 @@ mod engine;
 pub mod hit;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,8 @@ use crate::capture::buffer::Frame;
 use crate::clipboard;
 use crate::i18n;
 
-use engine::{Engine, OcrStage};
+pub use engine::OcrStage;
+use engine::Engine;
 use hit::{
     all_indices, hit_point, hit_rect, join_spans, panel_matches, panel_text_for, PanelMatch, Rect,
     TextSpan,
@@ -25,6 +27,7 @@ pub enum OcrError {
     MissingModels,
     Copy,
     NoPreview,
+    Cancelled,
 }
 
 impl OcrError {
@@ -36,6 +39,7 @@ impl OcrError {
             Self::MissingModels => "error.ocr.missing_models",
             Self::Copy => "error.ocr.copy",
             Self::NoPreview => "error.ocr.no_preview",
+            Self::Cancelled => "error.ocr.cancelled",
         }
     }
 
@@ -206,10 +210,23 @@ pub fn recognize(
     model_dir: &Path,
     on_stage: &mut dyn FnMut(OcrStage),
 ) -> Result<OcrDocument, String> {
+    recognize_cancellable(runtime, frame, model_dir, on_stage, None)
+        .map_err(|error| error.user_message())
+}
+
+/// 支持取消标志的整帧识别：在准备/加载/推理/写回边界检查 `cancel`，
+/// 取消时返回 `Err(OcrError::Cancelled)` 且不覆盖已有最近结果。
+pub fn recognize_cancellable(
+    runtime: &OcrRuntime,
+    frame: &Frame,
+    model_dir: &Path,
+    on_stage: &mut dyn FnMut(OcrStage),
+    cancel: Option<&AtomicBool>,
+) -> Result<OcrDocument, OcrError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        recognize_inner(runtime, frame, model_dir, on_stage)
+        recognize_inner(runtime, frame, model_dir, on_stage, cancel)
     }))
-    .unwrap_or_else(|_| Err(OcrError::Failed.user_message()))
+    .unwrap_or(Err(OcrError::Failed))
 }
 
 fn recognize_inner(
@@ -217,7 +234,12 @@ fn recognize_inner(
     frame: &Frame,
     model_dir: &Path,
     on_stage: &mut dyn FnMut(OcrStage),
-) -> Result<OcrDocument, String> {
+    cancel: Option<&AtomicBool>,
+) -> Result<OcrDocument, OcrError> {
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if is_cancelled() {
+        return Err(OcrError::Cancelled);
+    }
     // R19:旧 ocrOrientation 开关按常开语义移除,方向纠正保持开启;
     // 引擎按每次识别读取的固定值走同一路径(无需重载模型)。
     // R7:引擎懒加载属 preparing 阶段(首次识别包含模型装载,耗时最长)。
@@ -237,18 +259,21 @@ fn recognize_inner(
                 Err(error) => {
                     log::warn!("ocr load failed kind={}", error.key());
                     store_recognized(runtime, revision, None);
-                    return Err(error.user_message());
+                    return Err(error);
                 }
             }
         }
         slot.last_used = Some(Instant::now());
         Arc::clone(slot.engine.as_ref().expect("ocr engine loaded"))
     };
+    if is_cancelled() {
+        return Err(OcrError::Cancelled);
+    }
     let width = frame.width;
     let height = frame.height;
     let outcome = {
         let mut engine = lock(&engine);
-        engine.recognize_reporting(frame, true, on_stage)
+        engine.recognize_reporting_cancellable(frame, true, on_stage, cancel)
     };
     // 推理完成后刷新最近使用时间，防止耗时推理刚结束就被判定空闲。
     lock(&runtime.engine).last_used = Some(Instant::now());
@@ -256,6 +281,9 @@ fn recognize_inner(
     // 单锁串行顺序一致。
     match outcome {
         Ok(doc) => {
+            if is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
             log::info!(
                 "ocr recognized spans={} chars={} size={width}x{height}",
                 doc.spans.len(),
@@ -264,10 +292,14 @@ fn recognize_inner(
             store_recognized(runtime, revision, Some(doc.clone()));
             Ok(doc)
         }
+        Err(OcrError::Cancelled) => {
+            log::info!("ocr cancelled");
+            Err(OcrError::Cancelled)
+        }
         Err(error) => {
             log::warn!("ocr failed kind={}", error.key());
             store_recognized(runtime, revision, None);
-            Err(error.user_message())
+            Err(error)
         }
     }
 }
@@ -553,5 +585,38 @@ mod tests {
         assert!(runtime.unload_idle_at(max_idle, used_at + max_idle));
         assert!(!runtime.is_loaded());
         assert_eq!(runtime.next_idle_deadline(max_idle), None);
+    }
+
+    #[test]
+    fn cancelled_recognition_aborts_immediately_without_overwriting_cached_document() {
+        let runtime = OcrRuntime::default();
+        store_document(
+            &runtime,
+            Some(OcrDocument {
+                spans: Vec::new(),
+                full_text: "existing".into(),
+            }),
+        );
+        let cancel = AtomicBool::new(true);
+        let frame = Frame {
+            width: 8,
+            height: 8,
+            rgba: vec![255; 8 * 8 * 4],
+            scale: 1.0,
+        };
+        let mut stages = Vec::new();
+        let result = recognize_cancellable(
+            &runtime,
+            &frame,
+            Path::new("nonexistent-model-dir"),
+            &mut |stage| stages.push(stage),
+            Some(&cancel),
+        );
+        assert_eq!(result, Err(OcrError::Cancelled));
+        assert!(stages.is_empty());
+        assert_eq!(
+            document_snapshot(&runtime).map(|d| d.full_text),
+            Some("existing".into())
+        );
     }
 }

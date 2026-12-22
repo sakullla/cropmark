@@ -5,6 +5,7 @@
 //! 面板不直接写剪贴板，复制由运行时执行，便于无头测试。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
 
 use egui::{Color32, CornerRadius, Frame as EguiFrame, RichText, Stroke, Ui};
@@ -13,8 +14,8 @@ use crate::annotate::FrameTransform;
 use crate::annotate::Point;
 use crate::capture::buffer::Frame;
 use crate::i18n;
-use crate::ocr::hit::{self, PanelMatch};
-use crate::ocr::{self as core, OcrDocument, OcrRuntime};
+use crate::ocr::hit::{self, PanelMatch, Rect as HitRect};
+use crate::ocr::{self as core, OcrDocument, OcrError, OcrRuntime, OcrStage};
 use crate::ui::design::{self, BadgeTone};
 use crate::ui::theme::Palette;
 
@@ -89,6 +90,29 @@ pub fn recognize(frame: &Frame) -> Result<OcrDocument, String> {
     core::recognize(runtime(), frame, &dir, &mut |_| {})
 }
 
+/// 带分阶段回调与取消标志的离线识别，供预览后台线程使用。
+pub fn recognize_with_progress(
+    frame: &Frame,
+    on_stage: &mut dyn FnMut(OcrStage),
+    cancel: &AtomicBool,
+) -> Result<OcrDocument, OcrError> {
+    let dir = model_dir();
+    if !models_present(&dir) {
+        return Err(OcrError::MissingModels);
+    }
+    core::recognize_cancellable(runtime(), frame, &dir, on_stage, Some(cancel))
+}
+
+/// 本地化 OCR 识别阶段文案。
+pub fn stage_label(stage: OcrStage) -> String {
+    i18n::t(match stage {
+        OcrStage::Preparing => "preview.note.ocr_stage.preparing",
+        OcrStage::Recognizing => "preview.note.ocr_stage.recognizing",
+        OcrStage::Retrying => "preview.note.ocr_stage.retrying",
+        OcrStage::PostProcessing => "preview.note.ocr_stage.post_processing",
+    })
+}
+
 /// 最近一次识别结果（窗口重开/重基后回读）。
 pub fn document_snapshot() -> Option<OcrDocument> {
     core::document_snapshot(runtime())
@@ -98,7 +122,7 @@ pub fn document_snapshot() -> Option<OcrDocument> {
 pub enum OcrState {
     #[default]
     Idle,
-    Running,
+    Running(OcrStage),
     Ready,
     Failed(String),
 }
@@ -112,8 +136,12 @@ pub struct OcrPanel {
     pub query: String,
     pub matches: Vec<PanelMatch>,
     pub current: Option<usize>,
-    /// 画布上点选或面板里选中的文本块下标。
+    /// 画布上点选或面板里选中的主文本块下标。
     pub selected: Option<usize>,
+    /// 画布框选或点选命中的所有文本块下标（按阅读顺序排列）。
+    pub selected_spans: Vec<usize>,
+    /// 画布框选进行中的拖拽矩形（帧坐标：起点与当前点）。
+    pub marquee: Option<((f64, f64), (f64, f64))>,
     pub focus_search: bool,
     dirty: bool,
 }
@@ -122,12 +150,15 @@ pub struct OcrPanel {
 pub enum OcrOutcome {
     None,
     Close,
+    Cancel,
     CopyAll,
     CopySelected,
     /// 复制搜索结果命中所在的整行。
     CopyFragment(String),
     /// 画布/面板选中一条文本块。
     Select(usize),
+    /// 将画布视口平滑居中至当前搜索命中/所选文本块中心（帧坐标）。
+    FocusPoint(Point),
     Retry,
 }
 
@@ -153,6 +184,8 @@ impl OcrPanel {
         self.matches.clear();
         self.current = None;
         self.selected = None;
+        self.selected_spans.clear();
+        self.marquee = None;
         self.dirty = true;
     }
 
@@ -165,16 +198,49 @@ impl OcrPanel {
     pub fn close(&mut self) {
         self.open = false;
         self.focus_search = false;
+        self.marquee = None;
         self.dirty = true;
     }
 
     pub fn start(&mut self) {
         self.open = true;
-        self.state = OcrState::Running;
+        self.state = OcrState::Running(OcrStage::Preparing);
         self.matches.clear();
         self.current = None;
         self.selected = None;
+        self.selected_spans.clear();
+        self.marquee = None;
         self.dirty = true;
+    }
+
+    pub fn set_stage(&mut self, stage: OcrStage) {
+        if matches!(self.state, OcrState::Running(_)) {
+            self.state = OcrState::Running(stage);
+            self.dirty = true;
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        if matches!(self.state, OcrState::Running(_)) {
+            self.state = if self.document.is_some() {
+                OcrState::Ready
+            } else {
+                OcrState::Idle
+            };
+            self.marquee = None;
+            self.dirty = true;
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, OcrState::Running(_))
+    }
+
+    pub fn running_stage(&self) -> Option<OcrStage> {
+        match self.state {
+            OcrState::Running(stage) => Some(stage),
+            _ => None,
+        }
     }
 
     pub fn set_document(&mut self, document: OcrDocument) {
@@ -186,6 +252,8 @@ impl OcrPanel {
             OcrState::Ready
         };
         self.selected = None;
+        self.selected_spans.clear();
+        self.marquee = None;
         self.run_search();
         self.dirty = true;
     }
@@ -194,6 +262,9 @@ impl OcrPanel {
         self.state = OcrState::Failed(message.into());
         self.matches.clear();
         self.current = None;
+        self.selected = None;
+        self.selected_spans.clear();
+        self.marquee = None;
         self.dirty = true;
     }
 
@@ -211,6 +282,8 @@ impl OcrPanel {
             span.height = height;
         }
         self.selected = None;
+        self.selected_spans.clear();
+        self.marquee = None;
         self.run_search();
         self.dirty = true;
     }
@@ -268,13 +341,21 @@ impl OcrPanel {
             .map(|m| m.fragment.as_str())
     }
 
-    /// 复制所选：面板选中的文本块优先，其次是搜索命中的整行。
+    /// 复制所选：画布框选/点选的文本块优先（按阅读顺序拼接），其次是搜索命中的整行。
     pub fn selected_text(&self) -> Option<String> {
-        if let Some(index) = self.selected {
-            if let Some(span) = self.document.as_ref().and_then(|doc| doc.spans.get(index)) {
-                let text = span.text.trim();
-                if !text.is_empty() {
-                    return Some(text.to_owned());
+        if let Some(doc) = self.document.as_ref() {
+            if !self.selected_spans.is_empty() {
+                let joined = hit::join_spans(&doc.spans, &self.selected_spans);
+                if !joined.trim().is_empty() {
+                    return Some(joined);
+                }
+            }
+            if let Some(index) = self.selected {
+                if let Some(span) = doc.spans.get(index) {
+                    let text = span.text.trim();
+                    if !text.is_empty() {
+                        return Some(text.to_owned());
+                    }
                 }
             }
         }
@@ -290,14 +371,71 @@ impl OcrPanel {
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
+    /// 显式选中单个文本块（同步单选与多选列表）。
+    pub fn select_span(&mut self, index: usize) {
+        let valid = self
+            .document
+            .as_ref()
+            .is_some_and(|doc| index < doc.spans.len());
+        if valid {
+            self.selected = Some(index);
+            self.selected_spans = vec![index];
+            self.dirty = true;
+        }
+    }
+
+    /// 开始画布框选（帧坐标）。
+    pub fn begin_marquee(&mut self, x: f64, y: f64) {
+        if self.document.is_none() {
+            return;
+        }
+        self.marquee = Some(((x, y), (x, y)));
+        self.dirty = true;
+    }
+
+    /// 更新画布框选并实时计算命中的所有跨行文本块。
+    pub fn update_marquee(&mut self, x: f64, y: f64) {
+        let Some((start, _)) = self.marquee else {
+            return;
+        };
+        self.marquee = Some((start, (x, y)));
+        let Some(document) = self.document.as_ref() else {
+            return;
+        };
+        let rect = HitRect {
+            x: start.0.min(x),
+            y: start.1.min(y),
+            width: (x - start.0).abs(),
+            height: (y - start.1).abs(),
+        };
+        let hits = hit::hit_rect(&document.spans, rect);
+        self.selected = hits.first().copied();
+        self.selected_spans = hits;
+        self.dirty = true;
+    }
+
+    /// 结束画布框选；若拖拽位移极小则退化为单点命中。
+    pub fn finish_marquee(&mut self) -> bool {
+        let Some((start, end)) = self.marquee.take() else {
+            return false;
+        };
+        self.dirty = true;
+        if (end.0 - start.0).abs() < 3.0 && (end.1 - start.1).abs() < 3.0 {
+            return self.hit(start.0, start.1);
+        }
+        !self.selected_spans.is_empty()
+    }
+
     /// 画布命中：选中最小包含的文本块，返回是否变化。
     pub fn hit(&mut self, x: f64, y: f64) -> bool {
         let Some(document) = self.document.as_ref() else {
             return false;
         };
         let hit = hit::hit_point(&document.spans, x, y);
-        if hit != self.selected {
+        let next_spans: Vec<usize> = hit.into_iter().collect();
+        if hit != self.selected || next_spans != self.selected_spans {
             self.selected = hit;
+            self.selected_spans = next_spans;
             self.dirty = true;
             true
         } else {
@@ -305,17 +443,109 @@ impl OcrPanel {
         }
     }
 
-    /// 命中高亮的文本块下标（查询命中 + 当前选中）。
+    /// 当前搜索命中对应的文本块下标（用于画布高亮与视口居中定位）。
+    pub fn current_match_span_index(&self) -> Option<usize> {
+        let doc = self.document.as_ref()?;
+        let current_idx = self.current?;
+        let current_match = self.matches.get(current_idx)?;
+        let query = self.query.trim().to_lowercase();
+        let fragment = current_match.fragment.trim();
+        let ordered = hit::all_indices(&doc.spans);
+        if ordered.is_empty() {
+            return None;
+        }
+        // 按行归组（与 `hit::join_spans` 一致的阅读顺序），优先匹配命中所在行。
+        let mut span_lines: Vec<Vec<usize>> = Vec::new();
+        for index in &ordered {
+            let span = &doc.spans[*index];
+            let same = span_lines.last().and_then(|line| line.last()).is_some_and(|&prev_idx| {
+                let prev = &doc.spans[prev_idx];
+                (prev.center().1 - span.center().1).abs() <= prev.height.min(span.height) * 0.5
+            });
+            if same {
+                span_lines.last_mut().unwrap().push(*index);
+            } else {
+                span_lines.push(vec![*index]);
+            }
+        }
+        let full = self.full_text();
+        let target_line_ordinal = full
+            .chars()
+            .take(current_match.start)
+            .filter(|&c| c == '\n')
+            .count();
+        let pick_in_line = |line: &[usize]| -> Option<usize> {
+            if !query.is_empty() {
+                if let Some(&idx) = line
+                    .iter()
+                    .find(|&&idx| doc.spans[idx].text.to_lowercase().contains(&query))
+                {
+                    return Some(idx);
+                }
+            }
+            line.first().copied()
+        };
+        if let Some(line) = span_lines.get(target_line_ordinal) {
+            let joined = hit::join_spans(&doc.spans, line);
+            if joined.trim() == fragment
+                || (!query.is_empty() && joined.to_lowercase().contains(&query))
+            {
+                if let Some(idx) = pick_in_line(line) {
+                    return Some(idx);
+                }
+            }
+        }
+        // 回退：优先选出落在同一片段且包含关键词的文本块。
+        if !query.is_empty() {
+            if let Some(&idx) = ordered.iter().find(|&&idx| {
+                let t = doc.spans[idx].text.trim();
+                !t.is_empty()
+                    && fragment.contains(t)
+                    && t.to_lowercase().contains(&query)
+            }) {
+                return Some(idx);
+            }
+            if let Some(&idx) = ordered
+                .iter()
+                .find(|&&idx| doc.spans[idx].text.to_lowercase().contains(&query))
+            {
+                return Some(idx);
+            }
+        }
+        ordered.iter().copied().find(|&idx| {
+            let t = doc.spans[idx].text.trim();
+            !t.is_empty() && fragment.contains(t)
+        })
+    }
+
+    /// 当前搜索命中对应的画布帧坐标中心点。
+    pub fn current_match_focus_point(&self) -> Option<Point> {
+        let doc = self.document.as_ref()?;
+        let idx = self.current_match_span_index()?;
+        doc.spans.get(idx).map(span_center)
+    }
+
+    /// 指定文本块的画布帧坐标中心点。
+    pub fn span_focus_point(&self, index: usize) -> Option<Point> {
+        self.document
+            .as_ref()
+            .and_then(|doc| doc.spans.get(index))
+            .map(span_center)
+    }
+
+    /// 命中高亮的文本块下标（查询命中 + 当前选中/框选）。
     pub fn highlighted(&self) -> Vec<usize> {
         let Some(document) = self.document.as_ref() else {
             return Vec::new();
         };
-        let query = self.query.trim();
+        let query = self.query.trim().to_lowercase();
         let mut indices = Vec::new();
         for (index, span) in document.spans.iter().enumerate() {
-            let matches_query =
-                !query.is_empty() && span.text.to_lowercase().contains(&query.to_lowercase());
-            if matches_query || self.selected == Some(index) {
+            let matches_query = !query.is_empty() && span.text.to_lowercase().contains(&query);
+            if matches_query
+                || self.selected == Some(index)
+                || self.selected_spans.contains(&index)
+            {
                 indices.push(index);
             }
         }
@@ -332,7 +562,7 @@ impl OcrPanel {
     }
 }
 
-/// 画布上的 OCR 高亮：查询命中用强调色，选中块加边框。
+/// 画布上的 OCR 高亮：查询命中用强调色，选中/框选块与当前命中加边框，框选过程绘制半透明选框。
 pub fn paint_highlights(
     painter: &egui::Painter,
     view: FrameView,
@@ -343,9 +573,12 @@ pub fn paint_highlights(
         return;
     };
     let highlighted = panel.highlighted();
+    let active_match = panel.current_match_span_index();
     for (index, span) in document.spans.iter().enumerate() {
         let rect = view.rect(span.x, span.y, span.width, span.height);
-        if index == panel.selected.unwrap_or(usize::MAX) {
+        let is_selected = panel.selected == Some(index) || panel.selected_spans.contains(&index);
+        let is_active_match = active_match == Some(index);
+        if is_selected || is_active_match {
             painter.rect_filled(rect, 2.0, accent.gamma_multiply(0.28));
             painter.rect_stroke(
                 rect,
@@ -355,6 +588,22 @@ pub fn paint_highlights(
             );
         } else if highlighted.contains(&index) {
             painter.rect_filled(rect, 2.0, accent.gamma_multiply(0.16));
+        }
+    }
+    if let Some((start, end)) = panel.marquee {
+        let x0 = start.0.min(end.0);
+        let y0 = start.1.min(end.1);
+        let w = (end.0 - start.0).abs();
+        let h = (end.1 - start.1).abs();
+        if w >= 2.0 || h >= 2.0 {
+            let rect = view.rect(x0, y0, w, h);
+            painter.rect_filled(rect, 2.0, accent.gamma_multiply(0.14));
+            painter.rect_stroke(
+                rect,
+                2.0,
+                Stroke::new(1.5, accent),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 }
@@ -426,7 +675,8 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
                 });
             return outcome;
         }
-        OcrState::Running => {
+        OcrState::Running(stage) => {
+            let stage_text = stage_label(*stage);
             EguiFrame::new()
                 .fill(palette.panel)
                 .stroke(Stroke::new(1.0, palette.line))
@@ -436,10 +686,15 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(
-                            RichText::new(i18n::t("preview.note.ocr_running")).color(palette.ink),
-                        );
+                        ui.label(RichText::new(stage_text).color(palette.ink));
                     });
+                    ui.add_space(8.0);
+                    if ui
+                        .button(i18n::t("preview.ocr_panel.cancel"))
+                        .clicked()
+                    {
+                        outcome = OcrOutcome::Cancel;
+                    }
                 });
             return outcome;
         }
@@ -489,12 +744,35 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
         }
         if search.changed() {
             panel.run_search();
+            if let Some(point) = panel.current_match_focus_point() {
+                outcome = OcrOutcome::FocusPoint(point);
+            }
+        }
+        let search_enter = (search.has_focus() || search.lost_focus())
+            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if search_enter && !panel.matches.is_empty() {
+            let shift = ui.input(|input| input.modifiers.shift);
+            if shift {
+                panel.prev_match();
+            } else {
+                panel.next_match();
+            }
+            search.request_focus();
+            if let Some(point) = panel.current_match_focus_point() {
+                outcome = OcrOutcome::FocusPoint(point);
+            }
         }
         if design::icon_button(ui, "up", &i18n::t("preview.ocr_panel.prev")).clicked() {
             panel.prev_match();
+            if let Some(point) = panel.current_match_focus_point() {
+                outcome = OcrOutcome::FocusPoint(point);
+            }
         }
         if design::icon_button(ui, "down", &i18n::t("preview.ocr_panel.next")).clicked() {
             panel.next_match();
+            if let Some(point) = panel.current_match_focus_point() {
+                outcome = OcrOutcome::FocusPoint(point);
+            }
         }
     });
 
@@ -520,8 +798,12 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
         if design::action(ui, "copy", &i18n::t("preview.action.copy_all"), true).clicked() {
             outcome = OcrOutcome::CopyAll;
         }
+        let has_selected = panel.selected_text().is_some();
         if ui
-            .button(i18n::t("preview.ocr_panel.copy_selected"))
+            .add_enabled(
+                has_selected,
+                egui::Button::new(i18n::t("preview.ocr_panel.copy_selected")),
+            )
             .clicked()
         {
             outcome = OcrOutcome::CopySelected;
@@ -740,5 +1022,43 @@ mod tests {
             assert!(!code.contains(&token), "ui/ocr must stay offline: {token}");
         }
         assert!(offline_only());
+    }
+
+    #[test]
+    fn marquee_drag_selects_cross_line_spans_in_reading_order() {
+        let mut panel = OcrPanel::new();
+        panel.set_document(document());
+        panel.begin_marquee(5.0, 5.0);
+        panel.update_marquee(140.0, 65.0);
+        assert!(panel.finish_marquee());
+        assert_eq!(panel.selected_spans, vec![0, 1]);
+        assert_eq!(
+            panel.selected_text().as_deref(),
+            Some("第一行 hello\n第二行 world")
+        );
+    }
+
+    #[test]
+    fn stage_updates_and_cancel_restore_usable_state() {
+        let mut panel = OcrPanel::new();
+        panel.start();
+        assert_eq!(panel.state, OcrState::Running(OcrStage::Preparing));
+        panel.set_stage(OcrStage::Recognizing);
+        assert_eq!(panel.state, OcrState::Running(OcrStage::Recognizing));
+        panel.cancel();
+        assert_eq!(panel.state, OcrState::Idle);
+    }
+
+    #[test]
+    fn current_match_focus_point_tracks_navigation() {
+        let mut panel = OcrPanel::new();
+        panel.set_document(document());
+        panel.set_query("行".into());
+        assert_eq!(panel.current_match_span_index(), Some(0));
+        let first = panel.current_match_focus_point().unwrap();
+        panel.next_match();
+        assert_eq!(panel.current_match_span_index(), Some(1));
+        let second = panel.current_match_focus_point().unwrap();
+        assert!(second.y > first.y);
     }
 }

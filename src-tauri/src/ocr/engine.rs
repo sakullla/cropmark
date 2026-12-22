@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::capture::buffer::Frame;
 use image::RgbImage;
@@ -172,12 +173,29 @@ impl Engine {
     /// 识别:不做逐行 180° 纠正,也不做整图旋转候选重试)。`on_stage` 在
     /// 阶段边界同步调用:`Recognizing`(首个候选)→ 可选的 `Retrying`
     /// (整图旋转重试)→ `PostProcessing`(展开选择区并拼接全文)。
+    #[allow(dead_code)]
     pub fn recognize_reporting(
         &mut self,
         frame: &Frame,
         orientation_enabled: bool,
         on_stage: &mut dyn FnMut(OcrStage),
     ) -> Result<OcrDocument, OcrError> {
+        self.recognize_reporting_cancellable(frame, orientation_enabled, on_stage, None)
+    }
+
+    /// 带阶段回调与取消标志检查的识别：在转换、每次候选推理与后处理边界检查
+    /// `cancel`，命中即提前返回 `OcrError::Cancelled`。
+    pub fn recognize_reporting_cancellable(
+        &mut self,
+        frame: &Frame,
+        orientation_enabled: bool,
+        on_stage: &mut dyn FnMut(OcrStage),
+        cancel: Option<&AtomicBool>,
+    ) -> Result<OcrDocument, OcrError> {
+        let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+        if is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
         let rgb = frame_to_rgb(frame)?;
         let frame_width = rgb.width() as f64;
         let frame_height = rgb.height() as f64;
@@ -187,6 +205,9 @@ impl Engine {
         // R24:方向纠正关闭时只识别正置一次。
         let mut attempt = 0usize;
         let (best, _) = recognize_with_policy(orientation_enabled, |orientation| {
+            if is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
             on_stage(stage_for_attempt(attempt));
             attempt += 1;
             self.recognize_candidate(
@@ -197,8 +218,14 @@ impl Engine {
                 frame_height,
             )
         })?;
+        if is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
         on_stage(OcrStage::PostProcessing);
         let spans = expand_for_selection(&best.spans);
+        if is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
         if spans.is_empty() {
             return Err(OcrError::NoText);
         }
@@ -756,6 +783,7 @@ mod tests {
             text: printed_sample_text().into(),
             size: 36.0,
             color: crate::annotate::DEFAULT_COLOR.into(),
+            background: false,
         }];
         rasterize(&frame, &ops).unwrap_or(frame)
     }

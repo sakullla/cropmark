@@ -94,19 +94,25 @@ fn apply_one(
             height,
             color,
             stroke_width,
+            filled,
         } => {
             let (x0, y0, w, h) = normalized(*x, *y, *width, *height);
-            draw_rect(
-                rgba,
-                buf_w,
-                buf_h,
-                x0,
-                y0,
-                w,
-                h,
-                resolve_stroke(scale, *stroke_width),
-                resolve_color(color),
-            );
+            let rgba_color = resolve_color(color);
+            if *filled {
+                fill_rect(rgba, buf_w, buf_h, x0, y0, w, h, rgba_color);
+            } else {
+                draw_rect(
+                    rgba,
+                    buf_w,
+                    buf_h,
+                    x0,
+                    y0,
+                    w,
+                    h,
+                    resolve_stroke(scale, *stroke_width),
+                    rgba_color,
+                );
+            }
         }
         Annotation::Arrow {
             from,
@@ -132,7 +138,28 @@ fn apply_one(
             text,
             size,
             color,
+            background,
         } => {
+            let px_size = (*size as f32).max(10.0);
+            let fg = resolve_color(color);
+            if *background && !text.trim().is_empty() {
+                let (tw, th) = measure_text_bounds(text, px_size);
+                let pad_x = (px_size * 0.32).max(4.0);
+                let pad_y = (px_size * 0.18).max(3.0);
+                let radius = (px_size * 0.22).clamp(4.0, 12.0);
+                let bg = super::text_background_color(fg);
+                fill_rounded_rect(
+                    rgba,
+                    buf_w,
+                    buf_h,
+                    *x as f32 - pad_x,
+                    *y as f32 - pad_y,
+                    tw + pad_x * 2.0,
+                    th + pad_y * 2.0,
+                    radius,
+                    bg,
+                );
+            }
             draw_text(
                 rgba,
                 buf_w,
@@ -140,8 +167,8 @@ fn apply_one(
                 *x as f32,
                 *y as f32,
                 text,
-                (*size as f32).max(10.0),
-                resolve_color(color),
+                px_size,
+                fg,
                 None,
             )?;
         }
@@ -152,19 +179,25 @@ fn apply_one(
             height,
             color,
             stroke_width,
+            filled,
         } => {
             let (x0, y0, w, h) = normalized(*x, *y, *width, *height);
-            draw_ellipse(
-                rgba,
-                buf_w,
-                buf_h,
-                x0,
-                y0,
-                w,
-                h,
-                resolve_stroke(scale, *stroke_width),
-                resolve_color(color),
-            );
+            let rgba_color = resolve_color(color);
+            if *filled {
+                fill_ellipse(rgba, buf_w, buf_h, x0, y0, w, h, rgba_color);
+            } else {
+                draw_ellipse(
+                    rgba,
+                    buf_w,
+                    buf_h,
+                    x0,
+                    y0,
+                    w,
+                    h,
+                    resolve_stroke(scale, *stroke_width),
+                    rgba_color,
+                );
+            }
         }
         Annotation::Line {
             from,
@@ -1000,6 +1033,35 @@ fn clamped_rect(x: f64, y: f64, width: f64, height: f64, iw: u32, ih: u32) -> (u
 }
 
 #[allow(clippy::too_many_arguments)]
+fn fill_rect(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [u8; 4],
+) {
+    if w < 1.0 || h < 1.0 {
+        return;
+    }
+    let min_x = x.floor().max(0.0) as i32;
+    let max_x = (x + w).ceil().min(width as f32) as i32;
+    let min_y = y.floor().max(0.0) as i32;
+    let max_y = (y + h).ceil().min(height as f32) as i32;
+    for py in min_y..max_y {
+        for px in min_x..max_x {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            if fx >= x && fx <= x + w && fy >= y && fy <= y + h {
+                blend_pixel(rgba, width, height, px, py, color, 1.0);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_rect(
     rgba: &mut [u8],
     width: u32,
@@ -1038,6 +1100,44 @@ fn draw_rect(
         color,
     );
     draw_line(rgba, width, height, x, y + h, x, y, thickness, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_ellipse(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [u8; 4],
+) {
+    if w < 1.0 || h < 1.0 {
+        return;
+    }
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let rx = (w * 0.5).max(0.5);
+    let ry = (h * 0.5).max(0.5);
+    let min_x = x.floor().max(0.0) as i32;
+    let max_x = (x + w).ceil().min(width as f32) as i32;
+    let min_y = y.floor().max(0.0) as i32;
+    let max_y = (y + h).ceil().min(height as f32) as i32;
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    for py in min_y..max_y {
+        for px in min_x..max_x {
+            let nx = (px as f32 + 0.5 - cx) * inv_rx;
+            let ny = (py as f32 + 0.5 - cy) * inv_ry;
+            let dist = (nx * nx + ny * ny).sqrt();
+            let edge_px = 1.0 / rx.min(ry);
+            let cover = ((1.0 + edge_px * 0.5 - dist) / edge_px).clamp(0.0, 1.0);
+            if cover > 0.0 {
+                blend_pixel(rgba, width, height, px, py, color, cover);
+            }
+        }
+    }
 }
 
 /// 椭圆描边：按半径和周长估算采样步数，沿参数曲线盖章圆盘，
@@ -1268,6 +1368,59 @@ fn blend_pixel(
     rgba[i + 3] = 255;
 }
 
+fn measure_text_bounds(text: &str, size: f32) -> (f32, f32) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let line_count = lines.len().max(1);
+    let Some(primary) = ui_font() else {
+        let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+        return ((max_chars * size * 0.65).max(size * 0.6), line_count as f32 * size * LINE_HEIGHT);
+    };
+    let fallback = fallback_latin_font();
+    let prefer_latin = crate::ui::fonts::system_cjk_font().is_none();
+    let scale = PxScale::from(size);
+    let primary_scaled = primary.as_scaled(scale);
+    let fallback_scaled = fallback.as_ref().map(|font| font.as_scaled(scale));
+    let mut max_width = 0.0f32;
+    for line in &lines {
+        let mut width = 0.0f32;
+        let mut prev: Option<(bool, GlyphId)> = None;
+        for ch in line.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            let primary_id = primary.glyph_id(ch);
+            let (use_fb, active_scaled, glyph_id) =
+                if let (Some(fb), Some(fb_scaled)) = (fallback.as_ref(), fallback_scaled.as_ref()) {
+                    let fb_id = fb.glyph_id(ch);
+                    if (prefer_latin && ch.is_ascii() && fb_id.0 != 0)
+                        || (primary_id.0 == 0 && fb_id.0 != 0)
+                    {
+                        (true, fb_scaled, fb_id)
+                    } else {
+                        (false, &primary_scaled, primary_id)
+                    }
+                } else {
+                    (false, &primary_scaled, primary_id)
+                };
+            if let Some((prev_fb, prev_id)) = prev {
+                if prev_fb == use_fb {
+                    width += active_scaled.kern(prev_id, glyph_id);
+                }
+            }
+            width += active_scaled.h_advance(glyph_id);
+            prev = Some((use_fb, glyph_id));
+        }
+        max_width = max_width.max(width);
+    }
+    let height = if line_count == 1 {
+        (primary_scaled.ascent() - primary_scaled.descent()).max(size * 1.1)
+    } else {
+        (line_count - 1) as f32 * size * LINE_HEIGHT
+            + (primary_scaled.ascent() - primary_scaled.descent()).max(size * 1.1)
+    };
+    (max_width.max(size * 0.5), height)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
     rgba: &mut [u8],
@@ -1491,6 +1644,7 @@ mod tests {
             height: 12.0,
             color: color.into(),
             stroke_width: None,
+            filled: false,
         }
     }
 
@@ -1629,6 +1783,7 @@ mod tests {
             text: "Hi".into(),
             size: 22.0,
             color: "#2563eb".into(),
+            background: false,
         }];
         let rendered = rasterize(&frame, &ops).unwrap();
         assert!(count_matching(&rendered, |px| px[2] > 180 && px[0] < 90) > 0);
@@ -1672,6 +1827,7 @@ mod tests {
             height: 32.0,
             color: "#e11d48".into(),
             stroke_width: None,
+            filled: false,
         };
         let rendered = rasterize(&frame, &[op]).unwrap();
         let px = |x: u32, y: u32| {
@@ -2349,5 +2505,57 @@ mod tests {
         assert!(fallback
             .outline_glyph(fallback.glyph_id('中').with_scale(20.0))
             .is_some());
+    }
+
+    #[test]
+    fn filled_rect_and_ellipse_paint_interior_pixels() {
+        let frame = solid(40, 40, [0, 0, 0, 255], 1.0);
+        let filled_rect = Annotation::Rect {
+            x: 8.0,
+            y: 8.0,
+            width: 24.0,
+            height: 24.0,
+            color: "#2563eb".into(),
+            stroke_width: None,
+            filled: true,
+        };
+        let rendered_rect = rasterize(&frame, &[filled_rect]).unwrap();
+        let center = pixel_at(&rendered_rect, 20, 20);
+        assert_eq!(center, [0x25, 0x63, 0xeb, 255]);
+        assert_eq!(pixel_at(&rendered_rect, 2, 2), [0, 0, 0, 255]);
+
+        let filled_ellipse = Annotation::Ellipse {
+            x: 4.0,
+            y: 4.0,
+            width: 32.0,
+            height: 32.0,
+            color: "#e11d48".into(),
+            stroke_width: None,
+            filled: true,
+        };
+        let rendered_ellipse = rasterize(&frame, &[filled_ellipse]).unwrap();
+        let center = pixel_at(&rendered_ellipse, 20, 20);
+        assert_eq!(center, [0xe1, 0x1d, 0x48, 255]);
+        assert_eq!(pixel_at(&rendered_ellipse, 5, 5), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn text_with_background_paints_contrasting_pill_behind_glyphs() {
+        let frame = solid(120, 50, [10, 10, 10, 255], 1.0);
+        let op = Annotation::Text {
+            x: 16.0,
+            y: 12.0,
+            text: "Hi".into(),
+            size: 20.0,
+            color: "#111827".into(),
+            background: true,
+        };
+        let rendered = rasterize(&frame, &[op]).unwrap();
+        // Dark text gets a light pill background; padding pixel left of text must turn light.
+        let pad_pixel = pixel_at(&rendered, 13, 20);
+        assert!(
+            pad_pixel[0] > 200 && pad_pixel[1] > 200 && pad_pixel[2] > 200,
+            "expected light pill behind dark text, got {pad_pixel:?}"
+        );
     }
 }

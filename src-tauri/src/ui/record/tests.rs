@@ -452,6 +452,7 @@ fn seeded_annotation() -> crate::annotate::Annotation {
         height: 24.0,
         color: "#e5484d".into(),
         stroke_width: None,
+        filled: false,
     }
 }
 

@@ -3787,6 +3787,7 @@ impl SelectionEngine {
                 height,
                 color,
                 stroke_width,
+                filled: false,
             },
             AnnotationTool::Spotlight => Annotation::Spotlight {
                 x,
@@ -3826,6 +3827,7 @@ impl SelectionEngine {
                 height,
                 color,
                 stroke_width,
+                filled: false,
             },
         }
     }
@@ -4183,6 +4185,7 @@ impl SelectionEngine {
             text,
             size,
             color,
+            background: false,
         });
     }
 
@@ -6987,6 +6990,7 @@ mod tests {
             height,
             color: DEFAULT_COLOR.to_string(),
             stroke_width: None,
+            filled: false,
         };
         assert!(!is_meaningful_draft(&rect(3.0, 2.0)));
         assert!(is_meaningful_draft(&rect(3.0, 3.0)));

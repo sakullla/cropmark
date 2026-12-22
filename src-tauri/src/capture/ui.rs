@@ -922,6 +922,7 @@ mod tests {
             height: 4.0,
             color: "#e11d48".into(),
             stroke_width: None,
+            filled: false,
         }];
         let json = serde_json::to_value(&payload).expect("payload serializes");
         assert_eq!(json["fixed"], serde_json::json!(true));

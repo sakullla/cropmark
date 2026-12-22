@@ -421,6 +421,7 @@ fn draft_annotation(view: &BorderView, draft: &Draft, origin: Pos2) -> Option<An
                 height,
                 color,
                 stroke_width: None,
+                filled: false,
             })
         }
         BorderTool::Arrow => Some(Annotation::Arrow {

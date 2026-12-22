@@ -4086,5 +4086,45 @@
   "record.preview.loading": {
     "zh-CN": "正在加载预览…",
     "en": "Loading preview…"
+  },
+  "error.ocr.cancelled": {
+    "zh-CN": "已取消识别。",
+    "en": "Recognition cancelled."
+  },
+  "preview.ocr_panel.cancel": {
+    "zh-CN": "取消识别",
+    "en": "Cancel"
+  },
+  "preview.qr_panel.open_url": {
+    "zh-CN": "打开网页",
+    "en": "Open link"
+  },
+  "preview.qr_panel.open_confirm_title": {
+    "zh-CN": "确认在浏览器中打开此网页？",
+    "en": "Open this link in your browser?"
+  },
+  "preview.qr_panel.open_confirm": {
+    "zh-CN": "打开",
+    "en": "Open"
+  },
+  "preview.note.qr_opened": {
+    "zh-CN": "已在默认浏览器打开网页。",
+    "en": "Opened link in the default browser."
+  },
+  "preview.style.outline": {
+    "zh-CN": "边框",
+    "en": "Outline"
+  },
+  "preview.style.filled": {
+    "zh-CN": "填充",
+    "en": "Filled"
+  },
+  "preview.style.text_bg": {
+    "zh-CN": "背景",
+    "en": "Backdrop"
+  },
+  "preview.style.custom_color": {
+    "zh-CN": "自选颜色",
+    "en": "Custom color"
   }
 }

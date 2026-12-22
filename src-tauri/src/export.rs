@@ -253,6 +253,7 @@ mod tests {
             height: 12.0,
             color: crate::annotate::DEFAULT_COLOR.into(),
             stroke_width: None,
+            filled: false,
         }];
         let rendered = rasterize(&frame, &ops).unwrap();
         let png = encode_png(&rendered).unwrap();
@@ -292,6 +293,7 @@ mod tests {
             text: "   ".into(),
             size: 18.0,
             color: crate::annotate::DEFAULT_COLOR.into(),
+            background: false,
         }];
         assert!(exportable(&empty).is_empty());
         let rendered = rasterize(&frame, &empty).unwrap();
@@ -310,6 +312,7 @@ mod tests {
             text: "Hi".into(),
             size: 22.0,
             color: crate::annotate::DEFAULT_COLOR.into(),
+            background: false,
         }];
         if crate::annotate::raster::ui_font().is_none() {
             return;

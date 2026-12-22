@@ -5458,6 +5458,7 @@ mod tests {
             height: 8.0,
             color: "#e11d48".into(),
             stroke_width: None,
+            filled: false,
         }];
         let (cropped, translated) =
             crop_selection_with_annotations(&freeze, &selection, &annotations).unwrap();
@@ -5587,6 +5588,7 @@ mod tests {
             height,
             color: "#e11d48".into(),
             stroke_width: None,
+            filled: false,
         }
     }
 
@@ -5981,6 +5983,7 @@ mod tests {
             height: 4.0,
             color: crate::annotate::DEFAULT_COLOR.into(),
             stroke_width: None,
+            filled: false,
         }];
         let metadata = PreviewMetadata {
             annotations: annotations.clone(),

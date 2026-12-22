@@ -26,8 +26,8 @@ use crate::ui::design::{self, BadgeTone, BEAUTIFY_PRESETS};
 use crate::ui::theme::Palette;
 
 use super::annotation::{
-    annotation_toolbar_ui, paint_annotations, style_panel_ui, AnnotationEditor, AnnotationStyle,
-    FrameView, PointerFlow, ToolId,
+    annotation_toolbar_ui, paint_annotations_with_options, style_panel_ui, AnnotationEditor,
+    AnnotationStyle, FrameView, PointerFlow, ResizeHandle, ToolId,
 };
 use super::ocr::{OcrOutcome, OcrPanel, OcrState};
 use super::qr::{QrOutcome, QrPanel, QrState};
@@ -79,23 +79,232 @@ pub struct Notice {
     until: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CropHandle {
+    Nw,
+    N,
+    Ne,
+    E,
+    Se,
+    S,
+    Sw,
+    W,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CropDragMode {
+    Create {
+        anchor: (f64, f64),
+    },
+    Move {
+        grab: (f64, f64),
+        orig: (f64, f64, f64, f64),
+    },
+    Resize {
+        handle: CropHandle,
+        orig: (f64, f64, f64, f64),
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CropState {
-    start: (f64, f64),
-    current: (f64, f64),
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    drag: Option<CropDragMode>,
 }
 
 impl CropState {
-    fn rect(&self) -> (f64, f64, f64, f64) {
-        let x = self.start.0.min(self.current.0);
-        let y = self.start.1.min(self.current.1);
-        (
+    fn from_bounds(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
             x,
             y,
-            (self.current.0 - self.start.0).abs(),
-            (self.current.1 - self.start.1).abs(),
-        )
+            width: width.max(0.0),
+            height: height.max(0.0),
+            drag: None,
+        }
     }
+
+    fn rect(&self) -> (f64, f64, f64, f64) {
+        (self.x, self.y, self.width, self.height)
+    }
+
+    fn handle_points(&self) -> [(CropHandle, (f64, f64)); 8] {
+        let x0 = self.x;
+        let y0 = self.y;
+        let x1 = self.x + self.width;
+        let y1 = self.y + self.height;
+        let mx = (x0 + x1) * 0.5;
+        let my = (y0 + y1) * 0.5;
+        [
+            (CropHandle::Nw, (x0, y0)),
+            (CropHandle::N, (mx, y0)),
+            (CropHandle::Ne, (x1, y0)),
+            (CropHandle::E, (x1, my)),
+            (CropHandle::Se, (x1, y1)),
+            (CropHandle::S, (mx, y1)),
+            (CropHandle::Sw, (x0, y1)),
+            (CropHandle::W, (x0, my)),
+        ]
+    }
+
+    fn hit_handle(&self, x: f64, y: f64, tol: f64) -> Option<CropHandle> {
+        let tol = tol.max(6.0);
+        self.handle_points()
+            .into_iter()
+            .filter_map(|(handle, (hx, hy))| {
+                let dist = (x - hx).hypot(y - hy);
+                (dist <= tol).then_some((handle, dist))
+            })
+            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(handle, _)| handle)
+    }
+
+    fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x <= self.x + self.width && y >= self.y && y <= self.y + self.height
+    }
+
+    fn begin_drag(&mut self, x: f64, y: f64, tol: f64, frame: (f64, f64)) {
+        let x = x.clamp(0.0, frame.0.max(0.0));
+        let y = y.clamp(0.0, frame.1.max(0.0));
+        let orig = self.rect();
+        if let Some(handle) = self.hit_handle(x, y, tol) {
+            self.drag = Some(CropDragMode::Resize { handle, orig });
+        } else if self.contains(x, y) {
+            self.drag = Some(CropDragMode::Move {
+                grab: (x, y),
+                orig,
+            });
+        } else {
+            self.x = x;
+            self.y = y;
+            self.width = 0.0;
+            self.height = 0.0;
+            self.drag = Some(CropDragMode::Create { anchor: (x, y) });
+        }
+    }
+
+    fn update_drag(&mut self, x: f64, y: f64, shift: bool, frame: (f64, f64)) {
+        let fw = frame.0.max(0.0);
+        let fh = frame.1.max(0.0);
+        let x = x.clamp(0.0, fw);
+        let y = y.clamp(0.0, fh);
+        let Some(mode) = self.drag else {
+            return;
+        };
+        let min_edge = f64::from(MIN_CROP_EDGE).min(fw.min(fh));
+        match mode {
+            CropDragMode::Create { anchor } => {
+                let (tx, ty) = if shift {
+                    crop_square_point(anchor, (x, y), (fw, fh))
+                } else {
+                    (x, y)
+                };
+                self.x = anchor.0.min(tx);
+                self.y = anchor.1.min(ty);
+                self.width = (tx - anchor.0).abs();
+                self.height = (ty - anchor.1).abs();
+            }
+            CropDragMode::Move { grab, orig } => {
+                let dx = x - grab.0;
+                let dy = y - grab.1;
+                self.x = (orig.0 + dx).clamp(0.0, (fw - orig.2).max(0.0));
+                self.y = (orig.1 + dy).clamp(0.0, (fh - orig.3).max(0.0));
+                self.width = orig.2;
+                self.height = orig.3;
+            }
+            CropDragMode::Resize { handle, orig } => {
+                let (ox0, oy0, ow, oh) = orig;
+                let ox1 = ox0 + ow;
+                let oy1 = oy0 + oh;
+                match handle {
+                    CropHandle::N => {
+                        let ny0 = y.min(oy1 - min_edge).max(0.0);
+                        self.x = ox0;
+                        self.y = ny0;
+                        self.width = ow;
+                        self.height = oy1 - ny0;
+                    }
+                    CropHandle::S => {
+                        let ny1 = y.max(oy0 + min_edge).min(fh);
+                        self.x = ox0;
+                        self.y = oy0;
+                        self.width = ow;
+                        self.height = ny1 - oy0;
+                    }
+                    CropHandle::W => {
+                        let nx0 = x.min(ox1 - min_edge).max(0.0);
+                        self.x = nx0;
+                        self.y = oy0;
+                        self.width = ox1 - nx0;
+                        self.height = oh;
+                    }
+                    CropHandle::E => {
+                        let nx1 = x.max(ox0 + min_edge).min(fw);
+                        self.x = ox0;
+                        self.y = oy0;
+                        self.width = nx1 - ox0;
+                        self.height = oh;
+                    }
+                    CropHandle::Nw | CropHandle::Ne | CropHandle::Se | CropHandle::Sw => {
+                        let anchor = match handle {
+                            CropHandle::Nw => (ox1, oy1),
+                            CropHandle::Ne => (ox0, oy1),
+                            CropHandle::Se => (ox0, oy0),
+                            CropHandle::Sw => (ox1, oy0),
+                            _ => unreachable!(),
+                        };
+                        let (tx, ty) = if shift {
+                            crop_square_point(anchor, (x, y), (fw, fh))
+                        } else {
+                            (x, y)
+                        };
+                        let nx0 = anchor.0.min(tx);
+                        let ny0 = anchor.1.min(ty);
+                        let nw = (anchor.0 - tx).abs().max(min_edge);
+                        let nh = (anchor.1 - ty).abs().max(min_edge);
+                        self.x = nx0.clamp(0.0, (fw - nw).max(0.0));
+                        self.y = ny0.clamp(0.0, (fh - nh).max(0.0));
+                        self.width = nw.min(fw);
+                        self.height = nh.min(fh);
+                    }
+                }
+            }
+        }
+    }
+
+    fn end_drag(&mut self) {
+        self.drag = None;
+    }
+
+    fn cursor_for(handle: CropHandle) -> CursorIcon {
+        match handle {
+            CropHandle::Nw | CropHandle::Se => CursorIcon::ResizeNwSe,
+            CropHandle::Ne | CropHandle::Sw => CursorIcon::ResizeNeSw,
+            CropHandle::N | CropHandle::S => CursorIcon::ResizeVertical,
+            CropHandle::E | CropHandle::W => CursorIcon::ResizeHorizontal,
+        }
+    }
+}
+
+fn crop_square_point(anchor: (f64, f64), target: (f64, f64), frame: (f64, f64)) -> (f64, f64) {
+    let dx = target.0 - anchor.0;
+    let dy = target.1 - anchor.1;
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+    let max_x = if sx < 0.0 {
+        anchor.0
+    } else {
+        (frame.0 - anchor.0).max(0.0)
+    };
+    let max_y = if sy < 0.0 {
+        anchor.1
+    } else {
+        (frame.1 - anchor.1).max(0.0)
+    };
+    let side = dx.abs().max(dy.abs()).min(max_x.min(max_y));
+    (anchor.0 + sx * side, anchor.1 + sy * side)
 }
 
 /// 视图发给运行时的副作用。运行时负责会话、剪贴板、导出与贴图。
@@ -103,6 +312,8 @@ impl CropState {
 pub enum PreviewCommand {
     Close,
     Copy,
+    /// 复制当前含标注与美化的图片，异步写入剪贴板成功后再关闭预览窗口。
+    CopyAndClose,
     Save,
     Pin,
     UpdatePin,
@@ -118,11 +329,14 @@ pub enum PreviewCommand {
     UndoTransform,
     RedoTransform,
     RecognizeOcr,
+    CancelOcr,
     RecognizeQr,
     CopyOcrAll,
     CopyOcrSelected,
     CopyOcrFragment(String),
     CopyQr(String),
+    OpenQrUrl(String),
+    SaveAnnotationDefaults(AnnotationDefaults),
     SetQuality(ExportQuality),
     SetBeautify(bool),
     SetBeautifyPreset(String),
@@ -186,7 +400,14 @@ pub struct PreviewView {
     loaded_generation: u64,
     crop: Option<CropState>,
     texture: Option<egui::TextureHandle>,
+    /// 保留当前预览原始帧，用于按需在克隆缓冲上烘焙马赛克/模糊/放大镜/擦除真实像素预览；
+    /// 窗口销毁时随视图自动释放。
+    source_frame: Option<Frame>,
+    frame_rev: u64,
+    baked_key: Option<(u64, Vec<Annotation>)>,
+    baked_texture: Option<egui::TextureHandle>,
     pending_frame: Option<Frame>,
+    pan_target: Option<Vec2>,
     loaded: bool,
     load_error: Option<String>,
     defaults: AnnotationDefaults,
@@ -231,7 +452,12 @@ impl PreviewView {
             loaded_generation: 0,
             crop: None,
             texture: None,
+            source_frame: None,
+            frame_rev: 0,
+            baked_key: None,
+            baked_texture: None,
             pending_frame: None,
+            pan_target: None,
             loaded: false,
             load_error: None,
             defaults,
@@ -338,6 +564,10 @@ impl PreviewView {
         self.size = (frame.width, frame.height);
         self.editor.set_frame_size(self.size.0, self.size.1);
         self.editor.set_frame_scale(frame.scale);
+        self.source_frame = Some(frame.clone());
+        self.frame_rev = self.frame_rev.wrapping_add(1);
+        self.baked_key = None;
+        self.baked_texture = None;
         self.pending_frame = Some(frame);
         self.editor.set_annotations(annotations);
         self.writeback = writeback;
@@ -346,6 +576,7 @@ impl PreviewView {
         self.copy_state = copy_state;
         self.zoom = ZoomMode::Fit;
         self.pan = Vec2::ZERO;
+        self.pan_target = None;
         self.crop = None;
         self.busy = false;
         self.transform_can_undo = false;
@@ -370,7 +601,11 @@ impl PreviewView {
         self.loaded = false;
         self.load_error = Some(message.into());
         self.pending_frame = None;
+        self.source_frame = None;
+        self.baked_key = None;
+        self.baked_texture = None;
         self.texture = None;
+        self.pan_target = None;
         self.size = (0, 0);
         self.dirty = true;
     }
@@ -382,7 +617,12 @@ impl PreviewView {
         }
         self.editor.set_frame_scale(frame.scale);
         self.size = (frame.width, frame.height);
+        self.source_frame = Some(frame.clone());
+        self.frame_rev = self.frame_rev.wrapping_add(1);
+        self.baked_key = None;
+        self.baked_texture = None;
         self.pending_frame = Some(frame);
+        self.pan_target = None;
         self.dirty = true;
     }
 
@@ -553,6 +793,102 @@ impl PreviewView {
         self.export.quality
     }
 
+    /// 将画布视口平滑居中至指定帧坐标点（OCR 搜索导航联动）。
+    pub fn focus_frame_point(&mut self, point: crate::annotate::Point) {
+        if self.canvas_rect.width() <= 0.0 || self.canvas_rect.height() <= 0.0 {
+            return;
+        }
+        let scale = self.scale_for(self.canvas_rect);
+        let display = self.image_size() * scale;
+        let desired = display / 2.0 - Vec2::new(point.x as f32, point.y as f32) * scale;
+        let clamped = clamped_pan_with(desired, self.canvas_rect, display);
+        self.pan_target = Some(clamped);
+        self.dirty = true;
+    }
+
+    fn advance_pan_animation(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.pan_target else {
+            return;
+        };
+        let delta = target - self.pan;
+        if delta.length() < 0.75 {
+            self.pan = target;
+            self.pan_target = None;
+            return;
+        }
+        let dt = ctx.input(|input| input.stable_dt).clamp(1.0 / 240.0, 0.1);
+        let factor = (dt * 16.0).clamp(0.45, 1.0);
+        self.pan += delta * factor;
+        if (target - self.pan).length() < 0.75 {
+            self.pan = target;
+            self.pan_target = None;
+        } else {
+            ctx.request_repaint();
+        }
+        self.dirty = true;
+    }
+
+    /// 当存在像素类标注（马赛克/模糊/放大镜/擦除）或对应草稿时，使用 `annotate::raster`
+    /// 在原始帧副本上实时栅格化像素预览，保证画布所见与最终导出完全一致。
+    fn update_pixel_preview(
+        &mut self,
+        ctx: &egui::Context,
+        ops: &[Annotation],
+        draft: Option<&Annotation>,
+    ) -> bool {
+        let mut pixel_ops: Vec<Annotation> = ops
+            .iter()
+            .filter(|op| is_pixel_effect(op))
+            .cloned()
+            .collect();
+        if let Some(draft) = draft {
+            if is_pixel_effect(draft) {
+                pixel_ops.push(draft.clone());
+            }
+        }
+        if pixel_ops.is_empty() {
+            if self.baked_texture.is_some() || self.baked_key.is_some() {
+                self.baked_texture = None;
+                self.baked_key = None;
+            }
+            return false;
+        }
+        let Some(source) = self.source_frame.as_ref() else {
+            return false;
+        };
+        let cache_hit = self
+            .baked_key
+            .as_ref()
+            .is_some_and(|(rev, prev)| *rev == self.frame_rev && prev == &pixel_ops);
+        if !cache_hit {
+            let mut rgba = source.rgba.clone();
+            for op in &pixel_ops {
+                let _ = crate::annotate::raster::apply_annotation(
+                    &mut rgba,
+                    source.width,
+                    source.height,
+                    source.scale,
+                    op,
+                );
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [source.width as usize, source.height as usize],
+                &rgba,
+            );
+            if let Some(handle) = self.baked_texture.as_mut() {
+                handle.set(image, egui::TextureOptions::LINEAR);
+            } else {
+                self.baked_texture = Some(ctx.load_texture(
+                    "preview-image-baked",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            self.baked_key = Some((self.frame_rev, pixel_ops));
+        }
+        self.baked_texture.is_some()
+    }
+
     fn upload_pending(&mut self, ctx: &egui::Context) {
         let Some(frame) = self.pending_frame.take() else {
             return;
@@ -648,6 +984,7 @@ impl PreviewView {
         let pan =
             anchor - rect.center() + size * scale / 2.0 - Vec2::new(fx as f32, fy as f32) * scale;
         self.pan = clamped_pan_with(pan, rect, size * scale);
+        self.pan_target = None;
         self.dirty = true;
     }
 
@@ -657,6 +994,7 @@ impl PreviewView {
         } else {
             self.zoom = ZoomMode::Fit;
             self.pan = Vec2::ZERO;
+            self.pan_target = None;
         }
         self.dirty = true;
     }
@@ -664,6 +1002,7 @@ impl PreviewView {
     fn fit(&mut self) {
         self.zoom = ZoomMode::Fit;
         self.pan = Vec2::ZERO;
+        self.pan_target = None;
         self.dirty = true;
     }
 
@@ -678,11 +1017,14 @@ impl PreviewView {
     }
 
     fn enter_crop(&mut self) {
-        self.crop = Some(CropState {
-            start: (f64::from(self.size.0) * 0.1, f64::from(self.size.1) * 0.1),
-            current: (f64::from(self.size.0) * 0.9, f64::from(self.size.1) * 0.9),
-        });
+        self.crop = Some(CropState::from_bounds(
+            f64::from(self.size.0) * 0.1,
+            f64::from(self.size.1) * 0.1,
+            f64::from(self.size.0) * 0.8,
+            f64::from(self.size.1) * 0.8,
+        ));
         self.editor.more_open = false;
+        self.editor.custom_color_open = false;
         self.editor.cancel_text();
         self.dirty = true;
     }
@@ -692,6 +1034,16 @@ impl PreviewView {
             self.dirty = true;
         }
     }
+}
+
+fn is_pixel_effect(op: &Annotation) -> bool {
+    matches!(
+        op,
+        Annotation::Mosaic { .. }
+            | Annotation::Blur { .. }
+            | Annotation::Magnifier { .. }
+            | Annotation::Erase { .. }
+    )
 }
 
 /// 撤销一次变换所需的逆映射；`width`/`height` 是变换后的帧尺寸。
@@ -767,6 +1119,7 @@ pub(crate) fn advance_ime_composing(was_composing: bool, events: &[egui::Event])
 pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
     view.upload_pending(root.ctx());
     view.reconcile_inspector();
+    view.advance_pan_animation(root.ctx());
     if view.editor.text.is_some() {
         let (active, next) =
             root.input(|input| advance_ime_composing(view.ime_composing, &input.events));
@@ -859,6 +1212,12 @@ fn keyboard(
         } else if view.editor.more_open {
             view.editor.more_open = false;
             view.dirty = true;
+        } else if view.editor.custom_color_open {
+            view.editor.custom_color_open = false;
+            view.dirty = true;
+        } else if view.editor.selected_index().is_some() {
+            view.editor.clear_selection();
+            view.dirty = true;
         } else if view.inspector.is_some() || view.ocr.open || view.qr.open {
             view.close_inspector();
         } else {
@@ -892,8 +1251,7 @@ fn keyboard(
     let copy_and_close =
         !typing && !view.busy && root.input_mut(|input| input.consume_key(command, Key::Enter));
     if copy_and_close {
-        commands.push(PreviewCommand::Copy);
-        *close = true;
+        commands.push(PreviewCommand::CopyAndClose);
         return;
     }
     let copy_pressed =
@@ -1468,14 +1826,25 @@ fn inspector_panel(
         Some(InspectorTab::Ocr) => match super::ocr::ocr_panel_body_ui(ui, &mut view.ocr) {
             OcrOutcome::None => {}
             OcrOutcome::Close => view.close_inspector(),
+            OcrOutcome::Cancel => {
+                view.ocr.cancel();
+                view.set_busy(false);
+                commands.push(PreviewCommand::CancelOcr);
+            }
             OcrOutcome::CopyAll => commands.push(PreviewCommand::CopyOcrAll),
             OcrOutcome::CopySelected => commands.push(PreviewCommand::CopyOcrSelected),
             OcrOutcome::CopyFragment(fragment) => {
                 commands.push(PreviewCommand::CopyOcrFragment(fragment))
             }
             OcrOutcome::Select(index) => {
-                view.ocr.selected = Some(index);
+                view.ocr.select_span(index);
+                if let Some(point) = view.ocr.span_focus_point(index) {
+                    view.focus_frame_point(point);
+                }
                 view.dirty = true;
+            }
+            OcrOutcome::FocusPoint(point) => {
+                view.focus_frame_point(point);
             }
             OcrOutcome::Retry => {
                 // 运行时的 start_preview_ocr 自己会在真正派生线程前
@@ -1490,6 +1859,7 @@ fn inspector_panel(
             QrOutcome::None => {}
             QrOutcome::Close => view.close_inspector(),
             QrOutcome::Copy(text) => commands.push(PreviewCommand::CopyQr(text)),
+            QrOutcome::OpenUrl(url) => commands.push(PreviewCommand::OpenQrUrl(url)),
             QrOutcome::Retry => {
                 if !view.busy {
                     view.qr.start();
@@ -1784,8 +2154,8 @@ fn active_status_notice(ui: &Ui, view: &mut PreviewView) -> Option<(String, bool
     if view.load_error.is_some() {
         return Some((i18n::t("preview.note.image_failed"), true));
     }
-    if view.ocr.state == OcrState::Running {
-        return Some((i18n::t("preview.note.ocr_running"), false));
+    if let Some(stage) = view.ocr.running_stage() {
+        return Some((super::ocr::stage_label(stage), false));
     }
     if view.qr.state == QrState::Running {
         return Some((i18n::t("preview.note.qr_running"), false));
@@ -1990,7 +2360,16 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         );
     }
 
-    if let Some(texture) = &view.texture {
+    let annotations = view.editor.annotations();
+    let draft = view.editor.draft_annotation();
+    let pixel_baked = view.update_pixel_preview(ui.ctx(), &annotations, draft.as_ref());
+    let active_texture = if pixel_baked {
+        view.baked_texture.as_ref().or(view.texture.as_ref())
+    } else {
+        view.texture.as_ref()
+    };
+
+    if let Some(texture) = active_texture {
         if image_corner_radius > 0 {
             painter.add(
                 egui::epaint::RectShape::filled(
@@ -2035,6 +2414,10 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
             Stroke::new(1.5, palette.accent),
             StrokeKind::Inside,
         );
+        for (_, (hx, hy)) in crop.handle_points() {
+            let pos = view_transform.to_screen(hx, hy);
+            painter.circle(pos, 4.5, Color32::WHITE, Stroke::new(1.5, palette.accent));
+        }
         let label = format!("{:.0} × {:.0}", width, height);
         let badge_pos = Pos2::new(crop_rect.left() + 4.0, (crop_rect.top() - 8.0).max(rect.top() + 20.0));
         let galley = painter.layout_no_wrap(label, egui::FontId::monospace(12.0), palette.on_accent);
@@ -2046,17 +2429,17 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         painter.galley(badge_rect.min + Vec2::new(6.0, 3.0), galley, palette.on_accent);
     }
 
-    // 标注与草稿。
-    let draft = view.editor.draft_annotation();
-    paint_annotations(
+    // 标注与草稿（马赛克/模糊/放大镜/擦除已在底图纹理烘焙时跳过灰色占位块）。
+    paint_annotations_with_options(
         &painter,
         view_transform,
-        &view.editor.annotations(),
+        &annotations,
         draft.as_ref(),
         view.editor
             .selected_index()
             .map(|index| (index, palette.accent)),
         view_transform.scale,
+        pixel_baked,
     );
     if view.ocr.open {
         super::ocr::paint_highlights(&painter, view_transform, &view.ocr, palette.accent);
@@ -2082,7 +2465,7 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
             && view.editor.text.is_none()
             && !view.editor.more_open
         {
-            floating_style_capsule(ui, view, rect);
+            floating_style_capsule(ui, view, rect, commands);
         }
     }
 }
@@ -2384,7 +2767,12 @@ fn floating_annotation_island(
     view.tool_island_rect = area.response.rect;
 }
 
-fn floating_style_capsule(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
+fn floating_style_capsule(
+    ui: &mut Ui,
+    view: &mut PreviewView,
+    canvas_rect: Rect,
+    commands: &mut Vec<PreviewCommand>,
+) {
     let anchor_y = if view.tool_island_rect.height() > 0.0 {
         view.tool_island_rect.top() - 8.0
     } else {
@@ -2406,12 +2794,18 @@ fn floating_style_capsule(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect
                 .show(ui, |ui| {
                     ui.set_max_width(max_inner_width);
                     let editing_selected = view.editor.selected_annotation().is_some();
+                    let before_defaults = view.editor.style.to_defaults();
                     let style_changed = ui
                         .add_enabled_ui(!view.busy, |ui| style_panel_ui(ui, &mut view.editor))
                         .inner;
                     if style_changed {
                         if !editing_selected {
                             view.style_touched = true;
+                            let after_defaults = view.editor.style.to_defaults();
+                            if after_defaults != before_defaults {
+                                commands
+                                    .push(PreviewCommand::SaveAnnotationDefaults(after_defaults));
+                            }
                         }
                         view.dirty = true;
                     }
@@ -2516,6 +2910,7 @@ fn interaction(
         let scale = view.scale_for(rect);
         view.zoom = ZoomMode::Manual(scale);
         view.pan = clamped_pan_with(view.pan + delta, rect, view.image_size() * scale);
+        view.pan_target = None;
         view.dirty = true;
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         return;
@@ -2531,46 +2926,67 @@ fn interaction(
 
     let press_origin = pointer.press_origin();
     let current_pos = pointer.latest_pos();
+    let shift = ui.input(|input| input.modifiers.shift);
+    let handle_tol = 10.0 / f64::from(view_transform.scale.max(0.1));
 
-    // 裁剪拖选。
-    if view.crop.is_some() {
+    // 裁剪拖选、四边/四角微调与整体平移。
+    if let Some(crop) = view.crop.as_mut() {
+        let frame_size = (f64::from(view.size.0), f64::from(view.size.1));
         if response.drag_started_by(egui::PointerButton::Primary) {
             if let Some(origin) = press_origin {
                 let (x, y) = view_transform.to_frame(origin);
-                view.crop = Some(CropState {
-                    start: (x, y),
-                    current: (x, y),
-                });
+                crop.begin_drag(x, y, handle_tol, frame_size);
                 view.dirty = true;
             }
         }
         if response.dragged_by(egui::PointerButton::Primary) {
-            if let (Some(crop), Some(position)) = (view.crop.as_mut(), current_pos) {
+            if let Some(position) = current_pos {
                 let (x, y) = view_transform.to_frame(position);
-                crop.current = (x, y);
+                crop.update_drag(x, y, shift, frame_size);
                 view.dirty = true;
             }
         }
         if response.drag_stopped_by(egui::PointerButton::Primary) {
+            crop.end_drag();
             view.dirty = true;
         }
         if hovered {
-            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            let cursor = match crop.drag {
+                Some(CropDragMode::Resize { handle, .. }) => CropState::cursor_for(handle),
+                Some(CropDragMode::Move { .. }) => CursorIcon::Grabbing,
+                Some(CropDragMode::Create { .. }) => CursorIcon::Crosshair,
+                None => pointer
+                    .hover_pos()
+                    .map(|pos| {
+                        let (fx, fy) = view_transform.to_frame(pos);
+                        if let Some(handle) = crop.hit_handle(fx, fy, handle_tol) {
+                            CropState::cursor_for(handle)
+                        } else if crop.contains(fx, fy) {
+                            CursorIcon::Grab
+                        } else {
+                            CursorIcon::Crosshair
+                        }
+                    })
+                    .unwrap_or(CursorIcon::Crosshair),
+            };
+            ui.ctx().set_cursor_icon(cursor);
         }
         return;
     }
 
     // 双击文字/气泡原位再编辑；双击其它位置保留适应窗口切换。
     if response.double_clicked() {
-        let target = pointer.interact_pos().and_then(|position| {
-            let (x, y) = view_transform.to_frame(position);
-            view.editor.hit(x, y)
-        });
-        if let Some(index) = target {
-            view.editor.cancel_text();
-            if view.editor.begin_text_target(index) {
-                view.dirty = true;
-                return;
+        if !view.ocr.open && !view.qr.open {
+            let target = pointer.interact_pos().and_then(|position| {
+                let (x, y) = view_transform.to_frame(position);
+                view.editor.hit(x, y)
+            });
+            if let Some(index) = target {
+                view.editor.cancel_text();
+                if view.editor.begin_text_target(index) {
+                    view.dirty = true;
+                    return;
+                }
             }
         }
         if view.editor.text.is_none() {
@@ -2588,8 +3004,25 @@ fn interaction(
         return;
     }
 
-    // OCR 面板打开时，画布点击用于选择文本块。
+    // OCR 面板打开时，画布支持单击选块与拖框跨行取字。
     if view.ocr.open {
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(origin) = press_origin {
+                let (fx, fy) = view_transform.to_frame(origin);
+                view.ocr.begin_marquee(fx, fy);
+                view.dirty = true;
+            }
+        }
+        if response.dragged_by(egui::PointerButton::Primary) {
+            if let Some(position) = current_pos {
+                let (fx, fy) = view_transform.to_frame(position);
+                view.ocr.update_marquee(fx, fy);
+                view.dirty = true;
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) && view.ocr.finish_marquee() {
+            view.dirty = true;
+        }
         if response.clicked() {
             if let Some(position) = pointer.interact_pos() {
                 if super::ocr::hit_at(view_transform, &mut view.ocr, position) {
@@ -2597,14 +3030,52 @@ fn interaction(
                 }
             }
         }
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
         return;
     }
 
-    // 标注拖拽。
+    // QR 面板打开时，画布点击仅用于命中二维码框，严禁穿透触发标注绘制。
+    if view.qr.open {
+        if response.clicked() {
+            if let Some(position) = pointer.interact_pos() {
+                let (fx, fy) = view_transform.to_frame(position);
+                if view.qr.hit_at(fx, fy) {
+                    view.dirty = true;
+                }
+            }
+        }
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::Default);
+        }
+        return;
+    }
+
+    // 悬停在选中图元缩放手柄上时切换缩放光标。
+    if hovered {
+        if let Some(pos) = pointer.hover_pos() {
+            let (fx, fy) = view_transform.to_frame(pos);
+            if let Some(handle) = view.editor.hit_handle(fx, fy, handle_tol) {
+                let icon = match handle {
+                    ResizeHandle::Nw | ResizeHandle::Se => CursorIcon::ResizeNwSe,
+                    ResizeHandle::Ne | ResizeHandle::Sw => CursorIcon::ResizeNeSw,
+                    ResizeHandle::Start | ResizeHandle::End => CursorIcon::Grab,
+                };
+                ui.ctx().set_cursor_icon(icon);
+            }
+        }
+    }
+
+    // 标注拖拽与手柄缩放。
     if response.drag_started_by(egui::PointerButton::Primary) {
         if let Some(origin) = press_origin {
             let (x, y) = view_transform.to_frame(origin);
-            if view.editor.pointer_down(x, y) == PointerFlow::Drafting {
+            if view
+                .editor
+                .pointer_down_with_scale(x, y, view_transform.scale)
+                == PointerFlow::Drafting
+            {
                 view.dirty = true;
             }
         }
@@ -2612,7 +3083,7 @@ fn interaction(
     if response.dragged_by(egui::PointerButton::Primary) {
         if let Some(position) = current_pos {
             let (x, y) = view_transform.to_frame(position);
-            view.editor.pointer_move(x, y);
+            view.editor.pointer_move_with_shift(x, y, shift);
         }
     }
     if response.drag_stopped_by(egui::PointerButton::Primary) && view.editor.pointer_up() {
@@ -2621,7 +3092,10 @@ fn interaction(
     if response.clicked() {
         if let Some(position) = pointer.interact_pos() {
             let (x, y) = view_transform.to_frame(position);
-            match view.editor.pointer_down(x, y) {
+            match view
+                .editor
+                .pointer_down_with_scale(x, y, view_transform.scale)
+            {
                 PointerFlow::Drafting => {
                     view.editor.pointer_up();
                 }

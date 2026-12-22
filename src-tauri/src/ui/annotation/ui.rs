@@ -14,7 +14,7 @@ use crate::annotate::Annotation;
 use crate::ui::design::{self, BadgeTone};
 use crate::ui::theme::Palette;
 
-use super::editor::{bounds_of, AnnotationEditor, STICKER_SIZES};
+use super::editor::{bounds_of, handle_points, AnnotationEditor, STICKER_SIZES};
 use super::registry::{self, ToolId, ToolMode};
 
 /// 帧坐标 → 屏幕坐标。
@@ -70,11 +70,25 @@ pub fn paint_annotations(
     selection: Option<(usize, Color32)>,
     scale: f32,
 ) {
+    paint_annotations_with_options(painter, view, ops, draft, selection, scale, false);
+}
+
+/// 分层绘制图元列表：`skip_pixel_ops` 为真时跳过已由 `annotate::raster` 烘焙进底图纹理的
+/// 像素类图元（马赛克/模糊/放大镜/擦除），避免灰色占位块遮盖真实像素效果。
+pub fn paint_annotations_with_options(
+    painter: &Painter,
+    view: FrameView,
+    ops: &[Annotation],
+    draft: Option<&Annotation>,
+    selection: Option<(usize, Color32)>,
+    scale: f32,
+    skip_pixel_ops: bool,
+) {
     for op in ops {
-        paint_annotation(painter, view, op, scale, false);
+        paint_annotation_ex(painter, view, op, scale, false, skip_pixel_ops);
     }
     if let Some(draft) = draft {
-        paint_annotation(painter, view, draft, scale, true);
+        paint_annotation_ex(painter, view, draft, scale, true, skip_pixel_ops);
     }
     if let Some((index, color)) = selection {
         if let Some(op) = ops.get(index) {
@@ -83,13 +97,28 @@ pub fn paint_annotations(
     }
 }
 
-/// 选中框：虚线包围盒 + 四角微圆点手柄（帧坐标经 `FrameView` 映射）。
+/// 选中框：矢量端点或四角可拖拽缩放手柄（与 `editor::handle_points` 坐标同源）。
 fn paint_selection_box(painter: &Painter, view: FrameView, op: &Annotation, color: Color32) {
+    let handles = handle_points(op);
+    let stroke = Stroke::new(1.25, color);
+    if matches!(op, Annotation::Arrow { .. } | Annotation::Line { .. }) && handles.len() == 2 {
+        let p0 = view.to_screen(handles[0].1 .0, handles[0].1 .1);
+        let p1 = view.to_screen(handles[1].1 .0, handles[1].1 .1);
+        painter.extend(egui::Shape::dashed_line(&[p0, p1], stroke, 5.0, 3.5));
+        for (_, (hx, hy)) in handles {
+            let pos = view.to_screen(hx, hy);
+            painter.circle(pos, 4.5, Color32::WHITE, Stroke::new(1.5, color));
+        }
+        return;
+    }
     let Some((x, y, width, height)) = bounds_of(op) else {
         return;
     };
-    let rect = view.rect(x, y, width, height).expand(4.0);
-    let stroke = Stroke::new(1.25, color);
+    let rect = if handles.is_empty() {
+        view.rect(x, y, width, height).expand(4.0)
+    } else {
+        view.rect(x, y, width, height)
+    };
     let edges = [
         (rect.left_top(), rect.right_top()),
         (rect.right_top(), rect.right_bottom()),
@@ -99,23 +128,50 @@ fn paint_selection_box(painter: &Painter, view: FrameView, op: &Annotation, colo
     for (from, to) in edges {
         painter.extend(egui::Shape::dashed_line(&[from, to], stroke, 5.0, 3.5));
     }
-    for corner in [
-        rect.left_top(),
-        rect.right_top(),
-        rect.right_bottom(),
-        rect.left_bottom(),
-    ] {
-        painter.circle(corner, 3.0, Color32::WHITE, Stroke::new(1.25, color));
+    for (_, (hx, hy)) in handles {
+        let pos = view.to_screen(hx, hy);
+        painter.circle(pos, 4.5, Color32::WHITE, Stroke::new(1.5, color));
     }
 }
 
+fn sticker_texture(ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
+    let cache_id = egui::Id::unique(("cropmark-sticker-tex", id));
+    if let Some(handle) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(cache_id)) {
+        return Some(handle);
+    }
+    let img = crate::annotate::stickers::image(id)?;
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [img.width() as usize, img.height() as usize],
+        img.as_raw(),
+    );
+    let handle = ctx.load_texture(
+        format!("cropmark-sticker-{id}"),
+        color_image,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|data| data.insert_temp(cache_id, handle.clone()));
+    Some(handle)
+}
+
 /// 单个图元的屏幕呈现。`preview` 为进行中草稿（略透明）。
+#[allow(dead_code)]
 pub fn paint_annotation(
     painter: &Painter,
     view: FrameView,
     op: &Annotation,
     scale: f32,
     preview: bool,
+) {
+    paint_annotation_ex(painter, view, op, scale, preview, false);
+}
+
+fn paint_annotation_ex(
+    painter: &Painter,
+    view: FrameView,
+    op: &Annotation,
+    scale: f32,
+    preview: bool,
+    skip_pixel_ops: bool,
 ) {
     let alpha = if preview { 190 } else { 255 };
     match op {
@@ -172,14 +228,20 @@ pub fn paint_annotation(
             height,
             color: hex,
             stroke_width: sw,
+            filled,
         } => {
             let rect = view.rect(*x, *y, *width, *height);
-            painter.rect_stroke(
-                rect,
-                0.0,
-                Stroke::new(stroke_width(*sw, scale), faint(color(hex), alpha)),
-                StrokeKind::Middle,
-            );
+            let tint = faint(color(hex), alpha);
+            if *filled {
+                painter.rect_filled(rect, 0.0, tint);
+            } else {
+                painter.rect_stroke(
+                    rect,
+                    0.0,
+                    Stroke::new(stroke_width(*sw, scale), tint),
+                    StrokeKind::Middle,
+                );
+            }
         }
         Annotation::Ellipse {
             x,
@@ -188,21 +250,36 @@ pub fn paint_annotation(
             height,
             color: hex,
             stroke_width: sw,
+            filled,
         } => {
             let samples = 48;
-            let points: Vec<Pos2> = (0..=samples)
-                .map(|index| {
-                    let angle = std::f64::consts::TAU * f64::from(index) / f64::from(samples);
-                    view.to_screen(
-                        x + width / 2.0 + width / 2.0 * angle.cos(),
-                        y + height / 2.0 + height / 2.0 * angle.sin(),
-                    )
-                })
-                .collect();
-            painter.add(egui::Shape::line(
-                points,
-                Stroke::new(stroke_width(*sw, scale), faint(color(hex), alpha)),
-            ));
+            let tint = faint(color(hex), alpha);
+            if *filled {
+                let points: Vec<Pos2> = (0..samples)
+                    .map(|index| {
+                        let angle = std::f64::consts::TAU * f64::from(index) / f64::from(samples);
+                        view.to_screen(
+                            x + width / 2.0 + width / 2.0 * angle.cos(),
+                            y + height / 2.0 + height / 2.0 * angle.sin(),
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(points, tint, Stroke::NONE));
+            } else {
+                let points: Vec<Pos2> = (0..=samples)
+                    .map(|index| {
+                        let angle = std::f64::consts::TAU * f64::from(index) / f64::from(samples);
+                        view.to_screen(
+                            x + width / 2.0 + width / 2.0 * angle.cos(),
+                            y + height / 2.0 + height / 2.0 * angle.sin(),
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(
+                    points,
+                    Stroke::new(stroke_width(*sw, scale), tint),
+                ));
+            }
         }
         Annotation::Mosaic {
             x,
@@ -212,6 +289,17 @@ pub fn paint_annotation(
             block,
         } => {
             let rect = view.rect(*x, *y, *width, *height);
+            if skip_pixel_ops {
+                if preview {
+                    painter.rect_stroke(
+                        rect,
+                        0.0,
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
+                        StrokeKind::Inside,
+                    );
+                }
+                return;
+            }
             painter.rect_filled(
                 rect,
                 0.0,
@@ -244,6 +332,17 @@ pub fn paint_annotation(
             ..
         } => {
             let rect = view.rect(*x, *y, *width, *height);
+            if skip_pixel_ops {
+                if preview {
+                    painter.rect_stroke(
+                        rect,
+                        2.0,
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
+                        StrokeKind::Inside,
+                    );
+                }
+                return;
+            }
             painter.rect_filled(
                 rect,
                 2.0,
@@ -319,6 +418,17 @@ pub fn paint_annotation(
             color: hex,
         } => {
             let rect = view.rect(*x, *y, *width, *height);
+            if skip_pixel_ops {
+                if preview {
+                    painter.rect_stroke(
+                        rect,
+                        0.0,
+                        Stroke::new(stroke_width(None, scale), faint(color(hex), alpha)),
+                        StrokeKind::Inside,
+                    );
+                }
+                return;
+            }
             painter.rect_filled(
                 rect,
                 4.0,
@@ -347,24 +457,46 @@ pub fn paint_annotation(
             size,
             color: hex,
         } => {
-            let rect = view.rect(*x, *y, *width, *height);
-            let tint = color(hex);
-            painter.rect_filled(rect, 8.0, faint(tint, 40));
-            painter.rect_stroke(
-                rect,
-                8.0,
-                Stroke::new(2.0, faint(tint, alpha)),
-                StrokeKind::Inside,
-            );
+            // 与 `annotate::raster::draw_bubble` 同源几何：圆角白底 + 左下指向尾尖 + 描边 + 自动换行文本。
+            let (nx, nw) = if *width < 0.0 {
+                (*x + *width, -*width)
+            } else {
+                (*x, *width)
+            };
+            let (ny, nh) = if *height < 0.0 {
+                (*y + *height, -*height)
+            } else {
+                (*y, *height)
+            };
+            let rect = view.rect(nx, ny, nw, nh);
+            let tint = faint(color(hex), alpha);
+            let white = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+            let radius = ((nw.min(nh) * 0.22).clamp(4.0, 18.0) as f32 * scale).clamp(2.0, 48.0);
+            let tail = (nh * 0.45).clamp(10.0, 40.0);
+            let base_left = view.to_screen(nx + nw * 0.14, ny + nh);
+            let base_right = view.to_screen(nx + nw * 0.42, ny + nh);
+            let apex = view.to_screen(nx - tail * 0.35, ny + nh + tail);
+            let thickness = stroke_width(None, scale);
+            painter.add(egui::Shape::convex_polygon(
+                vec![apex, base_left, base_right],
+                white,
+                Stroke::NONE,
+            ));
+            painter.rect_filled(rect, radius, white);
+            painter.line_segment([base_left, apex], Stroke::new(thickness, tint));
+            painter.line_segment([apex, base_right], Stroke::new(thickness, tint));
             if !text.trim().is_empty() {
+                let padding = ((*size as f32 * 0.6).max(8.0) * scale).max(4.0);
                 let galley = painter.layout(
                     text.clone(),
                     FontId::proportional((*size as f32 * scale).clamp(9.0, 96.0)),
-                    faint(tint, alpha),
-                    (rect.width() - 12.0).max(10.0),
+                    tint,
+                    (rect.width() - padding * 2.0).max(10.0),
                 );
-                painter.galley(rect.left_top() + Vec2::new(6.0, 5.0), galley, tint);
+                let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+                clipped.galley(rect.left_top() + Vec2::splat(padding), galley, tint);
             }
+            painter.rect_stroke(rect, radius, Stroke::new(thickness, tint), StrokeKind::Middle);
         }
         Annotation::Sticker {
             x,
@@ -374,14 +506,23 @@ pub fn paint_annotation(
             sticker,
         } => {
             let rect = view.rect(*x, *y, *width, *height);
-            let size = (rect.width().min(rect.height()) * 0.9).max(10.0);
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                registry::sticker_glyph(sticker),
-                FontId::proportional(size),
-                Color32::from_rgb(0xf5, 0x9e, 0x0b),
-            );
+            if let Some(handle) = sticker_texture(painter.ctx(), sticker) {
+                painter.image(
+                    handle.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::from_white_alpha(alpha),
+                );
+            } else {
+                let size = (rect.width().min(rect.height()) * 0.9).max(10.0);
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    registry::sticker_glyph(sticker),
+                    FontId::proportional(size),
+                    Color32::from_rgb(0xf5, 0x9e, 0x0b),
+                );
+            }
         }
         Annotation::Erase {
             x,
@@ -391,6 +532,17 @@ pub fn paint_annotation(
             color: fill,
         } => {
             let rect = view.rect(*x, *y, *width, *height);
+            if skip_pixel_ops {
+                if preview {
+                    painter.rect_stroke(
+                        rect,
+                        0.0,
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
+                        StrokeKind::Inside,
+                    );
+                }
+                return;
+            }
             let tint = fill
                 .as_deref()
                 .map(color)
@@ -409,12 +561,42 @@ pub fn paint_annotation(
             text,
             size,
             color: hex,
+            background,
         } => {
-            let tint = faint(color(hex), alpha);
-            let font = FontId::proportional((*size as f32 * scale).clamp(8.0, 128.0));
-            let mut position = view.to_screen(*x, *y);
+            let base_color = color(hex);
+            let tint = faint(base_color, alpha);
+            let px_size = (*size as f32 * scale).clamp(8.0, 128.0);
+            let font = FontId::proportional(px_size);
+            let start = view.to_screen(*x, *y);
+            let mut galleys = Vec::new();
+            let mut max_w = 0.0f32;
+            let mut total_h = 0.0f32;
             for line in text.split('\n') {
                 let galley = painter.layout_no_wrap(line.to_owned(), font.clone(), tint);
+                max_w = max_w.max(galley.size().x);
+                total_h += galley.size().y;
+                galleys.push(galley);
+            }
+            if *background && !text.trim().is_empty() {
+                let pad_x = (px_size * 0.32).max(4.0 * scale);
+                let pad_y = (px_size * 0.18).max(3.0 * scale);
+                let radius = (px_size * 0.22).clamp(4.0 * scale, 12.0 * scale);
+                let bg = crate::annotate::text_background_color([
+                    base_color.r(),
+                    base_color.g(),
+                    base_color.b(),
+                    255,
+                ]);
+                let bg_alpha = ((f32::from(bg[3]) * f32::from(alpha)) / 255.0).round() as u8;
+                let bg_color = Color32::from_rgba_unmultiplied(bg[0], bg[1], bg[2], bg_alpha);
+                let bg_rect = Rect::from_min_size(
+                    Pos2::new(start.x - pad_x, start.y - pad_y),
+                    Vec2::new(max_w.max(px_size * 0.5) + pad_x * 2.0, total_h + pad_y * 2.0),
+                );
+                painter.rect_filled(bg_rect, radius, bg_color);
+            }
+            let mut position = start;
+            for galley in galleys {
                 let height = galley.size().y;
                 painter.galley(position, galley, tint);
                 position.y += height;
@@ -597,6 +779,193 @@ fn color_swatch(
         .on_hover_text(aria_prefix.to_owned())
 }
 
+fn sticker_choice_button(ui: &mut Ui, id: &str, selected: bool) -> Response {
+    let label = registry::sticker_label(id);
+    let palette = Palette::from_ui(ui);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::RadioButton,
+            ui.is_enabled(),
+            selected,
+            label.clone(),
+        )
+    });
+    let fill = if selected {
+        palette.accent_soft
+    } else if response.hovered() {
+        palette.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if response.has_focus() {
+        Stroke::new(1.5, palette.accent)
+    } else if selected {
+        Stroke::new(1.0, palette.accent.gamma_multiply(0.55))
+    } else {
+        Stroke::NONE
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
+    if let Some(handle) = sticker_texture(ui.ctx(), id) {
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
+        ui.painter().image(
+            handle.id(),
+            icon_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            registry::sticker_glyph(id),
+            FontId::proportional(14.0),
+            palette.ink,
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+}
+
+fn custom_color_trigger(
+    ui: &mut Ui,
+    current_hex: &str,
+    open: bool,
+) -> Response {
+    let label = crate::i18n::t("preview.style.custom_color");
+    let palette = Palette::from_ui(ui);
+    let is_custom = !registry::STYLE_COLORS
+        .iter()
+        .any(|preset| preset.eq_ignore_ascii_case(current_hex));
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            open || is_custom,
+            label.clone(),
+        )
+    });
+    let painter = ui.painter();
+    let fill = if is_custom {
+        color(current_hex)
+    } else {
+        palette.panel
+    };
+    painter.circle_filled(rect.center(), 7.5, fill);
+    painter.circle_stroke(
+        rect.center(),
+        7.5,
+        Stroke::new(1.0, palette.line_strong),
+    );
+    if !is_custom {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "+",
+            FontId::proportional(11.0),
+            palette.ink,
+        );
+    }
+    if open || is_custom || response.hovered() || response.has_focus() {
+        let ring = if response.has_focus() || open {
+            palette.accent
+        } else if is_custom {
+            palette.ink
+        } else {
+            palette.muted
+        };
+        painter.circle_stroke(rect.center(), 10.0, Stroke::new(1.5, ring));
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+}
+
+fn custom_color_popover(
+    ui: &mut Ui,
+    anchor: Rect,
+    current_hex: &str,
+    draft_hex: &mut String,
+    open: &mut bool,
+) -> Option<String> {
+    if !*open {
+        return None;
+    }
+    let mut picked: Option<String> = None;
+    let palette = Palette::from_ui(ui);
+    let mut srgb = match crate::annotate::parse_hex_color(current_hex) {
+        Some([r, g, b, _]) => [r, g, b],
+        None => [0xe1, 0x1d, 0x48],
+    };
+    egui::Area::new(egui::Id::unique("preview-custom-color-popover"))
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(Pos2::new(anchor.center().x, anchor.top() - 10.0))
+        .constrain_to(ui.ctx().content_rect().shrink(8.0))
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            design::floating_island(ui)
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(210.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(crate::i18n::t("preview.style.custom_color"))
+                                .strong()
+                                .size(12.5)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if design::icon_button(ui, "close", &crate::i18n::t("preview.close"))
+                                .clicked()
+                            {
+                                *open = false;
+                            }
+                        });
+                    });
+                    let mut rgb_f = Color32::from_rgb(srgb[0], srgb[1], srgb[2]);
+                    if egui::color_picker::color_picker_color32(
+                        ui,
+                        &mut rgb_f,
+                        egui::color_picker::Alpha::Opaque,
+                    ) {
+                        srgb = [rgb_f.r(), rgb_f.g(), rgb_f.b()];
+                        let hex = format!("#{:02x}{:02x}{:02x}", srgb[0], srgb[1], srgb[2]);
+                        *draft_hex = hex.clone();
+                        picked = Some(hex);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let input = ui.add(
+                            egui::TextEdit::singleline(draft_hex)
+                                .desired_width(110.0)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        if input.changed() {
+                            if let Some([r, g, b, _]) =
+                                crate::annotate::parse_hex_color(draft_hex.trim())
+                            {
+                                picked = Some(format!("#{r:02x}{g:02x}{b:02x}"));
+                            }
+                        }
+                        if ui.button(crate::i18n::t("preview.crop.confirm")).clicked() {
+                            if let Some([r, g, b, _]) =
+                                crate::annotate::parse_hex_color(draft_hex.trim())
+                            {
+                                picked = Some(format!("#{r:02x}{g:02x}{b:02x}"));
+                            }
+                            *open = false;
+                        }
+                    });
+                });
+        });
+    picked
+}
+
 fn capsule_divider(ui: &mut Ui) {
     let palette = Palette::from_ui(ui);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 20.0), Sense::hover());
@@ -773,6 +1142,24 @@ fn selected_style_panel_ui(
                 if color_swatch(ui, preset, active, &color_prefix).clicked()
                     && editor.set_selected_color(preset)
                 {
+                    editor.custom_color_open = false;
+                    changed = true;
+                }
+            }
+            let trigger = custom_color_trigger(ui, current_color, editor.custom_color_open);
+            if trigger.clicked() {
+                editor.custom_color_open = !editor.custom_color_open;
+                editor.custom_color_input = current_color.to_owned();
+                editor.mark_dirty();
+            }
+            if let Some(hex) = custom_color_popover(
+                ui,
+                trigger.rect,
+                current_color,
+                &mut editor.custom_color_input,
+                &mut editor.custom_color_open,
+            ) {
+                if editor.set_selected_color(&hex) {
                     changed = true;
                 }
             }
@@ -793,16 +1180,60 @@ fn selected_style_panel_ui(
             }
         }
 
+        // 矩形/椭圆描边或填充样式就地切换
+        if let Annotation::Rect { filled, .. } | Annotation::Ellipse { filled, .. } = selected {
+            capsule_divider(ui);
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.outline"),
+                !*filled,
+                None,
+            )
+            .clicked()
+                && editor.set_selected_filled(false)
+            {
+                changed = true;
+            }
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.filled"),
+                *filled,
+                None,
+            )
+            .clicked()
+                && editor.set_selected_filled(true)
+            {
+                changed = true;
+            }
+        }
+
         // 字号就地修改
         if let Some(current_size) = annotation_text_size(selected) {
             capsule_divider(ui);
+            let logical_current = current_size / editor.text_scale_factor().max(1.0);
             for size in registry::STYLE_TEXT_SIZES {
-                let active = (current_size - size).abs() < f64::EPSILON;
+                let active = (logical_current - size).abs() < 1.5;
                 if design::choice(ui, &text_size_label(size), active, None).clicked()
                     && editor.set_selected_text_size(size)
                 {
                     changed = true;
                 }
+            }
+        }
+
+        // 文字背景底板开关
+        if let Annotation::Text { background, .. } = selected {
+            capsule_divider(ui);
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.text_bg"),
+                *background,
+                None,
+            )
+            .clicked()
+                && editor.set_selected_text_background(!*background)
+            {
+                changed = true;
             }
         }
 
@@ -952,9 +1383,7 @@ fn selected_style_panel_ui(
                 capsule_divider(ui);
                 for id in registry::STICKERS {
                     let active = sticker == id;
-                    if design::choice(ui, registry::sticker_glyph(id), active, None)
-                        .on_hover_text(registry::sticker_label(id))
-                        .clicked()
+                    if sticker_choice_button(ui, id, active).clicked()
                         && editor.set_selected_sticker(id)
                     {
                         changed = true;
@@ -1002,6 +1431,27 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                 let selected = editor.style.color.eq_ignore_ascii_case(preset);
                 if color_swatch(ui, preset, selected, &color_prefix).clicked() {
                     editor.style.color = preset.to_owned();
+                    editor.custom_color_open = false;
+                    editor.mark_dirty();
+                    changed = true;
+                }
+            }
+            let current_color = editor.style.color.clone();
+            let trigger = custom_color_trigger(ui, &current_color, editor.custom_color_open);
+            if trigger.clicked() {
+                editor.custom_color_open = !editor.custom_color_open;
+                editor.custom_color_input = current_color.clone();
+                editor.mark_dirty();
+            }
+            if let Some(hex) = custom_color_popover(
+                ui,
+                trigger.rect,
+                &current_color,
+                &mut editor.custom_color_input,
+                &mut editor.custom_color_open,
+            ) {
+                if !editor.style.color.eq_ignore_ascii_case(&hex) {
+                    editor.style.color = hex;
                     editor.mark_dirty();
                     changed = true;
                 }
@@ -1013,13 +1463,45 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
             if has_prev {
                 capsule_divider(ui);
             }
+            let effective_width = editor.style.width_value().unwrap_or(3.0);
             for width in registry::STYLE_WIDTHS {
-                let selected = editor.style.width_value() == Some(width);
+                let selected = (effective_width - width).abs() < f64::EPSILON;
                 if design::line_weight(ui, &width_label(width), selected, width as f32).clicked() {
                     editor.style.width = Some(width);
                     editor.mark_dirty();
                     changed = true;
                 }
+            }
+            has_prev = true;
+        }
+
+        if matches!(tool, ToolId::Rect | ToolId::Ellipse) {
+            if has_prev {
+                capsule_divider(ui);
+            }
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.outline"),
+                !editor.rect_filled,
+                None,
+            )
+            .clicked()
+            {
+                editor.rect_filled = false;
+                editor.mark_dirty();
+                changed = true;
+            }
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.filled"),
+                editor.rect_filled,
+                None,
+            )
+            .clicked()
+            {
+                editor.rect_filled = true;
+                editor.mark_dirty();
+                changed = true;
             }
             has_prev = true;
         }
@@ -1039,11 +1521,67 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
             has_prev = true;
         }
 
+        if tool == ToolId::Text {
+            if has_prev {
+                capsule_divider(ui);
+            }
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.text_bg"),
+                editor.text_background,
+                None,
+            )
+            .clicked()
+            {
+                editor.text_background = !editor.text_background;
+                editor.mark_dirty();
+                changed = true;
+            }
+            has_prev = true;
+        }
+
         match tool {
+            ToolId::Mosaic => {
+                if has_prev {
+                    capsule_divider(ui);
+                }
+                if editor.mode == ToolMode::Blur {
+                    let mut sigma = editor.blur_sigma;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut sigma, 3.0..=48.0)
+                                .text(crate::i18n::t("preview.tool.blur")),
+                        )
+                        .changed()
+                    {
+                        editor.blur_sigma = sigma;
+                        editor.mark_dirty();
+                        changed = true;
+                    }
+                } else {
+                    let mut block = editor.block;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut block, 4..=36)
+                                .text(crate::i18n::t("preview.tool.mosaic")),
+                        )
+                        .changed()
+                    {
+                        editor.block = block;
+                        editor.mark_dirty();
+                        changed = true;
+                    }
+                }
+            }
             ToolId::Number => {
                 if has_prev {
                     capsule_divider(ui);
                 }
+                design::status_badge(
+                    ui,
+                    &format!("#{}", editor.next_number()),
+                    BadgeTone::Accent,
+                );
                 let mut start = editor.style.number_start;
                 if ui
                     .add(egui::DragValue::new(&mut start).range(1..=999).speed(1))
@@ -1131,10 +1669,7 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                 }
                 for (index, id) in registry::STICKERS.iter().enumerate() {
                     let selected = editor.sticker == index;
-                    if design::choice(ui, registry::sticker_glyph(id), selected, None)
-                        .on_hover_text(registry::sticker_label(id))
-                        .clicked()
-                    {
+                    if sticker_choice_button(ui, id, selected).clicked() {
                         editor.sticker = index;
                         editor.mark_dirty();
                         changed = true;
