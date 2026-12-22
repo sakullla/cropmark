@@ -244,6 +244,20 @@ fn preview_job_matches_view(
     has_renderer && view_generation == Some(job_generation)
 }
 
+struct PinSaveOutcome {
+    name: String,
+    path: std::path::PathBuf,
+    last_dir: Option<String>,
+}
+
+/// 贴图后台异步任务结果（保存文件对话框 + 编码写盘不在 UI 线程阻塞）。
+enum PinJob {
+    Save {
+        label: String,
+        result: Result<Option<PinSaveOutcome>, String>,
+    },
+}
+
 /// 历史画廊后台任务结果：全图解码、复制、保存、贴图、再编辑与磁盘变更均不在 UI 线程阻塞。
 enum HistoryJob {
     StatusKey(&'static str),
@@ -409,6 +423,38 @@ fn take_capture_hidden_pins_to_restore(
     restored
 }
 
+/// 规划用户主动「隐藏/显示全部贴图」动作，与截屏前自动隐藏集 `capture_hidden` 严格隔离：
+/// - 隐藏时返回全部存活贴图键并置 `next_hidden = true`；
+/// - 显示时仅恢复未处于 `capture_hidden` 中的贴图键并置 `next_hidden = false`。
+fn plan_toggle_all_pins(
+    currently_hidden: bool,
+    keys: impl IntoIterator<Item = WindowKey>,
+    capture_hidden: &HashSet<WindowKey>,
+) -> (bool, Vec<WindowKey>) {
+    let next_hidden = !currently_hidden;
+    let mut targets: Vec<WindowKey> = keys
+        .into_iter()
+        .filter(|key| {
+            matches!(key, WindowKey::Pin(_))
+                && (next_hidden || !capture_hidden.contains(key))
+        })
+        .collect();
+    targets.sort();
+    (next_hidden, targets)
+}
+
+/// 将独立小贴图右键菜单浮层位置钳制在显示器工作区内，避免屏幕边缘裁切。
+fn clamp_menu_origin(
+    anchor: (f64, f64),
+    menu_size: (f64, f64),
+    work: (f64, f64, f64, f64),
+) -> (f64, f64) {
+    let (wx, wy, ww, wh) = work;
+    let max_x = wx + (ww - menu_size.0).max(0.0);
+    let max_y = wy + (wh - menu_size.1).max(0.0);
+    (anchor.0.clamp(wx, max_x), anchor.1.clamp(wy, max_y))
+}
+
 /// 抓取前后隐藏产品窗：始终隐藏复用，不因窗口规格的 `Destroy` 而销毁。
 fn disposal_for_capture_hide(_key: WindowKey) -> WindowDisposal {
     WindowDisposal::Hide
@@ -548,6 +594,13 @@ struct NativeApp {
     /// R2: 本次截屏前由 `PinCaptureHide(true)` 隐藏的贴图集合，与用户主动隐藏隔离；
     /// 截屏结束/取消收到 `PinCaptureHide(false)` 后仅恢复本集合内仍存活的贴图。
     capture_hidden_pins: HashSet<WindowKey>,
+    /// R4: 用户主动「隐藏全部贴图」状态，与截屏前自动隐藏严格隔离。
+    pins_user_hidden: bool,
+    /// R4: 当前独立小贴图右键菜单关联的目标贴图 label 与焦点状态。
+    pin_menu_target: Option<String>,
+    pin_menu_focused: bool,
+    /// R4: 贴图异步保存后台任务结果队列。
+    pin_jobs: Arc<Mutex<Vec<PinJob>>>,
     /// 预览后台任务结果队列（每项附带会话 generation 校验，避免跨会话覆写）。
     preview_jobs: Arc<Mutex<Vec<PreviewJobEntry>>>,
     /// OCR 后台识别代际与取消标志：取消或重启识别后忽略过期阶段与结果。
@@ -622,6 +675,10 @@ impl NativeApp {
             repaint_deadlines: BTreeMap::new(),
             pin_placements: HashMap::new(),
             capture_hidden_pins: HashSet::new(),
+            pins_user_hidden: false,
+            pin_menu_target: None,
+            pin_menu_focused: false,
+            pin_jobs: Arc::new(Mutex::new(Vec::new())),
             preview_jobs: Arc::new(Mutex::new(Vec::new())),
             ocr_job_id: 0,
             ocr_cancel: None,
@@ -780,6 +837,9 @@ impl NativeApp {
         state.recording_active =
             crate::capture::session::recording_active(&crate::capture::CaptureHost);
         state.click_through = crate::pin::has_click_through();
+        state.has_closed_pins = crate::pin::has_closed_pins();
+        state.pin_count = crate::pin::native_pin_count();
+        state.pins_hidden = self.pins_user_hidden;
         state.known_update = self.known_update.clone();
         menu::set_state(state.clone());
         state
@@ -838,6 +898,9 @@ impl NativeApp {
         state.recording_active =
             crate::capture::session::recording_active(&crate::capture::CaptureHost);
         state.click_through = crate::pin::has_click_through();
+        state.has_closed_pins = crate::pin::has_closed_pins();
+        state.pin_count = crate::pin::native_pin_count();
+        state.pins_hidden = self.pins_user_hidden;
         state.known_update = self.known_update.clone();
         menu::set_state(state.clone());
         let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
@@ -1078,11 +1141,10 @@ impl NativeApp {
         if let Some((width, height)) = spec.min_size {
             attributes = attributes.with_min_inner_size(LogicalSize::new(width, height));
         }
-        // 贴图最小尺寸由 1x 逻辑尺寸动态决定；固定值会压制小图的 1:1/最小缩放。
+        // 贴图最小尺寸由 1x 逻辑尺寸（或折叠态 64×64）动态决定；固定值会压制小图的 1:1/最小缩放。
         if matches!(key, WindowKey::Pin(_)) {
             if let Some(pin) = crate::pin::native_pin(key.label().as_ref()) {
-                let (width, height) =
-                    crate::pin::pin_min_size(pin.state.logical_width, pin.state.logical_height);
+                let (width, height) = crate::pin::pin_min_size_for_state(&pin.state);
                 attributes = attributes.with_min_inner_size(LogicalSize::new(width, height));
             }
         }
@@ -1176,6 +1238,9 @@ impl NativeApp {
             window_effects::apply_pin_effects(&window);
             self.seed_pin_view(key);
         }
+        if key == WindowKey::PinMenu {
+            window_effects::apply_pin_effects(&window);
+        }
         if key == WindowKey::Preview {
             self.seed_preview_view(key);
         }
@@ -1202,7 +1267,10 @@ impl NativeApp {
                 center_on_current_monitor(&window);
             }
         } else if placement.is_none()
-            && !matches!(key, WindowKey::Pin(_) | WindowKey::RecordOverlay)
+            && !matches!(
+                key,
+                WindowKey::Pin(_) | WindowKey::PinMenu | WindowKey::RecordOverlay
+            )
             && !(key == WindowKey::Scroll && crate::ui::scroll::placement().is_some())
             && !(key == WindowKey::RecordControl && crate::ui::record::control_bounds().is_some())
         {
@@ -1235,12 +1303,14 @@ impl NativeApp {
         };
         let frame = crate::pin::native_frame(&label).ok();
         let count = crate::pin::native_pin_count();
+        let has_closed = crate::pin::has_closed_pins();
         let options =
             crate::pin::native_options(self.settings.pin.restore, crate::context::tray_available());
         if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
             view.set_state(pin.state);
             view.set_options(options);
             view.set_pin_count(count);
+            view.set_has_closed_pins(has_closed);
             if let Some(frame) = frame {
                 view.set_frame(frame);
             }
@@ -1248,7 +1318,7 @@ impl NativeApp {
         self.request_redraw(key);
     }
 
-    /// 只同步状态（编组/穿透/缩放），不重拉像素。
+    /// 只同步状态（编组/穿透/缩放/缩略图），不重拉像素。
     fn refresh_pin_view(&mut self, label: &str) {
         let Some(key) = WindowKey::from_label(label) else {
             return;
@@ -1257,9 +1327,11 @@ impl NativeApp {
             return;
         };
         let count = crate::pin::native_pin_count();
+        let has_closed = crate::pin::has_closed_pins();
         if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
             view.set_state(pin.state);
             view.set_pin_count(count);
+            view.set_has_closed_pins(has_closed);
         }
         self.request_redraw(key);
     }
@@ -1274,9 +1346,11 @@ impl NativeApp {
         };
         let frame = crate::pin::native_frame(label).ok();
         let count = crate::pin::native_pin_count();
+        let has_closed = crate::pin::has_closed_pins();
         if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
             view.set_state(pin.state);
             view.set_pin_count(count);
+            view.set_has_closed_pins(has_closed);
             if let Some(frame) = frame {
                 view.set_frame(frame);
             }
@@ -1294,7 +1368,7 @@ impl NativeApp {
         }
     }
 
-    /// 把核心几何应用到窗口：位置 + 逻辑尺寸。缩放/旋转/编组联动共用。
+    /// 把核心几何应用到窗口：位置 + 逻辑尺寸。缩放/旋转/缩略图/编组联动共用。
     fn apply_pin_geometry(&self, pin: &crate::pin::NativePin) {
         let Some(key) = WindowKey::from_label(pin.label()) else {
             return;
@@ -1304,8 +1378,7 @@ impl NativeApp {
         };
         let window = renderer.window();
         window.set_outer_position(LogicalPosition::new(pin.position.0, pin.position.1));
-        let (min_width, min_height) =
-            crate::pin::pin_min_size(pin.state.logical_width, pin.state.logical_height);
+        let (min_width, min_height) = crate::pin::pin_min_size_for_state(&pin.state);
         window.set_min_inner_size(Some(LogicalSize::new(min_width, min_height)));
         let _ = window.request_inner_size(LogicalSize::new(
             pin.state.window_width,
@@ -1332,13 +1405,19 @@ impl NativeApp {
                 size: (pin.state.window_width, pin.state.window_height),
             },
         );
-        if self.renderers.contains_key(&key) {
+        let result = if self.renderers.contains_key(&key) {
             self.apply_pin_geometry(&pin);
             self.seed_pin_view(key);
             self.reveal_window(event_loop, key);
-            return Ok(());
+            Ok(())
+        } else {
+            self.open_window(event_loop, key)
+        };
+        if result.is_ok() {
+            self.refresh_all_pin_views();
+            self.refresh_tray_click_through();
         }
-        self.open_window(event_loop, key)
+        result
     }
 
     /// 启动恢复：设置开启时从索引重建贴图并打开窗口；已关闭的贴图不在索引
@@ -1597,14 +1676,24 @@ impl NativeApp {
         let label = key.label().into_owned();
         let closed = crate::pin::native_close_pin(&label);
         if closed.is_empty() {
+            if self.pin_menu_target.as_deref() == Some(label.as_str()) {
+                self.close_window(event_loop, WindowKey::PinMenu);
+            }
             self.destroy_window(event_loop, key);
         } else {
             for closed_label in closed {
+                if self.pin_menu_target.as_deref() == Some(closed_label.as_str()) {
+                    self.close_window(event_loop, WindowKey::PinMenu);
+                }
                 if let Some(closed_key) = WindowKey::from_label(&closed_label) {
                     self.destroy_window(event_loop, closed_key);
                 }
             }
         }
+        if crate::pin::native_pin_count() == 0 {
+            self.pins_user_hidden = false;
+        }
+        self.refresh_all_pin_views();
         self.refresh_tray_click_through();
     }
 
@@ -1656,7 +1745,14 @@ impl NativeApp {
             self.finish_native_pin_edit();
             session::close_preview(&crate::capture::CaptureHost);
         }
+        if key == WindowKey::PinMenu {
+            self.pin_menu_target = None;
+            self.pin_menu_focused = false;
+        }
         if matches!(key, WindowKey::Pin(_)) {
+            if crate::pin::native_pin_count() == 0 {
+                self.pins_user_hidden = false;
+            }
             self.refresh_tray_click_through();
         }
         self.manager.closed(key);
@@ -2226,6 +2322,7 @@ impl NativeApp {
         });
         let toast_size = view.toast().and_then(|toast| toast.take_size_request());
         let record_size = view.record().and_then(|record| record.take_size_request());
+        let pin_menu_size = view.pin_menu().and_then(|menu| menu.take_size_request());
 
         if let Some(request) = outcome.request {
             match request {
@@ -2275,6 +2372,13 @@ impl NativeApp {
                 }
                 ViewRequest::Pin(commands) => {
                     self.handle_pin_commands(event_loop, key, commands);
+                }
+                ViewRequest::PinMenuCommand {
+                    target_label,
+                    command,
+                } => {
+                    self.close_window(event_loop, WindowKey::PinMenu);
+                    let _ = self.handle_pin_command(event_loop, &target_label, command);
                 }
                 ViewRequest::Preview(commands) => {
                     if key == WindowKey::Preview {
@@ -2338,6 +2442,28 @@ impl NativeApp {
                 let _ = renderer
                     .window()
                     .request_inner_size(LogicalSize::new(f64::from(size.x), f64::from(size.y)));
+            }
+        }
+        if let Some(size) = pin_menu_size {
+            if key == WindowKey::PinMenu {
+                let area = self.pin_work_area(event_loop);
+                if let Some(renderer) = self.renderers.get(&key) {
+                    let window = renderer.window();
+                    let _ = window.request_inner_size(LogicalSize::new(
+                        f64::from(size.x),
+                        f64::from(size.y),
+                    ));
+                    if let (Some(work), Ok(pos)) = (area, window.outer_position()) {
+                        let scale = window.scale_factor().max(f64::EPSILON);
+                        let logical = pos.to_logical::<f64>(scale);
+                        let clamped = clamp_menu_origin(
+                            (logical.x, logical.y),
+                            (f64::from(size.x), f64::from(size.y)),
+                            work,
+                        );
+                        window.set_outer_position(LogicalPosition::new(clamped.0, clamped.1));
+                    }
+                }
             }
         }
         if let Some(size) = record_size {
@@ -2480,8 +2606,47 @@ impl NativeApp {
                 self.finish_pin_note(label, result);
             }
             PinCommand::Save => {
-                let result = self.save_pin_frame(label);
-                self.finish_pin_note(label, result);
+                self.start_pin_save(label);
+            }
+            PinCommand::Ocr => {
+                self.begin_pin_ocr(label);
+            }
+            PinCommand::ToggleColorPicker => {
+                if let Some(key) = WindowKey::from_label(label) {
+                    if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
+                        view.toggle_color_picker();
+                    }
+                    self.request_redraw(key);
+                }
+            }
+            PinCommand::CopyColor(text) => match crate::clipboard::copy_text(&text) {
+                Ok(()) => {
+                    let msg = i18n::tp("toast.color_copied", &[("hex", &text)]);
+                    self.pin_note(label, msg.clone(), false);
+                    self.show_pin_toast(msg, super::toast::ToastTone::Success);
+                }
+                Err(_) => {
+                    let msg = i18n::t("toast.color_copy_failed");
+                    self.pin_note(label, msg.clone(), true);
+                    self.show_pin_toast(msg, super::toast::ToastTone::Danger);
+                }
+            },
+            PinCommand::ToggleThumbnail => match crate::pin::native_toggle_thumbnail(label) {
+                Ok(pin) => {
+                    let collapsed = pin.state.collapsed;
+                    self.apply_pin_geometry(&pin);
+                    self.refresh_pin_view(label);
+                    if !collapsed {
+                        self.pin_note(label, i18n::t("pin.note.expanded"), false);
+                    }
+                }
+                Err(error) => self.pin_note(label, error, true),
+            },
+            PinCommand::RestoreLastClosed => {
+                self.restore_last_closed_pin(event_loop);
+            }
+            PinCommand::OpenExternalMenu { local_pos } => {
+                self.open_external_pin_menu(event_loop, label, local_pos);
             }
             PinCommand::Rotate => match crate::pin::native_rotate_pin(label) {
                 Ok(pin) => {
@@ -3509,27 +3674,270 @@ impl NativeApp {
         }
     }
 
-    fn save_pin_frame(&mut self, label: &str) -> Result<String, String> {
-        let frame = crate::pin::native_frame(label)?;
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter(i18n::t("dialog.png_filter"), &["png"])
-            .set_file_name(crate::export::default_pin_file_name())
-            .set_title(i18n::t("dialog.save_pin_title"));
-        if let Some(directory) = self.settings.export.existing_directory() {
-            dialog = dialog.set_directory(directory);
+    fn push_pin_job(
+        queue: &Arc<Mutex<Vec<PinJob>>>,
+        proxy: &EventLoopProxy<NativeEvent>,
+        job: PinJob,
+    ) {
+        if let Ok(mut guard) = queue.lock() {
+            guard.push(job);
         }
-        let Some(path) = dialog.save_file() else {
-            return Ok(String::new());
+        wake_event_loop(proxy);
+    }
+
+    /// 贴图异步保存（R4）：使用 `rfd::AsyncFileDialog` + `spawn_blocking` 编码写盘，
+    /// 保存弹窗期间完全不阻塞其他贴图、预览与主中心交互，完成后发射带 `RevealFile` 的 Toast。
+    fn start_pin_save(&mut self, label: &str) {
+        let frame = match crate::pin::native_frame(label) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.pin_note(label, error, true);
+                return;
+            }
         };
-        let bytes =
-            crate::capture::buffer::encode_png(&frame).map_err(|error| error.user_message())?;
-        let written = crate::pin::native_write_png(&path, &bytes)?;
-        let name = written
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| i18n::t("pin.save_default_name"));
-        crate::capture::ui::show_saved_toast(&crate::capture::CaptureHost, &name, written);
-        Ok(i18n::tp("pin.note.saved", &[("name", &name)]))
+        let label_owned = label.to_owned();
+        let export_dir = self
+            .settings
+            .export
+            .existing_directory()
+            .map(std::path::Path::to_path_buf);
+        let queue = self.pin_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .add_filter(i18n::t("dialog.png_filter"), &["png"])
+                .set_file_name(crate::export::default_pin_file_name())
+                .set_title(i18n::t("dialog.save_pin_title"));
+            if let Some(directory) = export_dir {
+                dialog = dialog.set_directory(directory);
+            }
+            let result = if let Some(file) = dialog.save_file().await {
+                let target = crate::pin::ensure_png_extension(file.path().to_path_buf());
+                match crate::host::spawn_blocking(move || {
+                    let bytes = crate::capture::buffer::encode_png(&frame)
+                        .map_err(|error| error.user_message())?;
+                    let written = crate::pin::native_write_png(&target, &bytes)?;
+                    let name = written
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| i18n::t("pin.save_default_name"));
+                    let last_dir = written
+                        .parent()
+                        .map(|parent| parent.to_string_lossy().into_owned());
+                    Ok(Some(PinSaveOutcome {
+                        name,
+                        path: written,
+                        last_dir,
+                    }))
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(()) => Err(i18n::t("error.capture.thread_failed")),
+                }
+            } else {
+                Ok(None)
+            };
+            Self::push_pin_job(
+                &queue,
+                &proxy,
+                PinJob::Save {
+                    label: label_owned,
+                    result,
+                },
+            );
+        });
+    }
+
+    /// 取回贴图异步保存结果：更新导出目录记忆、发射带 `RevealFile` 的 Toast 与贴图内提示。
+    fn poll_pin_jobs(&mut self) {
+        let jobs = self
+            .pin_jobs
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        for job in jobs {
+            match job {
+                PinJob::Save { label, result } => match result {
+                    Ok(Some(PinSaveOutcome {
+                        name,
+                        path,
+                        last_dir,
+                    })) => {
+                        if let Some(dir) = last_dir {
+                            let mut next = self.settings.clone();
+                            next.export.last_dir = Some(dir);
+                            self.apply_settings(next, true);
+                        }
+                        crate::capture::ui::show_saved_toast(
+                            &crate::capture::CaptureHost,
+                            &name,
+                            path,
+                        );
+                        self.pin_note(&label, i18n::tp("pin.note.saved", &[("name", &name)]), false);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.pin_note(&label, error.clone(), true);
+                        self.show_pin_toast(error, super::toast::ToastTone::Danger);
+                    }
+                },
+            }
+        }
+    }
+
+    /// 贴图离线 OCR（R4）：提取当前贴图变换后帧，保留原贴图并直接打开离线 OCR 检视器。
+    fn begin_pin_ocr(&mut self, label: &str) {
+        let frame = match crate::pin::native_frame(label) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.pin_note(label, error, true);
+                return;
+            }
+        };
+        if let Err(error) =
+            crate::capture::open_pin_ocr_preview(&crate::capture::CaptureHost, frame)
+        {
+            self.pin_note(label, error.user_message(), true);
+        }
+    }
+
+    /// 小贴图右键/更多唤出独立浮层菜单 `WindowKey::PinMenu`（锚定点击点并钳制到屏幕工作区）。
+    fn open_external_pin_menu(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        label: &str,
+        local_pos: egui::Pos2,
+    ) {
+        let Some(pin) = crate::pin::native_pin(label) else {
+            return;
+        };
+        let color_picker_active = WindowKey::from_label(label)
+            .and_then(|key| self.views.get_mut(&key).and_then(WindowView::pin))
+            .is_some_and(|view| view.color_picker_active);
+        let anchor = (
+            pin.position.0 + f64::from(local_pos.x),
+            pin.position.1 + f64::from(local_pos.y),
+        );
+        let menu_size = (f64::from(super::pin::EXTERNAL_MENU_WIDTH), 460.0);
+        let position = match self.pin_work_area(event_loop) {
+            Some(work) => clamp_menu_origin(anchor, menu_size, work),
+            None => anchor,
+        };
+        self.pin_placements.insert(
+            WindowKey::PinMenu,
+            PinPlacement {
+                position,
+                size: menu_size,
+            },
+        );
+        self.pin_menu_target = Some(label.to_owned());
+        self.pin_menu_focused = false;
+        let open_result = if self.renderers.contains_key(&WindowKey::PinMenu) {
+            if let Some(renderer) = self.renderers.get(&WindowKey::PinMenu) {
+                renderer
+                    .window()
+                    .set_outer_position(LogicalPosition::new(position.0, position.1));
+            }
+            self.reveal_window(event_loop, WindowKey::PinMenu);
+            Ok(())
+        } else {
+            self.open_window(event_loop, WindowKey::PinMenu)
+        };
+        if let Err(error) = open_result {
+            log::warn!("open external pin menu failed: {error}");
+            return;
+        }
+        let options =
+            crate::pin::native_options(self.settings.pin.restore, crate::context::tray_available());
+        let count = crate::pin::native_pin_count();
+        let has_closed = crate::pin::has_closed_pins();
+        if let Some(menu) = self
+            .views
+            .get_mut(&WindowKey::PinMenu)
+            .and_then(WindowView::pin_menu)
+        {
+            menu.load(
+                label.to_owned(),
+                pin.state,
+                options,
+                count,
+                color_picker_active,
+                has_closed,
+            );
+        }
+        self.request_redraw(WindowKey::PinMenu);
+    }
+
+    /// 恢复最近关闭的贴图（R4）：从 `CLOSED_PINS` 栈顶重建贴图窗口，满员时给清晰提示不覆盖已有贴图。
+    fn restore_last_closed_pin(&mut self, event_loop: &ActiveEventLoop) {
+        let areas = self.monitor_areas(event_loop);
+        match crate::pin::native_restore_last_closed_pin(&areas) {
+            Ok(pin) => match self.open_pin_window(event_loop, pin) {
+                Ok(()) => {
+                    self.show_pin_toast(
+                        i18n::t("pin.note.restored"),
+                        super::toast::ToastTone::Success,
+                    );
+                }
+                Err(error) => {
+                    log::error!("restore closed pin window failed: {error}");
+                    self.show_pin_toast(
+                        i18n::tp("error.pin.window_create", &[("error", &error.to_string())]),
+                        super::toast::ToastTone::Danger,
+                    );
+                }
+            },
+            Err(message) => {
+                self.show_pin_toast(message, super::toast::ToastTone::Warning);
+            }
+        }
+        self.refresh_all_pin_views();
+        self.refresh_tray_click_through();
+    }
+
+    /// 一键隐藏/显示全部贴图（R4）：仅切换用户可见态，与截屏前自动隐藏 `capture_hidden_pins` 严格分离，
+    /// 保留 `STORE` 与持久化记录。
+    fn toggle_all_pins_visibility(&mut self, event_loop: &ActiveEventLoop) {
+        if self.renderers.contains_key(&WindowKey::PinMenu) {
+            self.close_window(event_loop, WindowKey::PinMenu);
+        }
+        if crate::pin::native_pin_count() == 0 {
+            self.pins_user_hidden = false;
+            self.refresh_tray_click_through();
+            return;
+        }
+        let (next_hidden, targets) = plan_toggle_all_pins(
+            self.pins_user_hidden,
+            self.renderers.keys().copied(),
+            &self.capture_hidden_pins,
+        );
+        self.pins_user_hidden = next_hidden;
+        for key in targets {
+            if let Some(renderer) = self.renderers.get(&key) {
+                if next_hidden {
+                    renderer.window().set_visible(false);
+                    crate::host::set_native_window_visible(key, false);
+                    self.manager.hidden(key);
+                    self.repaint_deadlines.remove(&key);
+                } else {
+                    renderer.window().set_window_level(WindowLevel::AlwaysOnTop);
+                    renderer.window().set_visible(true);
+                    crate::host::set_native_window_visible(key, true);
+                    self.manager.created(key);
+                    renderer.window().request_redraw();
+                }
+            }
+        }
+        self.show_pin_toast(
+            i18n::t(if next_hidden {
+                "pin.note.all_hidden"
+            } else {
+                "pin.note.all_shown"
+            }),
+            super::toast::ToastTone::Info,
+        );
+        self.refresh_tray_click_through();
     }
 
     fn apply_pin_click_through(&mut self, label: &str, enabled: bool) {
@@ -3604,7 +4012,7 @@ impl NativeApp {
         }
     }
 
-    /// 托盘「退出贴图穿透」/穿透状态变化后刷新菜单项。
+    /// 托盘贴图相关状态（穿透/恢复刚关闭/隐藏全部）变化后刷新菜单项。
     fn refresh_tray_click_through(&mut self) {
         let previous = menu::state();
         let mut state = MenuState::from_settings(&self.settings);
@@ -3612,6 +4020,9 @@ impl NativeApp {
         state.recording_active =
             crate::capture::session::recording_active(&crate::capture::CaptureHost);
         state.click_through = crate::pin::has_click_through();
+        state.has_closed_pins = crate::pin::has_closed_pins();
+        state.pin_count = crate::pin::native_pin_count();
+        state.pins_hidden = self.pins_user_hidden;
         state.known_update = self.known_update.clone();
         menu::set_state(state.clone());
         let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
@@ -4097,6 +4508,8 @@ impl NativeApp {
                     self.refresh_tray_click_through();
                 }
             }
+            MenuCommand::RestoreClosedPin => self.restore_last_closed_pin(event_loop),
+            MenuCommand::ToggleAllPins => self.toggle_all_pins_visibility(event_loop),
             MenuCommand::ClipboardPin => self.pin_from_clipboard(event_loop),
         }
     }
@@ -4126,6 +4539,7 @@ impl NativeApp {
             }
             UiCommand::Task(task) => {
                 task();
+                self.poll_pin_jobs();
                 self.poll_preview_jobs(event_loop);
                 self.poll_history_jobs(event_loop);
                 self.pump_feedback_requests(event_loop);
@@ -4482,6 +4896,14 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
                 self.close_window(event_loop, key);
             }
+            WindowEvent::Focused(true) if key == WindowKey::PinMenu => {
+                self.pin_menu_focused = true;
+            }
+            WindowEvent::Focused(false) if key == WindowKey::PinMenu => {
+                if self.pin_menu_focused {
+                    self.close_window(event_loop, WindowKey::PinMenu);
+                }
+            }
             WindowEvent::Focused(true) if matches!(key, WindowKey::Hub | WindowKey::History) => {
                 if key == WindowKey::Hub {
                     if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub) {
@@ -4540,7 +4962,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                         renderer.window().request_redraw();
                     }
                 }
-                // 窗口边缘/缩放手柄改变贴图尺寸：窗口尺寸即显示尺寸。
+                // 窗口边缘/缩放手柄改变贴图尺寸：严格锁定原始宽高比，偏差超过 1.5px 时回正 OS 窗口尺寸。
                 if let WindowKey::Pin(_) = key {
                     let label = key.label().into_owned();
                     let scale = self
@@ -4550,9 +4972,19 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                         .unwrap_or(1.0)
                         .max(f64::EPSILON);
                     let logical = size.to_logical::<f64>(scale);
-                    if crate::pin::native_resize_pin(&label, (logical.width, logical.height))
-                        .is_some()
+                    if let Some(pin) =
+                        crate::pin::native_resize_pin(&label, (logical.width, logical.height))
                     {
+                        if (pin.state.window_width - logical.width).abs() > 1.5
+                            || (pin.state.window_height - logical.height).abs() > 1.5
+                        {
+                            if let Some(renderer) = self.renderers.get(&key) {
+                                let _ = renderer.window().request_inner_size(LogicalSize::new(
+                                    pin.state.window_width,
+                                    pin.state.window_height,
+                                ));
+                            }
+                        }
                         self.refresh_pin_view(&label);
                     }
                 }
@@ -4609,6 +5041,10 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                     self.finish_native_pin_edit();
                     session::close_preview(&crate::capture::CaptureHost);
                 }
+                if key == WindowKey::PinMenu {
+                    self.pin_menu_target = None;
+                    self.pin_menu_focused = false;
+                }
                 // 系统销毁贴图窗口（显示器断开/合成器回收）按用户关闭处理：
                 // 清索引与内容，保证下次恢复不重现。主动关闭路径已先删状态，
                 // 这里对空 label 是 no-op。
@@ -4616,6 +5052,9 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                     let label = key.label().into_owned();
                     if crate::pin::native_pin(&label).is_some() {
                         let _ = crate::pin::native_close_pin(&label);
+                    }
+                    if crate::pin::native_pin_count() == 0 {
+                        self.pins_user_hidden = false;
                     }
                     self.refresh_tray_click_through();
                 }
@@ -4680,6 +5119,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
             }
             NativeEvent::RedrawAll => {
+                self.poll_pin_jobs();
                 self.poll_preview_jobs(event_loop);
                 self.poll_history_jobs(event_loop);
                 self.request_all_redraw();
@@ -4689,6 +5129,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // 事件循环醒来时的兜底：宿主也可能通过 `run_on_ui` 以外的路径投递。
+        self.poll_pin_jobs();
         self.poll_preview_jobs(event_loop);
         self.poll_history_jobs(event_loop);
         self.pump_feedback_requests(event_loop);
@@ -5770,5 +6211,48 @@ mod tests {
         assert_eq!(restored, vec![WindowKey::Pin(1)]);
         assert!(capture_hidden.is_empty());
         assert_eq!(manager.status(WindowKey::Pin(2)), Some(WindowStatus::Hidden));
+    }
+
+    #[test]
+    fn toggle_all_pins_is_isolated_from_capture_hidden_pins() {
+        let keys = [WindowKey::Pin(1), WindowKey::Pin(2), WindowKey::Hub];
+        let mut capture_hidden = HashSet::new();
+
+        // 1. 用户主动隐藏全部贴图。
+        let (hidden, targets) = plan_toggle_all_pins(false, keys, &capture_hidden);
+        assert!(hidden);
+        assert_eq!(targets, vec![WindowKey::Pin(1), WindowKey::Pin(2)]);
+
+        // 2. 截屏期间某张贴图恰好也在 capture_hidden 中：用户点显示全部时不越权提前显示它。
+        capture_hidden.insert(WindowKey::Pin(2));
+        let (hidden_after, shown_targets) = plan_toggle_all_pins(true, keys, &capture_hidden);
+        assert!(!hidden_after);
+        assert_eq!(shown_targets, vec![WindowKey::Pin(1)]);
+
+        // 3. 截屏结束后再恢复全部贴图，两张均可恢复。
+        capture_hidden.clear();
+        let (hidden_final, all_shown) = plan_toggle_all_pins(true, keys, &capture_hidden);
+        assert!(!hidden_final);
+        assert_eq!(all_shown, vec![WindowKey::Pin(1), WindowKey::Pin(2)]);
+    }
+
+    #[test]
+    fn clamp_menu_origin_keeps_external_pin_menu_inside_work_area() {
+        let work = (0.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(
+            clamp_menu_origin((100.0, 100.0), (256.0, 460.0), work),
+            (100.0, 100.0)
+        );
+        // 靠右下角极小贴图右键：自动拉回工作区内不裁切。
+        assert_eq!(
+            clamp_menu_origin((1900.0, 1060.0), (256.0, 460.0), work),
+            (1920.0 - 256.0, 1080.0 - 460.0)
+        );
+        // 负坐标副屏同样准确钳制。
+        let left_work = (-1920.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(
+            clamp_menu_origin((-2000.0, -40.0), (256.0, 460.0), left_work),
+            (-1920.0, 0.0)
+        );
     }
 }

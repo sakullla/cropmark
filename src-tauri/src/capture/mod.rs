@@ -196,6 +196,13 @@ pub fn open_pin_edit_preview(
     ui::open_preview(&host, &frame)
 }
 
+/// 贴图离线 OCR(R4):保留原贴图不回写、不关闭，装入预览会话并直接进入离线 OCR 检视器。
+pub fn open_pin_ocr_preview(host: &impl HostArg, frame: Frame) -> Result<(), CaptureError> {
+    let host = host.capture_host();
+    session::adopt_pin_ocr_frame(&host, frame.clone())?;
+    ui::open_preview(&host, &frame)
+}
+
 impl From<CaptureError> for String {
     fn from(value: CaptureError) -> Self {
         value.user_message()

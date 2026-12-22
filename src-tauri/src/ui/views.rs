@@ -18,7 +18,7 @@ use super::guide::{self, GuideOutcome, GuideView};
 use super::history::{self, HistoryCommand, HistoryOutcome, HistoryView};
 use super::hub::{self, HubOutcome, HubTab, HubView};
 use super::icons::{Icon, IconCache};
-use super::pin::{self as pin_view, PinCommand, PinOutcome, PinView};
+use super::pin::{self as pin_view, PinCommand, PinMenuOutcome, PinMenuView, PinOutcome, PinView};
 use super::preview::{self as preview_view, PreviewCommand, PreviewOutcome, PreviewView};
 use super::record::border::{self as record_border, BorderView};
 use super::record::{self as record_view, RecordCommand, RecordOutcome, RecordView};
@@ -39,6 +39,10 @@ pub enum ViewRequest {
     Settings(Vec<SettingsCommand>),
     History(Vec<HistoryCommand>),
     Pin(Vec<PinCommand>),
+    PinMenuCommand {
+        target_label: String,
+        command: PinCommand,
+    },
     Preview(Vec<PreviewCommand>),
     Scroll(Vec<ScrollCommand>),
     Record(Vec<RecordCommand>),
@@ -160,6 +164,7 @@ pub fn icon_for(key: WindowKey) -> Icon {
         WindowKey::Toast
         | WindowKey::CaptureDelay
         | WindowKey::CaptureError
+        | WindowKey::PinMenu
         | WindowKey::Pin(_) => Icon::Alert,
     }
 }
@@ -205,6 +210,7 @@ pub enum WindowView {
     Delay(DelayView),
     Error(ErrorView),
     Pin(PinView),
+    PinMenu(PinMenuView),
     Preview(PreviewView),
     Scroll(ScrollView),
     Record(RecordView),
@@ -229,6 +235,10 @@ impl WindowView {
             WindowKey::Toast => Self::Toast(ToastView::new()),
             WindowKey::CaptureDelay => Self::Delay(DelayView::new()),
             WindowKey::CaptureError => Self::Error(ErrorView::new()),
+            WindowKey::PinMenu => Self::PinMenu(PinMenuView::empty(crate::pin::native_options(
+                settings.pin.restore,
+                crate::context::tray_available(),
+            ))),
             WindowKey::Pin(slot) => Self::Pin(PinView::placeholder(
                 WindowKey::Pin(slot).label().into_owned(),
                 crate::pin::native_options(settings.pin.restore, crate::context::tray_available()),
@@ -261,6 +271,10 @@ impl WindowView {
                 settings.pin.restore,
                 crate::context::tray_available(),
             )),
+            Self::PinMenu(view) => view.set_options(crate::pin::native_options(
+                settings.pin.restore,
+                crate::context::tray_available(),
+            )),
             Self::Preview(view) => view.sync(settings),
             Self::Record(view) => view.set_settings(settings.recording),
             Self::Scroll(_) | Self::RecordBorder(_) => {}
@@ -280,6 +294,7 @@ impl WindowView {
             Self::Delay(view) => view.take_dirty(),
             Self::Error(view) => view.take_dirty(),
             Self::Pin(view) => view.take_dirty(),
+            Self::PinMenu(view) => view.take_dirty(),
             Self::Preview(view) => view.take_dirty(),
             Self::Scroll(view) => view.take_dirty(),
             Self::Record(view) => view.take_dirty(),
@@ -334,6 +349,13 @@ impl WindowView {
     pub fn pin(&mut self) -> Option<&mut PinView> {
         match self {
             Self::Pin(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn pin_menu(&mut self) -> Option<&mut PinMenuView> {
+        match self {
+            Self::PinMenu(view) => Some(view),
             _ => None,
         }
     }
@@ -432,6 +454,17 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
         WindowView::Pin(view) => match pin_view::pin_ui(root, view) {
             PinOutcome::None => None,
             PinOutcome::Commands(commands) => Some(ViewRequest::Pin(commands)),
+        },
+        WindowView::PinMenu(view) => match pin_view::pin_menu_ui(root, view) {
+            PinMenuOutcome::None => None,
+            PinMenuOutcome::Command {
+                target_label,
+                command,
+            } => Some(ViewRequest::PinMenuCommand {
+                target_label,
+                command,
+            }),
+            PinMenuOutcome::Close => Some(ViewRequest::Close(WindowKey::PinMenu)),
         },
         WindowView::Preview(view) => match preview_view::preview_ui(root, view) {
             PreviewOutcome::None => None,
@@ -744,6 +777,10 @@ mod tests {
         assert!(matches!(
             WindowView::new(WindowKey::Preview, &settings, theme),
             WindowView::Preview(_)
+        ));
+        assert!(matches!(
+            WindowView::new(WindowKey::PinMenu, &settings, theme),
+            WindowView::PinMenu(_)
         ));
         assert!(matches!(
             WindowView::new(WindowKey::Pin(2), &settings, theme),

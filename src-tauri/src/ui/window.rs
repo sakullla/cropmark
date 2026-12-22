@@ -26,12 +26,13 @@ pub enum WindowKey {
     Toast,
     CaptureDelay,
     CaptureError,
+    PinMenu,
     Pin(u32),
 }
 
 impl WindowKey {
     /// 非贴图窗口，按现有入口顺序排列。
-    pub const STANDARD: [Self; 11] = [
+    pub const STANDARD: [Self; 12] = [
         Self::Hub,
         Self::Settings,
         Self::Preview,
@@ -43,6 +44,7 @@ impl WindowKey {
         Self::Toast,
         Self::CaptureDelay,
         Self::CaptureError,
+        Self::PinMenu,
     ];
 
     /// 与旧 Tauri label 完全一致的稳定标识。
@@ -59,6 +61,7 @@ impl WindowKey {
             Self::Toast => Cow::Borrowed("toast"),
             Self::CaptureDelay => Cow::Borrowed("capture-delay"),
             Self::CaptureError => Cow::Borrowed("capture-error"),
+            Self::PinMenu => Cow::Borrowed("pin-menu"),
             Self::Pin(slot) => Cow::Owned(format!("{PIN_LABEL_PREFIX}{slot}")),
         }
     }
@@ -77,6 +80,7 @@ impl WindowKey {
             "toast" => Self::Toast,
             "capture-delay" => Self::CaptureDelay,
             "capture-error" => Self::CaptureError,
+            "pin-menu" => Self::PinMenu,
             _ => {
                 let slot = label.strip_prefix(PIN_LABEL_PREFIX)?;
                 return slot.parse().ok().map(Self::Pin);
@@ -93,6 +97,7 @@ impl WindowKey {
             Self::History => i18n::t("history.title"),
             Self::Guide => i18n::t("guide.title"),
             Self::Scroll => i18n::t("scroll.title"),
+            Self::PinMenu => i18n::t("pin.menu_label"),
             Self::Preview
             | Self::RecordControl
             | Self::RecordOverlay
@@ -243,6 +248,18 @@ impl WindowKey {
                 visible_on_all_workspaces: false,
                 close_behavior: CloseBehavior::Destroy,
             },
+            Self::PinMenu => WindowSpec {
+                initial_size: (256.0, 460.0),
+                min_size: None,
+                resizable: false,
+                decorations: false,
+                transparent: false,
+                always_on_top: true,
+                skip_taskbar: true,
+                focus_on_create: true,
+                visible_on_all_workspaces: true,
+                close_behavior: CloseBehavior::Destroy,
+            },
             Self::Pin(_) => WindowSpec {
                 initial_size: (1.0, 1.0),
                 // 贴图最小尺寸由核心按 1x 逻辑尺寸 × MIN_ZOOM 动态计算（见
@@ -272,6 +289,7 @@ impl WindowKey {
                 | Self::RecordOverlay
                 | Self::Toast
                 | Self::CaptureDelay
+                | Self::PinMenu
                 | Self::Pin(_)
         )
     }
@@ -284,7 +302,7 @@ impl WindowKey {
             Self::Guide => "guide",
             Self::Preview | Self::CaptureDelay | Self::CaptureError => "capture",
             Self::Scroll | Self::RecordControl | Self::RecordOverlay => "capture",
-            Self::Toast | Self::Pin(_) => "alert",
+            Self::Toast | Self::PinMenu | Self::Pin(_) => "alert",
         }
     }
 }

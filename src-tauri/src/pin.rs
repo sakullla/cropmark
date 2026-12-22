@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -13,6 +14,10 @@ use crate::pin_store::{self, PinRecord};
 /// 同时存在的贴图上限:标签 pin-1..pin-N 轮转复用空闲槽位。
 pub const PIN_MAX: usize = 8;
 pub const PIN_LABEL_PREFIX: &str = "pin-";
+/// 缩略图折叠模式边长（逻辑像素）。
+pub const PIN_THUMBNAIL_SIZE: f64 = 64.0;
+/// 最近关闭贴图恢复栈上限（会话内保留，不落盘）。
+pub const CLOSED_PIN_CAP: usize = 8;
 /// 缩放上下限:与前端滚轮步进一致,越界在 Rust 侧钳制。
 pub const MIN_ZOOM: f64 = 0.2;
 pub const MAX_ZOOM: f64 = 5.0;
@@ -22,6 +27,40 @@ pub const MAX_ZOOM: f64 = 5.0;
 pub(crate) fn pin_min_size(logical_width: f64, logical_height: f64) -> (f64, f64) {
     let min = |logical: f64| (logical * MIN_ZOOM).floor().max(1.0);
     (min(logical_width), min(logical_height))
+}
+
+/// 按当前贴图状态返回最小尺寸：缩略图折叠态允许收至 64×64，展开态沿用 [`pin_min_size`]。
+pub(crate) fn pin_min_size_for_state(state: &PinState) -> (f64, f64) {
+    if state.collapsed {
+        (PIN_THUMBNAIL_SIZE, PIN_THUMBNAIL_SIZE)
+    } else {
+        pin_min_size(state.logical_width, state.logical_height)
+    }
+}
+
+/// 拖拽缩放时的严格等比联算（纯函数，可单测）：按相对变化更大的轴推导缩放倍率，
+/// 钳制到 `[MIN_ZOOM, MAX_ZOOM]` 后按原始宽高比还原目标宽高，消除拉伸变形。
+pub(crate) fn aspect_locked_size(
+    logical_width: f64,
+    logical_height: f64,
+    current_width: f64,
+    current_height: f64,
+    requested_width: f64,
+    requested_height: f64,
+) -> (f64, f64) {
+    let lw = logical_width.max(f64::EPSILON);
+    let lh = logical_height.max(f64::EPSILON);
+    let cw = current_width.max(f64::EPSILON);
+    let ch = current_height.max(f64::EPSILON);
+    let dw_rel = ((requested_width - cw) / cw).abs();
+    let dh_rel = ((requested_height - ch) / ch).abs();
+    let raw_zoom = if dw_rel >= dh_rel {
+        requested_width / lw
+    } else {
+        requested_height / lh
+    };
+    let zoom = raw_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+    ((lw * zoom).max(1.0), (lh * zoom).max(1.0))
 }
 
 /// 透明度下限:0 会让贴图完全不可见且难以再选中。
@@ -75,6 +114,10 @@ struct PinEntry {
     text: Option<String>,
     /// 穿透是会话内状态:不持久化,重启后一律恢复为可交互。
     click_through: bool,
+    /// 缩略图折叠态（会话内状态，不改动 pin_store v1 架构）：持久化仍记录展开态几何。
+    collapsed: bool,
+    expanded_size: Option<(f64, f64)>,
+    expanded_position: Option<(f64, f64)>,
     /// 内容版本自增,用于判断哪些贴图的 PNG 需要重写。
     content_seq: u64,
     /// 已落盘的 content_seq。
@@ -107,18 +150,32 @@ impl PinEntry {
             group: None,
             text: None,
             click_through: false,
+            collapsed: false,
+            expanded_size: None,
+            expanded_position: None,
             content_seq: 1,
             persisted_seq: 0,
         }
     }
 
     fn record(&self) -> PinRecord {
+        let (x, y) = if self.collapsed {
+            self.expanded_position.unwrap_or(self.position)
+        } else {
+            self.position
+        };
+        let (width, height) = if self.collapsed {
+            self.expanded_size
+                .unwrap_or((self.window_width, self.window_height))
+        } else {
+            (self.window_width, self.window_height)
+        };
         PinRecord {
             id: self.id.clone(),
-            x: self.position.0,
-            y: self.position.1,
-            width: self.window_width,
-            height: self.window_height,
+            x,
+            y,
+            width,
+            height,
             scale: self.scale,
             rotation: self.rotation,
             flip_h: self.flip_h,
@@ -129,13 +186,97 @@ impl PinEntry {
     }
 
     fn zoom(&self) -> f64 {
-        self.window_width / self.logical_width.max(f64::EPSILON)
+        let w = if self.collapsed {
+            self.expanded_size
+                .map(|(w, _)| w)
+                .unwrap_or(self.window_width)
+        } else {
+            self.window_width
+        };
+        w / self.logical_width.max(f64::EPSILON)
+    }
+}
+
+/// 最近关闭贴图的会话内恢复快照（保存原像素、几何与变换，有界保留）。
+#[derive(Debug, Clone)]
+struct ClosedPinSnapshot {
+    frame: Frame,
+    text: Option<String>,
+    logical_width: f64,
+    logical_height: f64,
+    position: LogicalPoint,
+    window_width: f64,
+    window_height: f64,
+    rotation: u32,
+    flip_h: bool,
+    flip_v: bool,
+    opacity: f32,
+}
+
+impl ClosedPinSnapshot {
+    fn from_entry(entry: &PinEntry) -> Self {
+        let position = if entry.collapsed {
+            entry.expanded_position.unwrap_or(entry.position)
+        } else {
+            entry.position
+        };
+        let (window_width, window_height) = if entry.collapsed {
+            entry
+                .expanded_size
+                .unwrap_or((entry.window_width, entry.window_height))
+        } else {
+            (entry.window_width, entry.window_height)
+        };
+        Self {
+            frame: source_frame(entry),
+            text: entry.text.clone(),
+            logical_width: entry.logical_width,
+            logical_height: entry.logical_height,
+            position,
+            window_width,
+            window_height,
+            rotation: entry.rotation,
+            flip_h: entry.flip_h,
+            flip_v: entry.flip_v,
+            opacity: entry.opacity,
+        }
     }
 }
 
 /// 按槽位保存的源图与状态仓库。
 static STORE: Mutex<[Option<PinEntry>; PIN_MAX]> =
     Mutex::new([None, None, None, None, None, None, None, None]);
+
+/// 会话内最近关闭贴图栈（尾部为最新关闭，超上限从头部淘汰最旧）。
+static CLOSED_PINS: Mutex<VecDeque<ClosedPinSnapshot>> = Mutex::new(VecDeque::new());
+
+fn with_closed_pins<R>(f: impl FnOnce(&mut VecDeque<ClosedPinSnapshot>) -> R) -> R {
+    let mut guard = CLOSED_PINS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut guard)
+}
+
+fn push_closed_pin(entry: &PinEntry) {
+    let snapshot = ClosedPinSnapshot::from_entry(entry);
+    with_closed_pins(|stack| {
+        while stack.len() >= CLOSED_PIN_CAP {
+            stack.pop_front();
+        }
+        stack.push_back(snapshot);
+    });
+}
+
+/// 是否存在可恢复的最近关闭贴图。
+pub fn has_closed_pins() -> bool {
+    with_closed_pins(|stack| !stack.is_empty())
+}
+
+/// 当前可恢复的最近关闭贴图数量。
+#[allow(dead_code)]
+pub fn closed_pin_count() -> usize {
+    with_closed_pins(|stack| stack.len())
+}
 
 fn with_store<R>(f: impl FnOnce(&mut [Option<PinEntry>; PIN_MAX]) -> R) -> R {
     let mut guard = STORE
@@ -300,7 +441,7 @@ fn replace_source_content(entry: &mut PinEntry, rendered: Frame) {
 }
 
 /// 保存路径统一为 PNG 后缀:无扩展名追加,其它扩展名替换,避免内容与名称不符。
-fn ensure_png_extension(path: PathBuf) -> PathBuf {
+pub(crate) fn ensure_png_extension(path: PathBuf) -> PathBuf {
     let is_png = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -690,6 +831,7 @@ pub struct PinState {
     pub grouped: bool,
     pub group_size: usize,
     pub click_through: bool,
+    pub collapsed: bool,
     pub copy_kind: PinCopyKind,
     pub logical_width: f64,
     pub logical_height: f64,
@@ -730,6 +872,7 @@ fn state_from(slots: &[Option<PinEntry>; PIN_MAX], label: &str, entry: &PinEntry
         grouped: members > 1,
         group_size: members,
         click_through: entry.click_through,
+        collapsed: entry.collapsed,
         copy_kind: if entry.text.is_some() {
             PinCopyKind::Text
         } else {
@@ -1039,6 +1182,7 @@ pub(crate) fn native_close_pin(label: &str) -> Vec<String> {
         let Some(entry) = removed else {
             continue;
         };
+        push_closed_pin(&entry);
         ids.push(entry.id);
         closed.push(target);
     }
@@ -1129,18 +1273,97 @@ pub(crate) fn native_restore_pins(areas: &[LogicalRect]) -> Vec<NativePin> {
     kept.into_iter().map(|(pin, _)| pin).collect()
 }
 
-/// 顺时针旋转 90°：窗口尺寸换向、以中心为不动点。
-pub(crate) fn native_rotate_pin(label: &str) -> Result<NativePin, String> {
-    with_entry(label, |entry| {
-        let (position, size) =
-            rotated_geometry(entry.position, (entry.window_width, entry.window_height));
-        entry.rotation = (entry.rotation + 90) % 360;
-        std::mem::swap(&mut entry.logical_width, &mut entry.logical_height);
-        entry.position = position;
+/// 恢复最近关闭的一张贴图（LIFO）：先校验栈非空与存在空闲槽位再出栈，
+/// 满员时返回满员提示且保留恢复栈不丢失；位置按当前显示器工作区钳制。
+pub(crate) fn native_restore_last_closed_pin(areas: &[LogicalRect]) -> Result<NativePin, String> {
+    if !has_closed_pins() {
+        return Err(i18n::t("pin.error.no_closed"));
+    }
+    let cursor_slot = NEXT_SLOT.load(Ordering::SeqCst);
+    let slot = with_store(|slots| pick_slot(cursor_slot, |slot| slots[slot].is_some()))
+        .ok_or_else(|| {
+            log::warn!("pin restore-closed failed kind=full");
+            pin_full_message()
+        })?;
+    let snapshot = with_closed_pins(|stack| stack.pop_back())
+        .ok_or_else(|| i18n::t("pin.error.no_closed"))?;
+    NEXT_SLOT.store((slot + 1) % PIN_MAX, Ordering::SeqCst);
+
+    let size = sanitize_window_size(
+        snapshot.window_width,
+        snapshot.window_height,
+        (snapshot.logical_width, snapshot.logical_height),
+    );
+    let position = clamp_pin_position(snapshot.position, size, areas);
+    let pin = with_store(|slots| {
+        let mut entry = PinEntry::new(
+            next_token('p'),
+            snapshot.frame,
+            snapshot.logical_width,
+            snapshot.logical_height,
+            position,
+        );
         entry.window_width = size.0;
         entry.window_height = size.1;
+        entry.rotation = snapshot.rotation;
+        entry.flip_h = snapshot.flip_h;
+        entry.flip_v = snapshot.flip_v;
+        entry.opacity = snapshot.opacity;
+        entry.text = snapshot.text;
+        slots[slot] = Some(entry);
+        native_from(slots, slot)
+    })
+    .ok_or_else(|| i18n::t("error.pin.failed"))?;
+    schedule_native_persist();
+    log::info!("pin restored from closed stack label={}", pin.label());
+    Ok(pin)
+}
+
+/// 顺时针旋转 90°：窗口尺寸换向、以中心为不动点；缩略图折叠态同步换向展开态尺寸并保持 64×64。
+pub(crate) fn native_rotate_pin(label: &str) -> Result<NativePin, String> {
+    with_entry(label, |entry| {
+        entry.rotation = (entry.rotation + 90) % 360;
+        std::mem::swap(&mut entry.logical_width, &mut entry.logical_height);
+        if entry.collapsed {
+            if let Some(size) = entry.expanded_size {
+                let pos = entry.expanded_position.unwrap_or(entry.position);
+                let (next_pos, next_size) = rotated_geometry(pos, size);
+                entry.expanded_position = Some(next_pos);
+                entry.expanded_size = Some(next_size);
+            }
+        } else {
+            let (position, size) =
+                rotated_geometry(entry.position, (entry.window_width, entry.window_height));
+            entry.position = position;
+            entry.window_width = size.0;
+            entry.window_height = size.1;
+        }
     })?;
     schedule_native_persist();
+    native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+/// 切换 64×64 缩略图折叠态与无损还原（恢复折叠前的尺寸与位置）。
+pub(crate) fn native_toggle_thumbnail(label: &str) -> Result<NativePin, String> {
+    with_entry(label, |entry| {
+        if entry.collapsed {
+            entry.collapsed = false;
+            let (width, height) = entry
+                .expanded_size
+                .take()
+                .unwrap_or((entry.logical_width, entry.logical_height));
+            let position = entry.expanded_position.take().unwrap_or(entry.position);
+            entry.window_width = width;
+            entry.window_height = height;
+            entry.position = position;
+        } else {
+            entry.expanded_size = Some((entry.window_width, entry.window_height));
+            entry.expanded_position = Some(entry.position);
+            entry.collapsed = true;
+            entry.window_width = PIN_THUMBNAIL_SIZE;
+            entry.window_height = PIN_THUMBNAIL_SIZE;
+        }
+    })?;
     native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
 }
 
@@ -1250,13 +1473,30 @@ pub(crate) fn native_move_pin(label: &str, position: LogicalPoint) -> Vec<Native
     moved
 }
 
-/// 用户拖动窗口边缘改变尺寸：窗口尺寸即显示尺寸，缩放比例随之变化。
+/// 用户拖动窗口边缘/右下角手柄改变尺寸：严格锁定原始宽高比，钳制到缩放范围；
+/// 缩略图折叠态不接受自由拉伸，保持 64×64。
 pub(crate) fn native_resize_pin(label: &str, size: (f64, f64)) -> Option<NativePin> {
     if !size.0.is_finite() || !size.1.is_finite() {
         return None;
     }
-    let (width, height) = (size.0.max(1.0), size.1.max(1.0));
+    let (req_w, req_h) = (size.0.max(1.0), size.1.max(1.0));
     let changed = with_entry(label, |entry| {
+        if entry.collapsed {
+            return false;
+        }
+        if (entry.window_width - req_w).abs() < MOVE_EPSILON
+            && (entry.window_height - req_h).abs() < MOVE_EPSILON
+        {
+            return false;
+        }
+        let (width, height) = aspect_locked_size(
+            entry.logical_width,
+            entry.logical_height,
+            entry.window_width,
+            entry.window_height,
+            req_w,
+            req_h,
+        );
         if (entry.window_width - width).abs() < MOVE_EPSILON
             && (entry.window_height - height).abs() < MOVE_EPSILON
         {
@@ -1267,9 +1507,10 @@ pub(crate) fn native_resize_pin(label: &str, size: (f64, f64)) -> Option<NativeP
         true
     })
     .ok()?;
-    if changed {
-        schedule_native_persist();
+    if !changed {
+        return None;
     }
+    schedule_native_persist();
     native_pin(label)
 }
 
@@ -1280,7 +1521,10 @@ pub(crate) fn native_zoom_pin(
     zoom_in: bool,
     anchor: Option<LogicalPoint>,
 ) -> Result<Vec<NativePin>, String> {
-    let current = with_entry(label, |entry| entry.zoom())?;
+    let (collapsed, current) = with_entry(label, |entry| (entry.collapsed, entry.zoom()))?;
+    if collapsed {
+        return Ok(Vec::new());
+    }
     let target = if zoom_in {
         current * ZOOM_STEP
     } else {
@@ -1298,16 +1542,52 @@ pub(crate) fn native_zoom_pin(
     }
 }
 
-/// 缩放重置为 1x，以窗口中心为锚点。
+/// 缩放重置为 1x，严格复原 `(logical_width, logical_height)` 并以窗口中心为不动点；
+/// 若当前处于缩略图折叠态则同步展开至 1:1。
 pub(crate) fn native_reset_zoom(label: &str) -> Result<Vec<NativePin>, String> {
-    let current = with_entry(label, |entry| entry.zoom())?;
-    let anchor = with_entry(label, |entry| {
-        (
-            entry.position.0 + entry.window_width / 2.0,
-            entry.position.1 + entry.window_height / 2.0,
-        )
+    let targets = with_store(|slots| -> Result<Vec<usize>, String> {
+        let slot = slot_from_label(label).ok_or_else(|| i18n::t("error.pin.window_unknown"))?;
+        if slots[slot].is_none() {
+            return Err(i18n::t("error.pin.source_gone"));
+        }
+        Ok(group_targets(slots, slot))
     })?;
-    native_scale_pin_at(label, 1.0 / current.max(f64::EPSILON), anchor)
+    let reset = with_store(|slots| {
+        for &slot in &targets {
+            let Some(entry) = slots[slot].as_mut() else {
+                continue;
+            };
+            let (base_pos, base_size) = if entry.collapsed {
+                entry.collapsed = false;
+                let pos = entry.expanded_position.take().unwrap_or(entry.position);
+                let size = entry
+                    .expanded_size
+                    .take()
+                    .unwrap_or((entry.logical_width, entry.logical_height));
+                (pos, size)
+            } else {
+                (entry.position, (entry.window_width, entry.window_height))
+            };
+            let center = (
+                base_pos.0 + base_size.0 / 2.0,
+                base_pos.1 + base_size.1 / 2.0,
+            );
+            entry.window_width = entry.logical_width.max(1.0);
+            entry.window_height = entry.logical_height.max(1.0);
+            entry.position = (
+                center.0 - entry.window_width / 2.0,
+                center.1 - entry.window_height / 2.0,
+            );
+        }
+        targets
+            .iter()
+            .filter_map(|&slot| native_from(slots, slot))
+            .collect::<Vec<_>>()
+    });
+    if !reset.is_empty() {
+        schedule_native_persist();
+    }
+    Ok(reset)
 }
 
 fn native_scale_pin(label: &str, factor: f64) -> Result<Vec<NativePin>, String> {
@@ -1340,6 +1620,9 @@ fn native_scale_pin_at(
             let Some(entry) = slots[slot].as_mut() else {
                 continue;
             };
+            if entry.collapsed {
+                continue;
+            }
             let (position, size) = scaled_geometry(
                 entry.position,
                 (entry.window_width, entry.window_height),
@@ -1461,6 +1744,7 @@ pub(crate) fn native_shutdown() {
             *slot = None;
         }
     });
+    with_closed_pins(|stack| stack.clear());
 }
 
 /// 后台 worker 的落盘入口：在 `io_lock` 内复查退出闸门。返回 `Ok(false)`
@@ -2274,6 +2558,7 @@ mod tests {
                 *slot = None;
             }
         });
+        with_closed_pins(|stack| stack.clear());
         guard
     }
 
@@ -2403,9 +2688,121 @@ mod tests {
         let clamped = native_set_opacity(pin.label(), 0.0).unwrap();
         assert!((clamped.state.opacity - MIN_OPACITY).abs() < 1e-6);
 
-        let resized = native_resize_pin(pin.label(), (300.0, 240.0)).unwrap();
-        assert!((resized.state.window_width - 300.0).abs() < 1e-6);
-        assert!((resized.state.window_height - 240.0).abs() < 1e-6);
+        // 旋转 90° 后逻辑尺寸为 1×2（宽高比 1:2）；拖拽缩放严格锁定原始宽高比并受 MAX_ZOOM(5x) 钳制。
+        let resized = native_resize_pin(pin.label(), (4.0, 2.0)).unwrap();
+        assert!((resized.state.window_width - 4.0).abs() < 1e-6);
+        assert!((resized.state.window_height - 8.0).abs() < 1e-6);
+        assert!(
+            (resized.state.window_width / resized.state.window_height - 0.5).abs() < 1e-6,
+            "resize must preserve rotated aspect ratio"
+        );
+        close_all_for_test();
+    }
+
+    #[test]
+    fn aspect_locked_resize_preserves_ratio_and_reset_restores_exact_one_to_one() {
+        let _guard = native_test_guard();
+        let wide = Frame {
+            width: 200,
+            height: 100,
+            rgba: vec![12; 200 * 100 * 4],
+            scale: 1.0,
+        };
+        let pin = native_open_pin(wide, None, Some((400.0, 300.0)), Some((0.0, 0.0, 1920.0, 1080.0)))
+            .expect("pin should open");
+
+        // 传入非等比目标 (300, 260)：高相对变化更大 (+160% vs +50%)，按 2:1 锁比应得 (520, 260)。
+        let resized = native_resize_pin(pin.label(), (300.0, 260.0)).unwrap();
+        assert!((resized.state.window_width - 520.0).abs() < 1e-6);
+        assert!((resized.state.window_height - 260.0).abs() < 1e-6);
+        assert!(
+            (resized.state.window_width / resized.state.window_height - 2.0).abs() < 1e-6
+        );
+
+        // 重置缩放精确回到 1:1 (200×100)。
+        let reset = native_reset_zoom(pin.label()).unwrap();
+        assert_eq!(reset.len(), 1);
+        assert!((reset[0].state.window_width - 200.0).abs() < 1e-6);
+        assert!((reset[0].state.window_height - 100.0).abs() < 1e-6);
+        close_all_for_test();
+    }
+
+    #[test]
+    fn thumbnail_collapse_and_expand_round_trips_and_keeps_v1_record_compatible() {
+        let _guard = native_test_guard();
+        let wide = Frame {
+            width: 300,
+            height: 180,
+            rgba: vec![9; 300 * 180 * 4],
+            scale: 1.0,
+        };
+        let pin = native_open_pin(
+            wide,
+            None,
+            Some((500.0, 400.0)),
+            Some((0.0, 0.0, 1920.0, 1080.0)),
+        )
+        .unwrap();
+        let orig_pos = pin.position;
+        let orig_size = (pin.state.window_width, pin.state.window_height);
+
+        let collapsed = native_toggle_thumbnail(pin.label()).unwrap();
+        assert!(collapsed.state.collapsed);
+        assert!((collapsed.state.window_width - PIN_THUMBNAIL_SIZE).abs() < 1e-6);
+        assert!((collapsed.state.window_height - PIN_THUMBNAIL_SIZE).abs() < 1e-6);
+        assert_eq!(
+            pin_min_size_for_state(&collapsed.state),
+            (PIN_THUMBNAIL_SIZE, PIN_THUMBNAIL_SIZE)
+        );
+        // 折叠态下持久化记录仍保留展开态尺寸，保证 pin_store v1 向后兼容且重启不失真。
+        let records = snapshot_records();
+        assert_eq!(records.len(), 1);
+        assert!((records[0].width - orig_size.0).abs() < 1e-6);
+        assert!((records[0].height - orig_size.1).abs() < 1e-6);
+        // 折叠态忽略自由 resize 与滚轮缩放。
+        assert!(native_resize_pin(pin.label(), (120.0, 120.0)).is_none());
+        assert!(native_zoom_pin(pin.label(), true, None).unwrap().is_empty());
+
+        // 移动缩略图到屏幕角落后还原：恢复折叠前原始位置与尺寸。
+        let _ = native_move_pin(pin.label(), (20.0, 20.0));
+        let expanded = native_toggle_thumbnail(pin.label()).unwrap();
+        assert!(!expanded.state.collapsed);
+        assert!((expanded.state.window_width - orig_size.0).abs() < 1e-6);
+        assert!((expanded.state.window_height - orig_size.1).abs() < 1e-6);
+        assert!((expanded.position.0 - orig_pos.0).abs() < 1e-6);
+        assert!((expanded.position.1 - orig_pos.1).abs() < 1e-6);
+        close_all_for_test();
+    }
+
+    #[test]
+    fn closed_pin_stack_restores_lifo_respects_cap_and_preserves_stack_when_full() {
+        let _guard = native_test_guard();
+        let areas = [(0.0, 0.0, 1920.0, 1080.0)];
+        assert!(!has_closed_pins());
+        assert!(native_restore_last_closed_pin(&areas).is_err());
+
+        // 关闭超过上限（10 张）：只保留最近 8 张。
+        for i in 0..10u8 {
+            let p = open_native(i);
+            let _ = native_set_opacity(p.label(), (0.2 + f32::from(i) * 0.05).min(1.0));
+            let _ = native_close_pin(p.label());
+        }
+        assert_eq!(closed_pin_count(), CLOSED_PIN_CAP);
+        assert!(has_closed_pins());
+
+        // 栈顶是最晚关闭的第 9 张（opacity ≈ 0.65）。
+        let restored = native_restore_last_closed_pin(&areas).unwrap();
+        assert!((restored.state.opacity - 0.65).abs() < 0.01);
+        assert_eq!(closed_pin_count(), CLOSED_PIN_CAP - 1);
+
+        // 占满全部 8 槽后尝试恢复：应返回满员错误且不得弹出栈顶。
+        while native_pin_count() < PIN_MAX {
+            let _ = open_native(99);
+        }
+        let before = closed_pin_count();
+        let err = native_restore_last_closed_pin(&areas).unwrap_err();
+        assert_eq!(err, pin_full_message());
+        assert_eq!(closed_pin_count(), before);
         close_all_for_test();
     }
 

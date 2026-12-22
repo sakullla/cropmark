@@ -32,6 +32,12 @@ pub const FULLSCREEN_ALL_ID: &str = "capture-fullscreen-all";
 /// R2 托盘「退出贴图穿透」的菜单 id。
 pub const EXIT_CLICK_THROUGH_ID: &str = "pin-exit-click-through";
 
+/// R4 托盘「恢复刚关闭的贴图」的菜单 id。
+pub const RESTORE_CLOSED_PIN_ID: &str = "pin-restore-closed";
+
+/// R4 托盘「隐藏/显示全部贴图」的菜单 id。
+pub const TOGGLE_ALL_PINS_ID: &str = "pin-toggle-all";
+
 /// 托盘「检查更新」的菜单 id。
 pub const CHECK_UPDATES_ID: &str = "check-updates";
 
@@ -82,6 +88,8 @@ pub enum MenuCommand {
     CheckUpdates,
     DownloadUpdate,
     ExitClickThrough,
+    RestoreClosedPin,
+    ToggleAllPins,
     /// macOS 点击 Dock 图标：前置已有产品窗口，没有则打开设置。
     Reopen,
     Quit,
@@ -107,6 +115,9 @@ pub struct MenuState {
     pub recording_enabled: bool,
     pub recording_active: bool,
     pub click_through: bool,
+    pub has_closed_pins: bool,
+    pub pin_count: usize,
+    pub pins_hidden: bool,
     pub known_update: Option<String>,
 }
 
@@ -122,6 +133,9 @@ impl MenuState {
             recording_enabled: settings.recording.enabled,
             recording_active: false,
             click_through: false,
+            has_closed_pins: false,
+            pin_count: 0,
+            pins_hidden: false,
             known_update: None,
         }
     }
@@ -314,6 +328,8 @@ pub fn parse_command(id: &str) -> Option<MenuCommand> {
         "history" => return Some(MenuCommand::OpenHistory),
         LAST_REGION_ID => return Some(MenuCommand::LastRegion),
         EXIT_CLICK_THROUGH_ID => return Some(MenuCommand::ExitClickThrough),
+        RESTORE_CLOSED_PIN_ID => return Some(MenuCommand::RestoreClosedPin),
+        TOGGLE_ALL_PINS_ID => return Some(MenuCommand::ToggleAllPins),
         CLIPBOARD_PIN_ID => return Some(MenuCommand::ClipboardPin),
         CHECK_UPDATES_ID => return Some(MenuCommand::CheckUpdates),
         DOWNLOAD_UPDATE_ID => return Some(MenuCommand::DownloadUpdate),
@@ -394,6 +410,24 @@ pub fn tray_menu(state: &MenuState) -> Vec<MenuNode> {
             true,
         ));
     }
+    if state.has_closed_pins {
+        items.push(item(
+            RESTORE_CLOSED_PIN_ID,
+            i18n::t("tray.restore_closed_pin"),
+            true,
+        ));
+    }
+    if state.pin_count > 0 {
+        items.push(item(
+            TOGGLE_ALL_PINS_ID,
+            i18n::t(if state.pins_hidden {
+                "tray.show_all_pins"
+            } else {
+                "tray.hide_all_pins"
+            }),
+            true,
+        ));
+    }
     if state.click_through {
         items.push(item(
             EXIT_CLICK_THROUGH_ID,
@@ -452,6 +486,24 @@ pub fn dock_menu(state: &MenuState) -> Vec<MenuNode> {
         hotkeys::menu_item_title(&i18n::t("tray.pin_from_clipboard"), &hotkeys.pin_clipboard),
         true,
     ));
+    if state.has_closed_pins {
+        items.push(item(
+            RESTORE_CLOSED_PIN_ID,
+            i18n::t("tray.restore_closed_pin"),
+            true,
+        ));
+    }
+    if state.pin_count > 0 {
+        items.push(item(
+            TOGGLE_ALL_PINS_ID,
+            i18n::t(if state.pins_hidden {
+                "tray.show_all_pins"
+            } else {
+                "tray.hide_all_pins"
+            }),
+            true,
+        ));
+    }
     if state.click_through {
         items.push(item(
             EXIT_CLICK_THROUGH_ID,
@@ -810,5 +862,42 @@ mod tests {
         assert!(message.contains("热键"));
         assert!(message.contains("退出"));
         assert!(!message.contains("错误"));
+    }
+
+    #[test]
+    fn pin_recovery_and_toggle_all_items_follow_state_and_parse() {
+        let state = MenuState {
+            has_closed_pins: true,
+            pin_count: 2,
+            pins_hidden: false,
+            ..MenuState::default()
+        };
+        let menu = tray_menu(&state);
+        assert!(find(&menu, RESTORE_CLOSED_PIN_ID).is_some());
+        assert_eq!(
+            find(&menu, TOGGLE_ALL_PINS_ID).map(|entry| entry.label.as_str()),
+            Some(i18n::t("tray.hide_all_pins").as_str())
+        );
+
+        let hidden_state = MenuState {
+            pin_count: 2,
+            pins_hidden: true,
+            ..MenuState::default()
+        };
+        let hidden_menu = tray_menu(&hidden_state);
+        assert!(find(&hidden_menu, RESTORE_CLOSED_PIN_ID).is_none());
+        assert_eq!(
+            find(&hidden_menu, TOGGLE_ALL_PINS_ID).map(|entry| entry.label.as_str()),
+            Some(i18n::t("tray.show_all_pins").as_str())
+        );
+
+        assert_eq!(
+            parse_command(RESTORE_CLOSED_PIN_ID),
+            Some(MenuCommand::RestoreClosedPin)
+        );
+        assert_eq!(
+            parse_command(TOGGLE_ALL_PINS_ID),
+            Some(MenuCommand::ToggleAllPins)
+        );
     }
 }

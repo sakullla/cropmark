@@ -2590,7 +2590,12 @@ pub fn adopt_external_frame(
     frame: Frame,
     writeback: String,
 ) -> Result<(), CaptureError> {
-    adopt_frame(app, frame, Some(writeback), "error.capture.pin_busy")
+    adopt_frame(app, frame, Some(writeback), false, "error.capture.pin_busy")
+}
+
+/// 贴图直接离线 OCR(R4):保留原贴图（无 writeback），直接打开预览并自动触发离线取字。
+pub fn adopt_pin_ocr_frame(app: &CaptureHost, frame: Frame) -> Result<(), CaptureError> {
+    adopt_frame(app, frame, None, true, "error.capture.pin_busy")
 }
 
 /// 历史再编辑:把该条图像装入预览会话,不记录贴图回写,预览仍可复制、保存和贴图。
@@ -2600,13 +2605,14 @@ pub fn adopt_history_frame(host: &impl HostArg, frame: Frame) -> Result<(), Capt
 }
 
 fn adopt_history_frame_core(app: &CaptureHost, frame: Frame) -> Result<(), CaptureError> {
-    adopt_frame(app, frame, None, "error.history.reedit_busy")
+    adopt_frame(app, frame, None, false, "error.history.reedit_busy")
 }
 
 fn adopt_frame(
     app: &CaptureHost,
     frame: Frame,
     writeback: Option<String>,
+    pending_ocr: bool,
     busy_key: &str,
 ) -> Result<(), CaptureError> {
     let busy = with_session(app, |session| {
@@ -2624,6 +2630,7 @@ fn adopt_frame(
         current.freeze = Some(frame.clone());
         current.preview = Some(preview);
         current.writeback = writeback;
+        current.pending_ocr = pending_ocr;
         *session = Some(current);
     });
     Ok(())
@@ -6282,5 +6289,24 @@ mod tests {
         // 清理全局状态以免影响其他测试。
         with_session_mut(&CaptureHost, |slot| *slot = None);
         set_last_error(&CaptureHost, None);
+    }
+
+    #[test]
+    fn adopt_pin_ocr_frame_sets_pending_ocr_without_pin_writeback() {
+        let _guard = GLOBAL_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        with_session_mut(&CaptureHost, |slot| *slot = None);
+        let frame = Frame {
+            width: 8,
+            height: 6,
+            rgba: vec![200u8; 8 * 6 * 4],
+            scale: 1.0,
+        };
+        adopt_pin_ocr_frame(&CaptureHost, frame).expect("pin OCR frame should be adopted");
+        assert!(writeback_target(&CaptureHost).is_none());
+        assert!(take_pending_preview_ocr(&CaptureHost));
+        assert!(!take_pending_preview_ocr(&CaptureHost));
+        with_session_mut(&CaptureHost, |slot| *slot = None);
     }
 }

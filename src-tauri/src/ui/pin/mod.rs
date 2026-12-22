@@ -17,6 +17,7 @@ use egui::{
 };
 
 use crate::capture::buffer::Frame as CaptureFrame;
+use crate::capture::selection::{composer, ColorFormat};
 use crate::i18n;
 use crate::pin::{PinCopyKind, PinOptions, PinState};
 
@@ -41,14 +42,32 @@ const WHEEL_STEP: f32 = 100.0;
 const WHEEL_IDLE: Duration = Duration::from_millis(250);
 /// 与 `crate::pin::ZOOM_STEP` 对齐的单步缩放倍率，用于即时浮标预估。
 const ZOOM_STEP_FACTOR: f64 = 1.1;
+/// 贴图视口小于此阈值时右键/更多唤出独立浮层 `WindowKey::PinMenu`，避免菜单被压扁裁切。
+pub(crate) const EXTERNAL_MENU_MIN_WIDTH: f32 = 250.0;
+pub(crate) const EXTERNAL_MENU_MIN_HEIGHT: f32 = 340.0;
+/// 独立右键菜单浮层默认宽度（逻辑像素）。
+pub(crate) const EXTERNAL_MENU_WIDTH: f32 = 256.0;
 /// 透明度档位，与旧壳 1 → 0.75 → 0.5 → 0.25 循环一致。
 pub const OPACITY_STEPS: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
+
+/// 当前贴图视口是否过小、需要唤出独立菜单浮层 `WindowKey::PinMenu`。
+pub(crate) fn needs_external_menu(screen: Rect) -> bool {
+    screen.width() < EXTERNAL_MENU_MIN_WIDTH || screen.height() < EXTERNAL_MENU_MIN_HEIGHT
+}
 
 /// 视图发给运行时的副作用。运行时负责窗口、剪贴板、导出与再标注。
 #[derive(Debug, Clone, PartialEq)]
 pub enum PinCommand {
     Copy,
     Save,
+    Ocr,
+    ToggleColorPicker,
+    CopyColor(String),
+    ToggleThumbnail,
+    RestoreLastClosed,
+    OpenExternalMenu {
+        local_pos: Pos2,
+    },
     Rotate,
     FlipHorizontal,
     FlipVertical,
@@ -83,6 +102,18 @@ impl PinOutcome {
     }
 }
 
+/// 独立贴图右键菜单浮层（`WindowKey::PinMenu`）的交互结果。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum PinMenuOutcome {
+    #[default]
+    None,
+    Command {
+        target_label: String,
+        command: PinCommand,
+    },
+    Close,
+}
+
 /// 贴图窗口的结果提示。错误常驻到下一次提示覆盖，普通提示自动隐藏。
 #[derive(Debug, Clone)]
 pub struct PinNotice {
@@ -104,11 +135,18 @@ pub struct PinView {
     pub options: PinOptions,
     /// 当前打开的贴图数量（编组入口需要 ≥ 2）。
     pub pin_count: usize,
+    /// 是否存在可恢复的最近关闭贴图。
+    pub has_closed_pins: bool,
     pub menu_open: bool,
     pub menu_pos: Option<Pos2>,
+    /// 贴图像素取色模式（按键 `C` 或菜单开关）。
+    pub color_picker_active: bool,
+    pub color_format: ColorFormat,
+    pub last_picked_color: Option<String>,
     pub notice: Option<PinNotice>,
     pub focused: Option<Id>,
     texture: Option<egui::TextureHandle>,
+    source_frame: Option<CaptureFrame>,
     pending_frame: Option<CaptureFrame>,
     badge: Option<PinBadge>,
     hover_pinned: bool,
@@ -125,11 +163,16 @@ impl PinView {
             state,
             options,
             pin_count: 1,
+            has_closed_pins: false,
             menu_open: false,
             menu_pos: None,
+            color_picker_active: false,
+            color_format: ColorFormat::Hex,
+            last_picked_color: None,
             notice: None,
             focused: None,
             texture: None,
+            source_frame: None,
             pending_frame: None,
             badge: None,
             hover_pinned: false,
@@ -153,6 +196,7 @@ impl PinView {
                 grouped: false,
                 group_size: 0,
                 click_through: false,
+                collapsed: false,
                 copy_kind: PinCopyKind::Image,
                 logical_width: 1.0,
                 logical_height: 1.0,
@@ -167,13 +211,18 @@ impl PinView {
         &self.state
     }
 
-    /// 核心状态变化（旋转/缩放/编组/穿透）后同步显示，并在缩放或透明度变化时触发临时浮标。
+    /// 核心状态变化（旋转/缩放/编组/穿透/缩略图）后同步显示，并在缩放或透明度变化时触发临时浮标。
     pub fn set_state(&mut self, state: PinState) {
         let initialized = self.state.logical_width > 1.0 || self.state.logical_height > 1.0;
+        let was_collapsed = self.state.collapsed;
         let old_zoom = self.zoom_percent().round() as i32;
         let old_opacity = (self.state.opacity * 100.0).round() as i32;
         self.state = state;
-        if initialized {
+        if self.state.collapsed {
+            self.color_picker_active = false;
+            self.menu_open = false;
+        }
+        if initialized && !self.state.collapsed && !was_collapsed {
             let new_opacity = (self.state.opacity * 100.0).round() as i32;
             let new_zoom = self.zoom_percent().round() as i32;
             if new_opacity != old_opacity {
@@ -195,6 +244,23 @@ impl PinView {
         self.dirty = true;
     }
 
+    pub fn set_has_closed_pins(&mut self, has_closed: bool) {
+        self.has_closed_pins = has_closed;
+        self.dirty = true;
+    }
+
+    pub fn toggle_color_picker(&mut self) {
+        if self.state.collapsed {
+            self.color_picker_active = false;
+        } else {
+            self.color_picker_active = !self.color_picker_active;
+            if self.color_picker_active {
+                self.menu_open = false;
+            }
+        }
+        self.dirty = true;
+    }
+
     /// 供离屏样图或测试固定工具条悬停显隐状态。
     #[allow(dead_code)]
     pub fn set_hover_pinned(&mut self, pinned: bool) {
@@ -212,8 +278,9 @@ impl PinView {
         self.badge.as_ref().map(|badge| badge.text.as_str())
     }
 
-    /// 换图：下一次绘制时上传为纹理。旋转/翻转/透明度/回写都走这里。
+    /// 换图：下一次绘制时上传为纹理并保留像素副本供贴图取色采样。
     pub fn set_frame(&mut self, frame: CaptureFrame) {
+        self.source_frame = Some(frame.clone());
         self.pending_frame = Some(frame);
         self.dirty = true;
     }
@@ -233,6 +300,7 @@ impl PinView {
 
     pub fn open_menu(&mut self) {
         self.menu_open = true;
+        self.color_picker_active = false;
         self.dirty = true;
     }
 
@@ -285,7 +353,7 @@ impl PinView {
     }
 
     fn is_default_zoom(&self) -> bool {
-        (self.zoom_percent() - 100.0).abs() < 1.0
+        !self.state.collapsed && (self.zoom_percent() - 100.0).abs() < 1.0
     }
 
     fn click_through_blocked(&self) -> bool {
@@ -301,19 +369,242 @@ impl PinView {
     }
 }
 
-/// 画一整个贴图窗口：全窗口画布 + 双层细描边 + 悬停胶囊工具条 + 右键菜单 + 临时浮标。
+/// 独立小贴图右键菜单浮层（`WindowKey::PinMenu`）的状态视图。
+pub struct PinMenuView {
+    pub target_label: String,
+    pub state: PinState,
+    pub options: PinOptions,
+    pub pin_count: usize,
+    pub color_picker_active: bool,
+    pub has_closed_pins: bool,
+    requested_size: Option<Vec2>,
+    dirty: bool,
+}
+
+impl PinMenuView {
+    pub fn empty(options: PinOptions) -> Self {
+        Self {
+            target_label: String::new(),
+            state: PinState {
+                label: String::new(),
+                rotation: 0,
+                flip_h: false,
+                flip_v: false,
+                opacity: 1.0,
+                grouped: false,
+                group_size: 0,
+                click_through: false,
+                collapsed: false,
+                copy_kind: PinCopyKind::Image,
+                logical_width: 1.0,
+                logical_height: 1.0,
+                window_width: 1.0,
+                window_height: 1.0,
+            },
+            options,
+            pin_count: 0,
+            color_picker_active: false,
+            has_closed_pins: false,
+            requested_size: None,
+            dirty: true,
+        }
+    }
+
+    pub fn load(
+        &mut self,
+        target_label: String,
+        state: PinState,
+        options: PinOptions,
+        pin_count: usize,
+        color_picker_active: bool,
+        has_closed_pins: bool,
+    ) {
+        self.target_label = target_label;
+        self.state = state;
+        self.options = options;
+        self.pin_count = pin_count;
+        self.color_picker_active = color_picker_active;
+        self.has_closed_pins = has_closed_pins;
+        self.requested_size = None;
+        self.dirty = true;
+    }
+
+    pub fn set_options(&mut self, options: PinOptions) {
+        self.options = options;
+        self.dirty = true;
+    }
+
+    pub fn take_size_request(&mut self) -> Option<Vec2> {
+        self.requested_size.take()
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    fn is_default_zoom(&self) -> bool {
+        !self.state.collapsed
+            && ((self.state.window_width / self.state.logical_width.max(f64::EPSILON) * 100.0)
+                - 100.0)
+                .abs()
+                < 1.0
+    }
+
+    fn click_through_blocked(&self) -> bool {
+        !self.options.enhance
+            || !self.options.click_through_supported
+            || !self.options.tray_available
+    }
+
+    fn click_through_disabled_reason(&self) -> Option<String> {
+        self.options.click_through_reason.clone().or_else(|| {
+            (!self.options.tray_available).then(|| i18n::t("pin.click_through.no_tray"))
+        })
+    }
+}
+
+/// 菜单渲染共用上下文：内嵌菜单（大贴图）与独立浮层（`PinMenuView`）复用同一套菜单项定义。
+struct MenuContext<'a> {
+    state: &'a PinState,
+    pin_count: usize,
+    color_picker_active: bool,
+    has_closed_pins: bool,
+    is_default_zoom: bool,
+    click_through_blocked: bool,
+    click_through_disabled_reason: Option<String>,
+}
+
+impl<'a> MenuContext<'a> {
+    fn from_pin(view: &'a PinView) -> Self {
+        Self {
+            state: &view.state,
+            pin_count: view.pin_count,
+            color_picker_active: view.color_picker_active,
+            has_closed_pins: view.has_closed_pins,
+            is_default_zoom: view.is_default_zoom(),
+            click_through_blocked: view.click_through_blocked(),
+            click_through_disabled_reason: view.click_through_disabled_reason(),
+        }
+    }
+
+    fn from_menu(view: &'a PinMenuView) -> Self {
+        Self {
+            state: &view.state,
+            pin_count: view.pin_count,
+            color_picker_active: view.color_picker_active,
+            has_closed_pins: view.has_closed_pins,
+            is_default_zoom: view.is_default_zoom(),
+            click_through_blocked: view.click_through_blocked(),
+            click_through_disabled_reason: view.click_through_disabled_reason(),
+        }
+    }
+}
+
+/// 独立小贴图右键菜单浮层 UI（`WindowKey::PinMenu`）。
+pub fn pin_menu_ui(root: &mut Ui, view: &mut PinMenuView) -> PinMenuOutcome {
+    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+        return PinMenuOutcome::Close;
+    }
+    let palette = Palette::from_ui(root);
+    let mut commands = Vec::new();
+    let mut content_height = 0.0f32;
+    egui::CentralPanel::default()
+        .frame(
+            Frame::new()
+                .fill(palette.elevated)
+                .stroke(Stroke::new(1.0, palette.line_strong))
+                .inner_margin(Margin::same(6)),
+        )
+        .show(root, |ui| {
+            ui.set_width((EXTERNAL_MENU_WIDTH - 12.0).max(160.0));
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let ctx = MenuContext::from_menu(view);
+            let inner = ui.vertical(|ui| {
+                output_actions(ui, &ctx, &mut commands, 25.0);
+                ui.separator();
+                transform_actions(ui, &ctx, &mut commands, 25.0);
+                opacity_choices_ui(ui, &ctx, true, &mut commands);
+                ui.separator();
+                window_actions(ui, &ctx, &mut commands, 25.0);
+            });
+            content_height = inner.response.rect.height() + 14.0;
+        });
+
+    let target_h = content_height.clamp(120.0, 620.0);
+    let current_h = root.ctx().content_rect().height();
+    if (current_h - target_h).abs() > 2.0 {
+        view.requested_size = Some(Vec2::new(EXTERNAL_MENU_WIDTH, target_h));
+    }
+
+    if let Some(command) = commands.into_iter().next() {
+        PinMenuOutcome::Command {
+            target_label: view.target_label.clone(),
+            command,
+        }
+    } else {
+        PinMenuOutcome::None
+    }
+}
+
+/// 计算缩略图 64×64 折叠态的居中裁切（cover）UV 矩形，防止非方形原图被压扁变形。
+fn thumbnail_cover_uv(tex_size: Vec2) -> Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    let aspect = tex_size.x / tex_size.y;
+    if aspect > 1.0 {
+        let pad = (1.0 - 1.0 / aspect) * 0.5;
+        Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
+    } else {
+        let pad = (1.0 - aspect) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
+    }
+}
+
+/// 在贴图内映射画布逻辑坐标到源帧物理像素坐标并采样 RGBA。
+fn sample_pin_pixel(
+    frame: &CaptureFrame,
+    rect: Rect,
+    pointer: Pos2,
+) -> Option<((i32, i32), [u8; 4])> {
+    if frame.width == 0 || frame.height == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    let u = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 0.999999);
+    let v = ((pointer.y - rect.top()) / rect.height()).clamp(0.0, 0.999999);
+    let px = (u * frame.width as f32).floor() as i32;
+    let py = (v * frame.height as f32).floor() as i32;
+    let pixel = composer::sample_pixel(frame, px, py);
+    Some(((px, py), pixel))
+}
+
+/// 画一整个贴图窗口：全窗口画布 + 双层细描边 + 悬停胶囊工具条 + 右键菜单 + 取色浮标 + 临时浮标。
 pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
     view.upload_pending(root.ctx());
     let mut commands = Vec::new();
     let screen = root.ctx().content_rect();
     let mut opened_menu = false;
 
-    // 键盘快捷键：与工具条/同类贴图神器（Snipaste/PixPin）对齐，Esc 先关菜单再关贴图。
+    // 键盘快捷键：与工具条/同类贴图神器（Snipaste/PixPin）对齐，Esc 先关菜单/取色再关贴图。
+    if root.input_mut(|input| {
+        input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::T)
+    }) {
+        commands.push(PinCommand::RestoreLastClosed);
+    }
     if root.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::C)) {
         commands.push(PinCommand::Copy);
     }
     if root.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S)) {
         commands.push(PinCommand::Save);
+    }
+    if !view.state.collapsed && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::C)) {
+        view.toggle_color_picker();
+    }
+    if view.color_picker_active
+        && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F))
+    {
+        view.color_format = view.color_format.next();
+        view.dirty = true;
     }
     if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::R)) {
         commands.push(PinCommand::Rotate);
@@ -329,8 +620,9 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
         view.show_opacity_badge(next);
         commands.push(PinCommand::SetOpacity(next));
     }
-    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Plus))
-        || root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Equals))
+    if !view.state.collapsed
+        && (root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Plus))
+            || root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Equals)))
     {
         let next = (view.zoom_percent() * ZOOM_STEP_FACTOR).round() as i32;
         view.show_zoom_badge(next);
@@ -339,7 +631,9 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
             anchor: screen.size() * 0.5,
         });
     }
-    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Minus)) {
+    if !view.state.collapsed
+        && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Minus))
+    {
         let next = (view.zoom_percent() / ZOOM_STEP_FACTOR).round() as i32;
         view.show_zoom_badge(next);
         commands.push(PinCommand::Zoom {
@@ -352,13 +646,22 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
         commands.push(PinCommand::ResetZoom);
     }
     if root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::F10)) {
-        view.open_menu();
-        view.menu_pos = None;
-        opened_menu = true;
+        if needs_external_menu(screen) {
+            commands.push(PinCommand::OpenExternalMenu {
+                local_pos: screen.center(),
+            });
+        } else {
+            view.open_menu();
+            view.menu_pos = None;
+            opened_menu = true;
+        }
     }
     if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
         if view.menu_open {
             view.menu_open = false;
+            view.dirty = true;
+        } else if view.color_picker_active {
+            view.color_picker_active = false;
             view.dirty = true;
         } else {
             commands.push(PinCommand::Close);
@@ -374,7 +677,8 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
             let palette = Palette::from_ui(ui);
             let rect = ui.max_rect();
             // 右下角缩放手柄：无边框窗口在 macOS 上没有系统缩放手势，这里
-            // 提供一个跨平台一致的拖拽入口。
+            // 提供一个跨平台一致的拖拽入口（缩略图折叠态与取色态禁用）。
+            let handle_enabled = !view.state.collapsed && !view.color_picker_active;
             let handle = Rect::from_min_max(
                 Pos2::new(
                     (rect.right() - RESIZE_HANDLE).max(rect.left()),
@@ -385,68 +689,138 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
             let response = ui.allocate_rect(rect, Sense::click_and_drag());
 
             if let Some(texture) = &view.texture {
-                ui.painter().image(
-                    texture.id(),
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+                let uv = if view.state.collapsed {
+                    thumbnail_cover_uv(texture.resolution_vec2())
+                } else {
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+                };
+                ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
             }
             paint_pin_border(ui, rect, palette, &view.state);
-
-            // 拖动窗口：等 egui 判定为拖动后再交给系统移动循环。按下即
-            // `StartDrag` 会在 Windows/macOS 吞掉 release 事件，双击关闭
-            // 就再也收不到；判定拖动后交接既保留双击，也与旧壳手感一致。
-            let press_on_handle = ui
-                .input(|input| input.pointer.press_origin())
-                .is_some_and(|origin| handle.contains(origin));
-            if !press_on_handle && response.drag_started_by(egui::PointerButton::Primary) {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            if response.double_clicked() && !press_on_handle {
-                commands.push(PinCommand::Close);
-            }
-            if response.secondary_clicked() {
-                view.menu_open = true;
-                view.menu_pos = ui.input(|input| input.pointer.interact_pos());
-                opened_menu = true;
-                view.dirty = true;
-            }
-            if response.hovered() && !press_on_handle {
-                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            if view.state.collapsed {
+                paint_collapsed_indicator(ui, rect, palette);
             }
 
-            let handle_response = ui.allocate_rect(handle, Sense::drag());
-            if handle_response.hovered() || handle_response.dragged() {
-                ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
-            }
-            if handle_response.dragged() {
-                let delta = ui.input(|input| input.pointer.delta());
-                if delta.length_sq() > 0.0 {
-                    // 严守动态 MIN_ZOOM 最小尺寸，避免小贴图被强制撑大破坏 1:1 语义。
-                    let min_w = (view.state.logical_width * crate::pin::MIN_ZOOM)
-                        .floor()
-                        .max(1.0) as f32;
-                    let min_h = (view.state.logical_height * crate::pin::MIN_ZOOM)
-                        .floor()
-                        .max(1.0) as f32;
-                    let target_w = ((view.state.window_width + f64::from(delta.x)) as f32)
-                        .max(min_w);
-                    let target_h = ((view.state.window_height + f64::from(delta.y)) as f32)
-                        .max(min_h);
-                    let next_pct = (f64::from(target_w)
-                        / view.state.logical_width.max(f64::EPSILON)
-                        * 100.0)
-                        .round() as i32;
-                    view.show_zoom_badge(next_pct);
-                    commands.push(PinCommand::Resize {
-                        size: Vec2::new(target_w, target_h),
+            let pointer_hover = ui.input(|input| input.pointer.hover_pos());
+            let press_on_handle = handle_enabled
+                && ui
+                    .input(|input| input.pointer.press_origin())
+                    .is_some_and(|origin| handle.contains(origin));
+
+            if view.color_picker_active && !view.state.collapsed {
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                }
+                let sampled = pointer_hover
+                    .filter(|pos| rect.contains(*pos))
+                    .and_then(|pos| {
+                        view.source_frame
+                            .as_ref()
+                            .and_then(|frame| sample_pin_pixel(frame, rect, pos))
+                            .map(|(coord, pixel)| (pos, coord, pixel))
                     });
+                if let Some((pos, coord, pixel)) = sampled {
+                    let formatted = composer::format_color(pixel, view.color_format);
+                    paint_color_picker_hud(
+                        ui,
+                        rect,
+                        pos,
+                        coord,
+                        pixel,
+                        view.color_format,
+                        &formatted,
+                        palette,
+                    );
+                    if response.clicked() {
+                        view.color_picker_active = false;
+                        view.last_picked_color = Some(formatted.clone());
+                        view.dirty = true;
+                        commands.push(PinCommand::CopyColor(formatted));
+                    }
+                } else if response.clicked() {
+                    // 未采样到像素时兜底从交互点尝试采样。
+                    let fallback = ui
+                        .input(|input| input.pointer.interact_pos())
+                        .and_then(|pos| {
+                            view.source_frame
+                                .as_ref()
+                                .and_then(|frame| sample_pin_pixel(frame, rect, pos))
+                        });
+                    if let Some((_, pixel)) = fallback {
+                        let formatted = composer::format_color(pixel, view.color_format);
+                        view.color_picker_active = false;
+                        view.last_picked_color = Some(formatted.clone());
+                        view.dirty = true;
+                        commands.push(PinCommand::CopyColor(formatted));
+                    }
+                }
+            } else {
+                // 拖动窗口：等 egui 判定为拖动后再交给系统移动循环。按下即
+                // `StartDrag` 会在 Windows/macOS 吞掉 release 事件，双击关闭
+                // 就再也收不到；判定拖动后交接既保留双击，也与旧壳手感一致。
+                if !press_on_handle && response.drag_started_by(egui::PointerButton::Primary) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if response.double_clicked() && !press_on_handle {
+                    if ui.input(|input| input.modifiers.shift) {
+                        commands.push(PinCommand::ToggleThumbnail);
+                    } else {
+                        commands.push(PinCommand::Close);
+                    }
+                }
+                if response.hovered() && !press_on_handle {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
                 }
             }
 
-            // 滚轮缩放（直接滚轮）与平滑透明度调节（Ctrl/Cmd + 滚轮，对齐 Snipaste/PixPin）。
-            let pointer_hover = ui.input(|input| input.pointer.hover_pos());
+            if response.secondary_clicked() {
+                view.color_picker_active = false;
+                let click_pos = ui
+                    .input(|input| input.pointer.interact_pos())
+                    .unwrap_or(rect.center());
+                if needs_external_menu(rect) {
+                    view.menu_open = false;
+                    commands.push(PinCommand::OpenExternalMenu {
+                        local_pos: click_pos,
+                    });
+                } else {
+                    view.menu_open = true;
+                    view.menu_pos = Some(click_pos);
+                    opened_menu = true;
+                    view.dirty = true;
+                }
+            }
+
+            if handle_enabled {
+                let hover_on_handle = pointer_hover.is_some_and(|pos| handle.contains(pos));
+                let dragging_handle = press_on_handle && response.dragged();
+                if hover_on_handle || dragging_handle {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+                }
+                if dragging_handle {
+                    let delta = ui.input(|input| input.pointer.delta());
+                    if delta.length_sq() > 0.0 {
+                        let (target_w, target_h) = crate::pin::aspect_locked_size(
+                            view.state.logical_width,
+                            view.state.logical_height,
+                            view.state.window_width,
+                            view.state.window_height,
+                            (view.state.window_width + f64::from(delta.x)).max(1.0),
+                            (view.state.window_height + f64::from(delta.y)).max(1.0),
+                        );
+                        let next_pct = (target_w
+                            / view.state.logical_width.max(f64::EPSILON)
+                            * 100.0)
+                            .round() as i32;
+                        view.show_zoom_badge(next_pct);
+                        commands.push(PinCommand::Resize {
+                            size: Vec2::new(target_w as f32, target_h as f32),
+                        });
+                    }
+                }
+            }
+
+            // 滚轮缩放（向上放大、向下缩小）与平滑透明度调节（Ctrl/Cmd + 滚轮，对齐 Snipaste/PixPin）。
             if let Some(pointer) = pointer_hover {
                 if rect.contains(pointer) && !view.menu_open {
                     if view
@@ -475,10 +849,11 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                                 view.show_opacity_badge(projected_opacity);
                                 commands.push(PinCommand::SetOpacity(projected_opacity));
                             }
-                        } else {
+                        } else if !view.state.collapsed {
                             let mut projected_zoom = view.zoom_percent() / 100.0;
                             while view.wheel.abs() >= WHEEL_STEP {
-                                let zoom_in = view.wheel < 0.0;
+                                // R4: 统一为向上滚动（delta > 0）放大、向下滚动（delta < 0）缩小。
+                                let zoom_in = view.wheel > 0.0;
                                 view.wheel -= view.wheel.signum() * WHEEL_STEP;
                                 projected_zoom = if zoom_in {
                                     projected_zoom * ZOOM_STEP_FACTOR
@@ -492,15 +867,19 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                                     anchor: pointer - rect.min,
                                 });
                             }
+                        } else {
+                            view.wheel = 0.0;
                         }
                     }
                 }
             }
 
-            // 悬停渐显/移出隐去的胶囊工具条；键盘聚焦工具条时保持可见。
+            // 悬停渐显/移出隐去的胶囊工具条；折叠态与取色态隐藏，键盘聚焦工具条时保持可见。
             let pointer_inside = pointer_hover.is_some_and(|pos| rect.contains(pos));
-            let want_toolbar =
-                !view.menu_open && (pointer_inside || view.hover_pinned || view.toolbar_focused);
+            let want_toolbar = !view.menu_open
+                && !view.state.collapsed
+                && !view.color_picker_active
+                && (pointer_inside || view.hover_pinned || view.toolbar_focused);
             let toolbar_alpha = ui.ctx().animate_bool_with_time(
                 Id::unique(("pin-toolbar-alpha", view.state.label.as_str())),
                 want_toolbar,
@@ -589,6 +968,119 @@ fn paint_pin_border(ui: &Ui, rect: Rect, palette: Palette, state: &PinState) {
             StrokeKind::Inside,
         );
     }
+}
+
+/// 缩略图折叠态角落微标：表明当前为 64×64 缩略图，可 `Shift+双击` 还原。
+fn paint_collapsed_indicator(ui: &Ui, rect: Rect, palette: Palette) {
+    let badge = Rect::from_min_max(
+        Pos2::new(rect.right() - 18.0, rect.bottom() - 18.0),
+        Pos2::new(rect.right() - 4.0, rect.bottom() - 4.0),
+    );
+    ui.painter().rect(
+        badge,
+        CornerRadius::same(4),
+        palette.elevated.gamma_multiply(0.92),
+        Stroke::new(1.0, palette.accent.gamma_multiply(0.85)),
+        StrokeKind::Inside,
+    );
+    design::paint(ui, "full", badge.center(), Vec2::splat(10.0), palette.accent);
+}
+
+/// 贴图取色浮标：展示指针下像素色块、当前格式色值（HEX/RGB/HSL）、像素坐标与快捷提示。
+#[allow(clippy::too_many_arguments)]
+fn paint_color_picker_hud(
+    ui: &Ui,
+    rect: Rect,
+    pointer: Pos2,
+    coord: (i32, i32),
+    pixel: [u8; 4],
+    format: ColorFormat,
+    formatted: &str,
+    palette: Palette,
+) {
+    let swatch = Color32::from_rgb(pixel[0], pixel[1], pixel[2]);
+    // 在指针处画克制的十字准星，便于对准单个像素。
+    let cross_outer = Color32::from_black_alpha(180);
+    let cross_inner = Color32::from_white_alpha(230);
+    for (stroke_w, color) in [(3.0, cross_outer), (1.2, cross_inner)] {
+        ui.painter().line_segment(
+            [pointer + Vec2::new(-7.0, 0.0), pointer + Vec2::new(-2.0, 0.0)],
+            Stroke::new(stroke_w, color),
+        );
+        ui.painter().line_segment(
+            [pointer + Vec2::new(2.0, 0.0), pointer + Vec2::new(7.0, 0.0)],
+            Stroke::new(stroke_w, color),
+        );
+        ui.painter().line_segment(
+            [pointer + Vec2::new(0.0, -7.0), pointer + Vec2::new(0.0, -2.0)],
+            Stroke::new(stroke_w, color),
+        );
+        ui.painter().line_segment(
+            [pointer + Vec2::new(0.0, 2.0), pointer + Vec2::new(0.0, 7.0)],
+            Stroke::new(stroke_w, color),
+        );
+    }
+
+    // 浮标优先置于贴图底边或顶边（避开指针所在半区）。
+    let place_top = pointer.y > rect.center().y;
+    let anchor = if place_top {
+        Align2::CENTER_TOP
+    } else {
+        Align2::CENTER_BOTTOM
+    };
+    let offset = if place_top {
+        Vec2::new(0.0, EDGE_MARGIN)
+    } else {
+        Vec2::new(0.0, -EDGE_MARGIN)
+    };
+    let max_w = (rect.width() - EDGE_MARGIN * 2.0).max(96.0);
+    let readout = format!("{formatted}  ({}, {})", coord.0, coord.1);
+    let fmt_tag = format.label();
+    let show_hint = rect.width() >= 210.0 && rect.height() >= 90.0;
+    egui::Area::new(Id::unique(("pin-color-hud", format as u8)))
+        .anchor(anchor, offset)
+        .order(Order::Foreground)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(palette.elevated.gamma_multiply(0.95))
+                .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.6)))
+                .corner_radius(CornerRadius::same(10))
+                .shadow(palette.floating_shadow())
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (swatch_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        ui.painter().rect(
+                            swatch_rect,
+                            CornerRadius::same(4),
+                            swatch,
+                            Stroke::new(1.0, palette.line_strong),
+                            StrokeKind::Inside,
+                        );
+                        ui.label(
+                            RichText::new(readout)
+                                .font(FontId::monospace(11.5))
+                                .strong()
+                                .color(palette.ink),
+                        );
+                        ui.label(
+                            RichText::new(fmt_tag)
+                                .font(FontId::monospace(10.5))
+                                .color(palette.accent),
+                        );
+                    });
+                    if show_hint {
+                        ui.label(
+                            RichText::new(i18n::t("pin.color_picker.hint"))
+                                .size(10.5)
+                                .color(palette.muted),
+                        );
+                    }
+                });
+        });
 }
 
 /// 悬停时在右下角绘制克制的缩放手柄斜线提示。
@@ -700,6 +1192,30 @@ fn toolbar_ui(
                             commands.push(PinCommand::Save);
                         }
 
+                        let ocr = design::icon_button_with_tip(
+                            ui,
+                            "ocr",
+                            &i18n::t("pin.toolbar.ocr"),
+                            &i18n::t("pin.toolbar.ocr_title"),
+                        );
+                        track(&ocr);
+                        if ocr.clicked() {
+                            commands.push(PinCommand::Ocr);
+                        }
+
+                        if max_width >= 344.0 {
+                            let picker = design::icon_button_with_tip(
+                                ui,
+                                "eyedropper",
+                                &i18n::t("pin.toolbar.color_picker"),
+                                &i18n::t("pin.toolbar.color_picker_title"),
+                            );
+                            track(&picker);
+                            if picker.clicked() {
+                                commands.push(PinCommand::ToggleColorPicker);
+                            }
+                        }
+
                         let annotate = design::icon_button_with_tip(
                             ui,
                             "edit",
@@ -711,7 +1227,7 @@ fn toolbar_ui(
                             commands.push(PinCommand::Annotate);
                         }
 
-                        if !view.is_default_zoom() && max_width >= 312.0 {
+                        if !view.is_default_zoom() && max_width >= 348.0 {
                             let zoom_pct = view.zoom_percent().round() as i32;
                             let zoom_btn = ui
                                 .add(
@@ -801,8 +1317,14 @@ fn toolbar_ui(
                     );
                     track(&more);
                     if more.clicked() {
-                        view.open_menu();
-                        view.menu_pos = None;
+                        if needs_external_menu(screen) {
+                            commands.push(PinCommand::OpenExternalMenu {
+                                local_pos: more.rect.left_bottom(),
+                            });
+                        } else {
+                            view.open_menu();
+                            view.menu_pos = None;
+                        }
                     }
 
                     if max_width >= 84.0 {
@@ -843,6 +1365,8 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
     view.menu_pos = Some(position);
     let mut rect = Rect::NOTHING;
     let before = commands.len();
+    let menu_ctx = MenuContext::from_pin(view);
+    let show_opacity_header = screen.height() >= 340.0;
     egui::Area::new(Id::unique(("pin-menu", view.state.label.as_str())))
         .order(Order::Foreground)
         .fixed_pos(position)
@@ -855,19 +1379,24 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
                     .show(ui, |ui| {
                         if columns {
                             ui.columns(2, |cols| {
-                                output_actions(&mut cols[0], view, commands, 23.0);
+                                output_actions(&mut cols[0], &menu_ctx, commands, 23.0);
                                 cols[0].separator();
-                                transform_actions(&mut cols[0], view, commands, 23.0);
-                                window_actions(&mut cols[1], view, commands, 23.0);
-                                opacity_choices(&mut cols[1], view, commands);
+                                transform_actions(&mut cols[0], &menu_ctx, commands, 23.0);
+                                window_actions(&mut cols[1], &menu_ctx, commands, 23.0);
+                                opacity_choices_ui(
+                                    &mut cols[1],
+                                    &menu_ctx,
+                                    show_opacity_header,
+                                    commands,
+                                );
                             });
                         } else {
-                            output_actions(ui, view, commands, 26.0);
+                            output_actions(ui, &menu_ctx, commands, 25.0);
                             ui.separator();
-                            transform_actions(ui, view, commands, 26.0);
-                            opacity_choices(ui, view, commands);
+                            transform_actions(ui, &menu_ctx, commands, 25.0);
+                            opacity_choices_ui(ui, &menu_ctx, show_opacity_header, commands);
                             ui.separator();
-                            window_actions(ui, view, commands, 26.0);
+                            window_actions(ui, &menu_ctx, commands, 25.0);
                         }
                     });
             });
@@ -885,8 +1414,12 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
     }
     // 选中任意菜单项后关闭菜单；命令由运行时执行。
     if commands.len() > before {
-        if commands.iter().any(|cmd| matches!(cmd, PinCommand::ResetZoom)) {
-            view.show_zoom_badge(100);
+        for cmd in &commands[before..] {
+            match cmd {
+                PinCommand::ResetZoom => view.show_zoom_badge(100),
+                PinCommand::SetOpacity(step) => view.show_opacity_badge(*step),
+                _ => {}
+            }
         }
         view.menu_open = false;
         view.dirty = true;
@@ -894,14 +1427,14 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
     rect
 }
 
-/// 分组 1：输出与再标注（复制、保存、标注）。
+/// 分组 1：输出、离线识别、取色与再标注。
 fn output_actions(
     ui: &mut Ui,
-    view: &PinView,
+    ctx: &MenuContext<'_>,
     commands: &mut Vec<PinCommand>,
     row_height: f32,
 ) {
-    let copy_text = view.state.copy_kind == PinCopyKind::Text;
+    let copy_text = ctx.state.copy_kind == PinCopyKind::Text;
     menu_button(
         ui,
         &i18n::t(if copy_text {
@@ -926,6 +1459,29 @@ fn output_actions(
     );
     menu_button(
         ui,
+        &i18n::t("pin.menu.ocr"),
+        true,
+        None,
+        row_height,
+        PinCommand::Ocr,
+        commands,
+    );
+    let picker_label = i18n::t(if ctx.color_picker_active {
+        "pin.menu.color_picker_off"
+    } else {
+        "pin.menu.color_picker"
+    });
+    menu_button(
+        ui,
+        &picker_label,
+        !ctx.state.collapsed,
+        None,
+        row_height,
+        PinCommand::ToggleColorPicker,
+        commands,
+    );
+    menu_button(
+        ui,
         &i18n::t("pin.menu.annotate"),
         true,
         None,
@@ -935,10 +1491,10 @@ fn output_actions(
     );
 }
 
-/// 分组 2：变换与缩放（旋转、水平/垂直翻转、重置缩放）。
+/// 分组 2：变换、缩略图折叠与缩放重置。
 fn transform_actions(
     ui: &mut Ui,
-    view: &PinView,
+    ctx: &MenuContext<'_>,
     commands: &mut Vec<PinCommand>,
     row_height: f32,
 ) {
@@ -969,10 +1525,24 @@ fn transform_actions(
         PinCommand::FlipVertical,
         commands,
     );
+    let thumb_label = i18n::t(if ctx.state.collapsed {
+        "pin.menu.expand"
+    } else {
+        "pin.menu.collapse"
+    });
+    menu_button(
+        ui,
+        &thumb_label,
+        true,
+        None,
+        row_height,
+        PinCommand::ToggleThumbnail,
+        commands,
+    );
     menu_button(
         ui,
         &i18n::t("pin.menu.reset"),
-        !view.is_default_zoom(),
+        !ctx.is_default_zoom,
         None,
         row_height,
         PinCommand::ResetZoom,
@@ -981,10 +1551,15 @@ fn transform_actions(
 }
 
 /// 分组 3：透明度档位胶囊（4 档紧凑单行排布，避免 25% 孤立折行）。
-fn opacity_choices(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) {
+fn opacity_choices_ui(
+    ui: &mut Ui,
+    ctx: &MenuContext<'_>,
+    show_header: bool,
+    commands: &mut Vec<PinCommand>,
+) {
     let palette = Palette::from_ui(ui);
     ui.separator();
-    if ui.ctx().content_rect().height() >= 340.0 {
+    if show_header {
         ui.label(
             RichText::new(i18n::t("pin.menu.opacity"))
                 .small()
@@ -995,7 +1570,7 @@ fn opacity_choices(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinComman
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
         for step in OPACITY_STEPS {
             let percent = (step * 100.0).round() as i32;
-            let current = (view.state.opacity - step).abs() < 0.001;
+            let current = (ctx.state.opacity - step).abs() < 0.001;
             let label = format!("{percent}%");
             let fg = if current { palette.accent } else { palette.ink };
             let fill = if current {
@@ -1026,38 +1601,35 @@ fn opacity_choices(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinComman
                 )
             });
             if response.clicked() {
-                view.show_opacity_badge(step);
-                close_and_push(view, commands, PinCommand::SetOpacity(step));
+                commands.push(PinCommand::SetOpacity(step));
             }
         }
     });
 }
 
-/// 分组 4：窗口行为与编组（穿透、编组/取消编组、关闭）。
+/// 分组 4：窗口行为、编组、恢复与关闭。
 fn window_actions(
     ui: &mut Ui,
-    view: &PinView,
+    ctx: &MenuContext<'_>,
     commands: &mut Vec<PinCommand>,
     row_height: f32,
 ) {
-    let click_through_blocked = view.click_through_blocked();
-    let click_through_label = i18n::t(if view.state.click_through {
+    let click_through_label = i18n::t(if ctx.state.click_through {
         "pin.menu.click_through_off"
     } else {
         "pin.menu.click_through"
     });
-    let reason = view.click_through_disabled_reason();
     menu_button(
         ui,
         &click_through_label,
-        !click_through_blocked,
-        reason.as_deref(),
+        !ctx.click_through_blocked,
+        ctx.click_through_disabled_reason.as_deref(),
         row_height,
-        PinCommand::SetClickThrough(!view.state.click_through),
+        PinCommand::SetClickThrough(!ctx.state.click_through),
         commands,
     );
 
-    if view.state.grouped {
+    if ctx.state.grouped {
         menu_button(
             ui,
             &i18n::t("pin.menu.ungroup"),
@@ -1068,11 +1640,11 @@ fn window_actions(
             commands,
         );
     } else {
-        let reason = (view.pin_count < 2).then(|| i18n::t("pin.error.group_need_two"));
+        let reason = (ctx.pin_count < 2).then(|| i18n::t("pin.error.group_need_two"));
         menu_button(
             ui,
             &i18n::t("pin.menu.group"),
-            view.pin_count >= 2,
+            ctx.pin_count >= 2,
             reason.as_deref(),
             row_height,
             PinCommand::GroupAll,
@@ -1080,7 +1652,19 @@ fn window_actions(
         );
     }
 
-    let close_label = i18n::t(if view.state.grouped {
+    if ctx.has_closed_pins {
+        menu_button(
+            ui,
+            &i18n::t("pin.menu.restore_closed"),
+            true,
+            None,
+            row_height,
+            PinCommand::RestoreLastClosed,
+            commands,
+        );
+    }
+
+    let close_label = i18n::t(if ctx.state.grouped {
         "pin.menu.close_group"
     } else {
         "pin.menu.close"
@@ -1106,8 +1690,26 @@ fn menu_button(
     commands: &mut Vec<PinCommand>,
 ) {
     let (icon, shortcut) = match command {
-        PinCommand::Copy => ("copy", Some(if cfg!(target_os = "macos") { "⌘C" } else { "Ctrl+C" })),
-        PinCommand::Save => ("save", Some(if cfg!(target_os = "macos") { "⌘S" } else { "Ctrl+S" })),
+        PinCommand::Copy => (
+            "copy",
+            Some(if cfg!(target_os = "macos") {
+                "⌘C"
+            } else {
+                "Ctrl+C"
+            }),
+        ),
+        PinCommand::Save => (
+            "save",
+            Some(if cfg!(target_os = "macos") {
+                "⌘S"
+            } else {
+                "Ctrl+S"
+            }),
+        ),
+        PinCommand::Ocr => ("ocr", None),
+        PinCommand::ToggleColorPicker => ("eyedropper", Some("C")),
+        PinCommand::ToggleThumbnail => ("crop", None),
+        PinCommand::RestoreLastClosed => ("undo", None),
         PinCommand::Rotate => ("right", Some("R")),
         PinCommand::FlipHorizontal => ("flip-x", Some("H")),
         PinCommand::FlipVertical => ("flip-y", Some("V")),
@@ -1118,26 +1720,11 @@ fn menu_button(
         PinCommand::Close => ("close", Some("Esc")),
         _ => unreachable!("not a menu action"),
     };
-    let palette = Palette::from_ui(ui);
     let mut response = ui
-        .add_enabled_ui(enabled, |ui| design::nav(ui, icon, label, false, row_height))
+        .add_enabled_ui(enabled, |ui| {
+            design::nav_with_shortcut(ui, icon, label, shortcut, false, row_height)
+        })
         .inner;
-    if let Some(hint) = shortcut {
-        if response.rect.width() >= 156.0 {
-            let color = if enabled {
-                palette.muted
-            } else {
-                palette.muted.gamma_multiply(0.45)
-            };
-            ui.painter().text(
-                Pos2::new(response.rect.right() - 10.0, response.rect.center().y),
-                Align2::RIGHT_CENTER,
-                hint,
-                FontId::monospace(11.0),
-                color,
-            );
-        }
-    }
     if let Some(reason) = disabled_reason {
         response = response.on_disabled_hover_text(reason);
     }
@@ -1146,12 +1733,6 @@ fn menu_button(
         // 记入列表，`pin_ui` 在菜单命中命令后关闭菜单。
         commands.push(command);
     }
-}
-
-fn close_and_push(view: &mut PinView, commands: &mut Vec<PinCommand>, command: PinCommand) {
-    view.menu_open = false;
-    view.dirty = true;
-    commands.push(command);
 }
 
 /// 滚轮缩放与透明度变更时的短暂胶囊浮标（自动渐隐消失）。

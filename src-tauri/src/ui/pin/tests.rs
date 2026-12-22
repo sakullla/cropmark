@@ -19,6 +19,7 @@ fn state() -> PinState {
         grouped: false,
         group_size: 0,
         click_through: false,
+        collapsed: false,
         copy_kind: PinCopyKind::Image,
         logical_width: 200.0,
         logical_height: 120.0,
@@ -97,6 +98,7 @@ fn idle_pin_hides_toolbar_and_hover_reveals_capsule_buttons() {
     for key in [
         "pin.toolbar.copy",
         "pin.toolbar.save",
+        "pin.toolbar.ocr",
         "pin.toolbar.annotate",
         "pin.toolbar.click_through",
         "pin.toolbar.more",
@@ -144,7 +146,13 @@ fn narrow_pin_collapses_toolbar_without_breaking_menu_access() {
 
     harness.get_by_label(&i18n::t("pin.toolbar.more")).click();
     harness.run();
-    assert!(harness.state().0.menu_open);
+    assert!(
+        commands(&harness)
+            .iter()
+            .any(|cmd| matches!(cmd, PinCommand::OpenExternalMenu { .. })),
+        "small pin should request external menu popup instead of clipping inline: {:?}",
+        commands(&harness)
+    );
 }
 
 #[test]
@@ -340,7 +348,7 @@ fn reset_zoom_is_disabled_at_one_hundred_percent_and_enabled_when_scaled() {
     small.logical_height = 36.0;
     small.window_width = 72.0;
     small.window_height = 54.0;
-    let mut small_harness = harness_with_size(small, options(), Vec2::new(220.0, 220.0));
+    let mut small_harness = harness_with_size(small, options(), Vec2::new(360.0, 360.0));
     small_harness.state_mut().0.open_menu();
     small_harness.run();
     small_harness
@@ -376,9 +384,10 @@ fn wheel_over_the_image_emits_zoom_steps_and_shows_zoom_badge() {
     harness.run();
     harness.hover_at(Pos2::new(160.0, 110.0));
     harness.run();
+    // 向上滚动（正 delta.y）→ 放大。
     harness.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
-        delta: Vec2::new(0.0, -120.0),
+        delta: Vec2::new(0.0, 120.0),
         phase: egui::TouchPhase::Move,
         source: egui::MouseWheelSource::Wheel,
         modifiers: Modifiers::NONE,
@@ -398,6 +407,24 @@ fn wheel_over_the_image_emits_zoom_steps_and_shows_zoom_badge() {
             .badge_text()
             .is_some_and(|text| text.ends_with('%')),
         "wheel zoom should display a temporary zoom percentage badge"
+    );
+
+    // 向下滚动（负 delta.y）→ 缩小。
+    harness.state_mut().1.clear();
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(0.0, -120.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run_steps(6);
+    assert!(
+        commands(&harness)
+            .iter()
+            .any(|command| matches!(command, PinCommand::Zoom { zoom_in: false, .. })),
+        "wheel down should emit a zoom-out command: {:?}",
+        commands(&harness)
     );
 }
 
@@ -492,4 +519,275 @@ fn pin_power_shortcuts_flip_cycle_opacity_and_zoom() {
     assert!(cmds
         .iter()
         .any(|cmd| matches!(cmd, PinCommand::Zoom { zoom_in: false, .. })));
+}
+
+#[test]
+fn tiny_40x40_pin_right_click_requests_external_menu_and_popup_exposes_all_actions() {
+    let mut pin = state();
+    pin.logical_width = 40.0;
+    pin.logical_height = 40.0;
+    pin.window_width = 40.0;
+    pin.window_height = 40.0;
+    let mut harness = harness_with_size(pin.clone(), options(), Vec2::new(40.0, 40.0));
+    harness.run();
+    let pos = Pos2::new(20.0, 20.0);
+    harness.hover_at(pos);
+    harness.run();
+    harness.event(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Secondary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Secondary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run();
+    assert!(
+        commands(&harness)
+            .iter()
+            .any(|cmd| matches!(cmd, PinCommand::OpenExternalMenu { .. })),
+        "40x40 pin right-click must open external PinMenu popup: {:?}",
+        commands(&harness)
+    );
+
+    // 验证独立浮层 PinMenuView 完整呈现全部菜单项且可点击/可 Esc 关闭。
+    type MenuTestState = (PinMenuView, Vec<PinMenuOutcome>);
+    let mut menu_view = PinMenuView::empty(options());
+    menu_view.load("pin-1".into(), pin, options(), 2, false, true);
+    let mut popup = Harness::builder()
+        .with_size(Vec2::new(EXTERNAL_MENU_WIDTH, 520.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut MenuTestState| {
+                let outcome = pin_menu_ui(ui, &mut state.0);
+                if outcome != PinMenuOutcome::None {
+                    state.1.push(outcome);
+                }
+            },
+            (menu_view, Vec::new()),
+        );
+    popup.run();
+    popup.check_accessibility();
+    for key in [
+        "pin.menu.copy",
+        "pin.menu.save",
+        "pin.menu.ocr",
+        "pin.menu.color_picker",
+        "pin.menu.annotate",
+        "pin.menu.rotate",
+        "pin.menu.flip_h",
+        "pin.menu.flip_v",
+        "pin.menu.collapse",
+        "pin.menu.reset",
+        "pin.menu.click_through",
+        "pin.menu.group",
+        "pin.menu.restore_closed",
+        "pin.menu.close",
+    ] {
+        assert!(
+            popup.query_by_label(&i18n::t(key)).is_some(),
+            "external PinMenu must expose {key}"
+        );
+    }
+    popup.get_by_label(&i18n::t("pin.menu.ocr")).click();
+    popup.run();
+    assert_eq!(
+        popup.state().1.last(),
+        Some(&PinMenuOutcome::Command {
+            target_label: "pin-1".into(),
+            command: PinCommand::Ocr,
+        })
+    );
+
+    popup.state_mut().1.clear();
+    popup.key_press(Key::Escape);
+    popup.run();
+    assert_eq!(popup.state().1.last(), Some(&PinMenuOutcome::Close));
+}
+
+#[test]
+fn toolbar_ocr_button_emits_ocr_command_without_closing_pin() {
+    let mut harness = harness(state(), options());
+    hover_pin(&mut harness, Pos2::new(160.0, 110.0));
+    harness.get_by_label(&i18n::t("pin.toolbar.ocr")).click();
+    harness.run();
+    assert_eq!(commands(&harness).last(), Some(&PinCommand::Ocr));
+    assert!(!commands(&harness).contains(&PinCommand::Close));
+}
+
+#[test]
+fn shift_double_click_toggles_thumbnail_instead_of_closing() {
+    let mut harness = harness(state(), options());
+    harness.run();
+    let pos = Pos2::new(160.0, 110.0);
+    harness.hover_at(pos);
+    harness.run();
+    harness.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+    for _ in 0..2 {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::SHIFT,
+        });
+        harness.step();
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::SHIFT,
+        });
+        harness.step();
+    }
+    harness.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    harness.run();
+    assert!(
+        commands(&harness).contains(&PinCommand::ToggleThumbnail),
+        "Shift+double-click should toggle thumbnail: {:?}",
+        commands(&harness)
+    );
+    assert!(
+        !commands(&harness).contains(&PinCommand::Close),
+        "Shift+double-click must not close the pin"
+    );
+}
+
+#[test]
+fn pin_color_picker_toggles_cycles_formats_copies_and_exits_on_escape() {
+    let mut harness = harness(state(), options());
+    harness.state_mut().0.set_frame(CaptureFrame {
+        width: 4,
+        height: 4,
+        rgba: [255u8, 0, 0, 255].repeat(16),
+        scale: 1.0,
+    });
+    harness.run();
+
+    // 按 C 开启取色，再按 Esc 仅退出取色不关贴图。
+    harness.key_press(Key::C);
+    harness.run();
+    assert!(harness.state().0.color_picker_active);
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(!harness.state().0.color_picker_active);
+    assert!(!commands(&harness).contains(&PinCommand::Close));
+
+    // 再次按 C 开启取色，按 F 切到 RGB 格式，左键点击复制色值并退出取色态。
+    harness.key_press(Key::C);
+    harness.run();
+    assert_eq!(harness.state().0.color_format, ColorFormat::Hex);
+    harness.key_press(Key::F);
+    harness.run();
+    assert_eq!(harness.state().0.color_format, ColorFormat::Rgb);
+
+    let pos = Pos2::new(160.0, 110.0);
+    harness.hover_at(pos);
+    harness.run();
+    harness.event(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run();
+    assert!(!harness.state().0.color_picker_active);
+    assert!(
+        commands(&harness).contains(&PinCommand::CopyColor("rgb(255, 0, 0)".into())),
+        "clicking in color picker mode should emit CopyColor: {:?}",
+        commands(&harness)
+    );
+}
+
+#[test]
+fn ctrl_shift_t_emits_restore_last_closed_command() {
+    let mut harness = harness(state(), options());
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    harness.run();
+    assert!(commands(&harness).contains(&PinCommand::RestoreLastClosed));
+}
+
+#[test]
+fn dragging_resize_handle_locks_original_aspect_ratio() {
+    // 200x120 => 宽高比 5:3。非等比拖拽右下角手柄后发出的 Resize 必须保持 5:3。
+    let mut harness = harness_with_size(state(), options(), Vec2::new(200.0, 120.0));
+    harness.run();
+    // build_ui_state 带 8px 默认边距，200x120 画布内 rect 为 8..192 × 8..112，手柄位于右下角 14×14。
+    let start = Pos2::new(186.0, 106.0);
+    let end = Pos2::new(246.0, 114.0);
+    harness.hover_at(start);
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: start,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness.hover_at(end);
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: end,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run();
+    let resized = commands(&harness)
+        .into_iter()
+        .rev()
+        .find_map(|cmd| match cmd {
+            PinCommand::Resize { size } => Some(size),
+            _ => None,
+        })
+        .expect("dragging corner handle should emit PinCommand::Resize");
+    let expected_aspect = 200.0f32 / 120.0f32;
+    let actual_aspect = resized.x / resized.y;
+    assert!(
+        (actual_aspect - expected_aspect).abs() < 0.01,
+        "resized {resized:?} must lock aspect ratio {expected_aspect}, got {actual_aspect}"
+    );
+}
+
+#[test]
+fn collapsed_thumbnail_hides_toolbar_and_ignores_wheel_zoom() {
+    let mut pin = state();
+    pin.collapsed = true;
+    pin.window_width = 64.0;
+    pin.window_height = 64.0;
+    let mut harness = harness_with_size(pin, options(), Vec2::new(64.0, 64.0));
+    harness.state_mut().0.set_frame(CaptureFrame {
+        width: 20,
+        height: 10,
+        rgba: vec![120u8; 20 * 10 * 4],
+        scale: 1.0,
+    });
+    hover_pin(&mut harness, Pos2::new(32.0, 32.0));
+    assert!(!harness.state().0.toolbar_visible());
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(0.0, 120.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run_steps(4);
+    assert!(
+        !commands(&harness)
+            .iter()
+            .any(|cmd| matches!(cmd, PinCommand::Zoom { .. })),
+        "collapsed thumbnail should not emit zoom on wheel"
+    );
 }

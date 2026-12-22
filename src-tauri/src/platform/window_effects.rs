@@ -140,14 +140,93 @@ pub fn set_visible_on_all_workspaces(window: &Window, enabled: bool) {
     }
 }
 
-/// 贴图窗口创建后的统一效果：跳过任务栏、所有空间可见、初始可交互。
+/// 为无边框浮窗（贴图、贴图菜单）启用原生柔和投影：
+/// - Windows：DWM 非客户区渲染策略 + 1px 客户区帧扩展触发原生投影 + Win11 轻圆角；
+/// - macOS：`NSWindow::setHasShadow(true)` + `invalidateShadow()`；
+/// - Linux：保持 no-op，由视图层自适应双层描边提供清晰边界层次。
+pub fn apply_pin_shadow(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        win32::apply_pin_shadow(window);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::apply_pin_shadow(window);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = window;
+    }
+}
+
+/// 贴图窗口创建后的统一效果：跳过任务栏、所有空间可见、原生柔和投影、初始可交互。
 ///
 /// 置顶由窗口创建属性（`WindowLevel::AlwaysOnTop`）负责；这里只补 winit
 /// 创建属性覆盖不到的部分。
 pub fn apply_pin_effects(window: &Window) {
     set_skip_taskbar(window, true);
     set_visible_on_all_workspaces(window, true);
+    apply_pin_shadow(window);
     let _ = window.set_cursor_hittest(true);
+}
+
+#[cfg(target_os = "windows")]
+mod win32 {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMNCRP_ENABLED, DWMWA_NCRENDERING_POLICY,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+
+    #[repr(C)]
+    struct Margins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmExtendFrameIntoClientArea(hwnd: HWND, p_mar_inset: *const Margins) -> i32;
+    }
+
+    pub fn apply_pin_shadow(window: &Window) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = HWND(raw.hwnd.get() as *mut _);
+        // SAFETY: hwnd 来自存活中的 winit 窗口句柄，传给 DWM 属性只读写该窗口非客户区渲染参数。
+        unsafe {
+            let policy = DWMNCRP_ENABLED;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                std::ptr::addr_of!(policy).cast(),
+                std::mem::size_of_val(&policy) as u32,
+            );
+            let margins = Margins {
+                cx_left_width: 1,
+                cx_right_width: 1,
+                cy_top_height: 1,
+                cy_bottom_height: 1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            // Win11 轻圆角偏好；Win10 下忽略返回错误。
+            let corner = DWMWCP_ROUNDSMALL;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                std::ptr::addr_of!(corner).cast(),
+                std::mem::size_of_val(&corner) as u32,
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -296,6 +375,23 @@ mod macos {
             behavior &= !NSWindowCollectionBehavior::FullScreenAuxiliary;
         }
         ns_window.setCollectionBehavior(behavior);
+    }
+
+    /// 启用 macOS 无边框浮窗的原生柔和投影并刷新阴影缓存。
+    pub fn apply_pin_shadow(window: &Window) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return;
+        };
+        // SAFETY: winit 在主线程持有 NSView；这里只读取其所属 NSWindow 并开启窗口投影。
+        let view: &NSView = unsafe { &*(appkit.ns_view.as_ptr() as *const NSView) };
+        let Some(ns_window) = view.window() else {
+            return;
+        };
+        ns_window.setHasShadow(true);
+        ns_window.invalidateShadow();
     }
 }
 

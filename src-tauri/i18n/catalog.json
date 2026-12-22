@@ -4126,5 +4126,81 @@
   "preview.style.custom_color": {
     "zh-CN": "自选颜色",
     "en": "Custom color"
+  },
+  "pin.toolbar.ocr": {
+    "zh-CN": "取字",
+    "en": "OCR"
+  },
+  "pin.toolbar.ocr_title": {
+    "zh-CN": "离线取字（OCR）",
+    "en": "Offline OCR"
+  },
+  "pin.toolbar.color_picker": {
+    "zh-CN": "取色",
+    "en": "Pick color"
+  },
+  "pin.toolbar.color_picker_title": {
+    "zh-CN": "贴图取色（C）",
+    "en": "Pick pixel color (C)"
+  },
+  "pin.menu.ocr": {
+    "zh-CN": "离线取字（OCR）",
+    "en": "Extract text (OCR)"
+  },
+  "pin.menu.color_picker": {
+    "zh-CN": "贴图取色",
+    "en": "Pick color"
+  },
+  "pin.menu.color_picker_off": {
+    "zh-CN": "退出取色",
+    "en": "Exit color picker"
+  },
+  "pin.menu.collapse": {
+    "zh-CN": "收起为缩略图",
+    "en": "Collapse to thumbnail"
+  },
+  "pin.menu.expand": {
+    "zh-CN": "还原原始尺寸",
+    "en": "Restore full size"
+  },
+  "pin.menu.restore_closed": {
+    "zh-CN": "恢复上次关闭的贴图",
+    "en": "Restore last closed pin"
+  },
+  "pin.color_picker.hint": {
+    "zh-CN": "F 切换格式 · 点击复制 · Esc 退出",
+    "en": "F switch · Click copy · Esc exit"
+  },
+  "pin.note.expanded": {
+    "zh-CN": "已还原原始尺寸。",
+    "en": "Restored full size."
+  },
+  "pin.note.restored": {
+    "zh-CN": "已恢复上次关闭的贴图。",
+    "en": "Restored last closed pin."
+  },
+  "pin.note.all_hidden": {
+    "zh-CN": "已隐藏全部贴图。",
+    "en": "All pins hidden."
+  },
+  "pin.note.all_shown": {
+    "zh-CN": "已显示全部贴图。",
+    "en": "All pins shown."
+  },
+  "pin.error.no_closed": {
+    "zh-CN": "没有可恢复的已关闭贴图。",
+    "en": "No recently closed pin to restore."
+  },
+  "tray.restore_closed_pin": {
+    "zh-CN": "恢复上次关闭的贴图",
+    "en": "Restore last closed pin"
+  },
+  "tray.hide_all_pins": {
+    "zh-CN": "隐藏全部贴图",
+    "en": "Hide all pins"
+  },
+  "tray.show_all_pins": {
+    "zh-CN": "显示全部贴图",
+    "en": "Show all pins"
   }
 }
