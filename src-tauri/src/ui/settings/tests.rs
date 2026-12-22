@@ -444,8 +444,8 @@ fn all_commands(state: &TestState) -> Vec<SettingsCommand> {
 fn sample_release_info(form: crate::updater::InstallForm) -> crate::updates::ReleaseInfo {
     crate::updates::ReleaseInfo {
         current: "0.4.2".into(),
-        latest: "0.5.0".into(),
-        url: "https://github.com/sakullla/cropmark/releases/tag/v0.5.0".into(),
+        latest: "99.0.0".into(),
+        url: "https://github.com/sakullla/cropmark/releases/tag/v99.0.0".into(),
         pub_date: Some("2026-12-20T08:00:00Z".into()),
         notes: Some("- Non-blocking update workflow\n- Streaming progress & cancel".into()),
         install_form: form,
@@ -487,7 +487,7 @@ fn about_update_card_available_uses_inline_confirmation_without_blocking() {
     });
     harness.run();
 
-    assert!(harness.query_by_label_contains("v0.5.0").is_some());
+    assert!(harness.query_by_label_contains("v99.0.0").is_some());
     assert!(harness.query_by_label_contains("2026-12-20").is_some());
     assert!(harness
         .query_by_label_contains("Non-blocking update workflow")
@@ -524,7 +524,7 @@ fn about_update_card_available_uses_inline_confirmation_without_blocking() {
         .click();
     harness.run();
     assert!(all_commands(harness.state()).contains(&SettingsCommand::InstallUpdate {
-        version: "0.5.0".into(),
+        version: "99.0.0".into(),
     }));
 }
 
