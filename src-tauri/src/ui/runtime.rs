@@ -1397,9 +1397,13 @@ impl NativeApp {
             .unwrap_or(1.0)
     }
 
-    fn show_pin_toast(&self, message: String) {
+    fn show_pin_toast(&self, message: String, tone: super::toast::ToastTone) {
         if !message.trim().is_empty() {
-            crate::capture::ui::show_toast(&crate::capture::CaptureHost, &message);
+            crate::capture::ui::show_toast_with_tone(
+                &crate::capture::CaptureHost,
+                &message,
+                tone,
+            );
         }
     }
 
@@ -1412,10 +1416,10 @@ impl NativeApp {
             Ok(result) => {
                 if let Err(error) = self.open_pin_window(event_loop, result.pin) {
                     log::error!("clipboard pin window failed: {error}");
-                    self.show_pin_toast(i18n::tp(
-                        "error.pin.window_create",
-                        &[("error", &error.to_string())],
-                    ));
+                    self.show_pin_toast(
+                        i18n::tp("error.pin.window_create", &[("error", &error.to_string())]),
+                        super::toast::ToastTone::Danger,
+                    );
                 }
                 if result.truncated {
                     crate::capture::ui::show_toast_key_params(
@@ -1428,7 +1432,7 @@ impl NativeApp {
                     );
                 }
             }
-            Err(message) => self.show_pin_toast(message),
+            Err(message) => self.show_pin_toast(message, super::toast::ToastTone::Warning),
         }
     }
 
@@ -1438,7 +1442,7 @@ impl NativeApp {
         {
             Ok(frame) => frame,
             Err(error) => {
-                self.show_pin_toast(error.user_message());
+                self.show_pin_toast(error.user_message(), super::toast::ToastTone::Warning);
                 return;
             }
         };
@@ -1447,13 +1451,13 @@ impl NativeApp {
             Ok(pin) => {
                 if let Err(error) = self.open_pin_window(event_loop, pin) {
                     log::error!("retained pin window failed: {error}");
-                    self.show_pin_toast(i18n::tp(
-                        "error.pin.window_create",
-                        &[("error", &error.to_string())],
-                    ));
+                    self.show_pin_toast(
+                        i18n::tp("error.pin.window_create", &[("error", &error.to_string())]),
+                        super::toast::ToastTone::Danger,
+                    );
                 }
             }
-            Err(message) => self.show_pin_toast(message),
+            Err(message) => self.show_pin_toast(message, super::toast::ToastTone::Danger),
         }
     }
 
@@ -1715,7 +1719,16 @@ impl NativeApp {
                 Ok(output) => {
                     if let Some((message, is_error)) = crate::ui::record::stop_notice(&output) {
                         self.record_note(message.clone(), is_error);
-                        crate::capture::ui::show_toast(&crate::capture::CaptureHost, &message);
+                        let tone = if is_error {
+                            super::toast::ToastTone::Danger
+                        } else {
+                            super::toast::ToastTone::Warning
+                        };
+                        crate::capture::ui::show_toast_with_tone(
+                            &crate::capture::CaptureHost,
+                            &message,
+                            tone,
+                        );
                     }
                     crate::ui::record::park_preview(output);
                 }
@@ -2365,7 +2378,10 @@ impl NativeApp {
             }
             SettingsCommand::OpenReleasePage { url } => {
                 if let Err(error) = crate::updates::open_release_page(Some(&url)) {
-                    self.handle_app_event(event_loop, AppEvent::Toast(error));
+                    self.show_toast_payload(
+                        event_loop,
+                        super::toast::ToastPayload::new(error, super::toast::ToastTone::Danger),
+                    );
                 }
                 self.sync_update_state(event_loop);
             }
@@ -4174,7 +4190,10 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         self.apply_hotkeys();
         if crate::updates::take_relaunch_failure() {
             let message = crate::updates::record_relaunch_failure();
-            self.handle_app_event(event_loop, AppEvent::Toast(message));
+            self.show_toast_payload(
+                event_loop,
+                super::toast::ToastPayload::new(message, super::toast::ToastTone::Warning),
+            );
         }
         self.spawn_startup_update_check();
         crate::front::native_demote();
@@ -4191,7 +4210,13 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         );
         if plan.tray_feedback {
             // 设置页常驻提示之外，再显示一次可见通知（不是只有日志）。
-            self.handle_app_event(event_loop, AppEvent::Toast(tray::unavailable_message()));
+            self.show_toast_payload(
+                event_loop,
+                super::toast::ToastPayload::new(
+                    tray::unavailable_message(),
+                    super::toast::ToastTone::Warning,
+                ),
+            );
         }
         // 贴图恢复独立于启动窗口计划：托盘常驻（`--no-windows`）时也要恢复
         // 上次仍存在且开启「重启后恢复」的贴图。

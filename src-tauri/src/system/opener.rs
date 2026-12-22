@@ -81,7 +81,11 @@ pub fn open_system_permissions() -> Result<(), String> {
 #[cfg(any(windows, test))]
 fn windows_reveal_arg(path: &Path) -> Result<String, String> {
     let raw = path.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{unc}"))
+    } else {
+        std::borrow::Cow::Borrowed(raw.strip_prefix(r"\\?\").unwrap_or(&raw))
+    };
     if stripped.is_empty() || stripped.contains('"') || stripped.contains('\0') {
         return Err("invalid file path".to_string());
     }
@@ -139,6 +143,10 @@ mod tests {
         assert_eq!(
             windows_reveal_arg(Path::new(r"\\?\C:\Users\Demo\shot 1.png")).unwrap(),
             r#"/select,"C:\Users\Demo\shot 1.png""#
+        );
+        assert_eq!(
+            windows_reveal_arg(Path::new(r"\\?\UNC\server\share\dir\shot 1.png")).unwrap(),
+            r#"/select,"\\server\share\dir\shot 1.png""#
         );
         assert_eq!(
             windows_reveal_arg(Path::new(r"C:\Temp\out.mp4")).unwrap(),

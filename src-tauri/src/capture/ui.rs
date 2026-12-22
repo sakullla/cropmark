@@ -111,6 +111,7 @@ pub fn tone_for_key(key: &str) -> ToastTone {
             | "toast.last_region_missing"
             | "toast.last_region_out_of_range"
             | "overlay.notice.workspace_unavailable"
+            | "clipboard.hint.truncated"
             | "toast.reveal_missing"
             | "toast.reveal_failed"
     ) {
@@ -1013,6 +1014,7 @@ mod tests {
         assert_eq!(tone_for_key("toast.copy_failed"), ToastTone::Danger);
         assert_eq!(tone_for_key("error.capture.export"), ToastTone::Danger);
         assert_eq!(tone_for_key("toast.recording_busy"), ToastTone::Warning);
+        assert_eq!(tone_for_key("clipboard.hint.truncated"), ToastTone::Warning);
         assert_eq!(tone_for_key("toast.reveal_failed"), ToastTone::Warning);
         assert_eq!(tone_for_key("toast.ocr_progress"), ToastTone::Info);
     }

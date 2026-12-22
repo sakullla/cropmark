@@ -885,7 +885,7 @@ fn copy_color_feedback(text: &str, hex: &str) {
 /// 选区壳还开着时的说明(录屏区域放不进格式)。不取消会话。
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn shell_notice(message: &str) {
-    ui::show_toast(&CaptureHost, message);
+    ui::show_toast_with_tone(&CaptureHost, message, ui::ToastTone::Warning);
 }
 
 /// R6: Space 懒加载写回当前会话的窗口列表与 `CaptureMode::Window`（代际校验）。
@@ -1353,7 +1353,7 @@ fn start_recording_from_selection(
     // 不走取消把壳关掉。返回的捕获矩形只用于校验；native 会话会按同一套
     // native chrome 布局重新规划，HUD 仍按用户确认矩形摆放。
     if let Err(message) = prepare_recording_region(&selection, config.format, &monitor) {
-        ui::show_toast(app, &message);
+        ui::show_toast_with_tone(app, &message, ui::ToastTone::Danger);
         return Err(CaptureError::api("error.record.region"));
     }
     // 壳上已确认的标注跟着选区平移到录制区域坐标系,开始后首次抓帧即合并进画面;
@@ -1369,7 +1369,7 @@ fn start_recording_from_selection(
     ) {
         Ok(recording) => recording,
         Err(error) => {
-            ui::show_toast(app, &error.user_message());
+            ui::show_toast_with_tone(app, &error.user_message(), ui::ToastTone::Danger);
             if matches!(error, crate::record::RecordError::Region) {
                 return Err(CaptureError::api("error.record.region"));
             }
@@ -2913,7 +2913,7 @@ fn abort_window_capture_with_toast(
     }
     host::restore_pins();
     set_last_error(app, Some(error.clone()));
-    ui::show_toast(app, &error.user_message());
+    ui::show_toast_with_tone(app, &error.user_message(), ui::ToastTone::Danger);
 }
 
 /// R4/R5: 窗口模式 6 出口完整闭环（Preview/Ocr/Qr/Copy/Save/Pin）+ 代际校验 + 失败恢复。

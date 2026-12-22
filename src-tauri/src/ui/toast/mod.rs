@@ -324,6 +324,7 @@ impl ToastView {
         let mut card_hovered = pointer_inside;
         let action_snapshot = self.action.clone();
 
+        let card_rect = root.max_rect();
         let panel_resp = CentralPanel::default()
             .frame(
                 Frame::new()
@@ -333,9 +334,19 @@ impl ToastView {
                     .inner_margin(Margin::symmetric(14, TOAST_FRAME_V_MARGIN as i8)),
             )
             .show(root, |ui| {
-                let panel_rect = ui.max_rect();
-                if ui.rect_contains_pointer(panel_rect) {
+                let bg_resp = ui.interact(
+                    card_rect,
+                    ui.scope_id().with("toast-dismiss"),
+                    Sense::click(),
+                );
+                if bg_resp.hovered() || ui.rect_contains_pointer(card_rect) {
                     card_hovered = true;
+                }
+                if bg_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    clicked_dismiss = true;
                 }
                 let action_label = action_snapshot.as_ref().map(|action| match action {
                     ToastAction::RevealFile(_) => crate::i18n::t("toast.reveal_file"),
@@ -713,6 +724,75 @@ mod tests {
         harness.get_by_label("已复制到剪贴板。").click();
         harness.run();
         assert_eq!(harness.state().outcomes.last(), Some(&ToastOutcome::Hide));
+    }
+
+    #[test]
+    fn clicking_empty_card_space_dismisses_toast_while_action_button_retains_priority() {
+        let start = Instant::now();
+        let mut harness = harness(start);
+        assert!(harness.state_mut().view.show_payload(
+            ToastPayload::new("OK", ToastTone::Info),
+            start,
+        ));
+        harness.run();
+        // 点击远超短文本 "OK" 边界的右侧空白卡片区域，同样立即关闭。
+        let text_rect = harness.get_by_label("OK").rect();
+        let empty_pos = egui::pos2(TOAST_WIDTH - 12.0, TOAST_HEIGHT * 0.5);
+        assert!(
+            empty_pos.x > text_rect.right() + 20.0,
+            "click point {empty_pos:?} must lie well outside text rect {text_rect:?}"
+        );
+        harness.input_mut().events.push(egui::Event::PointerMoved(empty_pos));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: empty_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: empty_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+        assert_eq!(harness.state().outcomes.last(), Some(&ToastOutcome::Hide));
+
+        // 带动作按钮的 Toast 点击按钮仍触发 Action 而非误关。
+        let path = PathBuf::from("/tmp/cropmark-priority.png");
+        let mut action_harness = Harness::builder()
+            .with_size(egui::Vec2::new(TOAST_ACTION_WIDTH, TOAST_HEIGHT))
+            .with_context_setup(|context| context.set_fonts(test_fonts()))
+            .build_ui_state(
+                move |ui, state: &mut State| {
+                    let outcome = state.view.ui(ui, state.now);
+                    if outcome != ToastOutcome::None {
+                        state.outcomes.push(outcome);
+                    }
+                },
+                State {
+                    view: ToastView::new(),
+                    now: start,
+                    outcomes: Vec::new(),
+                },
+            );
+        assert!(action_harness.state_mut().view.show_payload(
+            ToastPayload::with_action(
+                "已保存 a.png。",
+                ToastTone::Success,
+                ToastAction::RevealFile(path.clone()),
+            ),
+            start,
+        ));
+        action_harness.run();
+        let button_label = crate::i18n::t("toast.reveal_file");
+        action_harness.get_by_label(&button_label).click();
+        action_harness.run();
+        assert_eq!(
+            action_harness.state().outcomes.last(),
+            Some(&ToastOutcome::Action(ToastAction::RevealFile(path)))
+        );
     }
 
     #[test]
