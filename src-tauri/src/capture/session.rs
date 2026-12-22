@@ -129,6 +129,8 @@ struct ActiveSession {
     preview_transforms: PreviewTransforms,
     /// 全屏目标;非全屏会话保持指针屏。
     fullscreen_target: FullscreenTarget,
+    /// 本次抓取是否来自「重复上次区域」，供失败弹窗重试精确还原入口。
+    is_last_region: bool,
     /// 本次采集请求了指针但平台拿不到图像。完成时提示,不阻断输出。
     cursor_unavailable: bool,
 }
@@ -158,7 +160,22 @@ impl ActiveSession {
             pending_qr: false,
             preview_transforms: PreviewTransforms::default(),
             fullscreen_target: FullscreenTarget::Pointer,
+            is_last_region: false,
             cursor_unavailable: false,
+        }
+    }
+
+    fn retry_request(&self) -> super::error::RetryRequest {
+        if self.is_last_region {
+            super::error::RetryRequest::LastRegion {
+                delay_ms: self.delay_ms,
+            }
+        } else {
+            super::error::RetryRequest::Capture {
+                mode: self.mode,
+                delay_ms: self.delay_ms,
+                target: self.fullscreen_target.clone(),
+            }
         }
     }
 
@@ -288,9 +305,17 @@ pub const DEFAULT_FRAME_TTL: Duration = Duration::from_secs(30);
 
 pub fn begin(app: &CaptureHost, mode: CaptureMode, delay_ms: u64, target: FullscreenTarget) {
     let app = app.clone();
+    let fallback_retry = super::error::RetryRequest::Capture {
+        mode,
+        delay_ms,
+        target: target.clone(),
+    };
     host::spawn(async move {
-        if let Err(error) = run(app.clone(), mode, delay_ms, target).await {
+        if let Err(mut error) = run(app.clone(), mode, delay_ms, target).await {
             if !error.is_cancelled() {
+                if error.retry.is_none() {
+                    error.retry = Some(fallback_retry);
+                }
                 let _ = finish_error(&app, error);
             }
         }
@@ -302,13 +327,29 @@ pub fn begin(app: &CaptureHost, mode: CaptureMode, delay_ms: u64, target: Fullsc
 /// 不打开交互选区。
 pub fn begin_last_region(app: &CaptureHost, delay_ms: u64) {
     let app = app.clone();
+    let fallback_retry = super::error::RetryRequest::LastRegion { delay_ms };
     host::spawn(async move {
-        if let Err(error) = run_last_region(app.clone(), delay_ms).await {
+        if let Err(mut error) = run_last_region(app.clone(), delay_ms).await {
             if !error.is_cancelled() {
+                if error.retry.is_none() {
+                    error.retry = Some(fallback_retry);
+                }
                 let _ = finish_error(&app, error);
             }
         }
     });
+}
+
+/// 按失败前保留的上下文重新发起抓取（R9 错误恢复闭环）。
+pub fn retry(app: &CaptureHost, request: super::error::RetryRequest) {
+    match request {
+        super::error::RetryRequest::Capture {
+            mode,
+            delay_ms,
+            target,
+        } => begin(app, mode, delay_ms, target),
+        super::error::RetryRequest::LastRegion { delay_ms } => begin_last_region(app, delay_ms),
+    }
 }
 
 /// R23 阶段日志门控(与壳/平台侧同源):触发→hide→抓屏→壳→错误窗,
@@ -420,6 +461,11 @@ async fn run_last_region(app: CaptureHost, delay_ms: u64) -> Result<(), CaptureE
     else {
         return Ok(());
     };
+    with_session_mut(&app, |session| {
+        if let Some(current) = session.as_mut().filter(|s| s.generation == generation) {
+            current.is_last_region = true;
+        }
+    });
     hide_product_surfaces(&app, generation)?;
     wait_delay_before_capture(&app, delay_ms, CaptureMode::Region, generation).await?;
     capture_last_region(&app, plan, generation).await
@@ -3804,17 +3850,22 @@ pub fn last_error(_app: &CaptureHost) -> Option<CaptureError> {
     error.map(|error| error.localized())
 }
 
-fn finish_error(app: &CaptureHost, error: CaptureError) -> Result<(), CaptureError> {
+fn finish_error(app: &CaptureHost, mut error: CaptureError) -> Result<(), CaptureError> {
     // 取消不是失败:取消路径已经恢复表面并释放槽位,不再弹错误窗。
     if error.is_cancelled() {
         return Ok(());
     }
-    let restore = with_session(app, |session| {
-        session
+    let (restore, retry) = with_session(app, |session| {
+        let restore = session
             .as_ref()
             .map(|current| current.hide.restore_on_cancel())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let retry = session.as_ref().map(ActiveSession::retry_request);
+        (restore, retry)
     });
+    if error.retry.is_none() {
+        error.retry = retry;
+    }
     for label in ui::session_window_labels() {
         ui::hide_window(app, label);
     }
@@ -5827,6 +5878,27 @@ mod tests {
         let error = CaptureError::cancelled();
         assert!(finish_error(&CaptureHost, error).is_ok());
         assert!(last_error(&CaptureHost).is_none());
+    }
+
+    #[test]
+    fn active_session_retry_request_captures_mode_delay_and_last_region() {
+        let now = Instant::now();
+        let mut session = ActiveSession::new(CaptureMode::Fullscreen, 3000, now);
+        session.fullscreen_target = FullscreenTarget::Monitor("display-2".into());
+        assert_eq!(
+            session.retry_request(),
+            super::super::error::RetryRequest::Capture {
+                mode: CaptureMode::Fullscreen,
+                delay_ms: 3000,
+                target: FullscreenTarget::Monitor("display-2".into()),
+            }
+        );
+
+        session.is_last_region = true;
+        assert_eq!(
+            session.retry_request(),
+            super::super::error::RetryRequest::LastRegion { delay_ms: 3000 }
+        );
     }
 
     #[test]

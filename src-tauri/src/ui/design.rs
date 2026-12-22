@@ -42,27 +42,104 @@ pub fn floating_island(ui: &Ui) -> Frame {
         .inner_margin(egui::Margin::symmetric(10, 7))
 }
 
-pub fn primary(ui: &Ui, text: String) -> egui::Button<'static> {
-    let palette = Palette::from_ui(ui);
-    egui::Button::new(
-        RichText::new(text)
-            .strong()
-            .variation("wght", 625.0)
-            .color(palette.on_accent),
-    )
-    .fill(palette.accent)
-    .stroke(Stroke::NONE)
-    .corner_radius(9)
-    .min_size(vec2(86.0, 34.0))
+/// 主操作按钮（Primary CTA），具备悬停、按下与键盘聚焦反馈。
+pub struct PrimaryButton {
+    text: String,
+    min_size: Vec2,
+    corner_radius: u8,
 }
 
-fn artwork(ui: &Ui, name: &str, pixels: u32) -> TextureHandle {
-    let id = Id::unique(("cropmark-art", name, pixels));
+impl PrimaryButton {
+    pub fn min_size(mut self, min_size: Vec2) -> Self {
+        self.min_size = min_size;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn corner_radius(mut self, corner_radius: u8) -> Self {
+        self.corner_radius = corner_radius;
+        self
+    }
+}
+
+impl egui::Widget for PrimaryButton {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let palette = Palette::from_ui(ui);
+        let enabled = ui.is_enabled();
+        let fg = if enabled {
+            palette.on_accent
+        } else {
+            palette.on_accent.gamma_multiply(0.75)
+        };
+        let widget_text: egui::WidgetText = RichText::new(&self.text)
+            .strong()
+            .variation("wght", 625.0)
+            .color(fg)
+            .into();
+        let galley = widget_text.into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        );
+        let desired = vec2(
+            (galley.size().x + 28.0).max(self.min_size.x),
+            (galley.size().y + 12.0).max(self.min_size.y),
+        );
+        let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, &self.text)
+        });
+        let hover_t = ui.ctx().animate_bool(
+            response.id.with("primary-hover"),
+            enabled && response.hovered(),
+        );
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let fill = if !enabled {
+            palette.accent.gamma_multiply(0.45)
+        } else if pressed {
+            palette.accent_active()
+        } else if hover_t > 0.0 {
+            palette.accent.lerp_to_gamma(palette.accent_hover(), hover_t)
+        } else {
+            palette.accent
+        };
+        ui.painter().rect_filled(rect, self.corner_radius, fill);
+        if enabled && response.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(2.0),
+                self.corner_radius.saturating_add(2),
+                Stroke::new(1.5, palette.accent),
+                StrokeKind::Outside,
+            );
+        }
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, fg);
+        if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        }
+    }
+}
+
+pub fn primary(_ui: &Ui, text: String) -> PrimaryButton {
+    PrimaryButton {
+        text,
+        min_size: vec2(86.0, 34.0),
+        corner_radius: 9,
+    }
+}
+
+fn artwork(ui: &Ui, name: &str, width: u32, height: u32) -> TextureHandle {
+    let width = width.max(1);
+    let height = height.max(1);
+    let id = Id::unique(("cropmark-art", name, width, height));
     if let Some(handle) = ui.ctx().data(|data| data.get_temp::<TextureHandle>(id)) {
         return handle;
     }
     let image = if let Some(symbol) = super::icons::Icon::from_slug(name) {
-        symbol.image(pixels)
+        symbol.image(width)
     } else {
         let svg = match name {
             "brand" => include_str!("../../assets/icons/brand.svg"),
@@ -70,7 +147,7 @@ fn artwork(ui: &Ui, name: &str, pixels: u32) -> TextureHandle {
             _ => super::icons::tile_source(name)
                 .unwrap_or_else(|| panic!("missing UI symbol {name}")),
         };
-        let pix = raster_svg(svg, 3);
+        let pix = raster_svg_size(svg, width, height);
         egui::ColorImage::from_rgba_premultiplied(
             [pix.width() as usize, pix.height() as usize],
             pix.data(),
@@ -85,21 +162,27 @@ fn artwork(ui: &Ui, name: &str, pixels: u32) -> TextureHandle {
 }
 
 pub fn paint(ui: &Ui, name: &str, center: Pos2, size: Vec2, color: Color32) {
-    let scale = ui.ctx().pixels_per_point();
-    let mut rect = Rect::from_center_size(center, size);
-    let pixels = if super::icons::Icon::from_slug(name).is_some() {
+    let scale = ui.ctx().pixels_per_point().max(0.5);
+    let (rect, px_w, px_h) = if super::icons::Icon::from_slug(name).is_some() {
         let edge = (size.x * scale).round().clamp(1.0, 128.0);
         let origin = center * scale - Vec2::splat(edge * 0.5);
-        rect = Rect::from_min_size(
+        let rect = Rect::from_min_size(
             egui::pos2(origin.x.round(), origin.y.round()) / scale,
             Vec2::splat(edge / scale),
         );
-        edge as u32
+        (rect, edge as u32, edge as u32)
     } else {
-        0
+        let w = (size.x * scale).round().clamp(1.0, 1024.0);
+        let h = (size.y * scale).round().clamp(1.0, 1024.0);
+        let origin = center * scale - vec2(w * 0.5, h * 0.5);
+        let rect = Rect::from_min_size(
+            egui::pos2(origin.x.round(), origin.y.round()) / scale,
+            vec2(w / scale, h / scale),
+        );
+        (rect, w as u32, h as u32)
     };
     ui.painter().image(
-        artwork(ui, name, pixels).id(),
+        artwork(ui, name, px_w, px_h).id(),
         rect,
         Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
         color,
@@ -120,17 +203,27 @@ pub fn brand(ui: &mut Ui) {
 }
 
 pub fn nav(ui: &mut Ui, icon: &str, label: &str, selected: bool, height: f32) -> Response {
+    nav_with_shortcut(ui, icon, label, None, selected, height)
+}
+
+/// 带可选右侧快捷键提示的导航/菜单行：先预留快捷键宽度再截断左侧标签，避免文字重叠。
+pub fn nav_with_shortcut(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    shortcut: Option<&str>,
+    selected: bool,
+    height: f32,
+) -> Response {
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let enabled = ui.is_enabled();
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::accesskit::Role::Button,
-            ui.is_enabled(),
-            selected,
-            label,
-        )
+        egui::WidgetInfo::selected(egui::accesskit::Role::Button, enabled, selected, label)
     });
     let palette = Palette::from_ui(ui);
-    let hover_t = ui.ctx().animate_bool(response.id.with("hover"), response.hovered());
+    let hover_t = ui
+        .ctx()
+        .animate_bool(response.id.with("hover"), enabled && response.hovered());
     let fill = if selected {
         palette.accent_soft
     } else if hover_t > 0.0 {
@@ -138,21 +231,27 @@ pub fn nav(ui: &mut Ui, icon: &str, label: &str, selected: bool, height: f32) ->
     } else {
         Color32::TRANSPARENT
     };
-    let stroke = if response.has_focus() {
+    let stroke = if enabled && response.has_focus() {
         Stroke::new(1.5, palette.accent)
     } else {
         Stroke::NONE
     };
     ui.painter().rect(r, 9, fill, stroke, StrokeKind::Inside);
-    let text = if selected {
+    let text = if !enabled {
+        palette.muted.gamma_multiply(0.65)
+    } else if selected {
         palette.accent
     } else {
         palette.ink
     };
-    let active = selected || response.hovered();
+    let active = enabled && (selected || response.hovered());
     if r.width() < 70.0 && !icon.is_empty() {
         paint(ui, icon, r.center(), Vec2::splat(19.0), text);
-        return response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        return if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        };
     }
     let start = if icon.is_empty() { 14.0 } else { 40.0 };
     if !icon.is_empty() {
@@ -161,28 +260,68 @@ pub fn nav(ui: &mut Ui, icon: &str, label: &str, selected: bool, height: f32) ->
             icon,
             r.left_center() + vec2(21.0, 0.0),
             Vec2::splat(18.0),
-            if active { text } else { palette.muted },
+            if !enabled {
+                palette.muted.gamma_multiply(0.55)
+            } else if active {
+                text
+            } else {
+                palette.muted
+            },
         );
     }
+    let shortcut = shortcut.map(str::trim).filter(|s| !s.is_empty());
+    let shortcut_color = if enabled {
+        palette.muted
+    } else {
+        palette.muted.gamma_multiply(0.55)
+    };
+    let shortcut_galley = shortcut.map(|hint| {
+        ui.painter()
+            .layout_no_wrap(hint.to_owned(), egui::FontId::proportional(11.5), shortcut_color)
+    });
+    let right_reserve = shortcut_galley
+        .as_ref()
+        .map(|galley| galley.size().x + 18.0)
+        .unwrap_or(6.0);
     let mut layout = egui::text::LayoutJob::simple_singleline(
         label.to_owned(),
         egui::FontId::proportional(14.0),
         text,
     );
-    layout.wrap = egui::text::TextWrapping::truncate_at_width((r.width() - start - 4.0).max(1.0));
+    layout.wrap = egui::text::TextWrapping::truncate_at_width(
+        (r.width() - start - right_reserve).max(1.0),
+    );
     let galley = ui.painter().layout_job(layout);
-    if galley.elided {
-        response.clone().on_hover_text(label);
-    }
+    let response = if galley.elided {
+        response.on_hover_text(label)
+    } else {
+        response
+    };
     ui.painter().galley(
         r.left_center() + vec2(start, -galley.size().y * 0.5),
         galley,
         text,
     );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if let Some(hint_galley) = shortcut_galley {
+        ui.painter().galley(
+            r.right_center() + vec2(-10.0 - hint_galley.size().x, -hint_galley.size().y * 0.5),
+            hint_galley,
+            shortcut_color,
+        );
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 pub fn toggle(value: &mut bool) -> impl egui::Widget + '_ {
+    toggle_labeled(value, "")
+}
+
+/// 带可读无障碍名称的自绘开关控件（AccessKit `CheckBox` + 选中状态语义）。
+pub fn toggle_labeled<'a>(value: &'a mut bool, label: &'a str) -> impl egui::Widget + 'a {
     move |ui: &mut Ui| {
         let (r, mut response) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
         if response.clicked() {
@@ -190,7 +329,12 @@ pub fn toggle(value: &mut bool) -> impl egui::Widget + '_ {
             response.mark_changed();
         }
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::accesskit::Role::CheckBox, ui.is_enabled(), *value, "")
+            egui::WidgetInfo::selected(
+                egui::accesskit::Role::CheckBox,
+                ui.is_enabled(),
+                *value,
+                label,
+            )
         });
         let t = ui.ctx().animate_bool(response.id, *value);
         let palette = Palette::from_ui(ui);
@@ -225,6 +369,24 @@ pub fn raster_svg(svg: &str, scale: u32) -> resvg::tiny_skia::Pixmap {
     resvg::render(
         &tree,
         resvg::tiny_skia::Transform::from_scale(scale as f32, scale as f32),
+        &mut pix.as_mut(),
+    );
+    pix
+}
+
+fn raster_svg_size(svg: &str, target_width: u32, target_height: u32) -> resvg::tiny_skia::Pixmap {
+    let tree =
+        resvg::usvg::Tree::from_str(svg, &Default::default(), &resvg::usvg::Resolvers::default())
+            .expect("bundled svg");
+    let src = tree.size();
+    let width = target_width.max(1);
+    let height = target_height.max(1);
+    let sx = width as f32 / src.width().max(1.0);
+    let sy = height as f32 / src.height().max(1.0);
+    let mut pix = resvg::tiny_skia::Pixmap::new(width, height).unwrap();
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(sx, sy),
         &mut pix.as_mut(),
     );
     pix
@@ -1000,11 +1162,21 @@ pub fn preference(ui: &mut Ui, icon: &str, label: &str, selected: bool, height: 
         Vec2::splat(23.0),
         Color32::WHITE,
     );
-    ui.painter().text(
-        r.left_center() + vec2(45.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        label,
+    let mut layout = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
         egui::FontId::proportional(14.0),
+        palette.ink,
+    );
+    layout.wrap = egui::text::TextWrapping::truncate_at_width((r.width() - 45.0 - 8.0).max(1.0));
+    let galley = ui.painter().layout_job(layout);
+    let response = if galley.elided {
+        response.on_hover_text(label)
+    } else {
+        response
+    };
+    ui.painter().galley(
+        r.left_center() + vec2(45.0, -galley.size().y * 0.5),
+        galley,
         palette.ink,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1219,25 +1391,40 @@ pub fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), label)
     });
-    let active = response.hovered() || response.has_focus();
+    let enabled = ui.is_enabled();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let active = enabled && (response.hovered() || response.has_focus());
     let fill = if primary {
-        if active {
-            palette.accent.gamma_multiply(0.88)
+        if !enabled {
+            palette.accent.gamma_multiply(0.45)
+        } else if pressed {
+            palette.accent_active()
+        } else if active {
+            palette.accent_hover()
         } else {
             palette.accent
         }
+    } else if pressed {
+        palette.line
     } else if active {
         palette.hover
     } else {
         Color32::TRANSPARENT
     };
-    let stroke = if response.has_focus() {
-        Stroke::new(1.5, palette.accent)
-    } else {
-        Stroke::NONE
-    };
     ui.painter()
-        .rect(rect, 9, fill, stroke, StrokeKind::Inside);
+        .rect(rect, 9, fill, Stroke::NONE, StrokeKind::Inside);
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            if primary { rect.expand(2.0) } else { rect },
+            if primary { 11 } else { 9 },
+            Stroke::new(1.5, palette.accent),
+            if primary {
+                StrokeKind::Outside
+            } else {
+                StrokeKind::Inside
+            },
+        );
+    }
     let start = rect.left_center() + vec2(if primary { 15.0 } else { 9.0 }, 0.0);
     let (symbol_x, text_x) = if icon == "down" {
         (galley.size().x + 14.0, 0.0)
@@ -1903,6 +2090,133 @@ mod tests {
                 assert!(harness.query_by_label("accent").is_some());
                 assert!(harness.query_by_label("theme").is_some());
             }
+        }
+    }
+
+    #[test]
+    fn primary_button_handles_click_focus_and_disabled_states() {
+        let clicked = std::cell::Cell::new(0usize);
+        let mut harness = Harness::builder()
+            .with_size(vec2(260.0, 120.0))
+            .build_ui(|ui| {
+                Theme::with(ThemeMode::Light, Accent::Cobalt).apply(ui.ctx(), false);
+                if ui.add(primary(ui, "Confirm".into())).clicked() {
+                    clicked.set(clicked.get() + 1);
+                }
+                ui.add_enabled(
+                    false,
+                    primary(ui, "Disabled".into()).min_size(vec2(64.0, 28.0)),
+                );
+            });
+        harness.run();
+        harness.check_accessibility();
+        harness.get_by_label("Confirm").click();
+        harness.run();
+        assert_eq!(clicked.get(), 1);
+        assert!(harness.query_by_label("Disabled").is_some());
+    }
+
+    #[test]
+    fn toggle_labeled_exposes_accessible_name_and_toggles_state() {
+        let state = std::cell::Cell::new(false);
+        let mut harness = Harness::builder()
+            .with_size(vec2(220.0, 80.0))
+            .build_ui(|ui| {
+                Theme::with(ThemeMode::Dark, Accent::Jade).apply(ui.ctx(), true);
+                let mut value = state.get();
+                if ui.add(toggle_labeled(&mut value, "Capture cursor")).changed() {
+                    state.set(value);
+                }
+            });
+        harness.run();
+        harness.check_accessibility();
+        harness.get_by_label("Capture cursor").click();
+        harness.run();
+        assert!(state.get());
+    }
+
+    #[test]
+    fn preference_and_nav_with_shortcut_truncate_cleanly_at_narrow_width() {
+        let picked = std::cell::Cell::new(0usize);
+        let long_label = "Very long navigation label that must truncate without overflowing";
+        let mut harness = Harness::builder()
+            .with_size(vec2(180.0, 140.0))
+            .build_ui(|ui| {
+                Theme::with(ThemeMode::Light, Accent::Cobalt).apply(ui.ctx(), false);
+                if preference(ui, "capture", long_label, true, 34.0).clicked() {
+                    picked.set(1);
+                }
+                if nav_with_shortcut(ui, "copy", long_label, Some("Ctrl+Shift+C"), false, 34.0)
+                    .clicked()
+                {
+                    picked.set(2);
+                }
+            });
+        harness.run();
+        harness.check_accessibility();
+        let matches: Vec<_> = harness.query_all_by_label(long_label).collect();
+        assert_eq!(matches.len(), 2);
+        matches[1].click();
+        harness.run();
+        assert_eq!(picked.get(), 2);
+    }
+
+    #[test]
+    fn non_icon_svg_caches_by_physical_dpi_pixels() {
+        for ppp in [1.0f32, 2.0f32] {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                viewports: std::iter::once((
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        native_pixels_per_point: Some(ppp),
+                        ..Default::default()
+                    },
+                ))
+                .collect(),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                paint(ui, "brand", Pos2::new(20.0, 20.0), vec2(34.0, 34.0), Color32::WHITE);
+                paint(
+                    ui,
+                    "tile-capture",
+                    Pos2::new(60.0, 20.0),
+                    vec2(23.0, 23.0),
+                    Color32::WHITE,
+                );
+            });
+            output.textures_delta.clear();
+            let brand_px = (34.0 * ppp).round() as u32;
+            let tile_px = (23.0 * ppp).round() as u32;
+            let brand_handle = ctx
+                .data(|data| {
+                    data.get_temp::<TextureHandle>(Id::unique((
+                        "cropmark-art",
+                        "brand",
+                        brand_px,
+                        brand_px,
+                    )))
+                })
+                .expect("brand cached at physical DPI pixels");
+            assert_eq!(
+                brand_handle.resolution(),
+                [brand_px as usize, brand_px as usize]
+            );
+            let tile_handle = ctx
+                .data(|data| {
+                    data.get_temp::<TextureHandle>(Id::unique((
+                        "cropmark-art",
+                        "tile-capture",
+                        tile_px,
+                        tile_px,
+                    )))
+                })
+                .expect("tile svg cached at physical DPI pixels");
+            assert_eq!(
+                tile_handle.resolution(),
+                [tile_px as usize, tile_px as usize]
+            );
         }
     }
 }

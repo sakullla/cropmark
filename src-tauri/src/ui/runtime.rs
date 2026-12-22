@@ -155,9 +155,48 @@ const OCR_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct PreviewSaveOutcome {
     name: String,
+    path: std::path::PathBuf,
     format: crate::settings::ExportFormat,
     quality: crate::settings::ExportQuality,
     last_dir: Option<String>,
+}
+
+/// 延时倒计时期间的会话级临时全局 `Escape` 热键：不抢占前景窗口焦点也能直接按 Esc
+/// 立即取消倒计时；倒计时退出/取消/窗口销毁时立即析构并注销，绝不污染全局按键。
+struct TempEscapeHotkey {
+    manager: global_hotkey::GlobalHotKeyManager,
+    hotkey: global_hotkey::hotkey::HotKey,
+}
+
+impl TempEscapeHotkey {
+    fn register() -> Option<Self> {
+        let manager = match global_hotkey::GlobalHotKeyManager::new() {
+            Ok(manager) => manager,
+            Err(error) => {
+                log::warn!("temporary delay escape hotkey manager unavailable: {error}");
+                return None;
+            }
+        };
+        let hotkey =
+            global_hotkey::hotkey::HotKey::new(None, global_hotkey::hotkey::Code::Escape);
+        if let Err(error) = manager.register(hotkey) {
+            log::warn!("temporary delay escape hotkey registration failed: {error}");
+            return None;
+        }
+        Some(Self { manager, hotkey })
+    }
+
+    fn id(&self) -> u32 {
+        self.hotkey.id()
+    }
+}
+
+impl Drop for TempEscapeHotkey {
+    fn drop(&mut self) {
+        if let Err(error) = self.manager.unregister(self.hotkey) {
+            log::warn!("temporary delay escape hotkey unregister failed: {error}");
+        }
+    }
 }
 
 /// 预览后台任务结果：变换/识别/光栅化导出在主线程之外计算，完成后定向唤醒
@@ -464,6 +503,8 @@ struct NativeApp {
     proxy: EventLoopProxy<NativeEvent>,
     manager: WindowManager,
     hotkeys: hotkeys::NativeHotkeys,
+    /// 延时倒计时活跃期间注册的会话级临时 Escape 热键，退出/取消后立即注销。
+    delay_escape: Option<TempEscapeHotkey>,
     renderers: BTreeMap<WindowKey, WindowRenderer>,
     views: BTreeMap<WindowKey, WindowView>,
     window_keys: HashMap<WindowId, WindowKey>,
@@ -533,6 +574,7 @@ impl NativeApp {
             hotkeys: hotkeys::NativeHotkeys::new(move |id| {
                 let _ = hotkey_proxy.send_event(NativeEvent::Hotkey(id));
             }),
+            delay_escape: None,
             proxy,
             manager: WindowManager::new(),
             renderers: BTreeMap::new(),
@@ -1524,6 +1566,9 @@ impl NativeApp {
     /// 不写 onboarding 状态，也不移除任何产品窗状态。
     fn hide_window(&mut self, key: WindowKey) {
         debug_assert_eq!(disposal_for_capture_hide(key), WindowDisposal::Hide);
+        if key == WindowKey::CaptureDelay {
+            self.disarm_delay_escape();
+        }
         let Some(renderer) = self.renderers.get(&key) else {
             return;
         };
@@ -1536,6 +1581,9 @@ impl NativeApp {
     }
 
     fn destroy_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
+        if key == WindowKey::CaptureDelay {
+            self.disarm_delay_escape();
+        }
         #[cfg(target_os = "macos")]
         if key == WindowKey::Scroll {
             crate::capture::native_overlay::disarm_scroll_focus_restore();
@@ -2039,10 +2087,10 @@ impl NativeApp {
                     .and_then(|name| name.to_str())
                     .unwrap_or("cropmark")
                     .to_owned();
-                crate::capture::ui::show_toast_key_params(
+                crate::capture::ui::show_saved_toast(
                     &crate::capture::CaptureHost,
-                    "toast.saved",
-                    &[("name", &name)],
+                    &name,
+                    target.clone(),
                 );
                 if let Some(directory) = target.parent() {
                     let mut settings = self.settings.clone();
@@ -2190,6 +2238,39 @@ impl NativeApp {
                     }
                     _ => {}
                 },
+                ViewRequest::ToastAction(action) => {
+                    self.close_window(event_loop, WindowKey::Toast);
+                    match action {
+                        super::toast::ToastAction::RevealFile(path) => {
+                            if let Err(error) = crate::system::opener::reveal_file(&path) {
+                                log::warn!("reveal file failed: {error}");
+                                self.show_toast_payload(
+                                    event_loop,
+                                    super::toast::ToastPayload::new(
+                                        i18n::tp("toast.reveal_failed", &[("detail", &error)]),
+                                        super::toast::ToastTone::Warning,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                ViewRequest::RetryCapture(request) => {
+                    self.close_window(event_loop, WindowKey::CaptureError);
+                    session::retry(&crate::capture::CaptureHost, request);
+                }
+                ViewRequest::OpenSystemPermissions => {
+                    if let Err(error) = crate::system::opener::open_system_permissions() {
+                        log::warn!("open system permissions failed: {error}");
+                        self.show_toast_payload(
+                            event_loop,
+                            super::toast::ToastPayload::new(
+                                error,
+                                super::toast::ToastTone::Warning,
+                            ),
+                        );
+                    }
+                }
             }
         }
 
@@ -2670,6 +2751,7 @@ impl NativeApp {
                         .map(|parent| parent.to_string_lossy().into_owned());
                     Ok(Some(PreviewSaveOutcome {
                         name,
+                        path,
                         format,
                         quality,
                         last_dir,
@@ -2944,6 +3026,7 @@ impl NativeApp {
                     match result {
                         Ok(Some(PreviewSaveOutcome {
                             name,
+                            path,
                             format,
                             quality,
                             last_dir,
@@ -2953,15 +3036,19 @@ impl NativeApp {
                             next.export.last_dir = last_dir;
                             next.export.quality = quality;
                             self.apply_settings(next, true);
-                            crate::capture::ui::show_toast_key_params(
+                            crate::capture::ui::show_saved_toast(
                                 &crate::capture::CaptureHost,
-                                "toast.saved",
-                                &[("name", &name)],
+                                &name,
+                                path,
                             );
                         }
                         Ok(None) => {}
                         Err(message) => {
-                            crate::capture::ui::show_toast(&crate::capture::CaptureHost, &message);
+                            crate::capture::ui::show_toast_with_tone(
+                                &crate::capture::CaptureHost,
+                                &message,
+                                super::toast::ToastTone::Danger,
+                            );
                         }
                     }
                 }
@@ -3026,6 +3113,7 @@ impl NativeApp {
                     match result {
                         Ok(Some(PreviewSaveOutcome {
                             name,
+                            path,
                             format,
                             quality,
                             last_dir,
@@ -3036,6 +3124,11 @@ impl NativeApp {
                             next.export.quality = quality;
                             self.apply_settings(next, true);
                             self.preview_note_params("preview.note.saved", &[("name", &name)]);
+                            crate::capture::ui::show_saved_toast(
+                                &crate::capture::CaptureHost,
+                                &name,
+                                path,
+                            );
                         }
                         Ok(None) => self.preview_note("preview.note.save_canceled"),
                         Err(message) => self.preview_error(message),
@@ -3265,6 +3358,7 @@ impl NativeApp {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| i18n::t("pin.save_default_name"));
+        crate::capture::ui::show_saved_toast(&crate::capture::CaptureHost, &name, written);
         Ok(i18n::tp("pin.note.saved", &[("name", &name)]))
     }
 
@@ -3546,6 +3640,11 @@ impl NativeApp {
                                 .file_name()
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| i18n::t("dialog.save_capture_title"));
+                            crate::capture::ui::show_saved_toast(
+                                &crate::capture::CaptureHost,
+                                &name,
+                                path,
+                            );
                             Ok::<String, String>(i18n::tp("toast.saved", &[("name", &name)]))
                         })
                         .await
@@ -3863,6 +3962,7 @@ impl NativeApp {
                 self.sync_update_state(event_loop);
             }
             UiCommand::Event(event) => self.handle_app_event(event_loop, event),
+            UiCommand::ShowToast(payload) => self.show_toast_payload(event_loop, payload),
             UiCommand::PinRetained => self.pin_retained(event_loop),
             UiCommand::PinLevel { key, on_top } => {
                 let level = if on_top {
@@ -3880,6 +3980,16 @@ impl NativeApp {
         }
     }
 
+    fn arm_delay_escape(&mut self) {
+        if self.delay_escape.is_none() {
+            self.delay_escape = TempEscapeHotkey::register();
+        }
+    }
+
+    fn disarm_delay_escape(&mut self) {
+        self.delay_escape = None;
+    }
+
     /// 取走抓取宿主投递的延时/失败窗请求。两者都不带自己的计时线程，
     /// 窗口生命周期完全由主线程状态机管理。
     fn pump_feedback_requests(&mut self, event_loop: &ActiveEventLoop) {
@@ -3895,6 +4005,7 @@ impl NativeApp {
             {
                 view.begin(request.delay_ms, Instant::now());
             }
+            self.arm_delay_escape();
             self.request_redraw(WindowKey::CaptureDelay);
         }
         if let Some(error) = super::error::take_request() {
@@ -3926,6 +4037,38 @@ impl NativeApp {
         }
     }
 
+    fn show_toast_payload(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        payload: super::toast::ToastPayload,
+    ) {
+        if payload.message.trim().is_empty() {
+            return;
+        }
+        if let Err(error) = self.open_window(event_loop, WindowKey::Toast) {
+            log::error!("open toast failed: {error}");
+            return;
+        }
+        let mut requested_size = None;
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::Toast)
+            .and_then(WindowView::toast)
+        {
+            view.show_payload(payload, Instant::now());
+            requested_size = view.take_size_request();
+        }
+        if let Some(size) = requested_size {
+            if let Some(renderer) = self.renderers.get(&WindowKey::Toast) {
+                let _ = renderer
+                    .window()
+                    .request_inner_size(LogicalSize::new(f64::from(size.x), f64::from(size.y)));
+            }
+        }
+        self.place_toast(event_loop);
+        self.request_redraw(WindowKey::Toast);
+    }
+
     fn handle_app_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::OpenSettings => {
@@ -3938,23 +4081,10 @@ impl NativeApp {
                 let _ = self.open_window(event_loop, WindowKey::Guide);
             }
             AppEvent::Toast(message) => {
-                let message = message.trim();
-                if message.is_empty() {
-                    return;
-                }
-                if let Err(error) = self.open_window(event_loop, WindowKey::Toast) {
-                    log::error!("open toast failed: {error}");
-                    return;
-                }
-                if let Some(view) = self
-                    .views
-                    .get_mut(&WindowKey::Toast)
-                    .and_then(WindowView::toast)
-                {
-                    view.show(message, Instant::now());
-                }
-                self.place_toast(event_loop);
-                self.request_redraw(WindowKey::Toast);
+                self.show_toast_payload(
+                    event_loop,
+                    super::toast::ToastPayload::from_message(message),
+                );
             }
             AppEvent::ThemeChanged | AppEvent::SettingsChanged | AppEvent::LanguageChanged => {
                 self.reload_settings();
@@ -4240,6 +4370,9 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
             }
             WindowEvent::Destroyed => {
+                if key == WindowKey::CaptureDelay {
+                    self.disarm_delay_escape();
+                }
                 if key == WindowKey::Scroll {
                     crate::capture::scroll::handle_window_destroyed(&crate::capture::CaptureHost);
                 }
@@ -4290,6 +4423,23 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             NativeEvent::Command(command) => self.handle_command(event_loop, command),
             NativeEvent::Menu(command) => self.handle_menu_command(event_loop, command),
             NativeEvent::Hotkey(id) => {
+                if self
+                    .delay_escape
+                    .as_ref()
+                    .is_some_and(|escape| escape.id() == id)
+                {
+                    self.disarm_delay_escape();
+                    super::delay::request_cancel();
+                    if let Some(view) = self
+                        .views
+                        .get_mut(&WindowKey::CaptureDelay)
+                        .and_then(WindowView::delay)
+                    {
+                        view.cancel();
+                    }
+                    self.close_window(event_loop, WindowKey::CaptureDelay);
+                    return;
+                }
                 let Some(target) = self.hotkeys.target(id) else {
                     return;
                 };
@@ -4368,6 +4518,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.disarm_delay_escape();
         self.hotkeys.unregister_active();
         crate::capture::scroll::shutdown(&crate::capture::CaptureHost);
         self.tray = None;

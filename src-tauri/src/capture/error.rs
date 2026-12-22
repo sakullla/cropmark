@@ -2,6 +2,19 @@ use serde::Serialize;
 
 use crate::i18n;
 
+/// 抓取失败后的可重试请求上下文：在清空失败会话前保留，供错误窗「重试」复用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryRequest {
+    Capture {
+        mode: crate::hotkeys::CaptureMode,
+        delay_ms: u64,
+        target: crate::capture::session::FullscreenTarget,
+    },
+    LastRegion {
+        delay_ms: u64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureError {
@@ -11,6 +24,8 @@ pub struct CaptureError {
     pub hint: Option<String>,
     #[serde(skip)]
     template: Option<Box<ErrorTemplate>>,
+    #[serde(skip)]
+    pub retry: Option<RetryRequest>,
 }
 
 /// 词条键 + 参数 + 提示键:语言切换后据此重新解析 message/hint。
@@ -52,6 +67,7 @@ impl CaptureError {
                     .collect(),
                 hint_key: hint_key.map(str::to_string),
             })),
+            retry: None,
         }
     }
 
@@ -71,6 +87,16 @@ impl CaptureError {
             &params,
             template.hint_key.as_deref(),
         )
+        .with_retry(self.retry.clone())
+    }
+
+    pub fn with_retry(mut self, retry: Option<RetryRequest>) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    pub fn can_retry(&self) -> bool {
+        self.retry.is_some() && !self.is_cancelled()
     }
 
     pub fn permission(key: &str, hint_key: &str) -> Self {
@@ -114,6 +140,7 @@ impl CaptureError {
             message,
             hint: None,
             template: None,
+            retry: None,
         }
     }
 
@@ -123,6 +150,7 @@ impl CaptureError {
             message: String::new(),
             hint: None,
             template: None,
+            retry: None,
         }
     }
 
@@ -300,5 +328,22 @@ mod tests {
         // 序列化面给前端:kind 名为 timeout。
         let json = serde_json::to_string(&error).expect("CaptureError serializes");
         assert!(json.contains("\"kind\":\"timeout\""), "json={json}");
+    }
+
+    #[test]
+    fn retry_context_survives_localization_and_is_skipped_in_json() {
+        let retry = RetryRequest::Capture {
+            mode: crate::hotkeys::CaptureMode::Region,
+            delay_ms: 3000,
+            target: crate::capture::session::FullscreenTarget::Pointer,
+        };
+        let error = CaptureError::api("error.capture.api").with_retry(Some(retry.clone()));
+        assert!(error.can_retry());
+        assert_eq!(error.localized().retry, Some(retry));
+        let json = serde_json::to_string(&error).expect("CaptureError serializes");
+        assert!(!json.contains("retry"), "retry must stay internal: {json}");
+        assert!(!CaptureError::cancelled()
+            .with_retry(Some(RetryRequest::LastRegion { delay_ms: 0 }))
+            .can_retry());
     }
 }

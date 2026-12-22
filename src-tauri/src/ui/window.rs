@@ -125,7 +125,7 @@ impl WindowKey {
                 decorations: true,
                 transparent: false,
                 always_on_top: false,
-                skip_taskbar: true,
+                skip_taskbar: false,
                 focus_on_create: true,
                 visible_on_all_workspaces: false,
                 close_behavior: CloseBehavior::Destroy,
@@ -151,7 +151,7 @@ impl WindowKey {
                 decorations: true,
                 transparent: false,
                 always_on_top: false,
-                skip_taskbar: true,
+                skip_taskbar: false,
                 focus_on_create: true,
                 visible_on_all_workspaces: false,
                 close_behavior: CloseBehavior::Destroy,
@@ -163,7 +163,7 @@ impl WindowKey {
                 decorations: true,
                 transparent: false,
                 always_on_top: false,
-                skip_taskbar: true,
+                skip_taskbar: false,
                 focus_on_create: true,
                 visible_on_all_workspaces: false,
                 close_behavior: CloseBehavior::Destroy,
@@ -353,6 +353,11 @@ mod tests {
         assert_eq!(settings.min_size, Some((720.0, 520.0)));
         assert!(settings.resizable);
         assert!(!settings.always_on_top);
+        assert!(!hub.skip_taskbar);
+        assert!(!settings.skip_taskbar);
+        assert!(!WindowKey::History.spec().skip_taskbar);
+        assert!(!WindowKey::Guide.spec().skip_taskbar);
+        assert!(!WindowKey::Preview.spec().skip_taskbar);
 
         let toast = WindowKey::Toast.spec();
         assert!(!toast.focus_on_create);

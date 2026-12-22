@@ -619,6 +619,18 @@
     "zh-CN": "已保存 {name}。",
     "en": "Saved {name}."
   },
+  "toast.reveal_file": {
+    "zh-CN": "打开目录",
+    "en": "Show folder"
+  },
+  "toast.reveal_missing": {
+    "zh-CN": "文件已不存在或已被移动。",
+    "en": "The file no longer exists or was moved."
+  },
+  "toast.reveal_failed": {
+    "zh-CN": "无法打开所在目录：{detail}",
+    "en": "Could not open folder: {detail}"
+  },
   "toast.recording_started": {
     "zh-CN": "录制已开始；可用控制条或托盘停止并保存，录制内容不会进入截图历史。",
     "en": "Recording started. Stop and save from the control bar or tray; not kept in history."
@@ -3030,6 +3042,18 @@
   "error.close": {
     "zh-CN": "关闭 · Esc",
     "en": "Close · Esc"
+  },
+  "error.retry": {
+    "zh-CN": "重试",
+    "en": "Retry"
+  },
+  "error.open_settings": {
+    "zh-CN": "打开系统设置",
+    "en": "Open system settings"
+  },
+  "error.permission.open_unsupported": {
+    "zh-CN": "当前桌面环境不支持直接打开系统权限设置，请按上方提示手动设置。",
+    "en": "This desktop cannot open system permission settings directly. Follow the steps above."
   },
   "error.fallback": {
     "zh-CN": "截取失败。",

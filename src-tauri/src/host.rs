@@ -203,8 +203,21 @@ pub fn show_capture_toast(message: &str) {
     if message.is_empty() {
         return;
     }
+    show_capture_toast_payload(crate::ui::toast::ToastPayload::from_message(message));
+}
+
+pub fn show_capture_toast_payload(mut payload: crate::ui::toast::ToastPayload) {
+    let trimmed = payload.message.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.len() != payload.message.len() {
+        payload.message = trimmed.to_owned();
+    }
     if let Some(ui) = crate::context::ui() {
-        ui.show_toast(message);
+        ui.show_toast_payload(payload);
+    } else {
+        dispatch_ui(UiCommand::ShowToast(payload));
     }
 }
 
@@ -438,9 +451,13 @@ async fn save_quiet_frame() {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| crate::export::default_capture_file_name(format.extension()));
-            crate::capture::ui::show_toast_key_params(app, "toast.saved", &[("name", &name)]);
+            crate::capture::ui::show_saved_toast(app, &name, path);
         }
-        Ok(Err(message)) => crate::capture::ui::show_toast(app, &message),
+        Ok(Err(message)) => crate::capture::ui::show_toast_with_tone(
+            app,
+            &message,
+            crate::ui::toast::ToastTone::Danger,
+        ),
         Err(()) => crate::capture::ui::show_toast_key(app, "error.capture.export"),
     }
 }
@@ -523,6 +540,9 @@ pub trait UiHost: Send + Sync {
     fn open_history(&self) -> Result<(), String>;
     fn open_guide(&self) -> Result<(), String>;
     fn show_toast(&self, message: &str);
+    fn show_toast_payload(&self, payload: crate::ui::toast::ToastPayload) {
+        self.show_toast(&payload.message);
+    }
     fn run_on_ui(&self, task: Box<dyn FnOnce() + Send>);
 }
 

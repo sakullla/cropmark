@@ -394,6 +394,24 @@ impl Palette {
         rgb(0xff, 0xff, 0xff)
     }
 
+    /// 主强调按钮悬停态背景色：明暗双主题与 `on_accent` 保持 WCAG AA 对比度。
+    pub fn accent_hover(self) -> Color32 {
+        if self.is_dark {
+            blend(self.accent, rgb(0xff, 0xff, 0xff), 0.14)
+        } else {
+            blend(self.accent, rgb(0x00, 0x00, 0x00), 0.12)
+        }
+    }
+
+    /// 主强调按钮按下态背景色：明暗双主题与 `on_accent` 保持 WCAG AA 对比度。
+    pub fn accent_active(self) -> Color32 {
+        if self.is_dark {
+            blend(self.accent, rgb(0x00, 0x00, 0x00), 0.12)
+        } else {
+            blend(self.accent, rgb(0x00, 0x00, 0x00), 0.24)
+        }
+    }
+
     /// 侧栏微弱层次渐变，派生自当前明暗表面与强调色，不含硬编码色块。
     pub fn sidebar_wash(self) -> [Color32; 4] {
         let tint_top = if self.is_dark { 0.08 } else { 0.06 };
@@ -444,8 +462,13 @@ impl Palette {
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.accent);
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.ink);
 
+        // egui 的 `Visuals::strong_text_color()` 直接读取 `widgets.active.fg_stroke`，
+        // 因此 `active.fg_stroke` 必须保持 `self.ink`（否则全部 `RichText::strong()` 会隐形）；
+        // 同步将 `active.bg_fill` 与 `active.weak_bg_fill` 统一为 `self.accent_soft`，
+        // 使按钮/滑块/复选框按下态与强调边框在 5 种强调色明暗模式下均满足 WCAG AA/AAA 对比度，
+        // 而强调色实底选中态走 `selection.bg_fill = self.accent` + `selection.stroke = self.on_accent`。
         visuals.widgets.active.weak_bg_fill = self.accent_soft;
-        visuals.widgets.active.bg_fill = self.accent;
+        visuals.widgets.active.bg_fill = self.accent_soft;
         visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.accent);
         visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.ink);
 
@@ -577,6 +600,57 @@ mod tests {
                     contrast_ratio(p.accent, p.on_accent) >= 4.5,
                     "{accent:?} dark={dark} accent/on_accent contrast={:.2}",
                     contrast_ratio(p.accent, p.on_accent)
+                );
+                let visuals = p.visuals();
+                assert_eq!(
+                    visuals.strong_text_color(),
+                    p.ink,
+                    "{accent:?} dark={dark} strong_text_color must remain ink"
+                );
+                assert!(
+                    contrast_ratio(
+                        visuals.widgets.active.bg_fill,
+                        visuals.widgets.active.fg_stroke.color
+                    ) >= 4.5,
+                    "{accent:?} dark={dark} active bg_fill contrast={:.2}",
+                    contrast_ratio(
+                        visuals.widgets.active.bg_fill,
+                        visuals.widgets.active.fg_stroke.color
+                    )
+                );
+                assert!(
+                    contrast_ratio(
+                        visuals.widgets.active.weak_bg_fill,
+                        visuals.widgets.active.fg_stroke.color
+                    ) >= 4.5,
+                    "{accent:?} dark={dark} active weak_bg_fill contrast={:.2}",
+                    contrast_ratio(
+                        visuals.widgets.active.weak_bg_fill,
+                        visuals.widgets.active.fg_stroke.color
+                    )
+                );
+                assert!(
+                    contrast_ratio(visuals.selection.bg_fill, visuals.selection.stroke.color)
+                        >= 4.5,
+                    "{accent:?} dark={dark} selection accent/on_accent contrast={:.2}",
+                    contrast_ratio(visuals.selection.bg_fill, visuals.selection.stroke.color)
+                );
+                assert_ne!(p.accent_hover(), p.accent, "{accent:?} dark={dark} hover");
+                assert_ne!(p.accent_active(), p.accent, "{accent:?} dark={dark} active");
+                assert_ne!(
+                    p.accent_active(),
+                    p.accent_hover(),
+                    "{accent:?} dark={dark} hover vs active"
+                );
+                assert!(
+                    contrast_ratio(p.accent_hover(), p.on_accent) >= 4.5,
+                    "{accent:?} dark={dark} accent_hover/on_accent contrast={:.2}",
+                    contrast_ratio(p.accent_hover(), p.on_accent)
+                );
+                assert!(
+                    contrast_ratio(p.accent_active(), p.on_accent) >= 4.5,
+                    "{accent:?} dark={dark} accent_active/on_accent contrast={:.2}",
+                    contrast_ratio(p.accent_active(), p.on_accent)
                 );
                 assert!(
                     contrast_ratio(p.accent, p.card) >= 4.5,

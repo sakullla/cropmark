@@ -42,6 +42,9 @@ pub enum ViewRequest {
     Preview(Vec<PreviewCommand>),
     Scroll(Vec<ScrollCommand>),
     Record(Vec<RecordCommand>),
+    ToastAction(super::toast::ToastAction),
+    RetryCapture(crate::capture::error::RetryRequest),
+    OpenSystemPermissions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,6 +413,7 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
         WindowView::Toast(view) => match view.ui(root, Instant::now()) {
             ToastOutcome::None => None,
             ToastOutcome::Hide => Some(ViewRequest::Close(WindowKey::Toast)),
+            ToastOutcome::Action(action) => Some(ViewRequest::ToastAction(action)),
         },
         WindowView::Delay(view) => match view.ui(root, Instant::now()) {
             DelayOutcome::None => None,
@@ -422,6 +426,8 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
         WindowView::Error(view) => match view.ui(root) {
             ErrorOutcome::None => None,
             ErrorOutcome::Close => Some(ViewRequest::Close(WindowKey::CaptureError)),
+            ErrorOutcome::Retry(request) => Some(ViewRequest::RetryCapture(request)),
+            ErrorOutcome::OpenPermissions => Some(ViewRequest::OpenSystemPermissions),
         },
         WindowView::Pin(view) => match pin_view::pin_ui(root, view) {
             PinOutcome::None => None,

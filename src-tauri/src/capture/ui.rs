@@ -35,7 +35,14 @@ pub(crate) const PREVIEW_MIN_HEIGHT: f64 = 360.0;
 const OVERLAY_PAYLOAD_MAX_EDGE: u32 = 1280;
 
 /// 最近一次 toast 的来源:词条键+参数可按当前语言重新解析(语言切换后
-/// 前端重拉仍显示正确文案);不透明系统文案按原样保留。
+/// 重拉仍显示正确文案);不透明系统文案按原样保留。
+#[derive(Debug, Clone)]
+struct ToastRecord {
+    source: ToastSource,
+    tone: crate::ui::toast::ToastTone,
+    action: Option<crate::ui::toast::ToastAction>,
+}
+
 #[derive(Debug, Clone)]
 enum ToastSource {
     Key {
@@ -60,12 +67,67 @@ impl ToastSource {
     }
 }
 
-static LAST_TOAST: Mutex<Option<ToastSource>> = Mutex::new(None);
+impl ToastRecord {
+    fn to_payload(&self) -> crate::ui::toast::ToastPayload {
+        crate::ui::toast::ToastPayload {
+            message: self.source.resolve().trim().to_owned(),
+            tone: self.tone,
+            action: self.action.clone(),
+        }
+    }
+}
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToastPayload {
-    pub message: String,
+static LAST_TOAST: Mutex<Option<ToastRecord>> = Mutex::new(None);
+
+pub use crate::ui::toast::{ToastAction, ToastPayload, ToastTone};
+
+/// 按已知词条键直接给出显式语义级别，避免依赖本地化文本关键词猜测。
+pub fn tone_for_key(key: &str) -> ToastTone {
+    if key.starts_with("error.")
+        || matches!(
+            key,
+            "toast.copy_failed"
+                | "toast.color_copy_failed"
+                | "toast.capture_expired"
+                | "toast.history_write_failed"
+                | "toast.pin_persist_failed"
+                | "toast.pin_index_failed"
+        )
+    {
+        return ToastTone::Danger;
+    }
+    if matches!(
+        key,
+        "toast.cursor_unavailable"
+            | "toast.scroll_no_change"
+            | "toast.scroll_no_change.horizontal"
+            | "toast.scroll_limit"
+            | "toast.scroll_limit.horizontal"
+            | "toast.cancel_in_progress"
+            | "toast.screen_permission_waiting"
+            | "toast.recording_busy"
+            | "toast.recording_auto_stopped"
+            | "toast.recording_discarded"
+            | "toast.last_region_missing"
+            | "toast.last_region_out_of_range"
+            | "overlay.notice.workspace_unavailable"
+            | "toast.reveal_missing"
+            | "toast.reveal_failed"
+    ) {
+        return ToastTone::Warning;
+    }
+    if matches!(
+        key,
+        "toast.copied"
+            | "toast.color_copied"
+            | "toast.saved"
+            | "toast.pinned"
+            | "toast.ocr_copied"
+            | "toast.recording_started"
+    ) {
+        return ToastTone::Success;
+    }
+    ToastTone::Info
 }
 
 /// R24:Web 覆盖层能力子集。只携带覆盖层实际会消费的能力(Wayland 的标注
@@ -339,43 +401,86 @@ pub fn toast_message() -> Option<String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
-        .map(ToastSource::resolve)
+        .map(|record| record.source.resolve())
 }
 
 /// Transient result feedback: one borderless topmost window, replaced on every
-/// call, auto-closed after ~2s. Never steals focus.
+/// call, auto-closed after tone-appropriate duration. Never steals focus.
 pub fn show_toast(_host: &impl super::HostArg, message: &str) {
-    show_toast_source(ToastSource::Text(message.to_string()));
+    let tone = crate::ui::toast::classify_tone(message);
+    show_toast_record(ToastRecord {
+        source: ToastSource::Text(message.to_string()),
+        tone,
+        action: None,
+    });
+}
+
+/// 显式语义级别的结果提示（不依赖文本关键词猜测）。
+pub fn show_toast_with_tone(_host: &impl super::HostArg, message: &str, tone: ToastTone) {
+    show_toast_record(ToastRecord {
+        source: ToastSource::Text(message.to_string()),
+        tone,
+        action: None,
+    });
+}
+
+/// 发送完整显式 Toast 载荷（包含语气与可选文件定位动作）。
+pub fn show_toast_payload(_host: &impl super::HostArg, payload: ToastPayload) {
+    show_toast_record(ToastRecord {
+        source: ToastSource::Text(payload.message),
+        tone: payload.tone,
+        action: payload.action,
+    });
+}
+
+/// 保存文件成功的快捷提示：展示文件名并提供一键「打开目录」定位动作。
+pub fn show_saved_toast(_host: &impl super::HostArg, name: &str, path: std::path::PathBuf) {
+    show_toast_record(ToastRecord {
+        source: ToastSource::Key {
+            key: "toast.saved".into(),
+            params: vec![("name".to_string(), name.to_string())],
+        },
+        tone: ToastTone::Success,
+        action: Some(ToastAction::RevealFile(path)),
+    });
 }
 
 /// 词条键形式的结果反馈:语言切换后重拉 toast 时按新语言解析。
 pub fn show_toast_key(_host: &impl super::HostArg, key: &str) {
-    show_toast_source(ToastSource::Key {
-        key: key.into(),
-        params: Vec::new(),
+    show_toast_record(ToastRecord {
+        source: ToastSource::Key {
+            key: key.into(),
+            params: Vec::new(),
+        },
+        tone: tone_for_key(key),
+        action: None,
     });
 }
 
 /// 带 `{name}` 占位符参数的词条 toast。
 pub fn show_toast_key_params(_host: &impl super::HostArg, key: &str, params: &[(&str, &str)]) {
-    show_toast_source(ToastSource::Key {
-        key: key.into(),
-        params: params
-            .iter()
-            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
-            .collect(),
+    show_toast_record(ToastRecord {
+        source: ToastSource::Key {
+            key: key.into(),
+            params: params
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+        },
+        tone: tone_for_key(key),
+        action: None,
     });
 }
 
-fn show_toast_source(source: ToastSource) {
-    let message = source.resolve().trim().to_string();
-    if message.is_empty() {
+fn show_toast_record(record: ToastRecord) {
+    let payload = record.to_payload();
+    if payload.message.is_empty() {
         return;
     }
     *LAST_TOAST
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(source);
-    crate::host::show_capture_toast(&message);
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(record);
+    crate::host::show_capture_toast_payload(payload);
 }
 
 pub(crate) fn toast_origin(
@@ -899,5 +1004,16 @@ mod tests {
         assert_eq!(legacy.logical_height, 4);
         assert!(legacy.reduced_capabilities);
         assert!(legacy.windows.is_empty());
+    }
+
+    #[test]
+    fn tone_for_key_maps_known_toast_keys_explicitly() {
+        assert_eq!(tone_for_key("toast.saved"), ToastTone::Success);
+        assert_eq!(tone_for_key("toast.copied"), ToastTone::Success);
+        assert_eq!(tone_for_key("toast.copy_failed"), ToastTone::Danger);
+        assert_eq!(tone_for_key("error.capture.export"), ToastTone::Danger);
+        assert_eq!(tone_for_key("toast.recording_busy"), ToastTone::Warning);
+        assert_eq!(tone_for_key("toast.reveal_failed"), ToastTone::Warning);
+        assert_eq!(tone_for_key("toast.ocr_progress"), ToastTone::Info);
     }
 }

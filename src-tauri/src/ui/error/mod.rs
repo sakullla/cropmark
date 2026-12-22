@@ -1,15 +1,16 @@
 //! 原生抓取失败窗。
 //!
-//! 复刻 0.3.48 `src/overlay/error.ts`：标题、失败原因、恢复提示（含平台权限
-//! 指引）、关闭动作；不再出现空白或只有错误码的文案。窗口可关闭并按 Esc，
-//! 首次显示把焦点放到关闭按钮上，语言切换后按词条模板重新解析。
+//! 标题、失败原因、恢复提示（含平台权限指引）与按错误类型分层的恢复动作：
+//! - 权限类错误（在支持直达系统设置的平台）提供「打开系统设置」直达按钮；
+//! - 携带重试上下文的可恢复失败提供「重试」按钮；
+//! - 始终提供「关闭 · Esc」并支持键盘 Esc 关闭，首次显示将焦点落到主动作按钮。
 
 use egui::{
     Align, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, RichText, Sense, Stroke, Ui,
     Vec2,
 };
 
-use crate::capture::error::{permission_hint_key, CaptureError, CaptureErrorKind};
+use crate::capture::error::{permission_hint_key, CaptureError, CaptureErrorKind, RetryRequest};
 use crate::i18n;
 
 use super::design;
@@ -18,11 +19,15 @@ use super::theme::Palette;
 pub const ERROR_WIDTH: f32 = 420.0;
 pub const ERROR_HEIGHT: f32 = 268.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorOutcome {
     None,
     /// 关闭按钮或 Esc；宿主销毁失败窗。
     Close,
+    /// 用户点击「重试」；宿主关闭失败窗并按原请求上下文重新发起抓取。
+    Retry(RetryRequest),
+    /// 用户点击「打开系统设置」；宿主调用平台权限设置入口。
+    OpenPermissions,
 }
 
 /// 待显示的失败窗请求。最新请求覆盖旧请求。
@@ -62,6 +67,18 @@ impl ErrorView {
         i18n::t("error.title")
     }
 
+    pub fn retry_request(&self) -> Option<RetryRequest> {
+        let error = self.error.as_ref()?;
+        error.can_retry().then(|| error.retry.clone()).flatten()
+    }
+
+    pub fn can_open_permissions(&self) -> bool {
+        self.error
+            .as_ref()
+            .is_some_and(|error| error.kind == CaptureErrorKind::Permission)
+            && crate::system::opener::system_permissions_supported()
+    }
+
     /// 非空、非“只有错误码”的失败原因；空消息回退到通用文案。
     pub fn message(&self) -> String {
         let Some(error) = self.error.as_ref() else {
@@ -98,6 +115,8 @@ impl ErrorView {
         let title = self.title();
         let message = self.message();
         let hint = self.hint();
+        let retry_request = self.retry_request();
+        let can_open_permissions = self.can_open_permissions();
         let mut outcome = ErrorOutcome::None;
 
         CentralPanel::default()
@@ -149,13 +168,46 @@ impl ErrorView {
 
                 ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let response = ui.add(design::primary(ui, i18n::t("error.close")));
-                    if self.focus_pending {
-                        self.focus_pending = false;
-                        response.request_focus();
-                    }
-                    if response.clicked() {
-                        outcome = ErrorOutcome::Close;
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if can_open_permissions {
+                        let primary =
+                            ui.add(design::primary(ui, i18n::t("error.open_settings")));
+                        if self.focus_pending {
+                            self.focus_pending = false;
+                            primary.request_focus();
+                        }
+                        if primary.clicked() {
+                            outcome = ErrorOutcome::OpenPermissions;
+                        }
+                        if let Some(request) = retry_request {
+                            if secondary_button(ui, palette, &i18n::t("error.retry")).clicked() {
+                                outcome = ErrorOutcome::Retry(request);
+                            }
+                        }
+                        if secondary_button(ui, palette, &i18n::t("error.close")).clicked() {
+                            outcome = ErrorOutcome::Close;
+                        }
+                    } else if let Some(request) = retry_request {
+                        let primary = ui.add(design::primary(ui, i18n::t("error.retry")));
+                        if self.focus_pending {
+                            self.focus_pending = false;
+                            primary.request_focus();
+                        }
+                        if primary.clicked() {
+                            outcome = ErrorOutcome::Retry(request);
+                        }
+                        if secondary_button(ui, palette, &i18n::t("error.close")).clicked() {
+                            outcome = ErrorOutcome::Close;
+                        }
+                    } else {
+                        let response = ui.add(design::primary(ui, i18n::t("error.close")));
+                        if self.focus_pending {
+                            self.focus_pending = false;
+                            response.request_focus();
+                        }
+                        if response.clicked() {
+                            outcome = ErrorOutcome::Close;
+                        }
                     }
                 });
             });
@@ -165,6 +217,17 @@ impl ErrorView {
         }
         outcome
     }
+}
+
+fn secondary_button(ui: &mut Ui, palette: Palette, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).size(13.5).color(palette.ink))
+            .fill(palette.panel)
+            .stroke(Stroke::new(1.0, palette.line_strong))
+            .corner_radius(CornerRadius::same(9))
+            .min_size(Vec2::new(72.0, 34.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn alert_icon(ui: &mut Ui, palette: Palette) {
@@ -224,6 +287,7 @@ mod tests {
 
     fn harness() -> Harness<'static, State> {
         Harness::builder()
+            .with_size(Vec2::new(ERROR_WIDTH, ERROR_HEIGHT))
             .with_context_setup(|context| context.set_fonts(test_fonts()))
             .build_ui_state(
                 |ui, state: &mut State| {
@@ -262,6 +326,61 @@ mod tests {
         assert!(harness
             .query_by_label(&crate::i18n::t("error.close"))
             .is_some());
+    }
+
+    #[test]
+    fn retryable_error_shows_retry_button_and_emits_retry() {
+        let retry = RetryRequest::Capture {
+            mode: crate::hotkeys::CaptureMode::Region,
+            delay_ms: 0,
+            target: crate::capture::session::FullscreenTarget::Pointer,
+        };
+        let error = CaptureError::api("error.capture.api").with_retry(Some(retry.clone()));
+        let mut harness = harness();
+        harness.state_mut().view.show(error);
+        harness.run();
+        assert!(harness
+            .query_by_label(&crate::i18n::t("error.retry"))
+            .is_some());
+        assert!(harness
+            .query_by_label(&crate::i18n::t("error.close"))
+            .is_some());
+        harness.get_by_label(&crate::i18n::t("error.retry")).click();
+        harness.run();
+        assert_eq!(
+            harness.state().outcomes.last(),
+            Some(&ErrorOutcome::Retry(retry))
+        );
+    }
+
+    #[test]
+    fn permission_error_shows_open_settings_button_when_supported() {
+        let retry = RetryRequest::LastRegion { delay_ms: 3000 };
+        let error = CaptureError::permission("error.capture.no_permission", "")
+            .with_retry(Some(retry.clone()));
+        let mut harness = harness();
+        harness.state_mut().view.show(error);
+        harness.run();
+        assert!(harness
+            .query_by_label(&crate::i18n::t("error.retry"))
+            .is_some());
+        assert!(harness
+            .query_by_label(&crate::i18n::t("error.close"))
+            .is_some());
+        if crate::system::opener::system_permissions_supported() {
+            harness
+                .get_by_label(&crate::i18n::t("error.open_settings"))
+                .click();
+            harness.run();
+            assert_eq!(
+                harness.state().outcomes.last(),
+                Some(&ErrorOutcome::OpenPermissions)
+            );
+        } else {
+            assert!(harness
+                .query_by_label(&crate::i18n::t("error.open_settings"))
+                .is_none());
+        }
     }
 
     #[test]

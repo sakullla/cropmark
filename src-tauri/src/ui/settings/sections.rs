@@ -254,15 +254,19 @@ pub(crate) fn labeled_row(
             let label_id = label(ui);
             return control(ui, label_id);
         }
+        let left_width = (width - controls - 16.0).max(1.0);
+        let left_min_height = if hint_key.is_empty() { 20.0 } else { 36.0 };
+        let right_min_height = if id == "appearance-theme" { 66.0 } else { 31.0 };
         ui.horizontal(|ui| {
             let label_id = ui
                 .allocate_ui_with_layout(
-                    egui::vec2(
-                        width - controls - 16.0,
-                        if hint_key.is_empty() { 20.0 } else { 40.0 },
-                    ),
+                    egui::vec2(left_width, 0.0),
                     Layout::top_down(Align::Min),
-                    label,
+                    |ui| {
+                        ui.set_width(left_width);
+                        ui.set_min_height(left_min_height);
+                        label(ui)
+                    },
                 )
                 .inner;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -270,9 +274,13 @@ pub(crate) fn labeled_row(
                     control(ui, label_id)
                 } else {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(controls, if id == "appearance-theme" { 66.0 } else { 31.0 }),
+                        egui::vec2(controls, 0.0),
                         Layout::top_down(Align::Min),
-                        |ui| control(ui, label_id),
+                        |ui| {
+                            ui.set_width(controls);
+                            ui.set_min_height(right_min_height);
+                            control(ui, label_id)
+                        },
                     )
                     .inner
                 }
@@ -491,7 +499,11 @@ impl SettingsView {
                     "capture-cursor",
                     "settings.capture.cursor_label",
                     "settings.capture.cursor_hint",
-                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                    |ui, label| {
+                        let name = i18n::t("settings.capture.cursor_label");
+                        ui.add(design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label)
+                    },
                 );
                 if response.changed() {
                     capture.capture_cursor = value;
@@ -509,7 +521,11 @@ impl SettingsView {
                     "capture-multi-monitor",
                     "settings.capture.multi_monitor_label",
                     "settings.capture.multi_monitor_hint",
-                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                    |ui, label| {
+                        let name = i18n::t("settings.capture.multi_monitor_label");
+                        ui.add(design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label)
+                    },
                 );
                 if response.changed() {
                     capture.multi_monitor = value;
@@ -527,7 +543,11 @@ impl SettingsView {
                     "capture-long",
                     "settings.capture.long_capture_label",
                     "settings.capture.long_capture_hint",
-                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                    |ui, label| {
+                        let name = i18n::t("settings.capture.long_capture_label");
+                        ui.add(design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label)
+                    },
                 );
                 if response.changed() {
                     capture.long_capture = value;
@@ -544,7 +564,11 @@ impl SettingsView {
                     "capture-window-shadow",
                     "settings.capture.window_shadow_label",
                     "settings.capture.window_shadow_hint",
-                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                    |ui, label| {
+                        let name = i18n::t("settings.capture.window_shadow_label");
+                        ui.add(design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label)
+                    },
                 );
                 if response.changed() {
                     capture.window_shadow = value;
@@ -624,9 +648,11 @@ impl SettingsView {
                         let left_w = (avail_w - reset_reserve - 16.0).max(200.0);
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
-                                vec2(left_w, 24.0),
+                                vec2(left_w, 0.0),
                                 Layout::top_down(Align::Min),
                                 |ui| {
+                                    ui.set_width(left_w);
+                                    ui.set_min_height(24.0);
                                     ui.label(
                                         RichText::new(i18n::t("settings.region_tools.hint"))
                                             .size(12.5)
@@ -843,7 +869,11 @@ impl SettingsView {
                     "recording-enabled",
                     "settings.recording.enabled_label",
                     "settings.recording.enabled_hint",
-                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                    |ui, label| {
+                        let name = i18n::t("settings.recording.enabled_label");
+                        ui.add(design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label)
+                    },
                 );
                 if response.changed() {
                     recording.enabled = value;
@@ -956,7 +986,11 @@ impl SettingsView {
                     "history-enabled",
                     "settings.history.enabled_label",
                     "settings.history.enabled_hint",
-                    |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                    |ui, label| {
+                        let name = i18n::t("settings.history.enabled_label");
+                        ui.add(design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label)
+                    },
                 );
                 if response.changed() {
                     history.enabled = value;
@@ -1153,7 +1187,11 @@ impl SettingsView {
                         "export-apply-beautify",
                         "settings.export.apply_label",
                         "",
-                        |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                        |ui, label| {
+                            let name = i18n::t("settings.export.apply_label");
+                            ui.add(design::toggle_labeled(&mut value, &name))
+                                .labelled_by(label)
+                        },
                     );
                     if response.changed() {
                         export.apply_beautify = value;
@@ -1249,8 +1287,12 @@ impl SettingsView {
                         "settings.export.shadow_label",
                         "settings.export.shadow_hint",
                         |ui, label| {
-                            ui.add_enabled(beautify_on, design::toggle(&mut value))
-                                .labelled_by(label)
+                            let name = i18n::t("settings.export.shadow_label");
+                            ui.add_enabled(
+                                beautify_on,
+                                design::toggle_labeled(&mut value, &name),
+                            )
+                            .labelled_by(label)
                         },
                     );
                     if response.changed() {
@@ -1288,7 +1330,11 @@ impl SettingsView {
                         "export-use-template",
                         "settings.export.apply_template_label",
                         "settings.export.apply_template_hint",
-                        |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                        |ui, label| {
+                            let name = i18n::t("settings.export.apply_template_label");
+                            ui.add(design::toggle_labeled(&mut value, &name))
+                                .labelled_by(label)
+                        },
                     );
                     if response.changed() {
                         export.use_filename_template = value;
@@ -1595,7 +1641,11 @@ impl SettingsView {
                         "general-autostart",
                         "settings.autostart.label",
                         "",
-                        |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                        |ui, label| {
+                            let name = i18n::t("settings.autostart.label");
+                            ui.add(design::toggle_labeled(&mut value, &name))
+                                .labelled_by(label)
+                        },
                     );
                     ui.label(RichText::new(help).size(12.5).color(palette.muted));
                     if response.changed() {
@@ -1617,7 +1667,11 @@ impl SettingsView {
                         "general-update-startup",
                         "settings.update.startup_label",
                         "settings.update.startup_hint",
-                        |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                        |ui, label| {
+                            let name = i18n::t("settings.update.startup_label");
+                            ui.add(design::toggle_labeled(&mut value, &name))
+                                .labelled_by(label)
+                        },
                     );
                     if response.changed() {
                         update.check_on_startup = value;
@@ -1637,7 +1691,11 @@ impl SettingsView {
                         "general-pin-restore",
                         "settings.pin.restore_label",
                         "settings.pin.restore_hint",
-                        |ui, label| ui.add(design::toggle(&mut value)).labelled_by(label),
+                        |ui, label| {
+                            let name = i18n::t("settings.pin.restore_label");
+                            ui.add(design::toggle_labeled(&mut value, &name))
+                                .labelled_by(label)
+                        },
                     );
                     if response.changed() {
                         pin.restore = value;
@@ -1822,9 +1880,11 @@ impl SettingsView {
                     let left_w = (avail_w - button_reserve - 16.0).max(200.0);
                     ui.horizontal(|ui| {
                         ui.allocate_ui_with_layout(
-                            vec2(left_w, 40.0),
+                            vec2(left_w, 0.0),
                             Layout::top_down(Align::Min),
                             |ui| {
+                                ui.set_width(left_w);
+                                ui.set_min_height(36.0);
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(
                                     RichText::new(i18n::t("settings.about.quit_label"))
@@ -2562,3 +2622,70 @@ fn insert_template_token(ctx: &egui::Context, id: Id, draft: &mut String, token:
 }
 
 // 模板占位符插入后把光标停在插入内容之后，保持连续输入的位置。
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::{Accent, Theme, ThemeMode};
+    use egui_kittest::Harness;
+
+    #[test]
+    fn labeled_row_expands_naturally_for_multiline_hints_without_clipping() {
+        let first_row_top = std::cell::Cell::new(0.0f32);
+        let first_row_bottom = std::cell::Cell::new(0.0f32);
+        let second_row_top = std::cell::Cell::new(0.0f32);
+        let checked = std::cell::Cell::new(false);
+        let fonts_installed = std::cell::Cell::new(false);
+        let mut harness = Harness::builder()
+            .with_size(vec2(320.0, 320.0))
+            .build_ui(|ui| {
+                if !fonts_installed.get() {
+                    crate::ui::fonts::install(ui.ctx());
+                    fonts_installed.set(true);
+                }
+                Theme::with(ThemeMode::Light, Accent::Cobalt).apply(ui.ctx(), false);
+                let mut value = checked.get();
+                let r1 = ui.scope(|ui| {
+                    labeled_row(
+                        ui,
+                        "capture-long",
+                        "settings.capture.long_capture_label",
+                        "settings.capture.long_capture_hint",
+                        |ui, label| {
+                            ui.add(design::toggle_labeled(&mut value, "Long capture"))
+                                .labelled_by(label)
+                        },
+                    );
+                });
+                first_row_top.set(r1.response.rect.top());
+                first_row_bottom.set(r1.response.rect.bottom());
+                ui.separator();
+                let r2 = ui.scope(|ui| {
+                    labeled_row(
+                        ui,
+                        "capture-window-shadow",
+                        "settings.capture.window_shadow_label",
+                        "settings.capture.window_shadow_hint",
+                        |ui, label| {
+                            ui.add(design::toggle_labeled(&mut value, "Window shadow"))
+                                .labelled_by(label)
+                        },
+                    );
+                });
+                second_row_top.set(r2.response.rect.top());
+                checked.set(value);
+            });
+        harness.run();
+        assert!(
+            first_row_bottom.get() - first_row_top.get() > 40.0,
+            "narrow wrapped row must grow beyond old 40px cap (got {})",
+            first_row_bottom.get() - first_row_top.get()
+        );
+        assert!(
+            second_row_top.get() >= first_row_bottom.get(),
+            "second row ({}) must not overlap first row ({})",
+            second_row_top.get(),
+            first_row_bottom.get()
+        );
+    }
+}

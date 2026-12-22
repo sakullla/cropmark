@@ -29,6 +29,8 @@ pub enum UiCommand {
     Focus(WindowKey),
     Task(UiTask),
     Event(AppEvent),
+    /// 显式语义与可选动作的 Toast 载荷（R9）。
+    ShowToast(crate::ui::toast::ToastPayload),
     /// 静默抓取后的「贴图」动作：在 UI 线程读取保留帧并打开贴图窗口。
     PinRetained,
     /// None 调整全部贴图，Some 仅恢复再标注的来源贴图。
@@ -51,6 +53,7 @@ impl fmt::Debug for UiCommand {
             Self::Focus(key) => formatter.debug_tuple("Focus").field(key).finish(),
             Self::Task(_) => formatter.write_str("Task(..)"),
             Self::Event(event) => formatter.debug_tuple("Event").field(event).finish(),
+            Self::ShowToast(payload) => formatter.debug_tuple("ShowToast").field(payload).finish(),
             Self::PinLevel { key, on_top } => formatter
                 .debug_struct("PinLevel")
                 .field("key", key)
@@ -176,6 +179,10 @@ impl UiHost for NativeUi {
             .dispatch(UiCommand::Event(AppEvent::Toast(message.to_owned())));
     }
 
+    fn show_toast_payload(&self, payload: crate::ui::toast::ToastPayload) {
+        let _ = self.dispatch.dispatch(UiCommand::ShowToast(payload));
+    }
+
     fn run_on_ui(&self, task: Box<dyn FnOnce() + Send>) {
         let _ = self.dispatch.dispatch(UiCommand::Task(task));
     }
@@ -209,6 +216,10 @@ mod tests {
         ui.open_history().unwrap();
         ui.open_guide().unwrap();
         ui.show_toast("saved");
+        ui.show_toast_payload(crate::ui::toast::ToastPayload::new(
+            "failed",
+            crate::ui::toast::ToastTone::Danger,
+        ));
         let commands = recorder
             .commands
             .lock()
@@ -221,6 +232,8 @@ mod tests {
                 "Open(History)".to_string(),
                 "Open(Guide)".to_string(),
                 "Event(Toast(\"saved\"))".to_string(),
+                "ShowToast(ToastPayload { message: \"failed\", tone: Danger, action: None })"
+                    .to_string(),
             ]
         );
     }
