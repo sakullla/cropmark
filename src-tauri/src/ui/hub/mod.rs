@@ -244,10 +244,7 @@ impl HubView {
 pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
     let palette = Palette::from_ui(root);
     let compact = root.available_width() < COMPACT_BREAKPOINT;
-    let mut quit_requested = false;
-    let mut capture_requested: Option<crate::hotkeys::CaptureMode> = None;
-    let mut direct_ocr_requested = false;
-    let mut clipboard_pin_requested = false;
+    let mut launch = HubOutcome::None;
     let mut pending_tab: Option<HubTab> = None;
 
     if compact {
@@ -260,13 +257,7 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
                     .inner_margin(egui::Margin::symmetric(16, 10)),
             )
             .show(root, |ui| {
-                top_navigation(
-                    ui,
-                    view,
-                    &mut pending_tab,
-                    &mut capture_requested,
-                    &mut quit_requested,
-                );
+                top_navigation(ui, view, &mut pending_tab, &mut launch);
             });
     } else {
         egui::Panel::left("cropmark-hub-sidebar")
@@ -278,15 +269,7 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
                     .inner_margin(egui::Margin::symmetric(14, 18)),
             )
             .show(root, |ui| {
-                sidebar_navigation(
-                    ui,
-                    view,
-                    &mut pending_tab,
-                    &mut capture_requested,
-                    &mut direct_ocr_requested,
-                    &mut clipboard_pin_requested,
-                    &mut quit_requested,
-                );
+                sidebar_navigation(ui, view, &mut pending_tab, &mut launch);
                 let rect = ui.max_rect();
                 let x = rect.right() + 14.0;
                 let full = ui.clip_rect();
@@ -345,17 +328,8 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
     let wants_keyboard_after = root.ctx().egui_wants_keyboard_input();
     view.had_keyboard_focus = wants_keyboard_after;
 
-    if quit_requested {
-        return HubOutcome::Quit;
-    }
-    if direct_ocr_requested {
-        return HubOutcome::DirectOcr;
-    }
-    if clipboard_pin_requested {
-        return HubOutcome::ClipboardPin;
-    }
-    if let Some(mode) = capture_requested {
-        return HubOutcome::Capture(mode);
+    if launch != HubOutcome::None {
+        return launch;
     }
 
     if matches!(outcome, HubOutcome::None)
@@ -369,169 +343,61 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
     outcome
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sidebar_navigation(
     ui: &mut Ui,
     view: &HubView,
     pending_tab: &mut Option<HubTab>,
-    capture_requested: &mut Option<crate::hotkeys::CaptureMode>,
-    direct_ocr_requested: &mut bool,
-    clipboard_pin_requested: &mut bool,
-    quit_requested: &mut bool,
+    launch: &mut HubOutcome,
 ) {
+    let short = ui.available_height() < 560.0;
     design::sidebar_wash(ui);
     ui.horizontal(|ui| {
         ui.add_space(4.0);
         design::brand(ui);
     });
-    ui.add_space(14.0);
+    ui.add_space(if short { 6.0 } else { 14.0 });
 
-    // 高频快捷截图主按钮（显示当前生效的区域截图热键提示），让主中心可直接起截。
-    let hotkey_hint = crate::ui::settings::display_accelerator(&view.settings_snapshot.hotkeys.region);
-    let capture_tip = format!("{} · {}", i18n::t("settings.mode.region"), hotkey_hint);
-    let capture_label = i18n::t("tray.capture");
-    let (btn_rect, btn_resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
-    btn_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::accesskit::Role::Button,
-            ui.is_enabled(),
-            capture_label.clone(),
-        )
-    });
     let palette = Palette::from_ui(ui);
-    let hover_t = ui
-        .ctx()
-        .animate_bool(btn_resp.id.with("hub-capture-hover"), btn_resp.hovered());
-    let fill = palette
-        .accent
-        .lerp_to_gamma(palette.accent.gamma_multiply(0.88), hover_t);
-    ui.painter().rect(
-        btn_rect,
-        egui::CornerRadius::same(10),
-        fill,
-        if btn_resp.has_focus() {
-            Stroke::new(1.5, palette.ink)
-        } else {
-            Stroke::NONE
-        },
-        egui::StrokeKind::Inside,
-    );
-    let galley = ui.painter().layout_no_wrap(
-        capture_label,
-        egui::FontId::proportional(14.0),
-        palette.on_accent,
-    );
-    let content_w = 17.0 + 7.0 + galley.size().x;
-    let start_x = btn_rect.center().x - content_w * 0.5;
-    design::paint(
+    let hotkey = &view.settings_snapshot.hotkeys.region;
+    if design::action_sized(
         ui,
         "capture",
-        egui::pos2(start_x + 8.5, btn_rect.center().y),
-        Vec2::splat(17.0),
-        palette.on_accent,
-    );
-    ui.painter().galley(
-        egui::pos2(start_x + 24.0, btn_rect.center().y - galley.size().y * 0.5),
-        galley,
-        palette.on_accent,
-    );
-    if btn_resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(capture_tip)
-        .clicked()
+        &i18n::t("tray.capture"),
+        true,
+        egui::vec2(ui.available_width(), 38.0),
+    )
+    .on_hover_text(quick_tip(&i18n::t("settings.mode.region"), hotkey))
+    .clicked()
     {
-        *capture_requested = Some(crate::hotkeys::CaptureMode::Region);
+        *launch = HubOutcome::Capture(crate::hotkeys::CaptureMode::Region);
     }
 
-    ui.add_space(12.0);
-
-    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.add_space(if short { 4.0 } else { 12.0 });
+    ui.spacing_mut().item_spacing.y = if short { 2.0 } else { 4.0 };
+    let tab_height = if short { 32.0 } else { 40.0 };
     for tab in HubTab::ALL {
         let selected = tab == view.active_tab;
-        if design::nav(ui, tab.icon(), &tab.label(), selected, 40.0).clicked() {
+        if design::nav(ui, tab.icon(), &tab.label(), selected, tab_height).clicked() {
             *pending_tab = Some(tab);
         }
     }
 
-    // R8: 高频快捷启动入口（窗口、全屏、区域取字、长截图、录屏、剪贴板贴图）。
-    if ui.available_height() > 190.0 {
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
+    ui.add_space(if short { 4.0 } else { 12.0 });
+    ui.separator();
+    ui.add_space(if short { 2.0 } else { 8.0 });
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
         ui.label(
             RichText::new(i18n::t("hub.quick.title"))
-                .size(11.5)
+                .size(12.0)
                 .strong()
                 .color(palette.muted),
         );
-        ui.add_space(4.0);
-        let hotkeys = &view.settings_snapshot.hotkeys;
-        enum QuickKind {
-            Capture(crate::hotkeys::CaptureMode),
-            DirectOcr,
-            ClipboardPin,
-        }
-        let mut quick_items: Vec<(&str, String, String, QuickKind)> = vec![
-            (
-                "window",
-                i18n::t("hub.quick.window"),
-                quick_tip(&i18n::t("settings.mode.window"), &hotkeys.window),
-                QuickKind::Capture(crate::hotkeys::CaptureMode::Window),
-            ),
-            (
-                "screen",
-                i18n::t("hub.quick.fullscreen"),
-                quick_tip(&i18n::t("settings.mode.fullscreen"), &hotkeys.fullscreen),
-                QuickKind::Capture(crate::hotkeys::CaptureMode::Fullscreen),
-            ),
-            (
-                "ocr",
-                i18n::t("hub.quick.ocr"),
-                quick_tip(&i18n::t("tray.direct_ocr"), hotkeys.direct_ocr()),
-                QuickKind::DirectOcr,
-            ),
-            (
-                "pin",
-                i18n::t("hub.quick.pin_clipboard"),
-                quick_tip(&i18n::t("tray.pin_from_clipboard"), hotkeys.pin_clipboard()),
-                QuickKind::ClipboardPin,
-            ),
-        ];
-        if view.settings_snapshot.capture.long_capture {
-            quick_items.push((
-                "long",
-                i18n::t("hub.quick.long_capture"),
-                quick_tip(&i18n::t("tray.long_capture"), hotkeys.long_capture()),
-                QuickKind::Capture(crate::hotkeys::CaptureMode::LongCapture),
-            ));
-        }
-        if view.settings_snapshot.recording.enabled {
-            quick_items.push((
-                "video",
-                i18n::t("hub.quick.recording"),
-                quick_tip(&i18n::t("tray.record"), hotkeys.recording()),
-                QuickKind::Capture(crate::hotkeys::CaptureMode::Recording),
-            ));
-        }
-        let gap = 6.0;
-        let cell_w = ((ui.available_width() - gap) * 0.5).max(60.0);
-        for row in quick_items.chunks(2) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (icon, label, tip, kind) in row {
-                    if quick_launch_button(ui, icon, label, tip, cell_w).clicked() {
-                        match kind {
-                            QuickKind::Capture(mode) => *capture_requested = Some(*mode),
-                            QuickKind::DirectOcr => *direct_ocr_requested = true,
-                            QuickKind::ClipboardPin => *clipboard_pin_requested = true,
-                        }
-                    }
-                }
-            });
-            ui.add_space(2.0);
-        }
-    }
+    });
+    let footer = if view.tray_available { 48.0 } else { 88.0 };
+    let row_h =
+        ((ui.available_height() - footer) / 6.0 - ui.spacing().item_spacing.y).clamp(27.0, 38.0);
+    quick_launch(ui, view, launch, Some(row_h));
 
     ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -546,7 +412,7 @@ fn sidebar_navigation(
             .corner_radius(9)
             .min_size(egui::vec2(ui.available_width(), 32.0));
             if ui.add(quit).clicked() {
-                *quit_requested = true;
+                *launch = HubOutcome::Quit;
             }
             design::status_badge(ui, &i18n::t("hub.tray.unavailable"), BadgeTone::Warning);
         } else {
@@ -580,82 +446,112 @@ fn quick_tip(title: &str, shortcut: &str) -> String {
     }
 }
 
-fn quick_launch_button(
-    ui: &mut Ui,
-    icon: &str,
-    label: &str,
-    tip: &str,
-    width: f32,
-) -> egui::Response {
-    let palette = Palette::from_ui(ui);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::accesskit::Role::Button,
-            ui.is_enabled(),
-            label.to_owned(),
-        )
-    });
-    let hovered = response.hovered() || response.has_focus();
-    let fill = if response.is_pointer_button_down_on() {
-        palette.accent_soft
-    } else if hovered {
-        palette.hover
-    } else {
-        palette.card
+/// The top bar and sidebar share the same actions, visibility and shortcut labels.
+fn quick_launch(ui: &mut Ui, view: &HubView, launch: &mut HubOutcome, row_height: Option<f32>) {
+    use crate::hotkeys::CaptureMode;
+    let settings = &view.settings_snapshot;
+    let keys = &settings.hotkeys;
+    let mut item = |icon: &str, label_key: &str, title: &str, shortcut: &str, action| {
+        let label = i18n::t(label_key);
+        let tip = quick_tip(&i18n::t(title), shortcut);
+        let response = if let Some(height) = row_height {
+            let key = (!shortcut.is_empty()).then(|| settings::display_accelerator(shortcut));
+            let fits = key.as_ref().is_some_and(|key| {
+                let width = |s: &str, size| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            s.to_owned(),
+                            egui::FontId::proportional(size),
+                            egui::Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                };
+                width(&label, 14.0) + width(key, 11.5) + 58.0 <= ui.available_width()
+            });
+            design::nav_with_shortcut(
+                ui,
+                icon,
+                &label,
+                key.as_deref().filter(|_| fits),
+                false,
+                height,
+            )
+            .on_hover_text(tip)
+        } else {
+            design::icon_button_with_tip(ui, icon, &label, &tip)
+        };
+        if response.clicked() {
+            *launch = action;
+        }
     };
-    let stroke = if response.has_focus() {
-        Stroke::new(1.5, palette.accent)
-    } else if hovered {
-        Stroke::new(1.0, palette.line_strong)
-    } else {
-        Stroke::new(1.0, palette.line)
-    };
-    ui.painter().rect(
-        rect,
-        egui::CornerRadius::same(8),
-        fill,
-        stroke,
-        egui::StrokeKind::Inside,
+    item(
+        "window",
+        "hub.quick.window",
+        "settings.mode.window",
+        &keys.window,
+        HubOutcome::Capture(CaptureMode::Window),
     );
-    let fg = if hovered { palette.accent } else { palette.ink };
-    design::paint(
-        ui,
-        icon,
-        egui::pos2(rect.left() + 14.0, rect.center().y),
-        Vec2::splat(14.0),
-        fg,
+    item(
+        "screen",
+        "hub.quick.fullscreen",
+        "settings.mode.fullscreen",
+        &keys.fullscreen,
+        HubOutcome::Capture(CaptureMode::Fullscreen),
     );
-    let text_max_w = (rect.width() - 30.0).max(16.0);
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        label.to_owned(),
-        egui::FontId::proportional(12.0),
-        fg,
+    item(
+        "ocr",
+        "hub.quick.ocr",
+        "tray.direct_ocr",
+        keys.direct_ocr(),
+        HubOutcome::DirectOcr,
     );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(text_max_w);
-    let galley = ui.painter().layout_job(job);
-    ui.painter().galley(
-        egui::pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        fg,
+    item(
+        "pin",
+        "hub.quick.pin_clipboard",
+        "tray.pin_from_clipboard",
+        keys.pin_clipboard(),
+        HubOutcome::ClipboardPin,
     );
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
+    if settings.capture.long_capture {
+        item(
+            "long",
+            "hub.quick.long_capture",
+            "tray.long_capture",
+            keys.long_capture(),
+            HubOutcome::Capture(CaptureMode::LongCapture),
+        );
+    }
+    if settings.recording.enabled {
+        item(
+            "video",
+            "hub.quick.recording",
+            "tray.record",
+            keys.recording(),
+            HubOutcome::Capture(CaptureMode::Recording),
+        );
+    }
 }
 
 fn top_navigation(
     ui: &mut Ui,
     view: &HubView,
     pending_tab: &mut Option<HubTab>,
-    capture_requested: &mut Option<crate::hotkeys::CaptureMode>,
-    quit_requested: &mut bool,
+    launch: &mut HubOutcome,
 ) {
     let palette = Palette::from_ui(ui);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let (logo, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
-        design::paint(ui, "brand", logo.center(), logo.size(), egui::Color32::WHITE);
+        ui.spacing_mut().item_spacing.x = if view.tray_available { 6.0 } else { 2.0 };
+        if view.tray_available {
+            let (logo, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
+            design::paint(
+                ui,
+                "brand",
+                logo.center(),
+                logo.size(),
+                egui::Color32::WHITE,
+            );
+        }
         for tab in HubTab::ALL {
             let selected = tab == view.active_tab;
             if design::pill_filter(ui, &tab.label(), selected, None).clicked() {
@@ -663,14 +559,15 @@ fn top_navigation(
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let hotkey_hint =
-                crate::ui::settings::display_accelerator(&view.settings_snapshot.hotkeys.region);
-            let capture_tip = format!("{} · {}", i18n::t("settings.mode.region"), hotkey_hint);
+            let capture_tip = quick_tip(
+                &i18n::t("settings.mode.region"),
+                &view.settings_snapshot.hotkeys.region,
+            );
             if design::action(ui, "capture", &i18n::t("tray.capture"), true)
                 .on_hover_text(capture_tip)
                 .clicked()
             {
-                *capture_requested = Some(crate::hotkeys::CaptureMode::Region);
+                *launch = HubOutcome::Capture(crate::hotkeys::CaptureMode::Region);
             }
             if !view.tray_available {
                 let quit = egui::Button::new(
@@ -682,11 +579,24 @@ fn top_navigation(
                 .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
                 .corner_radius(9)
                 .min_size(egui::vec2(72.0, 28.0));
-                if ui.add(quit).clicked() {
-                    *quit_requested = true;
+                if ui
+                    .add(quit)
+                    .on_hover_text(i18n::t("hub.tray.unavailable"))
+                    .clicked()
+                {
+                    *launch = HubOutcome::Quit;
                 }
-                design::status_badge(ui, &i18n::t("hub.tray.unavailable"), BadgeTone::Warning);
             }
+            ui.separator();
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let count = 4
+                + usize::from(view.settings_snapshot.capture.long_capture)
+                + usize::from(view.settings_snapshot.recording.enabled);
+            ui.allocate_ui_with_layout(
+                egui::vec2(32.0 * count as f32 - 2.0, 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| quick_launch(ui, view, launch, None),
+            );
         });
     });
 }
@@ -1134,6 +1044,53 @@ mod tests {
                 .1
                 .contains(&HubOutcome::Capture(crate::hotkeys::CaptureMode::Region))
         );
+    }
+
+    #[test]
+    fn compact_launch_actions_are_reachable_and_follow_settings() {
+        for tray in [true, false] {
+            let mut harness = build_harness(test_hub(HubTab::History, tray), [720.0, 520.0]);
+            harness.run();
+            let capture = harness.get_by_label(&i18n::t("tray.capture")).rect();
+            let mut right = harness
+                .get_by_label(&i18n::t("hub.nav.guide"))
+                .rect()
+                .right();
+            for key in [
+                "hub.quick.window",
+                "hub.quick.fullscreen",
+                "hub.quick.ocr",
+                "hub.quick.pin_clipboard",
+                "hub.quick.long_capture",
+                "hub.quick.recording",
+            ] {
+                let rect = harness
+                    .get_by_role_and_label(egui::accesskit::Role::Button, &i18n::t(key))
+                    .rect();
+                assert!(
+                    rect.left() >= right && rect.right() <= capture.left(),
+                    "{key}: {rect:?}"
+                );
+                right = rect.right();
+            }
+            if !tray {
+                assert!(right <= harness.get_by_label(&i18n::t("hub.quit")).rect().left());
+            }
+            harness.get_by_label(&i18n::t("hub.quick.ocr")).click();
+            harness.run();
+            assert!(harness.state().1.contains(&HubOutcome::DirectOcr));
+
+            let settings = &mut harness.state_mut().0.settings_snapshot;
+            settings.capture.long_capture = false;
+            settings.recording.enabled = false;
+            harness.run();
+            for key in ["hub.quick.long_capture", "hub.quick.recording"] {
+                assert!(harness
+                    .query_by_role_and_label(egui::accesskit::Role::Button, &i18n::t(key))
+                    .is_none());
+            }
+            harness.check_accessibility();
+        }
     }
 
     #[test]

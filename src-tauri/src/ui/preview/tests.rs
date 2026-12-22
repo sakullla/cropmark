@@ -935,6 +935,34 @@ fn fit_keeps_beautify_padding_and_shadow_inside_canvas() {
 }
 
 #[test]
+fn fit_keeps_image_above_controls_and_manual_zoom_reaches_the_bottom_edge() {
+    let view = PreviewView::with_frame(&StoredSettings::default(), frame(1280, 720), Vec::new());
+    let mut harness = harness(view);
+    for size in [Vec2::new(640.0, 480.0), Vec2::new(960.0, 640.0)] {
+        harness.set_size(size);
+        harness.state_mut().0.fit();
+        harness.run_steps(4);
+        let view = &mut harness.state_mut().0;
+        let rect = view.canvas_rect;
+        let viewport = view.image_viewport(rect);
+        let fit = view.frame_view(rect);
+        let image = Rect::from_min_size(fit.origin, view.image_size() * fit.scale);
+        assert!(viewport.contains_rect(image));
+        assert!(image.bottom() < view.tool_island_rect.top() - 35.0);
+        assert!(image.top() > rect.top() + 36.0);
+
+        let anchor = viewport.center() + Vec2::new(25.0, 15.0);
+        let before = fit.to_frame(anchor);
+        view.set_scale(rect, 1.0, Some(anchor));
+        let after = view.frame_view(rect).to_frame(anchor);
+        assert!((before.0 - after.0).abs() < 0.01 && (before.1 - after.1).abs() < 0.01);
+        view.pan = Vec2::splat(-10000.0);
+        let bottom = view.frame_view(rect).origin.y + view.image_size().y;
+        assert!((bottom - viewport.bottom()).abs() < 0.01);
+    }
+}
+
+#[test]
 fn compact_toolbar_keeps_beautify_and_history_actions_separate() {
     let mut harness = harness(view_with(Vec::new()));
     harness.set_size(Vec2::new(640.0, 480.0));

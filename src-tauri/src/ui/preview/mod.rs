@@ -415,6 +415,8 @@ pub struct PreviewView {
     defaults_dirty: bool,
     beautify_options_dirty: bool,
     tool_island_rect: Rect,
+    /// Measured bottom controls, including wrapped style rows at narrow widths.
+    controls_height: f32,
     transform_history: Vec<TransformRecord>,
     transform_position: usize,
     /// R8: 跨帧持久化跟踪输入法组合态（收到非空 Preedit 置 true，Commit/空 Preedit 置 false），
@@ -466,6 +468,7 @@ impl PreviewView {
             defaults_dirty: false,
             beautify_options_dirty: false,
             tool_island_rect: Rect::NOTHING,
+            controls_height: 110.0,
             transform_history: Vec::new(),
             transform_position: 0,
             ime_composing: false,
@@ -806,7 +809,7 @@ impl PreviewView {
         let scale = self.scale_for(self.canvas_rect);
         let display = self.image_size() * scale;
         let desired = display / 2.0 - Vec2::new(point.x as f32, point.y as f32) * scale;
-        let clamped = clamped_pan_with(desired, self.canvas_rect, display);
+        let clamped = clamped_pan_with(desired, self.image_viewport(self.canvas_rect), display);
         self.pan_target = Some(clamped);
         self.dirty = true;
     }
@@ -900,6 +903,19 @@ impl PreviewView {
         Vec2::new(self.size.0 as f32, self.size.1 as f32)
     }
 
+    /// Use the same unobstructed viewport for fitting, zoom anchors, panning and OCR.
+    /// Retain the last measurement while text or a tool menu temporarily hides the style row.
+    fn image_viewport(&self, mut rect: Rect) -> Rect {
+        if !self.canvas_rect.is_positive() {
+            return rect;
+        }
+        let height = rect.height().max(0.0);
+        let top = if rect.width() < 560.0 { 48.0_f32 } else { 38.0 };
+        rect.min.y += top.min(height * 0.16);
+        rect.max.y -= self.controls_height.min(height * 0.52);
+        rect
+    }
+
     fn scale_for(&self, rect: Rect) -> f32 {
         let size = self.image_size();
         if size.x <= 0.0 || size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
@@ -915,7 +931,8 @@ impl PreviewView {
                 } else {
                     size
                 };
-                let margin = (rect.width().min(rect.height()) * 0.04).min(18.0);
+                let rect = self.image_viewport(rect);
+                let margin = (rect.width().min(rect.height()) * 0.04).min(16.0);
                 (rect.shrink(margin).size() / output).min_elem().min(1.0)
             }
         }
@@ -924,13 +941,10 @@ impl PreviewView {
     fn frame_view(&self, rect: Rect) -> FrameView {
         let scale = self.scale_for(rect);
         let display = self.image_size() * scale;
-        let pan = self.clamped_pan(rect, display);
+        let rect = self.image_viewport(rect);
+        let pan = clamped_pan_with(self.pan, rect, display);
         let origin = rect.center() - display / 2.0 + pan;
         FrameView { origin, scale }
-    }
-
-    fn clamped_pan(&self, rect: Rect, display: Vec2) -> Vec2 {
-        clamped_pan_with(self.pan, rect, display)
     }
 
     fn is_fit(&self) -> bool {
@@ -964,8 +978,9 @@ impl PreviewView {
     fn set_scale(&mut self, rect: Rect, scale: f32, anchor: Option<Pos2>) {
         let size = self.image_size();
         let scale = scale.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
-        let anchor = anchor.unwrap_or_else(|| rect.center());
         let before = self.frame_view(rect);
+        let rect = self.image_viewport(rect);
+        let anchor = anchor.unwrap_or_else(|| rect.center());
         let (fx, fy) = before.to_frame(anchor);
         self.zoom = ZoomMode::Manual(scale);
         let pan =
@@ -2512,17 +2527,21 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     // 悬浮轻 HUD：尺寸与瞬态状态提示、缩放轻浮标、底部居中标注悬浮岛与上下文样式胶囊。
     floating_hud_pill(ui, view, rect);
     floating_zoom_pill(ui, view, rect);
+    let previous_height = view.controls_height;
     if view.crop.is_some() {
-        floating_crop_bar(ui, view, rect, commands);
+        let top = floating_crop_bar(ui, view, rect, commands);
+        view.controls_height = rect.bottom() - top;
     } else {
         floating_annotation_island(ui, view, rect, commands);
-        if !view.ocr.open
-            && !view.qr.open
-            && view.editor.text.is_none()
-            && !view.editor.more_open
-        {
-            floating_style_capsule(ui, view, rect, commands);
+        if view.ocr.open || view.qr.open {
+            view.controls_height = rect.bottom() - view.tool_island_rect.top();
+        } else if view.editor.text.is_none() && !view.editor.more_open {
+            let top = floating_style_capsule(ui, view, rect, commands);
+            view.controls_height = rect.bottom() - top;
         }
+    }
+    if (previous_height - view.controls_height).abs() > 0.5 {
+        ui.ctx().request_repaint();
     }
 }
 
@@ -2828,7 +2847,7 @@ fn floating_style_capsule(
     view: &mut PreviewView,
     canvas_rect: Rect,
     commands: &mut Vec<PreviewCommand>,
-) {
+) -> f32 {
     let anchor_y = if view.tool_island_rect.height() > 0.0 {
         view.tool_island_rect.top() - 8.0
     } else {
@@ -2873,7 +2892,10 @@ fn floating_style_capsule(
                         }
                     }
                 });
-        });
+        })
+        .response
+        .rect
+        .top()
 }
 
 fn floating_crop_bar(
@@ -2881,7 +2903,7 @@ fn floating_crop_bar(
     view: &mut PreviewView,
     canvas_rect: Rect,
     commands: &mut Vec<PreviewCommand>,
-) {
+) -> f32 {
     let palette = Palette::from_ui(ui);
     let max_inner_width = (canvas_rect.width() - 44.0).max(160.0);
     egui::Area::new(Id::unique("preview-crop-bar"))
@@ -2933,7 +2955,10 @@ fn floating_crop_bar(
                         }
                     });
                 });
-        });
+        })
+        .response
+        .rect
+        .top()
 }
 
 fn interaction(
@@ -2972,7 +2997,11 @@ fn interaction(
         let delta = pointer.delta();
         let scale = view.scale_for(rect);
         view.zoom = ZoomMode::Manual(scale);
-        view.pan = clamped_pan_with(view.pan + delta, rect, view.image_size() * scale);
+        view.pan = clamped_pan_with(
+            view.pan + delta,
+            view.image_viewport(rect),
+            view.image_size() * scale,
+        );
         view.pan_target = None;
         view.dirty = true;
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);

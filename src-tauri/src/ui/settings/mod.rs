@@ -269,6 +269,7 @@ pub struct SettingsView {
     commands: Vec<SettingsCommand>,
     close_requested: bool,
     focus_search: bool,
+    reset_results_scroll: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,6 +308,7 @@ impl SettingsView {
             commands: Vec::new(),
             close_requested: false,
             focus_search: false,
+            reset_results_scroll: false,
         }
     }
 
@@ -695,26 +697,39 @@ pub fn settings_content_ui(
     view.handle_keys(ui, embedded);
     view.refresh_hotkey_errors();
 
-    if embedded {
-        embedded_section_pills(ui, view);
-    }
     content(ui, view, embedded, embedded);
     view.finish()
 }
 
-fn embedded_section_pills(ui: &mut Ui, view: &mut SettingsView) {
-    let mut nav = Vec::with_capacity(Section::ALL.len());
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        for section in Section::ALL {
-            let selected = section == view.section && view.search.is_empty();
-            let response = design::pill_filter(ui, &section.label(), selected, None);
-            select_section(view, section, &response);
-            nav.push((section, response));
-        }
+fn section_tabs(ui: &mut Ui, view: &mut SettingsView) {
+    let labels = Section::ALL.map(Section::label);
+    let tab_width = (ui.available_width() - 6.0) / labels.len() as f32;
+    let icons_fit = labels.iter().all(|label| {
+        ui.painter()
+            .layout_no_wrap(
+                label.clone(),
+                egui::FontId::proportional(13.0),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x
+            + 30.0
+            <= tab_width
     });
+    let tabs: Vec<_> = Section::ALL
+        .iter()
+        .zip(&labels)
+        .map(|(section, label)| (if icons_fit { section.icon() } else { "" }, label.as_str()))
+        .collect();
+    let active = Section::ALL
+        .iter()
+        .position(|&section| section == view.section && view.search.trim().is_empty());
+    let responses = design::segmented_tabs(ui, &tabs, active);
+    let nav: Vec<_> = Section::ALL.into_iter().zip(responses).collect();
+    for (section, response) in &nav {
+        select_section(view, *section, response);
+    }
     navigate_sections(ui, view, &nav);
-    ui.add_space(10.0);
 }
 
 impl Section {
@@ -743,6 +758,7 @@ fn search_box(ui: &mut Ui, view: &mut SettingsView) {
     let label = i18n::t("settings.search.placeholder");
     let search = design::search(ui, search_id, &mut view.search, label.clone(), label);
     if search.changed() {
+        view.reset_results_scroll = true;
         view.dirty = true;
     }
     if view.focus_search {
@@ -840,9 +856,10 @@ fn navigate_sections(ui: &Ui, view: &mut SettingsView, nav: &[(Section, egui::Re
 
 fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool, embedded: bool) {
     let palette = Palette::from_ui(ui);
-    let searching = !view.search.trim().is_empty();
     ui.horizontal(|ui| {
-        let title = if searching {
+        let title = if embedded {
+            i18n::t("hub.nav.settings")
+        } else if !view.search.trim().is_empty() {
             i18n::t("settings.search.placeholder")
         } else {
             view.section.label()
@@ -855,13 +872,13 @@ fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool, embedded: bool) 
                 .color(palette.ink),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !embedded
-                && design::icon_button(ui, "close", &i18n::t("settings.close")).clicked()
-            {
+            if !embedded && design::icon_button(ui, "close", &i18n::t("settings.close")).clicked() {
                 view.close_requested = true;
             }
             if compact || embedded {
-                let search_w = ui.available_width().clamp(140.0, 220.0);
+                let search_w = ui
+                    .available_width()
+                    .clamp(140.0, if embedded { 300.0 } else { 220.0 });
                 ui.allocate_ui_with_layout(
                     egui::vec2(search_w, 32.0),
                     Layout::top_down(Align::Min),
@@ -882,6 +899,11 @@ fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool, embedded: bool) 
             }
         });
     });
+    if embedded {
+        ui.add_space(8.0);
+        section_tabs(ui, view);
+    }
+    let searching = !view.search.trim().is_empty();
     if !searching && !compact {
         ui.label(RichText::new(i18n::t(view.section.lead_key())).color(palette.muted));
     }
@@ -898,37 +920,39 @@ fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool, embedded: bool) 
             palette.warning,
         );
     }
-    egui::ScrollArea::vertical()
+    let mut scroll = egui::ScrollArea::vertical()
         .id_salt((
             "cropmark-settings-scroll",
             view.section.label_key(),
             searching,
         ))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let query = view.search.trim().to_lowercase();
-            if query.is_empty() {
-                let filter = Filter::none();
-                view.render_section(ui, view.section, &filter);
-                return;
+        .auto_shrink([false, false]);
+    // Reset only when the query changes, preserving each section's scroll position.
+    if std::mem::take(&mut view.reset_results_scroll) && searching {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll.show(ui, |ui| {
+        let query = view.search.trim().to_lowercase();
+        if query.is_empty() {
+            let filter = Filter::none();
+            view.render_section(ui, view.section, &filter);
+            return;
+        }
+        let mut hits = 0;
+        for section in Section::ALL {
+            let filter = Filter::new(&query, section);
+            if filter.section_hit || filter.any(row_keys(section)) {
+                view.render_section(ui, section, &filter);
+                hits += 1;
             }
-            let mut hits = 0;
-            for section in Section::ALL {
-                let filter = Filter::new(&query, section);
-                if filter.section_hit || filter.any(row_keys(section)) {
-                    view.render_section(ui, section, &filter);
-                    hits += 1;
-                }
-            }
-            if hits == 0 {
-                ui.add_space(18.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(i18n::t("settings.search.empty")).color(palette.muted),
-                    );
-                });
-            }
-        });
+        }
+        if hits == 0 {
+            ui.add_space(18.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(i18n::t("settings.search.empty")).color(palette.muted));
+            });
+        }
+    });
 }
 
 fn notice_banner(ui: &mut Ui, message: &str, fill: egui::Color32, fg: egui::Color32) {

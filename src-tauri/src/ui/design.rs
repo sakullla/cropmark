@@ -636,11 +636,17 @@ pub fn status_badge(ui: &mut Ui, label: &str, tone: BadgeTone) -> Response {
 /// 分段检视器 / 页签切换头；每项为 `(icon_slug, label)`，返回用户点击的索引。
 #[allow(dead_code)]
 pub fn inspector_tabs(ui: &mut Ui, tabs: &[(&str, &str)], active: usize) -> Option<usize> {
+    segmented_tabs(ui, tabs, Some(active))
+        .iter()
+        .position(Response::clicked)
+}
+
+pub fn segmented_tabs(ui: &mut Ui, tabs: &[(&str, &str)], active: Option<usize>) -> Vec<Response> {
+    let mut responses = Vec::with_capacity(tabs.len());
     if tabs.is_empty() {
-        return None;
+        return responses;
     }
     let palette = Palette::from_ui(ui);
-    let mut clicked = None;
     let total_width = ui.available_width().max(tabs.len() as f32 * 48.0);
     let height = 34.0;
     let (outer, outer_response) = ui.allocate_exact_size(vec2(total_width, height), Sense::hover());
@@ -661,7 +667,7 @@ pub fn inspector_tabs(ui: &mut Ui, tabs: &[(&str, &str)], active: usize) -> Opti
         );
         let id = outer_response.id.with(("inspector-tab", index));
         let response = ui.interact(seg_rect, id, Sense::click());
-        let is_active = index == active;
+        let is_active = Some(index) == active;
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::accesskit::Role::Tab,
@@ -728,6 +734,11 @@ pub fn inspector_tabs(ui: &mut Ui, tabs: &[(&str, &str)], active: usize) -> Opti
                 icon_color,
             );
         }
+        let response = if galley.elided {
+            response.on_hover_text(*label)
+        } else {
+            response
+        };
         ui.painter().galley(
             egui::pos2(start_x + icon_slot, seg_rect.center().y - galley.size().y * 0.5),
             galley,
@@ -738,11 +749,9 @@ pub fn inspector_tabs(ui: &mut Ui, tabs: &[(&str, &str)], active: usize) -> Opti
         } else {
             response
         };
-        if response.clicked() {
-            clicked = Some(index);
-        }
+        responses.push(response);
     }
-    clicked
+    responses
 }
 
 const BEAUTIFY_PREVIEW_OUTER_RADIUS: f32 = 10.0;
@@ -1256,15 +1265,60 @@ pub fn search(ui: &mut Ui, id: Id, query: &mut String, hint: String, name: Strin
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                 paint(ui, "search", r.center(), r.size(), palette.muted);
-                ui.add(
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let show_clear = !query.is_empty() && ui.available_width() >= 64.0;
+                let width = ui.available_width() - if show_clear { 24.0 } else { 0.0 };
+                let mut field = ui.add(
                     egui::TextEdit::singleline(query)
                         .id(id)
                         .frame(Frame::NONE)
                         .margin(0)
                         .hint_text(hint)
-                        .desired_width(ui.available_width())
+                        .desired_width(width)
                         .font(egui::FontId::proportional(13.0)),
-                )
+                );
+                if show_clear {
+                    let (rect, clear) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                    let label = crate::i18n::t("history.search.clear");
+                    clear.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::accesskit::Role::Button,
+                            ui.is_enabled(),
+                            &label,
+                        )
+                    });
+                    let active = clear.hovered() || clear.has_focus();
+                    ui.painter().circle_filled(
+                        rect.center(),
+                        10.0,
+                        if active {
+                            palette.accent_soft
+                        } else {
+                            palette.panel
+                        },
+                    );
+                    paint(
+                        ui,
+                        "close",
+                        rect.center(),
+                        Vec2::splat(13.0),
+                        if active {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        },
+                    );
+                    if clear
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(label)
+                        .clicked()
+                    {
+                        query.clear();
+                        field.mark_changed();
+                        field.request_focus();
+                    }
+                }
+                field
             })
             .inner
         })
@@ -1377,17 +1431,38 @@ pub fn tile(ui: &mut Ui, icon: &str, label: &str, selected: bool, navigation: bo
 
 /// Unified actions for the document toolbar and empty-state links.
 pub fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
+    action_sized(ui, icon, label, primary, vec2(0.0, 32.0))
+}
+
+/// A nonzero width gives actions in a grid equal hit targets.
+pub fn action_sized(ui: &mut Ui, icon: &str, label: &str, primary: bool, size: Vec2) -> Response {
     let palette = Palette::from_ui(ui);
     let fg = if primary {
         palette.on_accent
     } else {
         palette.ink
     };
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.5), fg);
-    let width = galley.size().x + if primary { 55.0 } else { 42.0 };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+    let sized = size.x > 0.0;
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
+        egui::FontId::proportional(13.5),
+        fg,
+    );
+    if sized {
+        job.wrap = egui::text::TextWrapping::truncate_at_width((size.x - 33.0).max(1.0));
+    }
+    let galley = ui.painter().layout_job(job);
+    let width = if sized {
+        size.x
+    } else {
+        galley.size().x + if primary { 55.0 } else { 42.0 }
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, size.y), Sense::click());
+    let response = if galley.elided {
+        response.on_hover_text(label)
+    } else {
+        response
+    };
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), label)
     });
@@ -1411,8 +1486,19 @@ pub fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter()
-        .rect(rect, 9, fill, Stroke::NONE, StrokeKind::Inside);
+    let border = if sized && !primary {
+        Stroke::new(
+            1.0,
+            if active {
+                palette.line_strong
+            } else {
+                palette.line
+            },
+        )
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(rect, 9, fill, border, StrokeKind::Inside);
     if enabled && response.has_focus() {
         ui.painter().rect_stroke(
             if primary { rect.expand(2.0) } else { rect },
@@ -1425,7 +1511,7 @@ pub fn action(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
             },
         );
     }
-    let start = rect.left_center() + vec2(if primary { 15.0 } else { 9.0 }, 0.0);
+    let start = rect.center() - vec2((galley.size().x + 23.0) * 0.5, 0.0);
     let (symbol_x, text_x) = if icon == "down" {
         (galley.size().x + 14.0, 0.0)
     } else {

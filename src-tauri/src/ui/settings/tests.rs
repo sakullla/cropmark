@@ -147,6 +147,24 @@ fn search_without_hits_shows_empty_state() {
 }
 
 #[test]
+fn clear_search_restores_current_section_and_keeps_typing_focus() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::Shortcuts;
+    harness.state_mut().view.search = "no-such-setting".into();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("history.search.clear"))
+        .click();
+    harness.run();
+    assert!(harness.state().view.search.is_empty());
+    assert_eq!(harness.state().view.section, Section::Shortcuts);
+    assert!(harness.ctx.text_edit_focused());
+    assert!(harness
+        .query_by_label(&i18n::t("history.search.clear"))
+        .is_none());
+}
+
+#[test]
 fn hotkey_capture_records_combination_and_reports_conflict() {
     let mut harness = harness();
     harness.state_mut().view.section = Section::Shortcuts;

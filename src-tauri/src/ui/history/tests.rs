@@ -639,6 +639,29 @@ fn filter_cache_avoids_rebuilding_on_unchanged_frames_and_invalidates_on_change(
 }
 
 #[test]
+fn cached_groups_roll_over_at_local_midnight_and_reuse_unchanged_results() {
+    let now = now();
+    let mut view = HistoryView::from_payload(
+        payload(vec![entry("a", now, Some("region"), false, "")]),
+        20,
+    );
+    view.ensure_filtered_cache(now);
+    let groups = view.filtered_cache.groups.clone();
+    assert_eq!(groups[0].0, "history.group.today");
+    view.ensure_filtered_cache(now);
+    assert!(std::sync::Arc::ptr_eq(&groups, &view.filtered_cache.groups));
+    let tomorrow = (1..=26)
+        .map(|hours| now + hours * 3_600_000)
+        .find(|&stamp| {
+            super::filter_time_bucket(TimeRange::All, stamp)
+                != super::filter_time_bucket(TimeRange::All, now)
+        })
+        .expect("next local day");
+    view.ensure_filtered_cache(tomorrow);
+    assert_eq!(view.filtered_cache.groups[0].0, "history.group.yesterday");
+}
+
+#[test]
 fn embedded_mode_hides_standalone_close_and_keeps_escape_local() {
     let mut harness = embedded_harness(payload(vec![entry(
         "a",
@@ -659,6 +682,72 @@ fn embedded_mode_hides_standalone_close_and_keeps_escape_local() {
         "Escape in embedded mode must not close the host window"
     );
     harness.check_accessibility();
+}
+
+#[test]
+fn save_shortcut_respects_selection_text_focus_and_missing_files() {
+    let mut missing = entry("missing", now(), Some("region"), false, "offline");
+    missing.image_missing = true;
+    let mut harness = harness(payload(vec![
+        entry("ok", now(), Some("region"), false, "alpha"),
+        missing,
+    ]));
+    harness.state_mut().view.selected = Some("ok".into());
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::S);
+    harness.run();
+    assert_eq!(
+        commands(harness.state()),
+        [HistoryCommand::Save { id: "ok".into() }]
+    );
+    harness.state_mut().outcomes.clear();
+    harness
+        .get_by_label(&i18n::t("history.filter.note_label"))
+        .click();
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::S);
+    harness.run();
+    assert!(commands(harness.state()).is_empty());
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.state_mut().view.selected = Some("missing".into());
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::S);
+    harness.run();
+    assert!(commands(harness.state()).is_empty());
+}
+
+#[test]
+fn compact_filter_escape_keeps_the_selected_image() {
+    let mut harness = embedded_harness(payload(vec![entry(
+        "a",
+        now(),
+        Some("region"),
+        false,
+        "alpha",
+    )]));
+    harness.set_size(egui::vec2(570.0, 500.0));
+    harness.state_mut().view.selected = Some("a".into());
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("history.filter.time_label"))
+        .click();
+    harness.run();
+    assert!(egui::Popup::is_any_open(&harness.ctx));
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(!egui::Popup::is_any_open(&harness.ctx));
+    assert_eq!(harness.state().view.selected.as_deref(), Some("a"));
+    harness
+        .get_by_label(&i18n::t("history.filter.mode_label"))
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("history.filter.mode_window"))
+        .click();
+    harness.run();
+    assert_eq!(harness.state().view.mode_filter, ModeFilter::Window);
+    assert!(harness.state().view.selected.is_none());
 }
 
 #[test]
@@ -1146,6 +1235,11 @@ fn extended_search_matches_mode_dimensions_and_date() {
             .collect::<Vec<_>>(),
         vec!["b"]
     );
+
+    view.note_query = "  MEETING   window  1920×1080  ".into();
+    assert_eq!(view.visible_entries(now).len(), 1);
+    view.note_query = "meeting long".into();
+    assert!(view.visible_entries(now).is_empty());
 
     // 按分辨率 WxH 搜索。
     view.note_query = "1920x1080".into();

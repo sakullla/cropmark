@@ -4240,8 +4240,8 @@
     "en": "Scan QR"
   },
   "history.shortcuts_hint": {
-    "zh-CN": "{mod}+F 搜索 · {mod}+C 复制 · Enter 再编辑 · P 贴图 · Delete 删除 · 方向键切换",
-    "en": "{mod}+F Search · {mod}+C Copy · Enter Edit · P Pin · Delete Remove · Arrows Navigate"
+    "zh-CN": "{mod}+F 搜索 · {mod}+C 复制 · {mod}+S 保存 · Enter 再编辑 · P 贴图 · Delete 删除 · 方向键切换",
+    "en": "{mod}+F Search · {mod}+C Copy · {mod}+S Save · Enter Edit · P Pin · Delete Remove · Arrows Navigate"
   },
   "history.batch.selected": {
     "zh-CN": "已选 {count} 项",
