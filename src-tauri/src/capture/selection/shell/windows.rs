@@ -38,7 +38,7 @@ use windows::Win32::UI::Input::Ime::{
     CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_RESULTSTR, HIMC, IACE_DEFAULT,
     IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW, NI_COMPOSITIONSTR,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateCursor, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
@@ -1469,6 +1469,61 @@ unsafe fn engine_point(hwnd: HWND, lparam: LPARAM, engine_w: i32, engine_h: i32)
     map_client_to_engine(x, y, client, engine_w, engine_h)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ModifierKeys {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+}
+
+unsafe fn read_modifiers() -> ModifierKeys {
+    ModifierKeys {
+        shift: GetKeyState(VK_SHIFT as i32) < 0,
+        ctrl: GetKeyState(VK_CONTROL as i32) < 0,
+        alt: GetKeyState(VK_MENU as i32) < 0,
+    }
+}
+
+fn modifiers_for_key_event(current: ModifierKeys, vk: u32, is_down: bool) -> ModifierKeys {
+    if !is_down {
+        return current;
+    }
+    let mut next = current;
+    match vk {
+        VK_SHIFT => next.shift = true,
+        VK_CONTROL => next.ctrl = true,
+        VK_MENU => next.alt = true,
+        _ => {}
+    }
+    next
+}
+
+/// 仅在修饰键状态变化时更新壳缓存并通知引擎，避免高频鼠标移动产生多余重绘。
+fn apply_modifiers(state: &mut ShellState, modifiers: ModifierKeys, hwnd: HWND) -> bool {
+    if state.shift_down == modifiers.shift
+        && state.ctrl_down == modifiers.ctrl
+        && state.alt_down == modifiers.alt
+    {
+        return false;
+    }
+    state.shift_down = modifiers.shift;
+    state.ctrl_down = modifiers.ctrl;
+    state.alt_down = modifiers.alt;
+    feed_event(
+        state,
+        InputEvent::ModifiersChanged {
+            shift: state.shift_down,
+            ctrl: state.ctrl_down,
+            alt: state.alt_down,
+        },
+        hwnd,
+    )
+}
+
+unsafe fn sync_modifiers(state: &mut ShellState, hwnd: HWND) -> bool {
+    apply_modifiers(state, read_modifiers(), hwnd)
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1507,11 +1562,18 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_SETFOCUS => {
-            STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    state.had_focus = true;
-                }
+            let done = STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return false;
+                };
+                state.had_focus = true;
+                sync_modifiers(state, hwnd)
             });
+            if done {
+                let _ = ReleaseCapture();
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         WM_PAINT => {
@@ -1577,6 +1639,9 @@ unsafe extern "system" fn wnd_proc(
                 let Some(state) = guard.as_mut() else {
                     return false;
                 };
+                if sync_modifiers(state, hwnd) {
+                    return true;
+                }
                 feed_event(state, event, hwnd)
             });
             if done {
@@ -1619,20 +1684,13 @@ unsafe extern "system" fn wnd_proc(
                     return (false, false);
                 };
                 if vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU {
-                    match vk {
-                        VK_SHIFT => state.shift_down = is_down,
-                        VK_CONTROL => state.ctrl_down = is_down,
-                        VK_MENU => state.alt_down = is_down,
-                        _ => {}
-                    }
-                    let ev = InputEvent::ModifiersChanged {
-                        shift: state.shift_down,
-                        ctrl: state.ctrl_down,
-                        alt: state.alt_down,
-                    };
-                    return (feed_event(state, ev, hwnd), true);
+                    let modifiers = modifiers_for_key_event(read_modifiers(), vk, is_down);
+                    return (apply_modifiers(state, modifiers, hwnd), true);
                 }
                 if is_down {
+                    if sync_modifiers(state, hwnd) {
+                        return (true, true);
+                    }
                     let shift = state.shift_down;
                     // Ctrl 组合快捷键:撤销/重做、速搜抽屉(Ctrl+K)、快捷复制/保存/粘贴(Ctrl+C/S/V)。
                     if state.ctrl_down {
@@ -4027,5 +4085,80 @@ mod tests {
             started.elapsed() < Duration::from_millis(200),
             "recording confirm must not block with thread::sleep"
         );
+    }
+
+    #[test]
+    fn modifier_sync_tracks_preheld_shift_and_prevents_sticky_ctrl_alt() {
+        let mut state = test_state(320, 200);
+        let hwnd = HWND::default();
+
+        // 1. 建窗前/热键连按已按住 Shift：同步修饰键后直接拖选应锁定 1:1 正方形。
+        assert!(!apply_modifiers(
+            &mut state,
+            ModifierKeys {
+                shift: true,
+                ctrl: false,
+                alt: false,
+            },
+            hwnd
+        ));
+        assert!(state.shift_down);
+        assert!(!feed_event(&mut state, InputEvent::LeftDown { x: 20, y: 20 }, hwnd));
+        assert!(!feed_event(
+            &mut state,
+            InputEvent::PointerMove { x: 140, y: 70 },
+            hwnd
+        ));
+        let square = state.canvas.engine.selection().expect("square drag");
+        assert_eq!(square.width, square.height);
+        assert_eq!(square.width, 121);
+        assert!(!feed_event(&mut state, InputEvent::LeftUp { x: 140, y: 70 }, hwnd));
+
+        // 2. 相同修饰键再次同步应为无副作用快速路径（不改变缓存）。
+        assert!(!apply_modifiers(
+            &mut state,
+            ModifierKeys {
+                shift: true,
+                ctrl: false,
+                alt: false,
+            },
+            hwnd
+        ));
+
+        // 3. 切至 Ctrl+方向键步进调边，再模拟跨本进程窗口释放 Ctrl 后重同步恢复平移（不粘连）。
+        assert!(!apply_modifiers(
+            &mut state,
+            ModifierKeys {
+                shift: false,
+                ctrl: true,
+                alt: false,
+            },
+            hwnd
+        ));
+        assert!(!feed_event(&mut state, key(LogicalKey::ArrowRight), hwnd));
+        let resized = state.canvas.engine.selection().unwrap();
+        assert_eq!(resized.x, square.x);
+        assert_eq!(resized.width, square.width + 1);
+
+        assert!(!apply_modifiers(&mut state, ModifierKeys::default(), hwnd));
+        assert!(!state.ctrl_down && !state.shift_down && !state.alt_down);
+        assert!(!feed_event(&mut state, key(LogicalKey::ArrowRight), hwnd));
+        let nudged = state.canvas.engine.selection().unwrap();
+        assert_eq!(nudged.x, resized.x + 1);
+        assert_eq!(nudged.width, resized.width);
+
+        // 4. 修饰键事件合成：按下时置位对应位，抬起时信任真实读数（支持双侧 Shift 仅放一侧）。
+        let still_held = modifiers_for_key_event(
+            ModifierKeys {
+                shift: true,
+                ctrl: false,
+                alt: false,
+            },
+            VK_SHIFT,
+            false,
+        );
+        assert!(still_held.shift);
+        let alt_pressed = modifiers_for_key_event(ModifierKeys::default(), VK_MENU, true);
+        assert!(alt_pressed.alt);
     }
 }

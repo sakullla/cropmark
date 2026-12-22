@@ -3886,6 +3886,7 @@ fn finish_error(app: &CaptureHost, mut error: CaptureError) -> Result<(), Captur
     for surface in restore {
         ui::show_window(app, &surface.label);
     }
+    host::restore_pins();
     with_session_mut(app, |session| *session = None);
     set_last_error(app, Some(error.clone()));
     log::warn!("capture failed kind={:?}", error.kind);
@@ -5886,12 +5887,62 @@ mod tests {
         assert_eq!((rect.x, rect.y), (0, 0));
     }
 
+    static GLOBAL_SESSION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn cancelled_error_is_not_presented_as_failure() {
+        let _guard = GLOBAL_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set_last_error(&CaptureHost, None);
         // 取消已完成清理,不应再打开错误窗或改写 last_error。
         let error = CaptureError::cancelled();
         assert!(finish_error(&CaptureHost, error).is_ok());
         assert!(last_error(&CaptureHost).is_none());
+    }
+
+    #[test]
+    fn finish_error_restores_hidden_pins_and_clears_session() {
+        let _guard = GLOBAL_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut session = ActiveSession::new(CaptureMode::Region, 0, Instant::now());
+        session.hide = HideWait::record(vec![RecordedSurface {
+            label: ui::SETTINGS.into(),
+            kind: SurfaceKind::Settings,
+            was_visible: true,
+        }]);
+        session.hide.request_hide();
+        session.hide.commit_presented(true, true).unwrap();
+        with_session_mut(&CaptureHost, |slot| *slot = Some(session));
+        set_last_error(&CaptureHost, None);
+
+        let (result, commands) = host::record_dispatched_commands_on_current_thread(|| {
+            finish_error(&CaptureHost, CaptureError::api("error.capture.read_failed"))
+        });
+        assert!(result.is_ok());
+        assert!(
+            commands.iter().any(|cmd| cmd == "PinCaptureHide(false)"),
+            "finish_error must restore capture-hidden pins, got {commands:?}"
+        );
+        assert!(
+            commands.iter().any(|cmd| cmd == "Open(Settings)"),
+            "finish_error must restore previously visible product surfaces, got {commands:?}"
+        );
+        assert!(
+            commands.iter().any(|cmd| cmd == "Task(..)"),
+            "finish_error must wake native UI to present error dialog, got {commands:?}"
+        );
+        assert!(
+            crate::ui::error::take_request().is_some(),
+            "finish_error must queue the error payload for the error dialog"
+        );
+        assert!(!capture_session_present(&CaptureHost));
+        assert!(last_error(&CaptureHost).is_some());
+
+        // 清理全局状态以免影响其他测试。
+        with_session_mut(&CaptureHost, |slot| *slot = None);
+        set_last_error(&CaptureHost, None);
     }
 
     #[test]
@@ -6092,8 +6143,9 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
-        static SERIAL: Mutex<()> = Mutex::new(());
-        let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = GLOBAL_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

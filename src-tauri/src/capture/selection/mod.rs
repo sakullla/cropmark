@@ -1928,8 +1928,12 @@ impl SelectionEngine {
                 if self.hit_more_panel(x, y).is_some() {
                     return CursorHint::Pointer;
                 }
-                if self.hit_style(x, y).is_some() {
-                    return CursorHint::Pointer;
+                if let Some(chip) = self.hit_style(x, y) {
+                    return if matches!(chip, composer::StyleChip::NumberValue) {
+                        CursorHint::Arrow
+                    } else {
+                        CursorHint::Pointer
+                    };
                 }
                 if self.toolbar_visible() && self.hit_toolbar(x, y).is_some() {
                     return CursorHint::Pointer;
@@ -8814,5 +8818,60 @@ mod tests {
             engine.annotations().last(),
             Some(Annotation::Text { text, .. }) if text == ">你好世界\n第二行"
         ));
+    }
+
+    #[test]
+    fn number_value_style_chip_is_read_only_arrow_and_swallows_clicks() {
+        let mut engine = SelectionEngine::new(640, 320, FeatureFlags::default());
+        drag(&mut engine, (60, 40), (360, 180));
+        let initial_selection = engine.selection().expect("selection");
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Tool(AnnotationTool::Number),
+            shift: false,
+        });
+        assert_eq!(engine.tool(), Some(AnnotationTool::Number));
+
+        let toolbar = engine.unified_toolbar().expect("toolbar");
+        let strip = composer::style_strip(
+            engine.metrics(),
+            toolbar.panel,
+            initial_selection,
+            engine.size(),
+            AnnotationTool::Number,
+        )
+        .expect("number style strip");
+
+        let value_rect = strip
+            .chips
+            .iter()
+            .find(|(chip, _)| matches!(chip, composer::StyleChip::NumberValue))
+            .map(|(_, rect)| *rect)
+            .expect("NumberValue chip");
+        let step_rect = strip
+            .chips
+            .iter()
+            .find(|(chip, _)| matches!(chip, composer::StyleChip::NumberStep(1)))
+            .map(|(_, rect)| *rect)
+            .expect("NumberStep(+1) chip");
+
+        let (vx, vy) = (
+            value_rect.x + value_rect.width / 2,
+            value_rect.y + value_rect.height / 2,
+        );
+        let (sx, sy) = (
+            step_rect.x + step_rect.width / 2,
+            step_rect.y + step_rect.height / 2,
+        );
+
+        // 悬停只读当前步数显示返回普通箭头而非手型指针，悬停步进按钮仍返回手型指针。
+        assert_eq!(engine.cursor_for(vx, vy), CursorHint::Arrow);
+        assert_eq!(engine.cursor_for(sx, sy), CursorHint::Pointer);
+
+        // 点击只读步数区域不得破坏当前选区或改动序号起点。
+        let before_start = engine.options.number_start;
+        engine.handle_event(InputEvent::LeftDown { x: vx, y: vy });
+        engine.handle_event(InputEvent::LeftUp { x: vx, y: vy });
+        assert_eq!(engine.selection(), Some(initial_selection));
+        assert_eq!(engine.options.number_start, before_start);
     }
 }

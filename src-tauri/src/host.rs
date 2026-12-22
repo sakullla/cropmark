@@ -55,7 +55,30 @@ pub fn native_dispatch() -> Option<&'static Arc<dyn UiDispatcher>> {
     NATIVE_DISPATCH.get()
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_DISPATCH_OBSERVER: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_dispatched_commands_on_current_thread<R>(
+    f: impl FnOnce() -> R,
+) -> (R, Vec<String>) {
+    TEST_DISPATCH_OBSERVER.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    let result = f();
+    let commands =
+        TEST_DISPATCH_OBSERVER.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+    (result, commands)
+}
+
 fn dispatch_ui(command: UiCommand) {
+    #[cfg(test)]
+    TEST_DISPATCH_OBSERVER.with(|slot| {
+        if let Some(log) = slot.borrow_mut().as_mut() {
+            log.push(format!("{command:?}"));
+        }
+    });
     if let Some(dispatch) = NATIVE_DISPATCH.get() {
         let _ = dispatch.dispatch(command);
     }
