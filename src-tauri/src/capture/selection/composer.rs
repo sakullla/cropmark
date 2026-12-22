@@ -9479,10 +9479,20 @@ mod tests {
             );
             assert!(dirty.width > 0 && dirty.height > 0, "step {idx} dirty empty");
             let full = composer.compose_window(scene, win_overlay);
-            assert_eq!(
-                incremental, full,
-                "step {idx}: compose_into_dirty_window must be byte-identical to compose_window"
-            );
+            // 保持逐字节精确比较，失败时只打印首个差异，避免输出两张完整位图。
+            assert_eq!(incremental.len(), full.len());
+            if let Some(offset) = incremental.iter().zip(&full).position(|(a, b)| a != b) {
+                let pixel = offset / 4;
+                let width = frame.width as usize;
+                let rgba = pixel * 4..pixel * 4 + 4;
+                panic!(
+                    "step {idx}: pixel ({}, {}) differs: incremental {:?}, full {:?}, dirty {dirty:?}",
+                    pixel % width,
+                    pixel / width,
+                    &incremental[rgba.clone()],
+                    &full[rgba],
+                );
+            }
             prev_scene = Some(*scene);
         }
 

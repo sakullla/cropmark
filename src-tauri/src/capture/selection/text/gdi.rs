@@ -184,29 +184,44 @@ impl Gdi {
 
     fn render(&mut self, wide: &[u16]) -> Option<Run> {
         let extent = self.extent(wide)?;
+        self.render_with_extent(wide, extent)
+    }
+
+    fn render_with_extent(&mut self, wide: &[u16], extent: SIZE) -> Option<Run> {
         let cell = self.cell_height()?.max(extent.cy);
-        let width = extent.cx + PAD * 2;
-        let height = cell + PAD * 2;
-        if width > MAX_EDGE || height > MAX_EDGE || !self.ensure_surface(width, height) {
+        let measured = extent.cx.checked_add(PAD * 2)?;
+        let height = cell.checked_add(PAD * 2)?;
+        if !(1..=MAX_EDGE).contains(&measured) || !(1..=MAX_EDGE).contains(&height) {
+            return None;
+        }
+        // GetTextExtentPoint32W 给出排版宽度，ClearType 自然字距绘制时的像素边界
+        // 可能更宽。给每个 UTF-16 单元留 1px 的累积舍入余量，仅扩大栅格，不改排版。
+        // 清零和读回必须覆盖同一范围，避免复用较宽的 DIB 时混入上一次的字形。
+        let extra = wide.len().min((MAX_EDGE - measured) as usize) as i32;
+        let width = measured + extra;
+        if !self.ensure_surface(width, height) {
             return None;
         }
         let surface = self.surface.as_ref()?;
         let stride = surface.width as usize * 4;
-        // SAFETY: bits 指向 surface.width × surface.height 的 BGRA 像素，DC 只在本线程使用。
-        let pixels = unsafe {
-            std::slice::from_raw_parts_mut(surface.bits, stride * surface.height as usize)
-        };
+        let len = stride * surface.height as usize;
+        // SAFETY: DC 只在本线程使用，先完成 GDI 批次再直接访问 32bpp DIB。
+        if !unsafe { GdiFlush() }.as_bool() {
+            return None;
+        }
+        // SAFETY: bits 指向仍选入 DC 的 DIB，len 为整张位图的字节数。
+        let pixels = unsafe { std::slice::from_raw_parts_mut(surface.bits, len) };
         for row in pixels.chunks_exact_mut(stride).take(height as usize) {
             row[..width as usize * 4].fill(0);
         }
-        // SAFETY: 先 flush 确保清零对 GDI 可见，再画白字并等绘制完成后读取。
+        // SAFETY: 结束对位图的可变借用后才调用 GDI，绘制完成再读取覆盖度。
         unsafe {
-            let _ = GdiFlush();
-            if !TextOutW(self.dc, PAD, PAD, wide).as_bool() {
+            if !TextOutW(self.dc, PAD, PAD, wide).as_bool() || !GdiFlush().as_bool() {
                 return None;
             }
-            let _ = GdiFlush();
         }
+        // SAFETY: 同一个 DIB 仍选入本线程的 DC，且上面的 GDI 批次已完成。
+        let pixels = unsafe { std::slice::from_raw_parts(surface.bits, len) };
         let mut coverage = Vec::with_capacity((width * height) as usize);
         for row in pixels.chunks_exact(stride).take(height as usize) {
             for px in row[..width as usize * 4].chunks_exact(4) {
@@ -294,4 +309,59 @@ pub(super) fn char_widths(text: &str, size: f32) -> Option<Vec<(char, f32)>> {
 pub(super) fn render(text: &str, size: f32) -> Option<(Run, i32)> {
     let wide = encode(text);
     with_font(size, |gdi| gdi.render(&wide)).map(|run| (run, PAD))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ink(run: &Run) -> Vec<(usize, usize, u8)> {
+        let width = run.width as usize;
+        run.coverage
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| **value > 0)
+            .map(|(idx, &value)| (idx % width, idx / width, value))
+            .collect()
+    }
+
+    #[test]
+    fn picker_title_keeps_last_glyph_when_gdi_underestimates_advance() {
+        let mut gdi = Gdi::new().unwrap();
+        assert!(gdi.select_font(14));
+        let title = encode("src-tauri/src/capture/selection/composer.rs");
+        let extent = gdi.extent(&title).unwrap();
+        // Windows CI 的 14px 标题测量值与实际绘制相差 5px（288 / 293）。
+        // 用相对差值覆盖不同机器上的字体映射，并分别检查首次分配、扩容和复用。
+        let short = SIZE {
+            cx: extent.cx - 5,
+            cy: extent.cy,
+        };
+        let first = gdi.render_with_extent(&title, short).unwrap();
+        let reference = gdi.render_with_extent(&title, extent).unwrap();
+        let expected = ink(&reference);
+        assert!(!expected.is_empty());
+        assert!(ink(&first) == expected, "first surface clipped the title");
+
+        gdi.render(&encode(&"W".repeat(80))).unwrap();
+        let reused = gdi.render_with_extent(&title, short).unwrap();
+        assert!(ink(&reused) == expected, "reused surface changed the title");
+    }
+
+    #[test]
+    fn raster_margin_respects_the_bitmap_limit() {
+        let mut gdi = Gdi::new().unwrap();
+        assert!(gdi.select_font(14));
+        let text = encode("abc");
+        let mut extent = SIZE {
+            cx: MAX_EDGE - 2 * PAD,
+            cy: 14,
+        };
+        assert_eq!(
+            gdi.render_with_extent(&text, extent).unwrap().width,
+            MAX_EDGE
+        );
+        extent.cx += 1;
+        assert!(gdi.render_with_extent(&text, extent).is_none());
+    }
 }
