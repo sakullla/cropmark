@@ -167,6 +167,7 @@ fn evdev_ctrl_shortcut(key: u32, shift: bool) -> Option<LogicalKey> {
         37 => Some(LogicalKey::WindowPicker),
         46 => Some(LogicalKey::CopyAction),
         31 => Some(LogicalKey::SaveAction),
+        47 => Some(LogicalKey::PasteAction),
         _ => None,
     }
 }
@@ -385,6 +386,7 @@ pub fn pick_workspace(
         text_input_state: WaylandTextInputState::default(),
         shift: false,
         ctrl: false,
+        alt: false,
         signal,
     };
 
@@ -434,6 +436,7 @@ struct WaylandShell {
     text_input_state: WaylandTextInputState,
     shift: bool,
     ctrl: bool,
+    alt: bool,
     signal: LoopSignal,
 }
 
@@ -549,6 +552,27 @@ impl WaylandShell {
     }
 
     fn feed(&mut self, event: InputEvent) {
+        if matches!(
+            event,
+            InputEvent::Key {
+                key: LogicalKey::PasteAction,
+                ..
+            }
+        ) && self.engine.accepts_text_input()
+        {
+            let composing = self
+                .engine
+                .preedit_text()
+                .is_some_and(|preedit| !preedit.is_empty());
+            if !composing {
+                if let Some(text) = (self.hooks.read_clipboard_text)() {
+                    if !text.is_empty() {
+                        self.feed(InputEvent::Text(text));
+                    }
+                }
+            }
+            return;
+        }
         let outcome = self.engine.handle_event(event);
         self.publish_notice();
         if let Some(enabled) = self.engine.take_window_shadow_change() {
@@ -570,12 +594,10 @@ impl WaylandShell {
                 self.finish(WorkspaceOutcome::Region(RegionOutcome::Cancelled));
             }
             EngineOutcome::Confirmed(rect) => {
-                if self.hold_recording_rect() {
-                    self.finish(WorkspaceOutcome::Region(RegionOutcome::Preview(
-                        rect,
-                        self.engine.annotations().to_vec(),
-                    )));
-                }
+                self.finish(WorkspaceOutcome::Region(RegionOutcome::Preview(
+                    rect,
+                    self.engine.annotations().to_vec(),
+                )));
             }
             EngineOutcome::Action(action) => self.dispatch_action(action),
         }
@@ -585,9 +607,7 @@ impl WaylandShell {
         match action {
             SelectionAction::Annotate => {
                 if let Some(outcome) = annotate_outcome(&self.engine) {
-                    if self.hold_recording_rect() {
-                        self.finish(WorkspaceOutcome::Region(outcome));
-                    }
+                    self.finish(WorkspaceOutcome::Region(outcome));
                 }
             }
             SelectionAction::Cancel => {
@@ -596,9 +616,8 @@ impl WaylandShell {
             SelectionAction::CopyColor => {
                 let cursor = self.engine.cursor();
                 let pixel = self.composer.sample(cursor.0, cursor.1);
-                let hex = composer::hex_readout(pixel);
-                let text = format!("{} {}", hex, composer::rgb_readout(pixel));
-                (self.hooks.copy_color)(&text, &hex);
+                let formatted = composer::format_color(pixel, self.engine.color_format());
+                (self.hooks.copy_color)(&formatted, &formatted);
             }
             SelectionAction::LongCapture => {
                 if let Some(rect) = self.engine.selection() {
@@ -611,9 +630,7 @@ impl WaylandShell {
             }
             SelectionAction::Recording => {
                 if let Some(outcome) = recording_outcome(&self.engine) {
-                    if self.hold_recording_rect() {
-                        self.finish(WorkspaceOutcome::Region(outcome));
-                    }
+                    self.finish(WorkspaceOutcome::Region(outcome));
                 }
             }
             SelectionAction::Ocr => {
@@ -646,27 +663,28 @@ impl WaylandShell {
         }
     }
 
-    fn hold_recording_rect(&mut self) -> bool {
-        let delay = self.engine.confirm_delay_ms();
-        if delay == 0 || !self.engine.flags().recording {
-            return true;
-        }
-        let steps = (delay / 100).max(1);
-        for _ in 0..steps {
-            self.present();
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        self.present();
-        true
+    fn sync_modifiers(&mut self) {
+        self.feed(InputEvent::ModifiersChanged {
+            shift: self.shift,
+            ctrl: self.ctrl,
+            alt: self.alt,
+        });
     }
 
     fn on_keycode(&mut self, key: u32, pressed: bool) {
         if key == 42 || key == 54 {
             self.shift = pressed;
+            self.sync_modifiers();
             return;
         }
         if key == 29 || key == 97 {
             self.ctrl = pressed;
+            self.sync_modifiers();
+            return;
+        }
+        if key == 56 || key == 100 {
+            self.alt = pressed;
+            self.sync_modifiers();
             return;
         }
         if !pressed {
@@ -682,7 +700,7 @@ impl WaylandShell {
             }
         }
         if self.engine.accepts_text_input() {
-            if self.ctrl {
+            if self.ctrl || self.alt {
                 return;
             }
             let composing = self
@@ -708,6 +726,8 @@ impl WaylandShell {
                     LogicalKey::Escape
                         | LogicalKey::Enter
                         | LogicalKey::Delete
+                        | LogicalKey::Home
+                        | LogicalKey::End
                         | LogicalKey::ArrowUp
                         | LogicalKey::ArrowDown
                         | LogicalKey::ArrowLeft
@@ -725,12 +745,13 @@ impl WaylandShell {
         let Some(mapped) = crate::capture::selection::logical_key_from_evdev(key) else {
             return;
         };
-        if self.ctrl
+        if (self.ctrl || self.alt)
             && matches!(
                 mapped,
                 LogicalKey::Tool(_)
                     | LogicalKey::Mode(_)
                     | LogicalKey::CopyColor
+                    | LogicalKey::CycleColorFormat
                     | LogicalKey::Space
             )
         {
@@ -1001,6 +1022,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandShell {
             } => {
                 state.shift = mods_depressed & 1 != 0;
                 state.ctrl = mods_depressed & 4 != 0;
+                state.alt = mods_depressed & 8 != 0;
+                state.sync_modifiers();
             }
             wl_keyboard::Event::Leave { .. } => {
                 state.finish(WorkspaceOutcome::Region(RegionOutcome::Cancelled));
@@ -1117,10 +1140,23 @@ mod tests {
             crate::capture::selection::logical_key_from_evdev(30),
             Some(LogicalKey::Tool(crate::capture::selection::AnnotationTool::Arrow))
         );
+        assert_eq!(
+            crate::capture::selection::logical_key_from_evdev(33),
+            Some(LogicalKey::CycleColorFormat)
+        );
+        assert_eq!(
+            crate::capture::selection::logical_key_from_evdev(102),
+            Some(LogicalKey::Home)
+        );
+        assert_eq!(
+            crate::capture::selection::logical_key_from_evdev(107),
+            Some(LogicalKey::End)
+        );
         assert!(crate::capture::selection::logical_key_from_evdev(0).is_none());
         assert_eq!(evdev_ctrl_shortcut(37, false), Some(LogicalKey::WindowPicker));
         assert_eq!(evdev_ctrl_shortcut(46, false), Some(LogicalKey::CopyAction));
         assert_eq!(evdev_ctrl_shortcut(31, false), Some(LogicalKey::SaveAction));
+        assert_eq!(evdev_ctrl_shortcut(47, false), Some(LogicalKey::PasteAction));
         assert_eq!(evdev_ctrl_shortcut(44, false), Some(LogicalKey::Undo));
         assert_eq!(evdev_ctrl_shortcut(44, true), Some(LogicalKey::Redo));
         assert_eq!(evdev_ctrl_shortcut(21, false), Some(LogicalKey::Redo));

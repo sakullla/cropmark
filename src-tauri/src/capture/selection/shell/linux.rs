@@ -88,18 +88,32 @@ const XK_LEFT: u32 = 0xff51;
 const XK_UP: u32 = 0xff52;
 const XK_RIGHT: u32 = 0xff53;
 const XK_DOWN: u32 = 0xff54;
-// 数字小键盘(Keypad)变体:主键盘区与 Keypad 的 Enter/方向键同一语义。
+const XK_HOME: u32 = 0xff50;
+const XK_END: u32 = 0xff57;
+// 数字小键盘(Keypad)变体:主键盘区与 Keypad 的 Enter/方向键/Home/End 同一语义。
 const XK_KP_ENTER: u32 = 0xff8b;
+const XK_KP_HOME: u32 = 0xff95;
 const XK_KP_LEFT: u32 = 0xff96;
 const XK_KP_UP: u32 = 0xff97;
 const XK_KP_RIGHT: u32 = 0xff98;
 const XK_KP_DOWN: u32 = 0xff99;
+const XK_KP_END: u32 = 0xff9c;
 const XK_C_LOWER: u32 = 0x63;
 const XK_C_UPPER: u32 = 0x43;
+const XK_F_LOWER: u32 = 0x66;
+const XK_F_UPPER: u32 = 0x46;
+const XK_V_LOWER: u32 = 0x76;
+const XK_V_UPPER: u32 = 0x56;
 const XK_Y_LOWER: u32 = 0x79;
 const XK_Y_UPPER: u32 = 0x59;
 const XK_Z_LOWER: u32 = 0x7a;
 const XK_Z_UPPER: u32 = 0x5a;
+const XK_SHIFT_L: u32 = 0xffe1;
+const XK_SHIFT_R: u32 = 0xffe2;
+const XK_CONTROL_L: u32 = 0xffe3;
+const XK_CONTROL_R: u32 = 0xffe4;
+const XK_ALT_L: u32 = 0xffe9;
+const XK_ALT_R: u32 = 0xffea;
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_DELETE: u32 = 0xffff;
 // 标注工具快捷键(与预览编辑器一致:A/R/E/L/M/B/H/P/N/T)。
@@ -867,11 +881,14 @@ impl KeyboardMap {
             XK_ESCAPE => Some(LogicalKey::Escape),
             XK_TAB | XK_ISO_LEFT_TAB => Some(LogicalKey::Tab),
             XK_SPACE => Some(LogicalKey::Space),
+            XK_HOME | XK_KP_HOME => Some(LogicalKey::Home),
+            XK_END | XK_KP_END => Some(LogicalKey::End),
             XK_LEFT | XK_KP_LEFT => Some(LogicalKey::ArrowLeft),
             XK_UP | XK_KP_UP => Some(LogicalKey::ArrowUp),
             XK_RIGHT | XK_KP_RIGHT => Some(LogicalKey::ArrowRight),
             XK_DOWN | XK_KP_DOWN => Some(LogicalKey::ArrowDown),
             XK_C_LOWER | XK_C_UPPER => Some(LogicalKey::CopyColor),
+            XK_F_LOWER | XK_F_UPPER => Some(LogicalKey::CycleColorFormat),
             // 文本编辑的退格/删除(非编辑态下引擎忽略)。
             XK_BACKSPACE | XK_DELETE => Some(LogicalKey::Delete),
             // R5 注册表:工具快捷键(A/R/E/H/M/T/N/S/G/K/X)进入标注模式并选工具;
@@ -894,7 +911,7 @@ impl KeyboardMap {
         }
     }
 
-    /// 组合快捷键:Ctrl+Z/Y 撤销重做、Ctrl+K 跨屏速搜抽屉、Ctrl+C 复制、Ctrl+S 保存。
+    /// 组合快捷键:Ctrl+Z/Y 撤销重做、Ctrl+K 跨屏速搜抽屉、Ctrl+C 复制、Ctrl+S 保存、Ctrl+V 粘贴。
     fn shortcut_key(&self, keycode: u8, state: u16) -> Option<LogicalKey> {
         if state & u16::from(KeyButMask::CONTROL) == 0 {
             return None;
@@ -910,6 +927,7 @@ impl KeyboardMap {
             XK_K_LOWER | XK_K_UPPER => Some(LogicalKey::WindowPicker),
             XK_C_LOWER | XK_C_UPPER => Some(LogicalKey::CopyAction),
             XK_S_LOWER | XK_S_UPPER => Some(LogicalKey::SaveAction),
+            XK_V_LOWER | XK_V_UPPER => Some(LogicalKey::PasteAction),
             _ => None,
         }
     }
@@ -1851,6 +1869,36 @@ fn drain_x_events(
     }
 }
 
+fn sync_x11_modifiers(state: &mut ShellState, surface: &Surface<'_>, mask: u16) {
+    let shift = mask & u16::from(KeyButMask::SHIFT) != 0;
+    let ctrl = mask & u16::from(KeyButMask::CONTROL) != 0;
+    let alt = mask & u16::from(KeyButMask::MOD1) != 0;
+    let _ = feed_event(
+        state,
+        surface,
+        InputEvent::ModifiersChanged { shift, ctrl, alt },
+    );
+}
+
+fn modifier_mask_after_key(
+    keyboard: &KeyboardMap,
+    keycode: u8,
+    prev_mask: u16,
+    pressed: bool,
+) -> Option<u16> {
+    let bit = match keyboard.plain_keysym(keycode)? {
+        XK_SHIFT_L | XK_SHIFT_R => u16::from(KeyButMask::SHIFT),
+        XK_CONTROL_L | XK_CONTROL_R => u16::from(KeyButMask::CONTROL),
+        XK_ALT_L | XK_ALT_R => u16::from(KeyButMask::MOD1),
+        _ => return None,
+    };
+    Some(if pressed {
+        prev_mask | bit
+    } else {
+        prev_mask & !bit
+    })
+}
+
 fn handle_shell_event(
     state: &mut ShellState,
     surface: &Surface<'_>,
@@ -1858,47 +1906,68 @@ fn handle_shell_event(
     event: XEvent,
 ) -> bool {
     match event {
-        XEvent::ButtonPress(e) => match e.detail {
-            1 => feed_event(
+        XEvent::ButtonPress(e) => {
+            sync_x11_modifiers(state, surface, u16::from(e.state));
+            match e.detail {
+                1 => feed_event(
+                    state,
+                    surface,
+                    InputEvent::LeftDown {
+                        x: e.event_x as i32,
+                        y: e.event_y as i32,
+                    },
+                ),
+                3 => feed_event(
+                    state,
+                    surface,
+                    InputEvent::RightDown {
+                        x: e.event_x as i32,
+                        y: e.event_y as i32,
+                    },
+                ),
+                // R7:滚轮按钮 4/5 在命中栈父子层级间切换高亮(引擎在无高亮
+                // 时忽略)。不等待 worker。
+                4 => feed_event(state, surface, InputEvent::Wheel { delta: 1 }),
+                5 => feed_event(state, surface, InputEvent::Wheel { delta: -1 }),
+                _ => false,
+            }
+        }
+        XEvent::ButtonRelease(e) if e.detail == 1 => {
+            sync_x11_modifiers(state, surface, u16::from(e.state));
+            feed_event(
                 state,
                 surface,
-                InputEvent::LeftDown {
+                InputEvent::LeftUp {
                     x: e.event_x as i32,
                     y: e.event_y as i32,
                 },
-            ),
-            3 => feed_event(
+            )
+        }
+        XEvent::MotionNotify(e) => {
+            sync_x11_modifiers(state, surface, u16::from(e.state));
+            feed_event(
                 state,
                 surface,
-                InputEvent::RightDown {
+                InputEvent::PointerMove {
                     x: e.event_x as i32,
                     y: e.event_y as i32,
                 },
-            ),
-            // R7:滚轮按钮 4/5 在命中栈父子层级间切换高亮(引擎在无高亮
-            // 时忽略)。不等待 worker。
-            4 => feed_event(state, surface, InputEvent::Wheel { delta: 1 }),
-            5 => feed_event(state, surface, InputEvent::Wheel { delta: -1 }),
-            _ => false,
-        },
-        XEvent::ButtonRelease(e) if e.detail == 1 => feed_event(
-            state,
-            surface,
-            InputEvent::LeftUp {
-                x: e.event_x as i32,
-                y: e.event_y as i32,
-            },
-        ),
-        XEvent::MotionNotify(e) => feed_event(
-            state,
-            surface,
-            InputEvent::PointerMove {
-                x: e.event_x as i32,
-                y: e.event_y as i32,
-            },
-        ),
-        XEvent::KeyPress(e) => handle_key_press(state, surface, keyboard, &e),
-        XEvent::KeyRelease(e) => handle_key_release(state, surface, keyboard, &e),
+            )
+        }
+        XEvent::KeyPress(e) => {
+            if let Some(next_mask) = modifier_mask_after_key(keyboard, e.detail, u16::from(e.state), true) {
+                sync_x11_modifiers(state, surface, next_mask);
+            } else {
+                sync_x11_modifiers(state, surface, u16::from(e.state));
+            }
+            handle_key_press(state, surface, keyboard, &e)
+        }
+        XEvent::KeyRelease(e) => {
+            if let Some(next_mask) = modifier_mask_after_key(keyboard, e.detail, u16::from(e.state), false) {
+                sync_x11_modifiers(state, surface, next_mask);
+            }
+            handle_key_release(state, surface, keyboard, &e)
+        }
         // 无效验请求的错误回执会以事件形式送达;选区窗的绘制/抓取
         // 请求均为尽力而为,忽略错误继续泵。
         XEvent::Error(_) => false,
@@ -2137,6 +2206,7 @@ fn handle_key_event(
 ) -> bool {
     let shift = key.state & u32::from(KeyButMask::SHIFT) != 0;
     let ctrl = key.state & u32::from(KeyButMask::CONTROL) != 0;
+    let alt = key.state & u32::from(KeyButMask::MOD1) != 0;
     let keycode = key.keycode as u8;
     let typing = state.canvas.engine.accepts_text_input();
     let logical = keyboard
@@ -2144,16 +2214,17 @@ fn handle_key_event(
         .or_else(|| {
             let mapped = keyboard.logical_key(keycode);
             // 文本输入态（文字标注或窗口速搜抽屉）下字母键/空格属于输入内容；
-            // Ctrl 组合也不作为工具/模式/取色/切模式快捷键。
+            // Ctrl/Alt 组合也不作为工具/模式/取色/格式/切模式快捷键。
             if matches!(
                 mapped,
                 Some(
                     LogicalKey::Tool(_)
                         | LogicalKey::Mode(_)
                         | LogicalKey::CopyColor
+                        | LogicalKey::CycleColorFormat
                         | LogicalKey::Space
                 )
-            ) && (typing || ctrl)
+            ) && (typing || ctrl || alt)
             {
                 None
             } else {
@@ -2235,20 +2306,6 @@ fn sync_cursor(state: &mut ShellState, surface: &Surface<'_>) {
     );
 }
 
-fn hold_recording_rect(state: &mut ShellState, surface: &Surface<'_>) -> bool {
-    let delay = state.canvas.engine.confirm_delay_ms();
-    if delay == 0 || !state.canvas.engine.flags().recording {
-        return true;
-    }
-    let steps = (delay / 100).max(1);
-    for _ in 0..steps {
-        present(state, surface);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    present(state, surface);
-    true
-}
-
 /// 与 Windows 壳同构的 EngineOutcome 处理:Redraw→重呈现、
 /// Confirmed→Preview、Cancelled→取消、Action→会话侧完成或复制色值。
 fn publish_notice(state: &mut ShellState) {
@@ -2258,6 +2315,28 @@ fn publish_notice(state: &mut ShellState) {
 }
 
 fn feed_event(state: &mut ShellState, surface: &Surface<'_>, event: InputEvent) -> bool {
+    if matches!(
+        event,
+        InputEvent::Key {
+            key: LogicalKey::PasteAction,
+            ..
+        }
+    ) && state.canvas.engine.accepts_text_input()
+    {
+        let composing = state
+            .canvas
+            .engine
+            .preedit_text()
+            .is_some_and(|preedit| !preedit.is_empty());
+        if !composing {
+            if let Some(text) = (state.hooks.read_clipboard_text)() {
+                if !text.is_empty() {
+                    return feed_event(state, surface, InputEvent::Text(text));
+                }
+            }
+        }
+        return false;
+    }
     let outcome = state.canvas.engine.handle_event(event);
     publish_notice(state);
     if let Some(enabled) = state.canvas.engine.take_window_shadow_change() {
@@ -2284,9 +2363,6 @@ fn feed_event(state: &mut ShellState, surface: &Surface<'_>, event: InputEvent) 
             false
         }
         EngineOutcome::Confirmed(rect) => {
-            if !hold_recording_rect(state, surface) {
-                return false;
-            }
             state.outcome = Some(RegionOutcome::Preview(
                 rect,
                 state.canvas.engine.annotations().to_vec(),
@@ -2300,9 +2376,6 @@ fn feed_event(state: &mut ShellState, surface: &Surface<'_>, event: InputEvent) 
         EngineOutcome::Action(action) => match action {
             SelectionAction::Annotate => {
                 if let Some(outcome) = annotate_outcome(&state.canvas.engine) {
-                    if !hold_recording_rect(state, surface) {
-                        return false;
-                    }
                     state.outcome = Some(outcome);
                     return true;
                 }
@@ -2330,12 +2403,9 @@ fn feed_event(state: &mut ShellState, surface: &Surface<'_>, event: InputEvent) 
                 }
                 false
             }
-            // R3:以当前选区开始录制会话。
+            // R3:以当前选区开始录制会话（非阻塞立即交由录屏就绪/倒计时流程处理）。
             SelectionAction::Recording => {
                 if let Some(outcome) = recording_outcome(&state.canvas.engine) {
-                    if !hold_recording_rect(state, surface) {
-                        return false;
-                    }
                     state.outcome = Some(outcome);
                     return true;
                 }
@@ -2432,13 +2502,12 @@ fn quiet_action_for(action: SelectionAction) -> Option<QuietAction> {
     }
 }
 
-/// C 键取色:按引擎光标从冻结帧采样,经回调复制 HEX+RGB 文本并反馈。
+/// C 键取色:按引擎光标与当前激活色值格式（HEX/RGB/HSL）采样并触发反馈。
 fn copy_color_value(state: &mut ShellState) {
     let cursor = state.canvas.engine.cursor();
     let pixel = state.canvas.composer.sample(cursor.0, cursor.1);
-    let hex = composer::hex_readout(pixel);
-    let text = format!("{} {}", hex, composer::rgb_readout(pixel));
-    (state.hooks.copy_color)(&text, &hex);
+    let formatted = composer::format_color(pixel, state.canvas.engine.color_format());
+    (state.hooks.copy_color)(&formatted, &formatted);
 }
 
 /// 单次合成耗时(仅 Redraw 路径调用;ADR-007 护栏的可观察基线)。

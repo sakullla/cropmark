@@ -3880,8 +3880,8 @@
     "en": "Color picker"
   },
   "selection.picker.copy_hint": {
-    "zh-CN": "按 C 复制色值",
-    "en": "Press C to copy"
+    "zh-CN": "C 复制 · F 切格式",
+    "en": "C copy · F format"
   },
   "selection.toolbar.more": {
     "zh-CN": "更多工具",

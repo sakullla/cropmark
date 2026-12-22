@@ -8,7 +8,7 @@ mod offscreen;
 pub use offscreen::render_ui;
 use offscreen::Offscreen;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -376,6 +376,31 @@ fn wake_event_loop(proxy: &EventLoopProxy<NativeEvent>) {
     let _ = proxy.send_event(NativeEvent::Command(UiCommand::Task(Box::new(|| {}))));
 }
 
+/// 筛选当前可见（`WindowStatus::Created`）的贴图窗口，与用户已主动隐藏的贴图隔离。
+fn collect_visible_pins_for_capture_hide(
+    keys: impl IntoIterator<Item = WindowKey>,
+    manager: &WindowManager,
+) -> Vec<WindowKey> {
+    keys.into_iter()
+        .filter(|key| {
+            matches!(key, WindowKey::Pin(_)) && manager.status(*key) == Some(WindowStatus::Created)
+        })
+        .collect()
+}
+
+/// 取出本次截屏隐藏且仍存活的贴图集合，并清空追踪集。
+fn take_capture_hidden_pins_to_restore(
+    capture_hidden: &mut HashSet<WindowKey>,
+    is_live: impl Fn(WindowKey) -> bool,
+) -> Vec<WindowKey> {
+    let mut restored: Vec<WindowKey> = capture_hidden
+        .drain()
+        .filter(|&key| is_live(key))
+        .collect();
+    restored.sort();
+    restored
+}
+
 /// 抓取前后隐藏产品窗：始终隐藏复用，不因窗口规格的 `Destroy` 而销毁。
 fn disposal_for_capture_hide(_key: WindowKey) -> WindowDisposal {
     WindowDisposal::Hide
@@ -512,6 +537,9 @@ struct NativeApp {
     /// 新建贴图窗口的首次位置/尺寸：窗口以 `visible(false)` 创建，显示前就
     /// 落到目标位置，避免先居中再跳到光标处的闪烁。
     pin_placements: HashMap<WindowKey, PinPlacement>,
+    /// R2: 本次截屏前由 `PinCaptureHide(true)` 隐藏的贴图集合，与用户主动隐藏隔离；
+    /// 截屏结束/取消收到 `PinCaptureHide(false)` 后仅恢复本集合内仍存活的贴图。
+    capture_hidden_pins: HashSet<WindowKey>,
     /// 预览后台任务结果队列（每项附带会话 generation 校验，避免跨会话覆写）。
     preview_jobs: Arc<Mutex<Vec<PreviewJobEntry>>>,
     /// 历史画廊后台任务结果队列。
@@ -582,6 +610,7 @@ impl NativeApp {
             window_keys: HashMap::new(),
             repaint_deadlines: BTreeMap::new(),
             pin_placements: HashMap::new(),
+            capture_hidden_pins: HashSet::new(),
             preview_jobs: Arc::new(Mutex::new(Vec::new())),
             history_jobs: Arc::new(Mutex::new(Vec::new())),
             history_writes: Arc::new(Mutex::new(HistoryWriteQueue::default())),
@@ -1603,6 +1632,7 @@ impl NativeApp {
         self.window_keys.retain(|_, value| *value != key);
         self.repaint_deadlines.remove(&key);
         self.pin_placements.remove(&key);
+        self.capture_hidden_pins.remove(&key);
         if disposal_finishes_onboarding(WindowDisposal::Destroy, key) || finish_hub_onboarding {
             self.finish_onboarding();
         }
@@ -3992,6 +4022,37 @@ impl NativeApp {
                     }
                 }
             }
+            UiCommand::PinCaptureHide(hide) => {
+                if hide {
+                    let to_hide = collect_visible_pins_for_capture_hide(
+                        self.renderers.keys().copied(),
+                        &self.manager,
+                    );
+                    for key in to_hide {
+                        if let Some(renderer) = self.renderers.get(&key) {
+                            renderer.window().set_visible(false);
+                            crate::host::set_native_window_visible(key, false);
+                            self.manager.hidden(key);
+                            self.repaint_deadlines.remove(&key);
+                            self.capture_hidden_pins.insert(key);
+                        }
+                    }
+                } else {
+                    let to_restore = take_capture_hidden_pins_to_restore(
+                        &mut self.capture_hidden_pins,
+                        |key| self.renderers.contains_key(&key),
+                    );
+                    for key in to_restore {
+                        if let Some(renderer) = self.renderers.get(&key) {
+                            renderer.window().set_window_level(WindowLevel::AlwaysOnTop);
+                            renderer.window().set_visible(true);
+                            crate::host::set_native_window_visible(key, true);
+                            self.manager.created(key);
+                            renderer.window().request_redraw();
+                        }
+                    }
+                }
+            }
             UiCommand::Quit => event_loop.exit(),
         }
     }
@@ -4412,6 +4473,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 self.window_keys.retain(|_, value| *value != key);
                 self.repaint_deadlines.remove(&key);
                 self.pin_placements.remove(&key);
+        self.capture_hidden_pins.remove(&key);
                 if disposal_finishes_onboarding(WindowDisposal::Destroy, key)
                     || finish_hub_onboarding
                 {
@@ -5544,5 +5606,44 @@ mod tests {
         assert!(!NativeApp::is_product_window(WindowKey::Toast));
         assert!(!NativeApp::is_product_window(WindowKey::Scroll));
         assert!(!NativeApp::is_product_window(WindowKey::Pin(1)));
+    }
+
+    #[test]
+    fn pin_capture_hide_isolates_user_hidden_pins_and_survives_repeated_hides() {
+        let mut manager = WindowManager::new();
+        let mut capture_hidden = HashSet::new();
+        let all_keys = [
+            WindowKey::Pin(1),
+            WindowKey::Pin(2),
+            WindowKey::Pin(3),
+            WindowKey::Hub,
+        ];
+        // Pin(1) 和 Pin(3) 可见，Pin(2) 已被用户主动隐藏。
+        manager.created(WindowKey::Pin(1));
+        manager.created(WindowKey::Pin(2));
+        manager.hidden(WindowKey::Pin(2));
+        manager.created(WindowKey::Pin(3));
+        manager.created(WindowKey::Hub);
+
+        // 首次截前隐藏只收集当前可见的 Pin(1) 和 Pin(3)，不触碰已隐藏的 Pin(2) 与非贴图窗。
+        let first = collect_visible_pins_for_capture_hide(all_keys, &manager);
+        assert_eq!(first, vec![WindowKey::Pin(1), WindowKey::Pin(3)]);
+        for key in first {
+            manager.hidden(key);
+            capture_hidden.insert(key);
+        }
+
+        // 延时倒计时结束后再次触发隐藏：不得清空先前记录的 capture_hidden。
+        let second = collect_visible_pins_for_capture_hide(all_keys, &manager);
+        assert!(second.is_empty());
+        assert_eq!(capture_hidden.len(), 2);
+
+        // 假设 Pin(3) 在截屏期间被销毁；恢复时仅还原存活且被本次截屏隐藏的 Pin(1)。
+        let restored = take_capture_hidden_pins_to_restore(&mut capture_hidden, |key| {
+            key != WindowKey::Pin(3)
+        });
+        assert_eq!(restored, vec![WindowKey::Pin(1)]);
+        assert!(capture_hidden.is_empty());
+        assert_eq!(manager.status(WindowKey::Pin(2)), Some(WindowStatus::Hidden));
     }
 }

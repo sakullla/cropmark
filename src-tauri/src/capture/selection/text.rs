@@ -120,6 +120,64 @@ pub fn line_height(size: f32) -> f32 {
     size * LINE_HEIGHT
 }
 
+/// 测量多行文本包围盒 `(max_width, total_height)`（按 `\n` 折行，物理像素）；
+/// 无字体时返回 None。
+pub fn measure_multiline(text: &str, size: f32) -> Option<(f32, f32)> {
+    let mut max_w = 0.0f32;
+    let mut count = 0usize;
+    for line in text.split('\n') {
+        let cleaned = line.trim_end_matches('\r');
+        max_w = max_w.max(measure_width(cleaned, size)?);
+        count += 1;
+    }
+    let lines = count.max(1) as f32;
+    Some((max_w, lines * line_height(size)))
+}
+
+/// 计算多行文本中光标前缀末尾相对文本左上角的 `(dx, dy)` 物理像素偏移。
+pub fn caret_offset_in_multiline(prefix: &str, size: f32) -> (f32, f32) {
+    let line_idx = prefix.bytes().filter(|&b| b == b'\n').count();
+    let current_line = prefix
+        .rsplit_once('\n')
+        .map_or(prefix, |(_, tail)| tail)
+        .trim_end_matches('\r');
+    let dx = measure_width(current_line, size).unwrap_or(0.0);
+    let dy = line_idx as f32 * line_height(size);
+    (dx, dy)
+}
+
+/// 在 `(x, y)` 按 `\n` 逐行绘制多行标注文字；无字体时返回 false 且不落笔。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_multiline_text(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    text: &str,
+    size: f32,
+    color: [u8; 4],
+) -> bool {
+    let step = line_height(size);
+    let mut drawn = false;
+    for (idx, line) in text.split('\n').enumerate() {
+        let cleaned = line.trim_end_matches('\r');
+        if draw_text(
+            rgba,
+            width,
+            height,
+            x,
+            y + idx as f32 * step,
+            cleaned,
+            size,
+            color,
+        ) {
+            drawn = true;
+        }
+    }
+    drawn
+}
+
 /// 光标参考字形:优先方块字,光标与汉字墨迹同高,避免行框高于字面显得过大。
 const CARET_REFERENCE_GLYPHS: [char; 3] = ['国', '中', 'M'];
 
@@ -530,6 +588,44 @@ mod tests {
     #[test]
     fn line_height_scales_with_size() {
         assert!(line_height(11.0) < line_height(13.0));
+    }
+
+    #[test]
+    fn multiline_measure_draw_and_caret_offset_track_newlines() {
+        let size = 16.0;
+        let lh = line_height(size);
+        let (dx0, dy0) = caret_offset_in_multiline("", size);
+        assert_eq!((dx0, dy0), (0.0, 0.0));
+        let (dx1, dy1) = caret_offset_in_multiline("first\n", size);
+        assert_eq!(dx1, 0.0);
+        assert!((dy1 - lh).abs() < 0.01);
+        let (dx2, dy2) = caret_offset_in_multiline("first\nsecond\nab", size);
+        assert!((dy2 - lh * 2.0).abs() < 0.01);
+        if ui_font().is_some() {
+            assert!(dx2 > 0.0);
+            let (w, h) = measure_multiline("short\nlonger line\nx", size).unwrap();
+            let single = measure_width("longer line", size).unwrap();
+            assert!((w - single).abs() < 0.01);
+            assert!((h - lh * 3.0).abs() < 0.01);
+            let mut rgba = vec![0u8; 160 * 80 * 4];
+            assert!(draw_multiline_text(
+                &mut rgba,
+                160,
+                80,
+                4.0,
+                4.0,
+                "A\nB",
+                size,
+                [255, 255, 255, 255],
+            ));
+            let top_half_ink = (0..22u32).any(|y| {
+                (0..40u32).any(|x| rgba[((y * 160 + x) * 4) as usize] > 0)
+            });
+            let second_line_ink = (22..50u32).any(|y| {
+                (0..40u32).any(|x| rgba[((y * 160 + x) * 4) as usize] > 0)
+            });
+            assert!(top_half_ink && second_line_ink);
+        }
     }
 
     #[test]

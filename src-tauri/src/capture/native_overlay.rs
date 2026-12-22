@@ -101,6 +101,8 @@ pub struct ShellHooks {
     pub load_windows: fn() -> Vec<WorkspaceWindow>,
     /// R4:窗口阴影开关（`S` 快捷键或动作条按钮）切换时的即时持久化回调。
     pub set_window_shadow: fn(enabled: bool),
+    /// R2:读取系统剪贴板纯文本（供覆盖层内联文本编辑 Ctrl/Cmd+V 粘贴）；无文本或失败返回 None。
+    pub read_clipboard_text: fn() -> Option<String>,
 }
 
 /// 从引擎最近一次 `WindowSelected(index)` 构造 `WindowCaptureRequest`。

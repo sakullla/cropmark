@@ -38,6 +38,8 @@ pub enum UiCommand {
         key: Option<WindowKey>,
         on_top: bool,
     },
+    /// R2: 截屏前彻底隐藏当前可见贴图（与用户主动隐藏隔离），结束/取消后恢复可见与置顶态。
+    PinCaptureHide(bool),
     Quit,
 }
 
@@ -59,6 +61,7 @@ impl fmt::Debug for UiCommand {
                 .field("key", key)
                 .field("on_top", on_top)
                 .finish(),
+            Self::PinCaptureHide(hide) => formatter.debug_tuple("PinCaptureHide").field(hide).finish(),
             Self::PinRetained => formatter.write_str("PinRetained"),
             Self::Quit => formatter.write_str("Quit"),
         }
@@ -242,6 +245,14 @@ mod tests {
     fn quit_and_task_commands_are_debuggable() {
         assert_eq!(format!("{:?}", UiCommand::Quit), "Quit");
         assert_eq!(format!("{:?}", UiCommand::PinRetained), "PinRetained");
+        assert_eq!(
+            format!("{:?}", UiCommand::PinCaptureHide(true)),
+            "PinCaptureHide(true)"
+        );
+        assert_eq!(
+            format!("{:?}", UiCommand::PinCaptureHide(false)),
+            "PinCaptureHide(false)"
+        );
         let task: UiTask = Box::new(|| {});
         assert_eq!(format!("{:?}", UiCommand::Task(task)), "Task(..)");
     }

@@ -6,9 +6,9 @@ use std::cell::RefCell;
 use super::icons;
 use super::text;
 use super::{
-    AnnotationOverlay, AnnotationTool, EdgeKind, FeatureFlags, HandleKind, Scene, SelectionAction,
-    ToolMode, WindowBarButton, WindowHudButton, WindowOverlay, WindowPickerAction,
-    WindowPickerOverlay, WorkspaceWindow,
+    AnnotationOverlay, AnnotationTool, ColorFormat, EdgeKind, FeatureFlags, HandleKind, Scene,
+    SelectionAction, ToolMode, WindowBarButton, WindowHudButton, WindowOverlay,
+    WindowPickerAction, WindowPickerOverlay, WorkspaceWindow,
 };
 use crate::annotate::raster;
 use crate::capture::buffer::{validate_frame, Frame};
@@ -327,28 +327,31 @@ pub fn action_label(action: SelectionAction) -> String {
     })
 }
 
-/// 工具与菜单项的快捷键提示文案;无快捷键绑定时返回 None。
-pub fn action_shortcut(action: SelectionAction) -> Option<&'static str> {
+/// 工具与菜单项的快捷键提示文案;按当前平台使用 `MOD_LABEL`（macOS 为 `Cmd`，其余为 `Ctrl`）。
+pub fn action_shortcut(action: SelectionAction) -> Option<String> {
     match action {
-        SelectionAction::Tool(AnnotationTool::Arrow) => Some("A"),
-        SelectionAction::Tool(AnnotationTool::Rect) => Some("R"),
-        SelectionAction::Tool(AnnotationTool::Ellipse) => Some("E"),
-        SelectionAction::Tool(AnnotationTool::Highlighter) => Some("H"),
-        SelectionAction::Tool(AnnotationTool::Mosaic) => Some("M"),
-        SelectionAction::Tool(AnnotationTool::Text) => Some("T"),
-        SelectionAction::Tool(AnnotationTool::Number) => Some("N"),
-        SelectionAction::Tool(AnnotationTool::Spotlight) => Some("S"),
-        SelectionAction::Tool(AnnotationTool::Magnifier) => Some("G"),
-        SelectionAction::Tool(AnnotationTool::Sticker) => Some("K"),
-        SelectionAction::Tool(AnnotationTool::Erase) => Some("X"),
-        SelectionAction::Mode(ToolMode::Line) => Some("L"),
-        SelectionAction::Mode(ToolMode::Pen) => Some("P"),
-        SelectionAction::Mode(ToolMode::Blur) => Some("B"),
-        SelectionAction::Undo => Some("Ctrl+Z"),
-        SelectionAction::Redo => Some("Ctrl+Y"),
-        SelectionAction::Delete => Some("Del"),
-        SelectionAction::Cancel => Some("Esc"),
-        SelectionAction::CopyColor => Some("C"),
+        SelectionAction::Copy => Some(format!("{MOD_LABEL}+C")),
+        SelectionAction::Save => Some(format!("{MOD_LABEL}+S")),
+        SelectionAction::Tool(AnnotationTool::Arrow) => Some("A".to_string()),
+        SelectionAction::Tool(AnnotationTool::Rect) => Some("R".to_string()),
+        SelectionAction::Tool(AnnotationTool::Ellipse) => Some("E".to_string()),
+        SelectionAction::Tool(AnnotationTool::Highlighter) => Some("H".to_string()),
+        SelectionAction::Tool(AnnotationTool::Mosaic) => Some("M".to_string()),
+        SelectionAction::Tool(AnnotationTool::Text) => Some("T".to_string()),
+        SelectionAction::Tool(AnnotationTool::Number) => Some("N".to_string()),
+        SelectionAction::Tool(AnnotationTool::Spotlight) => Some("S".to_string()),
+        SelectionAction::Tool(AnnotationTool::Magnifier) => Some("G".to_string()),
+        SelectionAction::Tool(AnnotationTool::Bubble) => Some("C".to_string()),
+        SelectionAction::Tool(AnnotationTool::Sticker) => Some("K".to_string()),
+        SelectionAction::Tool(AnnotationTool::Erase) => Some("X".to_string()),
+        SelectionAction::Mode(ToolMode::Line) => Some("L".to_string()),
+        SelectionAction::Mode(ToolMode::Pen) => Some("P".to_string()),
+        SelectionAction::Mode(ToolMode::Blur) => Some("B".to_string()),
+        SelectionAction::Undo => Some(format!("{MOD_LABEL}+Z")),
+        SelectionAction::Redo => Some(format!("{MOD_LABEL}+Y")),
+        SelectionAction::Delete => Some("Del".to_string()),
+        SelectionAction::Cancel => Some("Esc".to_string()),
+        SelectionAction::CopyColor => Some("C".to_string()),
         _ => None,
     }
 }
@@ -774,7 +777,7 @@ pub fn menu_row_width(metrics: ChromeMetrics, items: &[SelectionAction]) -> i32 
             .unwrap_or(metrics.menu_font * label.chars().count() as f32);
         text_w = text_w.max(measured.ceil() as i32);
         if let Some(shortcut) = action_shortcut(*action) {
-            let sw = text::measure_ui_width(shortcut, shortcut_font)
+            let sw = text::measure_ui_width(&shortcut, shortcut_font)
                 .unwrap_or(shortcut_font * 0.65 * shortcut.len() as f32);
             shortcut_w = shortcut_w.max(sw.ceil() as i32);
         }
@@ -1289,6 +1292,53 @@ pub fn hex_readout(pixel: [u8; 4]) -> String {
     format!("#{:02X}{:02X}{:02X}", pixel[0], pixel[1], pixel[2])
 }
 
+/// 将 sRGB 8 位通道转换为 HSL `(hue 0..360, saturation 0..=100, lightness 0..=100)`。
+pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+    let rf = f64::from(r) / 255.0;
+    let gf = f64::from(g) / 255.0;
+    let bf = f64::from(b) / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let l = (max + min) * 0.5;
+    let (h, s) = if delta < f64::EPSILON {
+        (0.0, 0.0)
+    } else {
+        let denom = 1.0 - (2.0 * l - 1.0).abs();
+        let s = if denom > f64::EPSILON {
+            (delta / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let raw_h = if (max - rf).abs() < f64::EPSILON {
+            ((gf - bf) / delta).rem_euclid(6.0)
+        } else if (max - gf).abs() < f64::EPSILON {
+            (bf - rf) / delta + 2.0
+        } else {
+            (rf - gf) / delta + 4.0
+        };
+        ((raw_h * 60.0).rem_euclid(360.0), s)
+    };
+    let h_deg = (h.round() as u16) % 360;
+    let s_pct = (s * 100.0).round().clamp(0.0, 100.0) as u8;
+    let l_pct = (l * 100.0).round().clamp(0.0, 100.0) as u8;
+    (h_deg, s_pct, l_pct)
+}
+
+pub fn hsl_readout(pixel: [u8; 4]) -> String {
+    let (h, s, l) = rgb_to_hsl(pixel[0], pixel[1], pixel[2]);
+    format!("hsl({h}, {s}%, {l}%)")
+}
+
+/// 按当前激活格式格式化像素色值，供放大镜显示与 C 键复制共用。
+pub fn format_color(pixel: [u8; 4], format: ColorFormat) -> String {
+    match format {
+        ColorFormat::Hex => hex_readout(pixel),
+        ColorFormat::Rgb => format!("rgb({}, {}, {})", pixel[0], pixel[1], pixel[2]),
+        ColorFormat::Hsl => hsl_readout(pixel),
+    }
+}
+
 /// 放大镜读数只保留 HEX。RGB 与坐标和色值重复,小字号下又糊又占宽。
 pub fn magnifier_readout_line(_cursor: (i32, i32), pixel: [u8; 4]) -> String {
     hex_readout(pixel)
@@ -1343,6 +1393,8 @@ pub enum StyleChip {
     TextSize(f64),
     /// 序号起始值步进(正负)。
     NumberStep(i32),
+    /// 序号当前步数只读显示。
+    NumberValue,
     Zoom(f64),
     Dim(f64),
     Sticker(&'static str),
@@ -1360,18 +1412,19 @@ impl StyleChip {
             Self::Dim(dim) => overlay.spotlight_dim == dim,
             Self::Sticker(id) => overlay.sticker_id == id,
             Self::Erase(color) => overlay.erase_color == color,
-            Self::NumberStep(_) => false,
+            Self::NumberStep(_) | Self::NumberValue => false,
         }
     }
 }
 
-const STYLE_COLORS: [&str; 5] = ["#e11d48", "#2563eb", "#f59e0b", "#10b981", "#111827"];
+/// 与预览编辑器 `registry::STYLE_COLORS` 对齐的 7 色板（含紫与纯白）。
+const STYLE_COLORS: [&str; 7] = crate::ui::annotation::registry::STYLE_COLORS;
 const STYLE_WIDTHS: [f64; 3] = [2.0, 3.0, 5.0];
 const STYLE_TEXT_SIZES: [f64; 3] = [12.0, 16.0, 22.0];
 const STYLE_ZOOMS: [f64; 4] = [2.0, 3.0, 4.0, 6.0];
 const STYLE_DIMS: [f64; 3] = [0.35, 0.55, 0.75];
 
-/// 箭头要颜色和线宽,不要字号;文字才有字号;序号才有起始值。
+/// 箭头要颜色和线宽,不要字号;文字才有字号;序号才有起始值与当前步数。
 /// 倍率、暗度、贴纸、擦除只在对应工具上出现。
 pub fn style_chips(tool: AnnotationTool) -> Vec<StyleChip> {
     let mut chips = Vec::new();
@@ -1405,6 +1458,7 @@ pub fn style_chips(tool: AnnotationTool) -> Vec<StyleChip> {
         AnnotationTool::Number => {
             push_colors(&mut chips);
             chips.push(StyleChip::NumberStep(-1));
+            chips.push(StyleChip::NumberValue);
             chips.push(StyleChip::NumberStep(1));
         }
         AnnotationTool::Spotlight => {
@@ -1413,6 +1467,7 @@ pub fn style_chips(tool: AnnotationTool) -> Vec<StyleChip> {
             }
         }
         AnnotationTool::Magnifier => {
+            push_colors(&mut chips);
             for zoom in STYLE_ZOOMS {
                 chips.push(StyleChip::Zoom(zoom));
             }
@@ -1458,9 +1513,10 @@ fn style_chip_label(chip: StyleChip) -> String {
                 "+".to_string()
             }
         }
+        StyleChip::NumberValue => "999".to_string(),
         StyleChip::Zoom(zoom) => format!("{zoom:.0}×"),
         StyleChip::Dim(dim) => format!("{:.0}%", dim * 100.0),
-        StyleChip::Sticker(id) => id.to_string(),
+        StyleChip::Sticker(id) => crate::ui::annotation::registry::sticker_label(id),
     }
 }
 
@@ -1478,6 +1534,7 @@ fn style_chip_group(chip: StyleChip) -> u8 {
         StyleChip::Width(_)
         | StyleChip::TextSize(_)
         | StyleChip::NumberStep(_)
+        | StyleChip::NumberValue
         | StyleChip::Zoom(_)
         | StyleChip::Dim(_)
         | StyleChip::Sticker(_) => 3,
@@ -1503,6 +1560,8 @@ pub fn style_strip(
     let cap_pad = (6.0 * metrics.scale).round().max(4.0) as i32;
     let gap = (8.0 * metrics.scale).round().max(6.0) as i32;
     let font = (metrics.bar_font * 0.92).round().max(11.0);
+    let sticker_icon = (16.0 * metrics.scale).round().max(14.0) as i32;
+    let sticker_gap = (5.0 * metrics.scale).round().max(4.0) as i32;
     let widths: Vec<i32> = chips
         .iter()
         .map(|chip| {
@@ -1512,9 +1571,18 @@ pub fn style_strip(
             if matches!(chip, StyleChip::Width(_)) {
                 return ((height as f32) * 0.94).round() as i32;
             }
+            if matches!(chip, StyleChip::NumberValue) {
+                let measured = text::measure_ui_stable_width("999", font).unwrap_or(font * 2.0);
+                return (measured.ceil() as i32 + (10.0 * metrics.scale).round() as i32)
+                    .max((30.0 * metrics.scale).round() as i32);
+            }
             let label = style_chip_label(*chip);
             let measured = text::measure_ui_width(&label, font)
                 .unwrap_or(font * label.chars().count() as f32);
+            if matches!(chip, StyleChip::Sticker(_)) {
+                return (sticker_icon + sticker_gap + measured.ceil() as i32 + metrics.bar_pad_x * 2)
+                    .max(height);
+            }
             (measured.ceil() as i32 + metrics.bar_pad_x * 2).max(height)
         })
         .collect();
@@ -2987,6 +3055,7 @@ impl Composer {
                     && prev.menu_scroll == scene.menu_scroll
                     && prev.flags == scene.flags
                     && prev.cursor_valid == scene.cursor_valid
+                    && prev.color_format == scene.color_format
             });
         if cursor_follow {
             let chrome = self.scene_visual_bounds(scene, Some(overlay), screen);
@@ -3058,7 +3127,7 @@ impl Composer {
                 self.draw_menu(out, self.width, self.height, scene, Some(overlay));
             }
             if magnifier_visible(scene) {
-                self.draw_magnifier(out, self.width, self.height, scene.cursor);
+                self.draw_magnifier(out, self.width, self.height, scene.cursor, scene.color_format);
             }
             if !scene.more_open {
                 if let Some((action, rect)) =
@@ -3144,7 +3213,7 @@ impl Composer {
             self.draw_menu(out, w, h, scene, overlay);
         }
         if magnifier_visible(scene) && !self.workspace_fixed {
-            self.draw_magnifier(out, w, h, scene.cursor);
+            self.draw_magnifier(out, w, h, scene.cursor, scene.color_format);
         }
         if !scene.more_open {
             if let Some((action, rect)) = self.hovered_icon(scene, overlay, w, h) {
@@ -3183,7 +3252,8 @@ impl Composer {
             && prev.more_open == scene.more_open
             && prev.menu_scroll == scene.menu_scroll
             && prev.flags == scene.flags
-            && prev.cursor_valid == scene.cursor_valid;
+            && prev.cursor_valid == scene.cursor_valid
+            && prev.color_format == scene.color_format;
         let mut dirty = if cursor_only {
             IntRect {
                 x: 0,
@@ -3554,7 +3624,7 @@ impl Composer {
         }
     }
 
-    /// 文本编辑态:已提交文本按标注色、组合串按强调色,末尾画 2px 光标。
+    /// 文本编辑态:支持多行 `\n` 折行、光标插在任意 UTF-8 位置与行内 IME 组合串预览。
     fn draw_text_edit(
         &self,
         region: &mut [u8],
@@ -3565,45 +3635,105 @@ impl Composer {
         let x = edit.x as f32 - selection.x as f32;
         let y = edit.y as f32 - selection.y as f32;
         let size = overlay.text_size;
-        let committed = edit.text.clone();
+        let lh = text::line_height(size);
+        let cursor = edit.clamped_cursor();
+        let before = &edit.text[..cursor];
+        let after = &edit.text[cursor..];
+
+        let before_lines: Vec<&str> = before.split('\n').collect();
+        let caret_line_idx = before_lines.len().saturating_sub(1);
+        for (idx, line) in before_lines.iter().take(caret_line_idx).enumerate() {
+            text::draw_text(
+                region,
+                selection.width,
+                selection.height,
+                x,
+                y + idx as f32 * lh,
+                line.trim_end_matches('\r'),
+                size,
+                overlay.color,
+            );
+        }
+
+        let caret_line_y = y + caret_line_idx as f32 * lh;
+        let before_tail = before_lines
+            .last()
+            .copied()
+            .unwrap_or("")
+            .trim_end_matches('\r');
         text::draw_text(
             region,
             selection.width,
             selection.height,
             x,
-            y,
-            &committed,
+            caret_line_y,
+            before_tail,
             size,
             overlay.color,
         );
+        let before_w = text::measure_width(before_tail, size).unwrap_or(0.0);
+        let mut cursor_x = x + before_w;
         if !edit.preedit.is_empty() {
-            let committed_w = text::measure_width(&committed, size).unwrap_or(0.0);
             text::draw_text(
                 region,
                 selection.width,
                 selection.height,
-                x + committed_w,
-                y,
+                cursor_x,
+                caret_line_y,
                 &edit.preedit,
                 size,
                 self.palette.accent.to_array(),
             );
+            let preedit_w = text::measure_width(&edit.preedit, size).unwrap_or(0.0);
+            cursor_x += preedit_w;
         }
-        let width = text::measure_width(&edit.display(), size).unwrap_or(0.0);
-        let caret_x = (x + width).round() as i32;
-        // 光标贴合参考字墨迹框,保持与字面同高,不按整行行框绘制。
-        let (caret_top, caret_height) = text::caret_span(size);
-        let caret_start = (y + caret_top).round() as i32;
-        let caret_h = caret_height.round().max(1.0) as i32;
-        for dy in 0..caret_h {
-            put(
+
+        let mut after_lines = after.split('\n');
+        if let Some(after_head) = after_lines.next() {
+            let cleaned = after_head.trim_end_matches('\r');
+            if !cleaned.is_empty() {
+                text::draw_text(
+                    region,
+                    selection.width,
+                    selection.height,
+                    cursor_x,
+                    caret_line_y,
+                    cleaned,
+                    size,
+                    overlay.color,
+                );
+            }
+        }
+        for (offset, line) in after_lines.enumerate() {
+            text::draw_text(
                 region,
                 selection.width,
                 selection.height,
-                caret_x,
-                caret_start + dy,
-                self.palette.accent.to_array(),
+                x,
+                caret_line_y + (offset + 1) as f32 * lh,
+                line.trim_end_matches('\r'),
+                size,
+                overlay.color,
             );
+        }
+
+        let caret_x = cursor_x.round() as i32;
+        // 光标贴合参考字墨迹框,保持与字面同高,不按整行行框绘制。
+        let (caret_top, caret_height) = text::caret_span(size);
+        let caret_start = (caret_line_y + caret_top).round() as i32;
+        let caret_h = caret_height.round().max(1.0) as i32;
+        let caret_w = (1.5 * self.metrics.scale).round().max(1.0) as i32;
+        for dy in 0..caret_h {
+            for dx in 0..caret_w {
+                put(
+                    region,
+                    selection.width,
+                    selection.height,
+                    caret_x + dx,
+                    caret_start + dy,
+                    self.palette.accent.to_array(),
+                );
+            }
         }
     }
 
@@ -3724,6 +3854,21 @@ impl Composer {
                 fill_circle(rgba, w, h, x, y, radius, color);
                 continue;
             }
+            if matches!(chip, StyleChip::NumberValue) {
+                let value = overlay.options.number_start.to_string();
+                let width = text::measure_ui_width(&value, font).unwrap_or_default();
+                text::draw_text_bold(
+                    rgba,
+                    w,
+                    h,
+                    x as f32 - width * 0.5,
+                    text::y_for_center(y as f32, font),
+                    &value,
+                    font,
+                    palette.ink.to_array(),
+                );
+                continue;
+            }
             let pill_rect = inset(rect, chip_inset);
             let pill_radius = (pill_rect.height / 2).max(6);
             if selected {
@@ -3759,6 +3904,37 @@ impl Composer {
                         height,
                     },
                     height / 2,
+                    ink,
+                );
+            } else if let StyleChip::Sticker(id) = chip {
+                let label = style_chip_label(chip);
+                let icon_sz = (16.0 * scale).round().max(14.0) as i32;
+                let gap = (5.0 * scale).round().max(4.0) as i32;
+                let text_w = text::measure_ui_width(&label, font).unwrap_or_default();
+                let total_w = icon_sz + gap + text_w.ceil() as i32;
+                let start_x = x - total_w / 2;
+                if let Some(sticker_img) = crate::annotate::stickers::image(id) {
+                    blit_sticker_thumb(
+                        rgba,
+                        w,
+                        h,
+                        sticker_img,
+                        IntRect {
+                            x: start_x,
+                            y: y - icon_sz / 2,
+                            width: icon_sz,
+                            height: icon_sz,
+                        },
+                    );
+                }
+                text::draw_ui_text(
+                    rgba,
+                    w,
+                    h,
+                    (start_x + icon_sz + gap) as f32,
+                    text::y_for_center(y as f32, font),
+                    &label,
+                    font,
                     ink,
                 );
             } else {
@@ -4047,7 +4223,7 @@ impl Composer {
                 color,
             );
             if let Some(shortcut) = action_shortcut(action) {
-                let sw = text::measure_ui_width(shortcut, shortcut_font)
+                let sw = text::measure_ui_width(&shortcut, shortcut_font)
                     .unwrap_or(shortcut_font * 0.65 * shortcut.len() as f32);
                 let sx = (rect.right() - metrics.menu_pad * 2) as f32 - sw;
                 let shortcut_color = if hover && danger {
@@ -4064,7 +4240,7 @@ impl Composer {
                     h,
                     sx,
                     text::y_for_center(cy as f32, shortcut_font),
-                    shortcut,
+                    &shortcut,
                     shortcut_font,
                     shortcut_color,
                 );
@@ -4443,9 +4619,16 @@ impl Composer {
         self.draw_menu_rows(rgba, w, h, scene, overlay, panel, &items, separate);
     }
 
-    /// 圆角放大镜取色卡:圆角抗锯齿放大视窗 + 双层中心像素框 + 色块/等宽 HEX 读数 +
-    /// C 键复制提示,全面接入 T1 Palette 并在 1.0–4.0 DPI 保持锐利一致。
-    fn draw_magnifier(&self, rgba: &mut [u8], w: u32, h: u32, cursor: (i32, i32)) {
+    /// 圆角放大镜取色卡:圆角抗锯齿放大视窗 + 双层中心像素框 + 色块/当前格式读数
+    /// (HEX/RGB/HSL) + 光标像素坐标 `(x, y)` 与激活格式高亮 + 快捷键提示。
+    fn draw_magnifier(
+        &self,
+        rgba: &mut [u8],
+        w: u32,
+        h: u32,
+        cursor: (i32, i32),
+        color_format: ColorFormat,
+    ) {
         let layout = mag_layout(self.scale);
         let panel = magnifier_rect(cursor, (w, h), self.scale);
         draw_panel_chrome(
@@ -4542,9 +4725,22 @@ impl Composer {
         );
 
         let center = self.sample(cursor.0, cursor.1);
-        let line = magnifier_readout_line(cursor, center);
+        let line = format_color(center, color_format);
         let swatch = layout.swatch;
-        let footer_x = panel.x + (panel.width - layout.hex_row_w) / 2;
+        let inner_max = (panel.width - layout.pad * 2).max(layout.edge);
+        // 长格式（rgb/hsl）在固定卡片宽度内自适应缩小字号，切换格式时不引起面板宽度跳动。
+        let mut val_font = layout.font;
+        let val_w = loop {
+            let measured = text::measure_ui_width(&line, val_font)
+                .unwrap_or(val_font * 0.62 * line.len() as f32)
+                .ceil() as i32;
+            if swatch + layout.swatch_gap + measured <= inner_max || val_font <= 9.0 {
+                break measured;
+            }
+            val_font -= 0.5;
+        };
+        let row1_w = (swatch + layout.swatch_gap + val_w).min(inner_max);
+        let footer_x = panel.x + (panel.width - row1_w) / 2;
         let footer_y = viewport.bottom() + layout.gap;
         let sw = IntRect {
             x: footer_x,
@@ -4574,30 +4770,68 @@ impl Composer {
             w,
             h,
             (sw.right() + layout.swatch_gap) as f32,
-            text::y_for_center((footer_y + layout.hex_row_h / 2) as f32, layout.font),
+            text::y_for_center((footer_y + layout.hex_row_h / 2) as f32, val_font),
             &line,
-            layout.font,
+            val_font,
             self.palette.ink.to_array(),
         );
 
-        // 第二行:RGB 紧凑读数(供前端/设计直读)。
-        let rgb_line = format!("RGB {}, {}, {}", center[0], center[1], center[2]);
-        let rgb_y = footer_y + layout.hex_row_h + layout.row_gap;
-        let rgb_w = text::measure_ui_width(&rgb_line, layout.rgb_font).unwrap_or_default();
+        // 第二行:光标物理坐标 `(x, y)` + 当前激活格式胶囊高亮（HEX / RGB / HSL）。
+        let coord_line = format!("({}, {})", cursor.0, cursor.1);
+        let fmt_label = color_format.label();
+        let row2_y = footer_y + layout.hex_row_h + layout.row_gap;
+        let row2_cy = row2_y + layout.rgb_row_h / 2;
+        let coord_w = text::measure_ui_width(&coord_line, layout.rgb_font)
+            .unwrap_or(layout.rgb_font * 0.6 * coord_line.len() as f32)
+            .ceil() as i32;
+        let badge_font = (layout.rgb_font * 0.88).round().max(8.5);
+        let badge_text_w = text::measure_ui_width(fmt_label, badge_font)
+            .unwrap_or(badge_font * 0.65 * fmt_label.len() as f32)
+            .ceil() as i32;
+        let badge_pad_x = (5.0 * layout.scale).round().max(4.0) as i32;
+        let badge_w = badge_text_w + badge_pad_x * 2;
+        let badge_h = (layout.rgb_row_h - (1.0 * layout.scale).round() as i32).max(12);
+        let row2_gap = (6.0 * layout.scale).round().max(4.0) as i32;
+        let row2_total = coord_w + row2_gap + badge_w;
+        let row2_x = panel.center().0 - row2_total / 2;
         text::draw_ui_text(
             rgba,
             w,
             h,
-            panel.center().0 as f32 - rgb_w * 0.5,
-            text::y_for_center((rgb_y + layout.rgb_row_h / 2) as f32, layout.rgb_font),
-            &rgb_line,
+            row2_x as f32,
+            text::y_for_center(row2_cy as f32, layout.rgb_font),
+            &coord_line,
             layout.rgb_font,
             self.palette.ink.gamma_multiply(0.78).to_array(),
         );
+        let badge_rect = IntRect {
+            x: row2_x + coord_w + row2_gap,
+            y: row2_cy - badge_h / 2,
+            width: badge_w,
+            height: badge_h,
+        };
+        fill_round_blend(
+            rgba,
+            w,
+            h,
+            badge_rect,
+            badge_rect.height / 2,
+            self.palette.accent_soft.to_array(),
+        );
+        text::draw_ui_text(
+            rgba,
+            w,
+            h,
+            (badge_rect.x + badge_pad_x) as f32,
+            text::y_for_center(row2_cy as f32, badge_font),
+            fmt_label,
+            badge_font,
+            self.palette.accent.to_array(),
+        );
 
-        // 第三行:C 键复制提示(次要墨色)。
+        // 第三行:C 复制 · F 切格式提示(次要墨色)。
         let hint = i18n::t("selection.picker.copy_hint");
-        let hint_y = rgb_y + layout.rgb_row_h + layout.row_gap;
+        let hint_y = row2_y + layout.rgb_row_h + layout.row_gap;
         let hint_actual_w = text::measure_ui_width(&hint, layout.hint_font).unwrap_or_default();
         text::draw_ui_text(
             rgba,
@@ -4609,6 +4843,49 @@ impl Composer {
             layout.hint_font,
             self.palette.muted.to_array(),
         );
+    }
+}
+
+/// 将解码后的贴纸 RGBA 素材双线性缩放到样式条缩略矩形内并 alpha 混合。
+fn blit_sticker_thumb(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    sticker: &image::RgbaImage,
+    dest: IntRect,
+) {
+    if dest.width <= 0 || dest.height <= 0 || sticker.width() == 0 || sticker.height() == 0 {
+        return;
+    }
+    let sw = sticker.width() as f32;
+    let sh = sticker.height() as f32;
+    for dy in 0..dest.height {
+        let sy = (((dy as f32 + 0.5) / dest.height as f32) * sh - 0.5)
+            .clamp(0.0, (sw.max(sh) - 1.0).max(0.0))
+            .min(sh - 1.0);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(sticker.height() - 1);
+        let fy = sy - y0 as f32;
+        for dx in 0..dest.width {
+            let sx = (((dx as f32 + 0.5) / dest.width as f32) * sw - 0.5)
+                .clamp(0.0, sw - 1.0);
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(sticker.width() - 1);
+            let fx = sx - x0 as f32;
+            let p00 = sticker.get_pixel(x0, y0).0;
+            let p10 = sticker.get_pixel(x1, y0).0;
+            let p01 = sticker.get_pixel(x0, y1).0;
+            let p11 = sticker.get_pixel(x1, y1).0;
+            let mut px = [0u8; 4];
+            for c in 0..4 {
+                let top = f32::from(p00[c]) * (1.0 - fx) + f32::from(p10[c]) * fx;
+                let bot = f32::from(p01[c]) * (1.0 - fx) + f32::from(p11[c]) * fx;
+                px[c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+            }
+            if px[3] > 0 {
+                blend(rgba, w, h, dest.x + dx, dest.y + dy, px);
+            }
+        }
     }
 }
 
@@ -6061,6 +6338,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         }
     }
 
@@ -6157,11 +6435,13 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let hovered = Scene {
             snap_highlight: Some(highlight),
             snap_kind: Some(SnapKind::Window),
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
             ..idle
         };
         let overlay = annotation_overlay(&[], None, None, 0);
@@ -6331,6 +6611,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let composed = composer.compose_with_overlay(&scene, &overlay);
         let panel = magnifier_rect(cursor, (w, h), 1.0);
@@ -6357,6 +6638,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let composed = composer.compose_with_overlay(&scene, &overlay);
         let items = current_menu_items(metrics_1(), Some(selection), (w, h), flags, true);
@@ -6438,6 +6720,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         // 面板内深色图标像素计数(亮铬面板上的深墨图标)。
         let panel_ink = |bytes: &[u8], more: bool| {
@@ -6746,9 +7029,18 @@ mod tests {
         assert!(style_chips(AnnotationTool::Number)
             .iter()
             .any(|chip| matches!(chip, StyleChip::NumberStep(_))));
-        assert!(style_chips(AnnotationTool::Magnifier)
+        assert!(style_chips(AnnotationTool::Number)
             .iter()
-            .all(|chip| matches!(chip, StyleChip::Zoom(_))));
+            .any(|chip| matches!(chip, StyleChip::NumberValue)));
+        let mag = style_chips(AnnotationTool::Magnifier);
+        assert_eq!(
+            mag.iter()
+                .filter(|chip| matches!(chip, StyleChip::Color(_)))
+                .count(),
+            7,
+            "magnifier style strip must expose 7 color presets"
+        );
+        assert!(mag.iter().any(|chip| matches!(chip, StyleChip::Zoom(_))));
         assert!(style_chips(AnnotationTool::Spotlight)
             .iter()
             .all(|chip| matches!(chip, StyleChip::Dim(_))));
@@ -7250,6 +7542,7 @@ mod tests {
             x: 40,
             y: 50,
             text: "中文".into(),
+            cursor: "中文".len(),
             preedit: String::new(),
         };
         overlay.text = Some(&edit);
@@ -7319,6 +7612,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let composed = composer.compose(&scene);
         let read = |x: i32, y: i32| {
@@ -7519,6 +7813,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let composed = composer.compose(&scene);
         let panel = magnifier_rect((200, 150), (400, 300), 1.0);
@@ -7569,6 +7864,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let composed = composer.compose(&scene);
         let panel = magnifier_rect((300, 200), (600, 400), 1.5);
@@ -7609,6 +7905,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let full_selected = composer.compose_with_overlay(&selected, &overlay);
         let mut dirty_buf = composer.dimmed.clone();
@@ -7636,6 +7933,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let idle_b = Scene {
             cursor: (100, 90),
@@ -7705,6 +8003,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let scene_b = Scene {
             cursor: (320, 50),
@@ -7753,6 +8052,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let panel = magnifier_rect(cursor, (400, 300), 1.0);
         let layout = mag_layout(1.0);
@@ -7808,6 +8108,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         for flags in [
             FeatureFlags::default(),
@@ -7862,6 +8163,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let valid_badge = Scene {
             cursor: (300, 190),
@@ -7946,6 +8248,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let composed = composer.compose(&scene);
         let read = |x: i32, y: i32| {
@@ -7981,6 +8284,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let composed = composer.compose(&scene);
         let read = |x: i32, y: i32| {
@@ -8092,6 +8396,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let open = Scene {
             menu_open: true,
@@ -8300,6 +8605,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let composed = composer.compose(&scene);
         let read = |x: i32, y: i32| {
@@ -8388,6 +8694,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let (action, anchor) = composer
             .hovered_icon(&scene, None, 320, 200)
@@ -8620,6 +8927,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let composed = composer.compose(&scene);
         let read = |x: i32, y: i32| {
@@ -8669,6 +8977,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let composed = composer.compose(&scene);
         let read = |x: i32, y: i32| {
@@ -8721,6 +9030,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let empty: Vec<Annotation> = Vec::new();
         let overlay = annotation_overlay(&empty, None, None, 0);
@@ -8774,6 +9084,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let annotations = [];
         let overlay = annotation_overlay(&annotations, None, None, 0);
@@ -8850,6 +9161,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let win_a = sample_window(
             "a",
@@ -9034,6 +9346,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
 
         let mut incremental = vec![0u8; frame.rgba.len()];
@@ -9180,6 +9493,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let annotations = [];
         let ann_overlay = annotation_overlay(&annotations, None, None, 0);
@@ -9322,6 +9636,7 @@ mod tests {
                     snap_highlight: None,
                     snap_kind: None,
                     menu_scroll: 0,
+                    color_format: ColorFormat::Hex,
                 };
                 let composed = composer.compose_with_overlay(&bar_scene, &overlay);
                 let toolbar = unified_toolbar(
@@ -9374,6 +9689,7 @@ mod tests {
                     snap_highlight: None,
                     snap_kind: None,
                     menu_scroll: 0,
+                    color_format: ColorFormat::Hex,
                 };
                 let mag_out = composer.compose(&mag_scene);
                 let mag_panel = magnifier_rect((200, 180), (800, 500), 1.0);
@@ -9437,6 +9753,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let s_control = Scene {
             snap_highlight: Some(snap_rect),
@@ -9504,6 +9821,7 @@ mod tests {
             snap_highlight: None,
             snap_kind: None,
             menu_scroll: 0,
+            color_format: ColorFormat::Hex,
         };
         let s_chip_hover = Scene {
             cursor: chip_center,
@@ -9525,10 +9843,31 @@ mod tests {
 
     #[test]
     fn tooltip_and_menu_include_shortcut_hints() {
-        assert_eq!(action_shortcut(SelectionAction::Tool(AnnotationTool::Rect)), Some("R"));
-        assert_eq!(action_shortcut(SelectionAction::Undo), Some("Ctrl+Z"));
-        assert_eq!(action_shortcut(SelectionAction::Redo), Some("Ctrl+Y"));
-        assert_eq!(action_shortcut(SelectionAction::Cancel), Some("Esc"));
+        assert_eq!(
+            action_shortcut(SelectionAction::Tool(AnnotationTool::Rect)).as_deref(),
+            Some("R")
+        );
+        assert_eq!(
+            action_shortcut(SelectionAction::Tool(AnnotationTool::Bubble)).as_deref(),
+            Some("C")
+        );
+        assert_eq!(
+            action_shortcut(SelectionAction::Copy),
+            Some(format!("{MOD_LABEL}+C"))
+        );
+        assert_eq!(
+            action_shortcut(SelectionAction::Save),
+            Some(format!("{MOD_LABEL}+S"))
+        );
+        assert_eq!(
+            action_shortcut(SelectionAction::Undo),
+            Some(format!("{MOD_LABEL}+Z"))
+        );
+        assert_eq!(
+            action_shortcut(SelectionAction::Redo),
+            Some(format!("{MOD_LABEL}+Y"))
+        );
+        assert_eq!(action_shortcut(SelectionAction::Cancel).as_deref(), Some("Esc"));
         assert!(tooltip_label(SelectionAction::Tool(AnnotationTool::Arrow)).contains("A"));
         assert_eq!(action_label(SelectionAction::More), i18n::t("selection.toolbar.more"));
         let metrics = metrics_1();
@@ -9538,6 +9877,61 @@ mod tests {
             menu_row_width(metrics, &with_keys) > menu_row_width(metrics, &plain),
             "menu row width should reserve space for right-aligned shortcut hints"
         );
+    }
+
+    #[test]
+    fn color_format_and_rgb_to_hsl_produce_accurate_readouts() {
+        assert_eq!(rgb_to_hsl(255, 0, 0), (0, 100, 50));
+        assert_eq!(rgb_to_hsl(0, 255, 0), (120, 100, 50));
+        assert_eq!(rgb_to_hsl(0, 0, 255), (240, 100, 50));
+        assert_eq!(rgb_to_hsl(128, 128, 128), (0, 0, 50));
+        let teal = [0x2D, 0xD4, 0xBF, 255];
+        assert_eq!(format_color(teal, ColorFormat::Hex), "#2DD4BF");
+        assert_eq!(format_color(teal, ColorFormat::Rgb), "rgb(45, 212, 191)");
+        assert_eq!(format_color(teal, ColorFormat::Hsl), "hsl(172, 66%, 50%)");
+    }
+
+    #[test]
+    fn style_bar_aligns_seven_colors_and_localized_sticker_labels() {
+        assert_eq!(STYLE_COLORS.len(), 7);
+        assert!(STYLE_COLORS.contains(&"#7c3aed"));
+        assert!(STYLE_COLORS.contains(&"#ffffff"));
+        for (id, _) in crate::annotate::stickers::STICKERS {
+            let label = style_chip_label(StyleChip::Sticker(id));
+            assert_eq!(label, crate::ui::annotation::registry::sticker_label(id));
+            assert!(!label.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn magnifier_redraws_when_color_format_changes_in_dirty_path() {
+        let frame = solid_frame(400, 300, [45, 212, 191, 255]);
+        let composer = Composer::new(&frame).unwrap();
+        let hex_scene = Scene {
+            selection: None,
+            cursor: (120, 100),
+            cursor_valid: true,
+            flags: FeatureFlags::default(),
+            toolbar_visible: false,
+            menu_open: false,
+            menu_anchor: (0, 0),
+            more_open: false,
+            snap_highlight: None,
+            snap_kind: None,
+            menu_scroll: 0,
+            color_format: ColorFormat::Hex,
+        };
+        let hsl_scene = Scene {
+            color_format: ColorFormat::Hsl,
+            ..hex_scene
+        };
+        let empty: Vec<Annotation> = Vec::new();
+        let overlay = annotation_overlay(&empty, None, None, 0);
+        let mut buf = composer.compose_with_overlay(&hex_scene, &overlay);
+        let full_hsl = composer.compose_with_overlay(&hsl_scene, &overlay);
+        let dirty = composer.compose_into_dirty(&hsl_scene, &overlay, &mut buf, Some(&hex_scene));
+        assert!(!dirty.is_empty());
+        assert_eq!(buf, full_hsl, "dirty compose must match full compose after format cycle");
     }
 
     #[test]

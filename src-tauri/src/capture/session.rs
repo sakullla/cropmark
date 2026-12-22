@@ -778,6 +778,7 @@ fn hide_product_surfaces(app: &CaptureHost, generation: u64) -> Result<(), Captu
         });
     }
     platform::dismiss_tray_popup();
+    let pins_were_visible = host::any_pin_visible();
     host::lower_pins();
     for label in ui::session_window_labels() {
         if label != ui::DELAY && ui::is_visible(app, label) {
@@ -805,9 +806,12 @@ fn hide_product_surfaces(app: &CaptureHost, generation: u64) -> Result<(), Captu
         .filter(|surface| surface.was_visible && surface.label != "tray-popup")
         .map(|surface| surface.label.as_str())
         .collect();
-    if !visible_labels.is_empty() {
+    if !visible_labels.is_empty() || pins_were_visible {
         let hidden = wait_until_hidden(
-            || ui::any_visible(app, &visible_labels),
+            || {
+                (!visible_labels.is_empty() && ui::any_visible(app, &visible_labels))
+                    || (pins_were_visible && host::any_pin_visible())
+            },
             Duration::from_millis(160),
         );
         if !hidden {
@@ -932,6 +936,15 @@ fn load_windows_for_shell() -> Vec<super::selection::WorkspaceWindow> {
         frame_size,
     )
     .windows
+}
+
+/// R2:读取系统剪贴板纯文本（供覆盖层内联文本编辑 Ctrl/Cmd+V 粘贴）。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn read_clipboard_text_for_shell() -> Option<String> {
+    arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut clipboard| clipboard.get_text().ok())
+        .filter(|text| !text.is_empty())
 }
 
 /// R4:窗口阴影开关（`S` 快捷键或动作条按钮）切换时即时持久化到用户设置。
@@ -1097,6 +1110,7 @@ async fn capture_region_native_with(
                 notify: shell_notice,
                 load_windows: load_windows_for_shell,
                 set_window_shadow: set_window_shadow_from_shell,
+                read_clipboard_text: read_clipboard_text_for_shell,
             },
         );
         Ok((picked, snap_notice.after_shell))

@@ -166,6 +166,15 @@ pub fn capture_window_visible(label: &str) -> bool {
         .is_some_and(|set| set.contains(&key))
 }
 
+/// 当前是否存在任意可见贴图窗口（供截前隐藏等待完成判定）。
+pub fn any_pin_visible() -> bool {
+    NATIVE_VISIBLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.iter().any(|key| matches!(key, WindowKey::Pin(_))))
+}
+
 pub fn open_capture_overlay(_monitor: &MonitorGeom) -> Result<(), CaptureError> {
     // 覆盖层由 `capture::native_overlay` 的原生选区壳承担，不存在 WebView 窗。
     Ok(())
@@ -301,17 +310,11 @@ pub fn finish_pin_edit() {
 }
 
 pub fn lower_pins() {
-    dispatch_ui(UiCommand::PinLevel {
-        key: None,
-        on_top: false,
-    });
+    dispatch_ui(UiCommand::PinCaptureHide(true));
 }
 
 pub fn restore_pins() {
-    dispatch_ui(UiCommand::PinLevel {
-        key: None,
-        on_top: true,
-    });
+    dispatch_ui(UiCommand::PinCaptureHide(false));
 }
 
 pub fn pin_retained() {

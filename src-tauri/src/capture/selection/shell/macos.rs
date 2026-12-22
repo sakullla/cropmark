@@ -91,6 +91,8 @@ use crate::capture::snap::{FrameSnap, SnapContext};
 
 // macOS Carbon 键码(HIToolbox/Events.h,kVK_*;与键盘布局无关的物理键位)。
 const KC_ANSI_C: u16 = 0x08;
+const KC_ANSI_F: u16 = 0x03;
+const KC_ANSI_V: u16 = 0x09;
 const KC_ANSI_Z: u16 = 0x06;
 const KC_ANSI_Y: u16 = 0x10;
 const KC_DELETE: u16 = 0x33;
@@ -98,6 +100,8 @@ const KC_TAB: u16 = 0x30;
 const KC_SPACE: u16 = 0x31;
 const KC_RETURN: u16 = 0x24;
 const KC_ESCAPE: u16 = 0x35;
+const KC_HOME: u16 = 0x73;
+const KC_END: u16 = 0x77;
 const KC_LEFT: u16 = 0x7B;
 const KC_RIGHT: u16 = 0x7C;
 const KC_DOWN: u16 = 0x7D;
@@ -170,6 +174,8 @@ struct ShellState {
     marked: Option<MarkedText>,
     /// 当前是否处于文本输入态（文字标注或窗口速搜抽屉）：决定窗口层级与 IMK 放行。
     text_input_active: bool,
+    /// 最近一次送入 `interpretKeyEvents:` 的按键是否携带 Shift（用于区分 Enter 提交与 Shift+Enter 换行）。
+    last_key_shift: bool,
     /// 按 Space 懒加载全显示器窗口候选是否正在后台执行，防重复派发。
     windows_load_in_flight: bool,
     window: Option<Retained<KeyWindow>>,
@@ -680,10 +686,13 @@ define_class!(
             if state_marked().is_some() {
                 return;
             }
+            let shift = STATE
+                .with(|slot| slot.borrow().as_ref().map(|s| s.last_key_shift))
+                .unwrap_or(false);
             let mapped = if selector == sel!(insertNewline:)
                 || selector == sel!(insertNewlineIgnoringFieldEditor:)
             {
-                Some((LogicalKey::Enter, false))
+                Some((LogicalKey::Enter, shift))
             } else if selector == sel!(cancelOperation:) {
                 Some((LogicalKey::Escape, false))
             } else if selector == sel!(deleteBackward:) || selector == sel!(deleteForward:) {
@@ -696,6 +705,14 @@ define_class!(
                 Some((LogicalKey::ArrowUp, false))
             } else if selector == sel!(moveDown:) {
                 Some((LogicalKey::ArrowDown, false))
+            } else if selector == sel!(moveToBeginningOfLine:)
+                || selector == sel!(moveToBeginningOfDocument:)
+            {
+                Some((LogicalKey::Home, false))
+            } else if selector == sel!(moveToEndOfLine:)
+                || selector == sel!(moveToEndOfDocument:)
+            {
+                Some((LogicalKey::End, false))
             } else if selector == sel!(insertTab:) {
                 Some((LogicalKey::Tab, false))
             } else if selector == sel!(insertBacktab:) {
@@ -1152,6 +1169,7 @@ fn start_shell(
             abandoned,
             marked: None,
             text_input_active: false,
+            last_key_shift: false,
             windows_load_in_flight: false,
             window: None,
             view: None,
@@ -1213,7 +1231,8 @@ const INPUT_EVENT_MASK: NSEventMask = NSEventMask(
         | NSEventMask::RightMouseDown.0
         | NSEventMask::MouseMoved.0
         | NSEventMask::ScrollWheel.0
-        | NSEventMask::KeyDown.0,
+        | NSEventMask::KeyDown.0
+        | NSEventMask::FlagsChanged.0,
 );
 
 fn install_input_monitor() -> Option<Retained<AnyObject>> {
@@ -1612,6 +1631,14 @@ fn should_cancel(outcome_set: bool, abandoned: bool, baseline: u64, current_epoc
     !outcome_set && (abandoned || current_epoch != baseline)
 }
 
+fn sync_modifiers_from_event(view: &SelectionView, event: &NSEvent) {
+    let flags = event.modifierFlags();
+    let shift = flags.contains(NSEventModifierFlags::Shift);
+    let ctrl = flags.intersects(NSEventModifierFlags::Command.union(NSEventModifierFlags::Control));
+    let alt = flags.contains(NSEventModifierFlags::Option);
+    dispatch_input(view, InputEvent::ModifiersChanged { shift, ctrl, alt });
+}
+
 /// 消费鼠标/键盘并交给引擎;返回 true 表示已处理,调用方不再 sendEvent(避免双分发).
 fn route_input(view: &SelectionView, event: &NSEvent) -> bool {
     let overlay_win_num = view.window().map(|w| w.windowNumber());
@@ -1619,13 +1646,18 @@ fn route_input(view: &SelectionView, event: &NSEvent) -> bool {
         return false;
     }
     let ty = event.r#type();
-    if ty == NSEventType::MouseMoved
+    if ty == NSEventType::FlagsChanged {
+        sync_modifiers_from_event(view, event);
+        return false;
+    } else if ty == NSEventType::MouseMoved
         || ty == NSEventType::LeftMouseDragged
         || ty == NSEventType::RightMouseDragged
     {
+        sync_modifiers_from_event(view, event);
         forward_mouse(view, event, MouseInput::Move);
         true
     } else if ty == NSEventType::LeftMouseDown {
+        sync_modifiers_from_event(view, event);
         let accepts = STATE.with(|slot| {
             slot.borrow()
                 .as_ref()
@@ -1636,6 +1668,7 @@ fn route_input(view: &SelectionView, event: &NSEvent) -> bool {
         forward_mouse(view, event, MouseInput::LeftDown);
         true
     } else if ty == NSEventType::LeftMouseUp {
+        sync_modifiers_from_event(view, event);
         forward_mouse(view, event, MouseInput::LeftUp);
         true
     } else if ty == NSEventType::RightMouseDown {
@@ -1646,6 +1679,7 @@ fn route_input(view: &SelectionView, event: &NSEvent) -> bool {
         forward_mouse(view, event, MouseInput::Scroll);
         true
     } else if ty == NSEventType::KeyDown {
+        sync_modifiers_from_event(view, event);
         let accepts_text_input = STATE.with(|slot| {
             slot.borrow()
                 .as_ref()
@@ -1897,20 +1931,6 @@ fn push_cursor(state: &mut ShellState) -> bool {
     changed
 }
 
-fn hold_recording_rect(state: &mut ShellState, view: &SelectionView) -> bool {
-    let delay = state.canvas.engine.confirm_delay_ms();
-    if delay == 0 || !state.canvas.engine.flags().recording {
-        return true;
-    }
-    let steps = (delay / 100).max(1);
-    for _ in 0..steps {
-        present(state, view);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    present(state, view);
-    true
-}
-
 /// 与 Windows 壳同构的 EngineOutcome 处理:Redraw→重呈现、
 /// Confirmed→Preview、Cancelled→取消、Action→会话侧完成或复制色值。
 fn publish_notice(state: &mut ShellState) {
@@ -1920,6 +1940,28 @@ fn publish_notice(state: &mut ShellState) {
 }
 
 fn feed_event(state: &mut ShellState, event: InputEvent, view: &SelectionView) {
+    if matches!(
+        event,
+        InputEvent::Key {
+            key: LogicalKey::PasteAction,
+            ..
+        }
+    ) && state.canvas.engine.accepts_text_input()
+    {
+        let composing = state
+            .canvas
+            .engine
+            .preedit_text()
+            .is_some_and(|preedit| !preedit.is_empty());
+        if !composing {
+            if let Some(text) = (state.hooks.read_clipboard_text)() {
+                if !text.is_empty() {
+                    feed_event(state, InputEvent::Text(text), view);
+                }
+            }
+        }
+        return;
+    }
     let outcome = state.canvas.engine.handle_event(event);
     publish_notice(state);
     if let Some(enabled) = state.canvas.engine.take_window_shadow_change() {
@@ -1951,12 +1993,10 @@ fn feed_event(state: &mut ShellState, event: InputEvent, view: &SelectionView) {
             }
         }
         EngineOutcome::Confirmed(rect) => {
-            if hold_recording_rect(state, view) {
-                state.outcome = Some(RegionOutcome::Preview(
-                    rect,
-                    state.canvas.engine.annotations().to_vec(),
-                ));
-            }
+            state.outcome = Some(RegionOutcome::Preview(
+                rect,
+                state.canvas.engine.annotations().to_vec(),
+            ));
         }
         EngineOutcome::Cancelled => {
             state.outcome = Some(RegionOutcome::Cancelled);
@@ -1964,9 +2004,7 @@ fn feed_event(state: &mut ShellState, event: InputEvent, view: &SelectionView) {
         EngineOutcome::Action(action) => match action {
             SelectionAction::Annotate => {
                 if let Some(outcome) = annotate_outcome(&state.canvas.engine) {
-                    if hold_recording_rect(state, view) {
-                        state.outcome = Some(outcome);
-                    }
+                    state.outcome = Some(outcome);
                 }
             }
             SelectionAction::Cancel => {
@@ -1986,12 +2024,10 @@ fn feed_event(state: &mut ShellState, event: InputEvent, view: &SelectionView) {
                     ));
                 }
             }
-            // R3:以当前选区开始录制会话。
+            // R3:以当前选区开始录制会话（非阻塞立即交由录屏就绪/倒计时流程处理）。
             SelectionAction::Recording => {
                 if let Some(outcome) = recording_outcome(&state.canvas.engine) {
-                    if hold_recording_rect(state, view) {
-                        state.outcome = Some(outcome);
-                    }
+                    state.outcome = Some(outcome);
                 }
             }
             // R2:取字提交区域,工作区覆盖层打开后自动进入取字。
@@ -2079,13 +2115,12 @@ fn quiet_action_for(action: SelectionAction) -> Option<QuietAction> {
     }
 }
 
-/// C 键取色:按引擎光标从冻结帧采样,经回调复制 HEX+RGB 文本并反馈。
+/// C 键取色:按引擎光标与当前激活色值格式（HEX/RGB/HSL）采样并触发反馈。
 fn copy_color_value(state: &mut ShellState) {
     let cursor = state.canvas.engine.cursor();
     let pixel = state.canvas.composer.sample(cursor.0, cursor.1);
-    let hex = composer::hex_readout(pixel);
-    let text = format!("{} {}", hex, composer::rgb_readout(pixel));
-    (state.hooks.copy_color)(&text, &hex);
+    let formatted = composer::format_color(pixel, state.canvas.engine.color_format());
+    (state.hooks.copy_color)(&formatted, &formatted);
 }
 
 fn lazy_windows_session_matches(active_session_id: u64, request_session_id: u64) -> bool {
@@ -2128,11 +2163,14 @@ fn map_key_code(code: u16) -> Option<LogicalKey> {
         KC_ESCAPE => Some(LogicalKey::Escape),
         KC_TAB => Some(LogicalKey::Tab),
         KC_SPACE => Some(LogicalKey::Space),
+        KC_HOME => Some(LogicalKey::Home),
+        KC_END => Some(LogicalKey::End),
         KC_LEFT => Some(LogicalKey::ArrowLeft),
         KC_UP => Some(LogicalKey::ArrowUp),
         KC_RIGHT => Some(LogicalKey::ArrowRight),
         KC_DOWN => Some(LogicalKey::ArrowDown),
         KC_ANSI_C => Some(LogicalKey::CopyColor),
+        KC_ANSI_F => Some(LogicalKey::CycleColorFormat),
         // 文本编辑的退格/删除(非编辑态下引擎忽略)。
         KC_DELETE | KC_FORWARD_DELETE => Some(LogicalKey::Delete),
         // R5 注册表:工具快捷键(A/R/E/H/M/T/N/S/G/K/X)进入标注模式并选工具;
@@ -2167,6 +2205,7 @@ fn shortcut_key(code: u16, shift: bool) -> Option<LogicalKey> {
         KC_ANSI_K => Some(LogicalKey::WindowPicker),
         KC_ANSI_C => Some(LogicalKey::CopyAction),
         KC_ANSI_S => Some(LogicalKey::SaveAction),
+        KC_ANSI_V => Some(LogicalKey::PasteAction),
         _ => None,
     }
 }
@@ -2178,6 +2217,7 @@ fn handle_shortcut_key(view: &SelectionView, event: &NSEvent) {
     let shift = flags.contains(NSEventModifierFlags::Shift);
     let command =
         flags.intersects(NSEventModifierFlags::Command.union(NSEventModifierFlags::Control));
+    let option = flags.contains(NSEventModifierFlags::Option);
     if command {
         if let Some(key) = shortcut_key(code, shift) {
             dispatch_input(view, InputEvent::Key { key, shift });
@@ -2185,13 +2225,14 @@ fn handle_shortcut_key(view: &SelectionView, event: &NSEvent) {
         }
     }
     if let Some(key) = map_key_code(code) {
-        // Cmd/Ctrl 组合不作为工具/模式/取色/切模式快捷键(与 Windows/Linux 壳一致)。
-        if command
+        // Cmd/Ctrl/Option 组合不作为工具/模式/取色/格式/切模式快捷键(与 Windows/Linux 壳一致)。
+        if (command || option)
             && matches!(
                 key,
                 LogicalKey::Tool(_)
                     | LogicalKey::Mode(_)
                     | LogicalKey::CopyColor
+                    | LogicalKey::CycleColorFormat
                     | LogicalKey::Space
             )
         {
@@ -2205,6 +2246,8 @@ fn handle_shortcut_key(view: &SelectionView, event: &NSEvent) {
 /// `interpretKeyEvents:` 交给系统 `NSTextInputContext` / IMK 管线，
 /// 避免 `ctx.handleEvent` 与 `interpretKeyEvents:` 双重派发冲突。
 fn handle_view_key_down(view: &SelectionView, event: &NSEvent) {
+    let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+    with_shell_state(|state| state.last_key_shift = shift);
     let accepts = STATE.with(|slot| {
         slot.borrow()
             .as_ref()
@@ -2868,6 +2911,9 @@ mod tests {
         assert_eq!(map_key_code(KC_RIGHT), Some(LogicalKey::ArrowRight));
         assert_eq!(map_key_code(KC_DOWN), Some(LogicalKey::ArrowDown));
         assert_eq!(map_key_code(KC_ANSI_C), Some(LogicalKey::CopyColor));
+        assert_eq!(map_key_code(KC_ANSI_F), Some(LogicalKey::CycleColorFormat));
+        assert_eq!(map_key_code(KC_HOME), Some(LogicalKey::Home));
+        assert_eq!(map_key_code(KC_END), Some(LogicalKey::End));
         // 文本编辑的退格/删除(与 Windows 壳同义)。
         assert_eq!(map_key_code(KC_DELETE), Some(LogicalKey::Delete));
         assert_eq!(map_key_code(KC_FORWARD_DELETE), Some(LogicalKey::Delete));
@@ -2883,6 +2929,7 @@ mod tests {
         assert_eq!(shortcut_key(KC_ANSI_K, false), Some(LogicalKey::WindowPicker));
         assert_eq!(shortcut_key(KC_ANSI_C, false), Some(LogicalKey::CopyAction));
         assert_eq!(shortcut_key(KC_ANSI_S, false), Some(LogicalKey::SaveAction));
+        assert_eq!(shortcut_key(KC_ANSI_V, false), Some(LogicalKey::PasteAction));
         assert_eq!(shortcut_key(KC_ANSI_A, false), None);
     }
 

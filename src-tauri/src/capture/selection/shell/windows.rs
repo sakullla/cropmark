@@ -50,8 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_IME_COMPOSITION,
     WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 #[cfg(test)]
@@ -89,10 +89,15 @@ const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
 const VK_SHIFT: u32 = 0x10;
 const VK_CONTROL: u32 = 0x11;
+const VK_MENU: u32 = 0x12;
 const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_SPACE: u32 = 0x20;
+const VK_END: u32 = 0x23;
+const VK_HOME: u32 = 0x24;
 const VK_C: u32 = 0x43;
+const VK_F: u32 = 0x46;
+const VK_V: u32 = 0x56;
 const VK_Y: u32 = 0x59;
 const VK_Z: u32 = 0x5A;
 const VK_DELETE: u32 = 0x2E;
@@ -100,6 +105,7 @@ const VK_LEFT: u32 = 0x25;
 const VK_UP: u32 = 0x26;
 const VK_RIGHT: u32 = 0x27;
 const VK_DOWN: u32 = 0x28;
+const VK_F4: u32 = 0x73;
 // 标注工具快捷键(与预览编辑器一致:A/R/E/L/M/B/H/P/N/T)。
 const VK_A: u32 = 0x41;
 const VK_B: u32 = 0x42;
@@ -135,8 +141,10 @@ struct ShellState {
     hooks: ShellHooks,
     canvas: Canvas,
     shift_down: bool,
-    /// Ctrl 按下状态:即时标注的撤销/重做快捷键(Ctrl+Z / Ctrl+Y)判定。
+    /// Ctrl 按下状态:即时标注的撤销/重做/复制/保存/粘贴/键盘调边快捷键判定。
     ctrl_down: bool,
+    /// Alt 按下状态:已选定态 Alt+方向键步进调边判定。
+    alt_down: bool,
     ime_enabled: bool,
     high_surrogate: Option<u16>,
     outcome: Option<RegionOutcome>,
@@ -345,6 +353,7 @@ fn run_shell(
             },
             shift_down: false,
             ctrl_down: false,
+            alt_down: false,
             ime_enabled: false,
             high_surrogate: None,
             outcome: None,
@@ -429,36 +438,6 @@ fn run_shell(
     })
 }
 
-/// 录屏延时大于 0 时,确认后先保持选区矩形并重绘,再结束壳。Esc 放弃这次确认。
-fn hold_recording_rect(state: &mut ShellState, hwnd: HWND) -> bool {
-    let delay = state.canvas.engine.confirm_delay_ms();
-    if delay == 0 || !state.canvas.engine.flags().recording {
-        return true;
-    }
-    let steps = (delay / 100).max(1);
-    for _ in 0..steps {
-        present(state.timing, hwnd, &mut state.canvas);
-        if consume_escape(hwnd) {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    present(state.timing, hwnd, &mut state.canvas);
-    true
-}
-
-fn consume_escape(hwnd: HWND) -> bool {
-    unsafe {
-        let mut msg = MSG::default();
-        while PeekMessageW(&mut msg, Some(hwnd), WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE).as_bool() {
-            if msg.wParam.0 == VK_ESCAPE as usize {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn publish_notice(state: &mut ShellState) {
     if let Some(message) = state.canvas.engine.take_notice() {
         (state.hooks.notify)(&message);
@@ -516,6 +495,28 @@ fn apply_snap_wake(state: &mut ShellState, hwnd: HWND) {
 
 /// 把一次输入事件交给引擎并处理其输出;返回 true 表示会话已到终态。
 fn feed_event(state: &mut ShellState, event: InputEvent, hwnd: HWND) -> bool {
+    if matches!(
+        event,
+        InputEvent::Key {
+            key: LogicalKey::PasteAction,
+            ..
+        }
+    ) && state.canvas.engine.accepts_text_input()
+    {
+        let composing = state
+            .canvas
+            .engine
+            .preedit_text()
+            .is_some_and(|preedit| !preedit.is_empty());
+        if !composing {
+            if let Some(text) = (state.hooks.read_clipboard_text)() {
+                if !text.is_empty() {
+                    return feed_event(state, InputEvent::Text(text), hwnd);
+                }
+            }
+        }
+        return false;
+    }
     let outcome = state.canvas.engine.handle_event(event);
     publish_notice(state);
     if let Some(enabled) = state.canvas.engine.take_window_shadow_change() {
@@ -539,9 +540,6 @@ fn feed_event(state: &mut ShellState, event: InputEvent, hwnd: HWND) -> bool {
             false
         }
         EngineOutcome::Confirmed(rect) => {
-            if !hold_recording_rect(state, hwnd) {
-                return false;
-            }
             let annotations = state.canvas.engine.annotations().to_vec();
             state.outcome = Some(RegionOutcome::Preview(rect, annotations));
             true
@@ -553,9 +551,6 @@ fn feed_event(state: &mut ShellState, event: InputEvent, hwnd: HWND) -> bool {
         EngineOutcome::Action(action) => match action {
             SelectionAction::Annotate => {
                 if let Some(outcome) = annotate_outcome(&state.canvas.engine) {
-                    if !hold_recording_rect(state, hwnd) {
-                        return false;
-                    }
                     state.outcome = Some(outcome);
                     return true;
                 }
@@ -583,12 +578,9 @@ fn feed_event(state: &mut ShellState, event: InputEvent, hwnd: HWND) -> bool {
                 }
                 false
             }
-            // R3:以当前选区开始录制会话。
+            // R3:以当前选区开始录制会话（非阻塞立即交由录屏就绪/倒计时流程处理）。
             SelectionAction::Recording => {
                 if let Some(outcome) = recording_outcome(&state.canvas.engine) {
-                    if !hold_recording_rect(state, hwnd) {
-                        return false;
-                    }
                     state.outcome = Some(outcome);
                     return true;
                 }
@@ -706,13 +698,12 @@ fn quiet_action_for(action: SelectionAction) -> Option<QuietAction> {
     }
 }
 
-/// C 键取色:按引擎光标从冻结帧采样,经回调复制 HEX+RGB 文本并反馈。
+/// C 键取色:按引擎光标与当前激活色值格式（HEX/RGB/HSL）采样并触发反馈。
 fn copy_color_value(state: &mut ShellState) {
     let cursor = state.canvas.engine.cursor();
     let pixel = state.canvas.composer.sample(cursor.0, cursor.1);
-    let hex = composer::hex_readout(pixel);
-    let text = format!("{} {}", hex, composer::rgb_readout(pixel));
-    (state.hooks.copy_color)(&text, &hex);
+    let formatted = composer::format_color(pixel, state.canvas.engine.color_format());
+    (state.hooks.copy_color)(&formatted, &formatted);
 }
 
 /// 十字像素:浅色线芯 + 纯黑描边 + 外侧白边;Empty 为透明。
@@ -1004,11 +995,14 @@ fn map_virtual_key(vk: u32) -> Option<LogicalKey> {
         VK_ESCAPE => Some(LogicalKey::Escape),
         VK_TAB => Some(LogicalKey::Tab),
         VK_SPACE => Some(LogicalKey::Space),
+        VK_HOME => Some(LogicalKey::Home),
+        VK_END => Some(LogicalKey::End),
         VK_LEFT => Some(LogicalKey::ArrowLeft),
         VK_UP => Some(LogicalKey::ArrowUp),
         VK_RIGHT => Some(LogicalKey::ArrowRight),
         VK_DOWN => Some(LogicalKey::ArrowDown),
         VK_C => Some(LogicalKey::CopyColor),
+        VK_F => Some(LogicalKey::CycleColorFormat),
         // 文本编辑的退格/删除(非编辑态下引擎忽略)。
         VK_BACK | VK_DELETE => Some(LogicalKey::Delete),
         // R5 注册表:工具快捷键(A/R/E/H/M/T/N/S/G/K/X)进入标注模式并选工具;
@@ -1032,7 +1026,7 @@ fn map_virtual_key(vk: u32) -> Option<LogicalKey> {
     }
 }
 
-/// Ctrl 组合快捷键映射：撤销/重做、跨屏速搜抽屉(Ctrl+K)、快捷复制(Ctrl+C)与保存(Ctrl+S)。
+/// Ctrl 组合快捷键映射：撤销/重做、跨屏速搜抽屉(Ctrl+K)、快捷复制/保存/粘贴(Ctrl+C/S/V)。
 fn map_ctrl_shortcut(vk: u32, shift: bool) -> Option<LogicalKey> {
     match vk {
         VK_Z => Some(if shift {
@@ -1044,6 +1038,7 @@ fn map_ctrl_shortcut(vk: u32, shift: bool) -> Option<LogicalKey> {
         VK_K => Some(LogicalKey::WindowPicker),
         VK_C => Some(LogicalKey::CopyAction),
         VK_S => Some(LogicalKey::SaveAction),
+        VK_V => Some(LogicalKey::PasteAction),
         _ => None,
     }
 }
@@ -1608,44 +1603,56 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN | WM_KEYUP => {
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let vk = wparam.0 as u32;
-            if msg == WM_KEYDOWN && vk == VK_ESCAPE && cancel_preedit(hwnd) {
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_sys = msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP;
+            if is_sys && vk == VK_F4 {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            if is_down && vk == VK_ESCAPE && cancel_preedit(hwnd) {
                 return LRESULT(0);
             }
-            let done = STATE.with(|slot| {
+            let (done, consumed) = STATE.with(|slot| {
                 let mut guard = slot.borrow_mut();
                 let Some(state) = guard.as_mut() else {
-                    return false;
+                    return (false, false);
                 };
-                if vk == VK_SHIFT {
-                    state.shift_down = msg == WM_KEYDOWN;
-                    return false;
+                if vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU {
+                    match vk {
+                        VK_SHIFT => state.shift_down = is_down,
+                        VK_CONTROL => state.ctrl_down = is_down,
+                        VK_MENU => state.alt_down = is_down,
+                        _ => {}
+                    }
+                    let ev = InputEvent::ModifiersChanged {
+                        shift: state.shift_down,
+                        ctrl: state.ctrl_down,
+                        alt: state.alt_down,
+                    };
+                    return (feed_event(state, ev, hwnd), true);
                 }
-                if vk == VK_CONTROL {
-                    state.ctrl_down = msg == WM_KEYDOWN;
-                    return false;
-                }
-                if msg == WM_KEYDOWN {
+                if is_down {
                     let shift = state.shift_down;
-                    // Ctrl 组合快捷键:撤销/重做、速搜抽屉(Ctrl+K)、快捷复制/保存(Ctrl+C/S)。
+                    // Ctrl 组合快捷键:撤销/重做、速搜抽屉(Ctrl+K)、快捷复制/保存/粘贴(Ctrl+C/S/V)。
                     if state.ctrl_down {
                         if let Some(key) = map_ctrl_shortcut(vk, shift) {
-                            return feed_event(state, InputEvent::Key { key, shift }, hwnd);
+                            return (feed_event(state, InputEvent::Key { key, shift }, hwnd), true);
                         }
                     }
                     if let Some(key) = map_virtual_key(vk) {
-                        // Ctrl 组合不作为工具/模式/取色/切模式快捷键。
-                        if state.ctrl_down
+                        // Ctrl/Alt 组合不作为工具/模式/取色/格式/切模式快捷键。
+                        if (state.ctrl_down || state.alt_down)
                             && matches!(
                                 key,
                                 LogicalKey::Tool(_)
                                     | LogicalKey::Mode(_)
                                     | LogicalKey::CopyColor
+                                    | LogicalKey::CycleColorFormat
                                     | LogicalKey::Space
                             )
                         {
-                            return false;
+                            return (false, false);
                         }
                         // 文本输入态（文字标注或窗口速搜抽屉）下，可打印字母与空格交 WM_CHAR/IME 处理。
                         if state.canvas.engine.accepts_text_input()
@@ -1654,21 +1661,25 @@ unsafe extern "system" fn wnd_proc(
                                 LogicalKey::Tool(_)
                                     | LogicalKey::Mode(_)
                                     | LogicalKey::CopyColor
+                                    | LogicalKey::CycleColorFormat
                                     | LogicalKey::Space
                             )
                         {
-                            return false;
+                            return (false, false);
                         }
-                        return feed_event(state, InputEvent::Key { key, shift }, hwnd);
+                        return (feed_event(state, InputEvent::Key { key, shift }, hwnd), true);
                     }
                 }
-                false
+                (false, false)
             });
             if done {
                 PostQuitMessage(0);
-            } else if msg == WM_KEYDOWN {
+            } else if is_down {
                 // 抽屉开关(Ctrl+K / Esc)与文字标注起止均立即同步 IME 状态。
                 sync_text_input(hwnd);
+            }
+            if is_sys && !consumed {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             LRESULT(0)
         }
@@ -2032,6 +2043,9 @@ mod tests {
             Vec::new()
         }
         fn noop_set_window_shadow(_enabled: bool) {}
+        fn noop_read_clipboard() -> Option<String> {
+            None
+        }
         let frame = accept_buffer(RawBuffer::ready(
             width,
             height,
@@ -2045,6 +2059,7 @@ mod tests {
                 notify: noop_notice,
                 load_windows: noop_load_windows,
                 set_window_shadow: noop_set_window_shadow,
+                read_clipboard_text: noop_read_clipboard,
             },
             canvas: Canvas {
                 engine: SelectionEngine::new(width, height, flags)
@@ -2062,6 +2077,7 @@ mod tests {
             },
             shift_down: false,
             ctrl_down: false,
+            alt_down: false,
             ime_enabled: false,
             high_surrogate: None,
             outcome: None,
@@ -2136,7 +2152,7 @@ mod tests {
     #[test]
     fn menu_open_escape_and_item_click_both_terminate() {
         let hwnd = HWND::default();
-        // 菜单 open + Esc → Cancelled。
+        // 菜单 open + 第一次 Esc → 关闭菜单并保留选区；第二次 Esc → Cancelled。
         let mut state = test_state(320, 200);
         for event in [
             InputEvent::LeftDown { x: 40, y: 30 },
@@ -2146,6 +2162,9 @@ mod tests {
         ] {
             assert!(!feed_event(&mut state, event, hwnd));
         }
+        assert!(!feed_event(&mut state, key(LogicalKey::Escape), hwnd));
+        assert!(state.outcome.is_none());
+        assert!(state.canvas.engine.selection().is_some());
         assert!(feed_event(&mut state, key(LogicalKey::Escape), hwnd));
         assert_eq!(state.outcome, Some(RegionOutcome::Cancelled));
         // 菜单 open + 点击「复制」→ Quiet(Copy)。
@@ -3574,7 +3593,7 @@ mod tests {
         let src = include_str!("windows.rs");
         let start = src.find("fn run_shell(").expect("run_shell");
         let end = src
-            .find("fn hold_recording_rect(")
+            .find("fn publish_notice(")
             .expect("end of run_shell");
         let body = &src[start..end];
         let seed = body.find("seed_frame_cursor(").expect("seed");
@@ -3910,6 +3929,103 @@ mod tests {
                 exit: WindowExit::Copy,
                 include_shadow: false,
             })
+        );
+    }
+
+    #[test]
+    fn paste_shortcut_reads_clipboard_text_into_inline_editor_and_ignores_empty() {
+        fn mock_paste() -> Option<String> {
+            Some("粘贴\r\n第二行".to_string())
+        }
+        let mut state = test_state_with_flags(320, 200, FeatureFlags::default());
+        state.hooks.read_clipboard_text = mock_paste;
+        let hwnd = HWND::default();
+        for ev in [
+            InputEvent::LeftDown { x: 20, y: 20 },
+            InputEvent::PointerMove { x: 260, y: 160 },
+            InputEvent::LeftUp { x: 260, y: 160 },
+            key(LogicalKey::Tool(AnnotationTool::Text)),
+            InputEvent::LeftDown { x: 40, y: 40 },
+            InputEvent::LeftUp { x: 40, y: 40 },
+        ] {
+            assert!(!feed_event(&mut state, ev, hwnd));
+        }
+        assert!(!feed_event(&mut state, InputEvent::Text("AB".into()), hwnd));
+        assert!(!feed_event(&mut state, key(LogicalKey::ArrowLeft), hwnd));
+        assert!(!feed_event(&mut state, key(LogicalKey::PasteAction), hwnd));
+        assert_eq!(
+            state.canvas.engine.text_edit().map(|e| e.text.as_str()),
+            Some("A粘贴\n第二行B")
+        );
+
+        // 剪贴板无文本时静默忽略不报错。
+        fn empty_paste() -> Option<String> {
+            None
+        }
+        state.hooks.read_clipboard_text = empty_paste;
+        assert!(!feed_event(&mut state, key(LogicalKey::PasteAction), hwnd));
+        assert_eq!(
+            state.canvas.engine.text_edit().map(|e| e.text.as_str()),
+            Some("A粘贴\n第二行B")
+        );
+    }
+
+    #[test]
+    fn copy_color_uses_active_color_format_and_recording_confirm_is_non_blocking() {
+        static COPIED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+        fn capture_copy(text: &str, _hex: &str) {
+            COPIED
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap()
+                .push(text.to_string());
+        }
+        COPIED.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().clear();
+
+        let mut state = test_state_with_flags(
+            320,
+            200,
+            FeatureFlags {
+                recording: true,
+                confirm_delay_ms: 3000,
+                ..FeatureFlags::default()
+            },
+        );
+        state.hooks.copy_color = capture_copy;
+        let hwnd = HWND::default();
+        assert!(!feed_event(
+            &mut state,
+            InputEvent::PointerMove { x: 50, y: 50 },
+            hwnd
+        ));
+        assert!(!feed_event(&mut state, key(LogicalKey::CopyColor), hwnd));
+        assert!(!feed_event(&mut state, key(LogicalKey::CycleColorFormat), hwnd));
+        assert!(!feed_event(&mut state, key(LogicalKey::CopyColor), hwnd));
+        assert!(!feed_event(&mut state, key(LogicalKey::CycleColorFormat), hwnd));
+        assert!(!feed_event(&mut state, key(LogicalKey::CopyColor), hwnd));
+        let copied = COPIED.get().unwrap().lock().unwrap().clone();
+        assert_eq!(
+            copied,
+            vec![
+                "#3C3C3C".to_string(),
+                "rgb(60, 60, 60)".to_string(),
+                "hsl(0, 0%, 24%)".to_string(),
+            ]
+        );
+
+        // 即使 confirm_delay_ms = 3000ms，确认也不再同步 sleep 阻塞事件循环。
+        for ev in [
+            InputEvent::LeftDown { x: 20, y: 20 },
+            InputEvent::PointerMove { x: 180, y: 120 },
+            InputEvent::LeftUp { x: 180, y: 120 },
+        ] {
+            assert!(!feed_event(&mut state, ev, hwnd));
+        }
+        let started = Instant::now();
+        assert!(feed_event(&mut state, key(LogicalKey::Enter), hwnd));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "recording confirm must not block with thread::sleep"
         );
     }
 }

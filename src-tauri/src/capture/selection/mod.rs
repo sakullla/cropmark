@@ -123,14 +123,17 @@ pub fn logical_key_from_evdev(code: u32) -> Option<LogicalKey> {
         15 => Some(LogicalKey::Tab),
         28 => Some(LogicalKey::Enter),
         57 => Some(LogicalKey::Space),
+        102 => Some(LogicalKey::Home),
         103 => Some(LogicalKey::ArrowUp),
         105 => Some(LogicalKey::ArrowLeft),
         106 => Some(LogicalKey::ArrowRight),
+        107 => Some(LogicalKey::End),
         108 => Some(LogicalKey::ArrowDown),
         14 | 111 => Some(LogicalKey::Delete),
         30 => Some(LogicalKey::Tool(AnnotationTool::Arrow)),
         19 => Some(LogicalKey::Tool(AnnotationTool::Rect)),
         18 => Some(LogicalKey::Tool(AnnotationTool::Ellipse)),
+        33 => Some(LogicalKey::CycleColorFormat),
         35 => Some(LogicalKey::Tool(AnnotationTool::Highlighter)),
         50 => Some(LogicalKey::Tool(AnnotationTool::Mosaic)),
         20 => Some(LogicalKey::Tool(AnnotationTool::Text)),
@@ -394,21 +397,134 @@ enum AnnotationEdit {
     Remove { index: usize, op: Annotation },
 }
 
-/// 选区内的文本编辑会话(未提交);`preedit` 为 IME 组合串。
+/// 取色器色值显示与复制格式（R2）：按 `F` 或空闲态 `Tab` 在 HEX / RGB / HSL 间循环。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ColorFormat {
+    #[default]
+    Hex,
+    Rgb,
+    Hsl,
+}
+
+impl ColorFormat {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Hex => Self::Rgb,
+            Self::Rgb => Self::Hsl,
+            Self::Hsl => Self::Hex,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hex => "HEX",
+            Self::Rgb => "RGB",
+            Self::Hsl => "HSL",
+        }
+    }
+}
+
+/// 选区内的文本编辑会话(未提交);`cursor` 为合法 UTF-8 字符边界字节索引，`preedit` 为 IME 组合串。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextEdit {
     pub x: i32,
     pub y: i32,
     pub text: String,
+    pub cursor: usize,
     pub preedit: String,
 }
 
 impl TextEdit {
-    /// 已提交文本 + 组合串,合成器按此绘制并可在末尾画光标。
+    /// 将 `cursor` 钳制并回退至合法 UTF-8 字符边界。
+    pub fn clamped_cursor(&self) -> usize {
+        let mut idx = self.cursor.min(self.text.len());
+        while idx > 0 && !self.text.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
+    /// 已提交文本（在光标处嵌入组合串），供合成器预览。
     pub fn display(&self) -> String {
-        let mut out = self.text.clone();
+        let c = self.clamped_cursor();
+        let mut out = String::with_capacity(self.text.len() + self.preedit.len());
+        out.push_str(&self.text[..c]);
+        out.push_str(&self.preedit);
+        out.push_str(&self.text[c..]);
+        out
+    }
+
+    /// 光标之前的文本（含当前未提交组合串），供计算光标与 IME 候选窗精确行列位置。
+    pub fn prefix_before_caret(&self) -> String {
+        let c = self.clamped_cursor();
+        let mut out = String::with_capacity(c + self.preedit.len());
+        out.push_str(&self.text[..c]);
         out.push_str(&self.preedit);
         out
+    }
+
+    /// 在当前光标处插入文本并前移光标。
+    pub fn insert(&mut self, snippet: &str) {
+        self.preedit.clear();
+        if snippet.is_empty() {
+            return;
+        }
+        let c = self.clamped_cursor();
+        self.text.insert_str(c, snippet);
+        self.cursor = c + snippet.len();
+    }
+
+    /// 删除光标前一个 Unicode 字符；位于开头时无操作。
+    pub fn backspace(&mut self) -> bool {
+        let c = self.clamped_cursor();
+        if c == 0 {
+            self.cursor = 0;
+            return false;
+        }
+        let prev = self.text[..c]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx);
+        self.text.drain(prev..c);
+        self.cursor = prev;
+        true
+    }
+
+    pub fn move_left(&mut self) {
+        let c = self.clamped_cursor();
+        if c == 0 {
+            self.cursor = 0;
+            return;
+        }
+        self.cursor = self.text[..c]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx);
+    }
+
+    pub fn move_right(&mut self) {
+        let c = self.clamped_cursor();
+        if c >= self.text.len() {
+            self.cursor = self.text.len();
+            return;
+        }
+        if let Some(ch) = self.text[c..].chars().next() {
+            self.cursor = c + ch.len_utf8();
+        }
+    }
+
+    /// 移动光标到当前行首（最近一个 `\n` 之后或文本开头）。
+    pub fn move_home(&mut self) {
+        let c = self.clamped_cursor();
+        self.cursor = self.text[..c].rfind('\n').map_or(0, |pos| pos + 1);
+    }
+
+    /// 移动光标到当前行尾（下一个 `\n` 之前或文本末尾）。
+    pub fn move_end(&mut self) {
+        let c = self.clamped_cursor();
+        self.cursor = self.text[c..]
+            .find('\n')
+            .map_or(self.text.len(), |rel| c + rel);
     }
 }
 
@@ -605,6 +721,14 @@ pub enum LogicalKey {
     CopyAction,
     /// R4/R5:快捷保存(Cmd/Ctrl+S)。
     SaveAction,
+    /// R2:放大镜取色格式循环切换（F 键，HEX / RGB / HSL）。
+    CycleColorFormat,
+    /// R2:内联文本光标行首（Home）。
+    Home,
+    /// R2:内联文本光标行尾（End）。
+    End,
+    /// R2:内联文本粘贴（Cmd/Ctrl+V）。
+    PasteAction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -684,6 +808,12 @@ pub enum InputEvent {
     Wheel {
         delta: i32,
     },
+    /// R2:修饰键状态同步（Shift 比例/正方形锁定、Ctrl/Alt 方向键调边）。
+    ModifiersChanged {
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -735,6 +865,8 @@ pub struct Scene {
     pub snap_kind: Option<SnapKind>,
     /// 菜单/「更多」列表内部滚动。绘制与命中共用。
     pub menu_scroll: i32,
+    /// R2:放大镜当前激活的色值格式（HEX / RGB / HSL）。
+    pub color_format: ColorFormat,
 }
 
 /// 覆盖层会话的工作区形态(ADR-2)。
@@ -1153,6 +1285,19 @@ pub struct SelectionEngine {
     test_clock_ms: Option<u64>,
     /// Fullscreen 工作区:整帧选区不可移动/缩放,也不绘制裁剪 chrome。
     workspace_fixed: bool,
+    /// R2:当前放大镜色值格式（HEX / RGB / HSL）。
+    color_format: ColorFormat,
+    /// R2:当前修饰键状态（Shift 锁定正方形/纵横比，Ctrl/Alt 键盘调边）。
+    modifiers: KeyModifiers,
+    /// R2:开始角点缩放前的原始选区，供 Shift 锁定纵横比计算基准比例。
+    adjust_origin: Option<PhysicalRect>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct KeyModifiers {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
 }
 
 /// 合并工具的当前模式;无模式工具的 `mode_for` 返回 None。
@@ -1253,6 +1398,9 @@ impl SelectionEngine {
             created_at: Instant::now(),
             test_clock_ms: None,
             workspace_fixed: false,
+            color_format: ColorFormat::Hex,
+            modifiers: KeyModifiers::default(),
+            adjust_origin: None,
         }
     }
 
@@ -1644,9 +1792,9 @@ impl SelectionEngine {
     /// 文本光标左上角(引擎物理像素);支持选区文字标注与窗口速搜抽屉搜索框，无编辑会话时为 None。
     pub fn text_caret(&self) -> Option<(i32, i32)> {
         if let Some(edit) = self.text_edit.as_ref() {
-            let display = edit.display();
-            let width = text::measure_width(&display, self.resolved_text_size()).unwrap_or(0.0);
-            return Some((edit.x + width.ceil() as i32, edit.y));
+            let prefix = edit.prefix_before_caret();
+            let (dx, dy) = text::caret_offset_in_multiline(&prefix, self.resolved_text_size());
+            return Some((edit.x + dx.ceil() as i32, edit.y + dy.round() as i32));
         }
         if self.workspace_mode == WorkspaceMode::Window {
             if let WindowSubState::Picker(picker) = &self.window_sub_state {
@@ -1659,6 +1807,23 @@ impl SelectionEngine {
             }
         }
         None
+    }
+
+    /// R2:当前放大镜激活的色值格式（HEX / RGB / HSL）。
+    pub fn color_format(&self) -> ColorFormat {
+        self.color_format
+    }
+
+    /// 放大镜当前是否处于可见状态（与 `composer::magnifier_visible` 同源判定）。
+    fn magnifier_visible(&self) -> bool {
+        self.cursor_valid
+            && self.flags.magnifier
+            && !self.workspace_fixed
+            && self.workspace_mode != WorkspaceMode::Window
+            && !self.toolbar_visible()
+            && self.state != EngineState::Menu
+            && !self.more_open
+            && !matches!(self.state, EngineState::Selected | EngineState::Drawing { .. })
     }
 
     /// 生效字号:与预览 `textSize()` 同规则(基础档位 × max(DPI, 长边/1920),
@@ -1819,6 +1984,7 @@ impl SelectionEngine {
             snap_highlight: self.snap_highlight(),
             snap_kind: self.snap_kind(),
             menu_scroll: self.menu_scroll,
+            color_format: self.color_format,
         }
     }
 
@@ -1859,6 +2025,19 @@ impl SelectionEngine {
                 EngineOutcome::Redraw
             }
             InputEvent::Wheel { delta } => self.on_wheel(delta),
+            InputEvent::ModifiersChanged { shift, ctrl, alt } => {
+                let prev_shift = self.modifiers.shift;
+                self.modifiers = KeyModifiers { shift, ctrl, alt };
+                if prev_shift != shift
+                    && matches!(
+                        self.state,
+                        EngineState::Dragging { .. } | EngineState::Adjusting { .. }
+                    )
+                {
+                    self.update_drag();
+                }
+                EngineOutcome::Redraw
+            }
         }
     }
 
@@ -2795,19 +2974,30 @@ impl SelectionEngine {
                 {
                     self.snap_click = None;
                 }
-                self.assign_selection(Self::drag_rect(
+                self.assign_selection(Self::drag_rect_constrained(
                     (anchor_x, anchor_y),
                     self.cursor,
                     (self.width as i32, self.height as i32),
+                    self.modifiers.shift,
                 ));
             }
             EngineState::Adjusting { handle } => {
-                if let Some(selection) = self.selection {
+                let screen = (self.width as i32, self.height as i32);
+                if self.modifiers.shift && Self::is_corner_handle(handle) {
+                    if let Some(origin) = self.adjust_origin.or(self.selection) {
+                        self.assign_selection(Self::resize_by_corner_locked(
+                            origin,
+                            handle,
+                            self.cursor,
+                            screen,
+                        ));
+                    }
+                } else if let Some(selection) = self.selection {
                     self.assign_selection(Self::resize_by_handle(
                         selection,
                         handle,
                         self.cursor,
-                        (self.width as i32, self.height as i32),
+                        screen,
                     ));
                 }
             }
@@ -2898,6 +3088,7 @@ impl SelectionEngine {
                         return EngineOutcome::Redraw;
                     }
                     if let Some(handle) = composer::handle_hit(self.metrics(), selection, x, y) {
+                        self.adjust_origin = Some(selection);
                         self.state = EngineState::Adjusting { handle };
                         return EngineOutcome::Redraw;
                     }
@@ -2967,10 +3158,11 @@ impl SelectionEngine {
                         return EngineOutcome::Redraw;
                     }
                 }
-                let rect = Self::drag_rect(
+                let rect = Self::drag_rect_constrained(
                     (anchor_x, anchor_y),
                     self.cursor,
                     (self.width as i32, self.height as i32),
+                    self.modifiers.shift,
                 );
                 if rect.width >= MIN_SELECTION_SIZE && rect.height >= MIN_SELECTION_SIZE {
                     self.assign_selection(rect);
@@ -2988,6 +3180,7 @@ impl SelectionEngine {
                 EngineOutcome::Redraw
             }
             EngineState::Adjusting { .. } | EngineState::AdjustingEdge { .. } => {
+                self.adjust_origin = None;
                 self.last_region_click = None;
                 self.state = EngineState::Selected;
                 EngineOutcome::Redraw
@@ -3088,8 +3281,8 @@ impl SelectionEngine {
     }
 
     fn on_key(&mut self, key: LogicalKey, shift: bool) -> EngineOutcome {
-        // 文本编辑中:Esc 退出编辑、Enter 提交、退格/删除删字;其余键不改变
-        // 选择交互,也不终止会话(编辑优先于整体快捷键)。
+        // 文本编辑中:Esc 退出编辑、Enter 提交、Shift+Enter 换行、左右/Home/End 移光标、
+        // 退格/删除删光标前字符;其余键不改变选择交互,也不终止会话(编辑优先于整体快捷键)。
         if let Some(edit) = self.text_edit.as_mut() {
             // 组合期间的确认、退格都由输入法处理，等待下一次组合更新或上屏。
             if !edit.preedit.is_empty() {
@@ -3107,11 +3300,31 @@ impl SelectionEngine {
                     return EngineOutcome::Redraw;
                 }
                 LogicalKey::Enter => {
-                    self.commit_text_edit();
+                    if shift {
+                        edit.insert("\n");
+                    } else {
+                        self.commit_text_edit();
+                    }
                     return EngineOutcome::Redraw;
                 }
                 LogicalKey::Delete => {
-                    edit.text.pop();
+                    edit.backspace();
+                    return EngineOutcome::Redraw;
+                }
+                LogicalKey::ArrowLeft => {
+                    edit.move_left();
+                    return EngineOutcome::Redraw;
+                }
+                LogicalKey::ArrowRight => {
+                    edit.move_right();
+                    return EngineOutcome::Redraw;
+                }
+                LogicalKey::Home => {
+                    edit.move_home();
+                    return EngineOutcome::Redraw;
+                }
+                LogicalKey::End => {
+                    edit.move_end();
                     return EngineOutcome::Redraw;
                 }
                 _ => return EngineOutcome::Redraw,
@@ -3132,14 +3345,56 @@ impl SelectionEngine {
                 }
                 EngineOutcome::Redraw
             }
-            LogicalKey::Tab
-            | LogicalKey::WindowPicker
-            | LogicalKey::CopyAction
-            | LogicalKey::SaveAction => EngineOutcome::Redraw,
-            // Esc 分层(各层均保留选区与标注):文字编辑 → 「更多」面板 →
-            // 工具选中 → 取消截图;菜单打开时 Esc 仍直接取消整个会话。
+            LogicalKey::CopyAction => {
+                if self.state == EngineState::Selected
+                    && self.selection.is_some()
+                    && self.flags.toolbar_copy
+                {
+                    EngineOutcome::Action(SelectionAction::Copy)
+                } else {
+                    EngineOutcome::Redraw
+                }
+            }
+            LogicalKey::SaveAction => {
+                if self.state == EngineState::Selected
+                    && self.selection.is_some()
+                    && self.flags.toolbar_save
+                {
+                    EngineOutcome::Action(SelectionAction::Save)
+                } else {
+                    EngineOutcome::Redraw
+                }
+            }
+            LogicalKey::CycleColorFormat => {
+                if self.magnifier_visible() {
+                    self.color_format = self.color_format.next();
+                }
+                EngineOutcome::Redraw
+            }
+            LogicalKey::Tab => {
+                if self.state == EngineState::Idle
+                    && self.selection.is_none()
+                    && self.magnifier_visible()
+                {
+                    self.color_format = self.color_format.next();
+                }
+                EngineOutcome::Redraw
+            }
+            LogicalKey::WindowPicker
+            | LogicalKey::Home
+            | LogicalKey::End
+            | LogicalKey::PasteAction => EngineOutcome::Redraw,
+            // Esc 分层(各层均保留选区与标注):文字编辑 → 右键菜单 → 「更多」面板 →
+            // 工具选中 → 取消截图。
             LogicalKey::Escape => {
-                if self.more_open {
+                if self.state == EngineState::Menu {
+                    self.state = if self.selection.is_some() {
+                        EngineState::Selected
+                    } else {
+                        EngineState::Idle
+                    };
+                    EngineOutcome::Redraw
+                } else if self.more_open {
                     self.more_open = false;
                     EngineOutcome::Redraw
                 } else if self.tool.is_some() {
@@ -3198,7 +3453,10 @@ impl SelectionEngine {
                 EngineOutcome::Redraw
             }
             LogicalKey::CopyColor => {
-                if self.flags.magnifier {
+                if self.state == EngineState::Selected && self.selection.is_some() {
+                    self.select_tool(AnnotationTool::Bubble);
+                    EngineOutcome::Redraw
+                } else if self.magnifier_visible() {
                     EngineOutcome::Action(SelectionAction::CopyColor)
                 } else {
                     EngineOutcome::Redraw
@@ -3222,7 +3480,11 @@ impl SelectionEngine {
                     LogicalKey::ArrowDown => (0, step),
                     _ => (0, 0),
                 };
-                self.nudge(dx, dy);
+                if self.modifiers.ctrl || self.modifiers.alt {
+                    self.resize_by_step(dx, dy);
+                } else {
+                    self.nudge(dx, dy);
+                }
                 EngineOutcome::Redraw
             }
         }
@@ -3237,6 +3499,24 @@ impl SelectionEngine {
                 dy,
                 (self.width as i32, self.height as i32),
             ));
+        }
+    }
+
+    /// Ctrl/Alt + 方向键步进微调选区右/下边界尺寸，钳制在屏幕内且不小于最小选区尺寸。
+    fn resize_by_step(&mut self, dw: i32, dh: i32) {
+        if let Some(selection) = self.selection {
+            let max_w = self.width.saturating_sub(selection.x).max(MIN_SELECTION_SIZE);
+            let max_h = self.height.saturating_sub(selection.y).max(MIN_SELECTION_SIZE);
+            let next_w = (selection.width as i32 + dw)
+                .clamp(MIN_SELECTION_SIZE as i32, max_w as i32) as u32;
+            let next_h = (selection.height as i32 + dh)
+                .clamp(MIN_SELECTION_SIZE as i32, max_h as i32) as u32;
+            self.assign_selection(PhysicalRect {
+                x: selection.x,
+                y: selection.y,
+                width: next_w,
+                height: next_h,
+            });
         }
     }
 
@@ -3848,6 +4128,7 @@ impl SelectionEngine {
             x,
             y,
             text: String::new(),
+            cursor: 0,
             preedit: String::new(),
         });
     }
@@ -3856,8 +4137,12 @@ impl SelectionEngine {
         let Some(edit) = self.text_edit.as_mut() else {
             return;
         };
-        edit.preedit.clear();
-        edit.text.push_str(text);
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let cleaned: String = normalized
+            .chars()
+            .filter(|ch| !ch.is_control() || *ch == '\n')
+            .collect();
+        edit.insert(&cleaned);
     }
 
     /// 提交文本编辑:空白文本丢弃;Enter/切换工具/点击别处都会提交。
@@ -4077,6 +4362,7 @@ impl SelectionEngine {
                     crate::settings::MAX_NUMBER_START as i32,
                 ) as u32;
             }
+            composer::StyleChip::NumberValue => {}
             composer::StyleChip::Zoom(zoom) => self.magnifier_zoom = zoom,
             composer::StyleChip::Dim(dim) => self.spotlight_dim = dim,
             composer::StyleChip::Sticker(id) => self.sticker_id = id.to_string(),
@@ -4101,6 +4387,104 @@ impl SelectionEngine {
             width: (x1 - x0 + 1).max(1) as u32,
             height: (y1 - y0 + 1).max(1) as u32,
         }
+    }
+
+    /// 按住 Shift 拖选时锁定 1:1 正方形（沿拖动象限伸展并钳制在屏幕内）。
+    fn drag_rect_constrained(
+        anchor: (i32, i32),
+        current: (i32, i32),
+        screen: (i32, i32),
+        lock_square: bool,
+    ) -> PhysicalRect {
+        if !lock_square {
+            return Self::drag_rect(anchor, current, screen);
+        }
+        let dx = current.0 - anchor.0;
+        let dy = current.1 - anchor.1;
+        let sx = if dx < 0 { -1 } else { 1 };
+        let sy = if dy < 0 { -1 } else { 1 };
+        let side = dx.abs().max(dy.abs());
+        let max_x = if sx > 0 {
+            (screen.0 - 1 - anchor.0).max(0)
+        } else {
+            anchor.0.max(0)
+        };
+        let max_y = if sy > 0 {
+            (screen.1 - 1 - anchor.1).max(0)
+        } else {
+            anchor.1.max(0)
+        };
+        let clamped = side.min(max_x).min(max_y);
+        Self::drag_rect(
+            anchor,
+            (anchor.0 + sx * clamped, anchor.1 + sy * clamped),
+            screen,
+        )
+    }
+
+    fn is_corner_handle(handle: HandleKind) -> bool {
+        matches!(
+            handle,
+            HandleKind::NorthWest
+                | HandleKind::NorthEast
+                | HandleKind::SouthEast
+                | HandleKind::SouthWest
+        )
+    }
+
+    /// 按住 Shift 拖拽四角手柄时锁定拖拽起点 `origin` 的原始纵横比，固定对角锚点并钳制屏内。
+    fn resize_by_corner_locked(
+        origin: PhysicalRect,
+        handle: HandleKind,
+        cursor: (i32, i32),
+        screen: (i32, i32),
+    ) -> PhysicalRect {
+        let min_size = MIN_SELECTION_SIZE as i32;
+        let x0 = origin.x as i32;
+        let y0 = origin.y as i32;
+        let x1 = x0 + origin.width as i32 - 1;
+        let y1 = y0 + origin.height as i32 - 1;
+        let (ax, ay, sx, sy) = match handle {
+            HandleKind::SouthEast => (x0, y0, 1, 1),
+            HandleKind::NorthWest => (x1, y1, -1, -1),
+            HandleKind::NorthEast => (x0, y1, 1, -1),
+            HandleKind::SouthWest => (x1, y0, -1, 1),
+            _ => return Self::resize_by_handle(origin, handle, cursor, screen),
+        };
+        let max_w = if sx > 0 {
+            (screen.0 - ax).max(min_size)
+        } else {
+            (ax + 1).max(min_size)
+        };
+        let max_h = if sy > 0 {
+            (screen.1 - ay).max(min_size)
+        } else {
+            (ay + 1).max(min_size)
+        };
+        let ratio = f64::from(origin.width.max(1)) / f64::from(origin.height.max(1));
+        let raw_w = ((cursor.0 - ax) * sx + 1).max(min_size);
+        let raw_h = ((cursor.1 - ay) * sy + 1).max(min_size);
+        let scale_w = f64::from(raw_w) / f64::from(origin.width.max(1));
+        let scale_h = f64::from(raw_h) / f64::from(origin.height.max(1));
+        let (desired_w, desired_h) = if scale_w >= scale_h {
+            let w = f64::from(raw_w);
+            (w, (w / ratio).max(f64::from(min_size)))
+        } else {
+            let h = f64::from(raw_h);
+            ((h * ratio).max(f64::from(min_size)), h)
+        };
+        let fit = (f64::from(max_w) / desired_w)
+            .min(f64::from(max_h) / desired_h)
+            .min(1.0);
+        let final_w = (desired_w * fit)
+            .round()
+            .clamp(f64::from(min_size), f64::from(max_w)) as i32;
+        let final_h = (desired_h * fit)
+            .round()
+            .clamp(f64::from(min_size), f64::from(max_h)) as i32;
+        let end_x = ax + sx * (final_w - 1);
+        let end_y = ay + sy * (final_h - 1);
+        Self::drag_rect((ax, ay), (end_x, end_y), screen)
     }
 
     fn resize_by_handle(
@@ -4325,8 +4709,9 @@ fn annotation_bounds(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
             x, y, text, size, ..
         } => {
             let size = (*size as f32).max(10.0);
-            let width = text::measure_width(text, size).unwrap_or(0.0) as f64;
-            Some((*x, *y, x + width, y + text::line_height(size) as f64))
+            let (width, height) = text::measure_multiline(text, size)
+                .unwrap_or((0.0, text::line_height(size)));
+            Some((*x, *y, x + width as f64, y + height as f64))
         }
         Annotation::Number {
             x, y, value, size, ..
@@ -5105,7 +5490,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_cancels_from_dragging_and_menu_states() {
+    fn escape_cancels_from_dragging_and_layers_menu_before_cancel() {
         let mut engine = new_engine();
         engine.handle_event(InputEvent::LeftDown { x: 10, y: 10 });
         assert_eq!(
@@ -5117,9 +5502,20 @@ mod tests {
         );
         let mut engine = new_engine();
         drag(&mut engine, (20, 20), (100, 80));
+        let expected_sel = engine.selection();
         engine.handle_event(InputEvent::RightDown { x: 60, y: 50 });
         assert_eq!(engine.state(), &EngineState::Menu);
-        // 菜单打开时 Esc 仍取消整个会话。
+        // R2: 菜单打开时第一次 Esc 先关闭菜单并保留选区。
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Escape,
+                shift: false
+            }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(engine.state(), &EngineState::Selected);
+        assert_eq!(engine.selection(), expected_sel);
+        // 第二次 Esc 才退出截图会话。
         assert_eq!(
             engine.handle_event(InputEvent::Key {
                 key: LogicalKey::Escape,
@@ -5324,8 +5720,17 @@ mod tests {
             with_menu.handle_event(InputEvent::LeftUp { x: cx, y: cy }),
             EngineOutcome::Action(SelectionAction::Ocr)
         );
-        // 菜单打开时 Esc 结束会话。取消在主行,不重复进菜单。
+        // R2: 菜单打开时第一次 Esc 先关闭菜单并保留选区，第二次 Esc 才结束会话。
         let mut cancelling = engine.clone();
+        assert_eq!(
+            cancelling.handle_event(InputEvent::Key {
+                key: LogicalKey::Escape,
+                shift: false,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(cancelling.state(), &EngineState::Selected);
+        assert!(cancelling.selection().is_some());
         assert_eq!(
             cancelling.handle_event(InputEvent::Key {
                 key: LogicalKey::Escape,
@@ -8101,5 +8506,313 @@ mod tests {
         assert_eq!(engine.preedit_text(), Some("shijie"));
         assert!(engine.text_caret().is_some());
         assert!(engine.active_text_line_height() >= 12.0);
+    }
+
+    #[test]
+    fn region_and_fullscreen_selected_support_copy_and_save_shortcuts() {
+        let mut engine = new_engine();
+        // Idle 态尚无选区时忽略 Ctrl/Cmd+C 与 Ctrl/Cmd+S。
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyAction,
+                shift: false
+            }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::SaveAction,
+                shift: false
+            }),
+            EngineOutcome::Redraw
+        );
+
+        // Region Selected 态响应复制与保存。
+        drag(&mut engine, (20, 20), (140, 100));
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyAction,
+                shift: false
+            }),
+            EngineOutcome::Action(SelectionAction::Copy)
+        );
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::SaveAction,
+                shift: false
+            }),
+            EngineOutcome::Action(SelectionAction::Save)
+        );
+
+        // 右键菜单打开时不触发 Selected 快捷直出。
+        engine.handle_event(InputEvent::RightDown { x: 60, y: 50 });
+        assert_eq!(engine.state(), &EngineState::Menu);
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyAction,
+                shift: false
+            }),
+            EngineOutcome::Redraw
+        );
+
+        // Fullscreen 工作区默认 Selected 态同样支持复制与保存。
+        let mut fs = SelectionEngine::new(320, 200, FeatureFlags::default())
+            .with_workspace(WorkspaceRequest::fullscreen());
+        assert_eq!(
+            fs.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyAction,
+                shift: false
+            }),
+            EngineOutcome::Action(SelectionAction::Copy)
+        );
+        assert_eq!(
+            fs.handle_event(InputEvent::Key {
+                key: LogicalKey::SaveAction,
+                shift: false
+            }),
+            EngineOutcome::Action(SelectionAction::Save)
+        );
+    }
+
+    #[test]
+    fn c_key_picks_color_only_when_magnifier_visible_and_switches_bubble_in_selected() {
+        let mut engine = SelectionEngine::new(320, 200, FeatureFlags::default());
+        // 光标尚未有效时放大镜不可见，不触发取色。
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyColor,
+                shift: false
+            }),
+            EngineOutcome::Redraw
+        );
+        // Idle 态且放大镜可见时按 C 取色。
+        engine.handle_event(InputEvent::PointerMove { x: 60, y: 60 });
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyColor,
+                shift: false
+            }),
+            EngineOutcome::Action(SelectionAction::CopyColor)
+        );
+        // 拖出选区进入 Selected 后，按 C 切换 Bubble 工具而不再误触发取色。
+        drag(&mut engine, (20, 20), (140, 100));
+        assert_eq!(engine.state(), &EngineState::Selected);
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyColor,
+                shift: false
+            }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(engine.tool(), Some(AnnotationTool::Bubble));
+        // 再按一次 C 取消 Bubble 工具。
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyColor,
+                shift: false
+            }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(engine.tool(), None);
+        // 菜单打开时按 C 不触发取色。
+        engine.handle_event(InputEvent::RightDown { x: 80, y: 60 });
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyColor,
+                shift: false
+            }),
+            EngineOutcome::Redraw
+        );
+    }
+
+    #[test]
+    fn magnifier_color_format_cycles_via_f_and_idle_tab() {
+        let mut engine = new_engine();
+        assert_eq!(engine.color_format(), ColorFormat::Hex);
+        engine.handle_event(InputEvent::PointerMove { x: 80, y: 80 });
+        // F 键在 Hex -> Rgb -> Hsl -> Hex 循环。
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::CycleColorFormat,
+            shift: false,
+        });
+        assert_eq!(engine.color_format(), ColorFormat::Rgb);
+        assert_eq!(engine.scene().color_format, ColorFormat::Rgb);
+        // 空闲态 Tab 同样循环切换。
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Tab,
+            shift: false,
+        });
+        assert_eq!(engine.color_format(), ColorFormat::Hsl);
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::CycleColorFormat,
+            shift: false,
+        });
+        assert_eq!(engine.color_format(), ColorFormat::Hex);
+        // 选区确定后（放大镜隐藏）F/Tab 不再静默切换格式。
+        drag(&mut engine, (20, 20), (120, 100));
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::CycleColorFormat,
+            shift: false,
+        });
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Tab,
+            shift: false,
+        });
+        assert_eq!(engine.color_format(), ColorFormat::Hex);
+    }
+
+    #[test]
+    fn shift_locks_square_during_drag_and_aspect_ratio_during_corner_adjust() {
+        let mut engine = new_engine();
+        engine.handle_event(InputEvent::ModifiersChanged {
+            shift: true,
+            ctrl: false,
+            alt: false,
+        });
+        engine.handle_event(InputEvent::LeftDown { x: 40, y: 30 });
+        engine.handle_event(InputEvent::PointerMove { x: 130, y: 70 });
+        let locked = engine.selection().expect("square during shift drag");
+        assert_eq!(locked.width, locked.height);
+        assert_eq!(locked.width, 91);
+        engine.handle_event(InputEvent::LeftUp { x: 130, y: 70 });
+        assert_eq!(engine.selection(), Some(locked));
+
+        // 创建 2:1 矩形后按住 Shift 拖右下角，保持 2:1 纵横比。
+        let mut engine = new_engine();
+        drag(&mut engine, (20, 20), (119, 69)); // 100 x 50 (2:1)
+        let origin = engine.selection().unwrap();
+        assert_eq!((origin.width, origin.height), (100, 50));
+        engine.handle_event(InputEvent::ModifiersChanged {
+            shift: true,
+            ctrl: false,
+            alt: false,
+        });
+        engine.handle_event(InputEvent::LeftDown { x: 119, y: 69 });
+        engine.handle_event(InputEvent::PointerMove { x: 219, y: 90 });
+        let resized = engine.selection().unwrap();
+        assert_eq!((resized.x, resized.y), (20, 20));
+        assert_eq!(resized.width, 200);
+        assert_eq!(resized.height, 100);
+        engine.handle_event(InputEvent::LeftUp { x: 219, y: 90 });
+    }
+
+    #[test]
+    fn ctrl_and_alt_arrows_step_resize_selection_boundary() {
+        let mut engine = new_engine();
+        drag(&mut engine, (20, 20), (119, 79)); // 100 x 60
+        let before = engine.selection().unwrap();
+        // Ctrl + Right 增加宽度 1px；Ctrl + Shift + Down 增加高度 10px。
+        engine.handle_event(InputEvent::ModifiersChanged {
+            shift: false,
+            ctrl: true,
+            alt: false,
+        });
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::ArrowRight,
+            shift: false,
+        });
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::ArrowDown,
+            shift: true,
+        });
+        let after = engine.selection().unwrap();
+        assert_eq!((after.x, after.y), (before.x, before.y));
+        assert_eq!(after.width, before.width + 1);
+        assert_eq!(after.height, before.height + 10);
+
+        // Alt + Left 收缩宽度 10px（带 Shift），且下限钳制在 MIN_SELECTION_SIZE。
+        engine.handle_event(InputEvent::ModifiersChanged {
+            shift: true,
+            ctrl: false,
+            alt: true,
+        });
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::ArrowLeft,
+            shift: true,
+        });
+        assert_eq!(engine.selection().unwrap().width, before.width - 9);
+        for _ in 0..20 {
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::ArrowLeft,
+                shift: true,
+            });
+        }
+        assert_eq!(engine.selection().unwrap().width, MIN_SELECTION_SIZE);
+    }
+
+    #[test]
+    fn inline_text_edit_supports_cursor_movement_home_end_multiline_and_utf8_backspace() {
+        let mut engine = SelectionEngine::new(320, 200, FeatureFlags::default())
+            .with_annotation_options(AnnotationOptions {
+                text_input: true,
+                ..AnnotationOptions::default()
+            });
+        drag(&mut engine, (10, 10), (300, 180));
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Tool(AnnotationTool::Text),
+            shift: false,
+        });
+        engine.handle_event(InputEvent::LeftDown { x: 40, y: 40 });
+        engine.handle_event(InputEvent::LeftUp { x: 40, y: 40 });
+
+        engine.handle_event(InputEvent::Text("你好世界".into()));
+        assert_eq!(engine.text_edit().unwrap().text, "你好世界");
+        assert_eq!(engine.text_edit().unwrap().cursor, "你好世界".len());
+
+        // 向左移动 2 个汉字并在中间插入文本。
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::ArrowLeft,
+            shift: false,
+        });
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::ArrowLeft,
+            shift: false,
+        });
+        engine.handle_event(InputEvent::Text("，".into()));
+        assert_eq!(engine.text_edit().unwrap().text, "你好，世界");
+
+        // 光标前删仅删除刚插入的逗号。
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Delete,
+            shift: false,
+        });
+        assert_eq!(engine.text_edit().unwrap().text, "你好世界");
+
+        // Home / End 移动到行首行尾并验证 Shift+Enter 多行换行与光标 Y 下移。
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Home,
+            shift: false,
+        });
+        assert_eq!(engine.text_edit().unwrap().cursor, 0);
+        engine.handle_event(InputEvent::Text(">".into()));
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::End,
+            shift: false,
+        });
+        assert_eq!(engine.text_edit().unwrap().cursor, ">你好世界".len());
+        let caret_line0 = engine.text_caret().unwrap();
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Enter,
+            shift: true,
+        });
+        engine.handle_event(InputEvent::Text("第二行".into()));
+        let caret_line1 = engine.text_caret().unwrap();
+        assert!(caret_line1.1 > caret_line0.1, "Shift+Enter must move caret to next line");
+        // 在第二行按 Home 仅回到第二行行首，而非第一行行首。
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Home,
+            shift: false,
+        });
+        assert_eq!(engine.text_edit().unwrap().cursor, ">你好世界\n".len());
+        // Enter 提交多行文本图元。
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Enter,
+            shift: false,
+        });
+        assert!(engine.text_edit().is_none());
+        assert!(matches!(
+            engine.annotations().last(),
+            Some(Annotation::Text { text, .. }) if text == ">你好世界\n第二行"
+        ));
     }
 }
