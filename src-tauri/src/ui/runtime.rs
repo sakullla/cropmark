@@ -161,41 +161,30 @@ struct PreviewSaveOutcome {
     last_dir: Option<String>,
 }
 
-/// 延时倒计时期间的会话级临时全局 `Escape` 热键：不抢占前景窗口焦点也能直接按 Esc
-/// 立即取消倒计时；倒计时退出/取消/窗口销毁时立即析构并注销，绝不污染全局按键。
-struct TempEscapeHotkey {
-    manager: global_hotkey::GlobalHotKeyManager,
-    hotkey: global_hotkey::hotkey::HotKey,
+/// 将托盘录制状态镜像与 `MenuState` 同步到核心会话状态；仅当任一侧不一致时更新并返回 `true`。
+fn reconcile_tray_recording_state(
+    record_active: &mut bool,
+    state: &mut MenuState,
+    active: bool,
+) -> bool {
+    if *record_active == active && state.recording_active == active {
+        return false;
+    }
+    *record_active = active;
+    state.recording_active = active;
+    true
 }
 
-impl TempEscapeHotkey {
-    fn register() -> Option<Self> {
-        let manager = match global_hotkey::GlobalHotKeyManager::new() {
-            Ok(manager) => manager,
-            Err(error) => {
-                log::warn!("temporary delay escape hotkey manager unavailable: {error}");
-                return None;
-            }
-        };
-        let hotkey =
-            global_hotkey::hotkey::HotKey::new(None, global_hotkey::hotkey::Code::Escape);
-        if let Err(error) = manager.register(hotkey) {
-            log::warn!("temporary delay escape hotkey registration failed: {error}");
-            return None;
-        }
-        Some(Self { manager, hotkey })
+/// 取消尚未开始采集的录屏会话（Ready / Countdown），释放会话槽位、HUD 上下文与暂存预览。
+fn cancel_pre_capture_recording_session() {
+    if let Some(recording) =
+        crate::capture::session::take_recording_session(&crate::capture::CaptureHost)
+    {
+        recording.cancel();
     }
-
-    fn id(&self) -> u32 {
-        self.hotkey.id()
-    }
-}
-
-impl Drop for TempEscapeHotkey {
-    fn drop(&mut self) {
-        if let Err(error) = self.manager.unregister(self.hotkey) {
-            log::warn!("temporary delay escape hotkey unregister failed: {error}");
-        }
+    crate::ui::record::clear_hud_context();
+    if let Some(output) = crate::ui::record::take_parked_preview() {
+        crate::record::discard_recording(&output);
     }
 }
 
@@ -625,10 +614,10 @@ struct NativeApp {
     proxy: EventLoopProxy<NativeEvent>,
     manager: WindowManager,
     hotkeys: hotkeys::NativeHotkeys,
-    /// 延时倒计时活跃期间注册的会话级临时 Escape 热键，退出/取消后立即注销。
-    delay_escape: Option<TempEscapeHotkey>,
-    /// 录屏 3-2-1 倒计时期间注册的会话级临时 Escape 热键，离开倒计时立即注销。
-    record_escape: Option<TempEscapeHotkey>,
+    /// 延时倒计时活跃期间经共享 `NativeHotkeys` 注册的临时 Escape 热键，退出/取消后立即注销。
+    delay_escape: Option<global_hotkey::hotkey::HotKey>,
+    /// 录屏 3-2-1 倒计时期间经共享 `NativeHotkeys` 注册的临时 Escape 热键，离开倒计时立即注销。
+    record_escape: Option<global_hotkey::hotkey::HotKey>,
     renderers: BTreeMap<WindowKey, WindowRenderer>,
     views: BTreeMap<WindowKey, WindowView>,
     window_keys: HashMap<WindowId, WindowKey>,
@@ -898,8 +887,10 @@ impl NativeApp {
             .collect();
         crate::host::set_native_monitors(monitor_geoms);
         // 录屏状态以核心会话为准：开始/停止控制条后托盘同步切换「停止并保存」。
-        state.recording_active =
+        let recording_active =
             crate::capture::session::recording_active(&crate::capture::CaptureHost);
+        self.record_active = recording_active;
+        state.recording_active = recording_active;
         state.click_through = crate::pin::has_click_through();
         state.has_closed_pins = crate::pin::has_closed_pins();
         state.pin_count = crate::pin::native_pin_count();
@@ -959,8 +950,10 @@ impl NativeApp {
         let previous = menu::state();
         let mut state = MenuState::from_settings(&self.settings);
         state.monitors = previous.monitors;
-        state.recording_active =
+        let recording_active =
             crate::capture::session::recording_active(&crate::capture::CaptureHost);
+        self.record_active = recording_active;
+        state.recording_active = recording_active;
         state.click_through = crate::pin::has_click_through();
         state.has_closed_pins = crate::pin::has_closed_pins();
         state.pin_count = crate::pin::native_pin_count();
@@ -973,14 +966,18 @@ impl NativeApp {
         }
     }
 
-    /// 录屏开始/结束时即时切换托盘「停止并保存」项，不等下一次显示器轮询。
-    fn refresh_tray_recording(&mut self, active: bool) {
+    /// 将托盘录制状态（红点图标、提示与菜单项）与核心录屏会话对齐；状态变更时返回 `true`。
+    fn sync_tray_recording_state(&mut self) -> bool {
+        let active = crate::capture::session::recording_active(&crate::capture::CaptureHost);
         let mut state = menu::state();
-        state.recording_active = active;
+        if !reconcile_tray_recording_state(&mut self.record_active, &mut state, active) {
+            return false;
+        }
         menu::set_state(state.clone());
         if let Some(Err(error)) = self.tray.as_ref().map(|tray| tray.refresh(&state)) {
             self.report_tray_unavailable(error);
         }
+        true
     }
 
     fn apply_hotkeys(&mut self) {
@@ -1024,7 +1021,10 @@ impl NativeApp {
         }
         if let Some(toast) = crate::updates::take_pending_toast() {
             if !self.is_about_card_visible() {
-                self.handle_app_event(event_loop, AppEvent::Toast(toast));
+                self.show_toast_payload(
+                    event_loop,
+                    super::toast::ToastPayload::new(toast, super::toast::ToastTone::Danger),
+                );
             }
         }
         let next_known = crate::updates::known_update_snapshot().map(|known| known.version);
@@ -1820,6 +1820,9 @@ impl NativeApp {
         }
         if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay) {
             self.disarm_record_escape();
+            if self.sync_tray_recording_state() && key == WindowKey::RecordOverlay {
+                self.request_redraw(WindowKey::RecordControl);
+            }
         }
         #[cfg(target_os = "macos")]
         if key == WindowKey::Scroll {
@@ -1975,11 +1978,7 @@ impl NativeApp {
         let phase = status.as_ref().map(|item| item.phase);
         self.sync_record_escape(phase);
         self.sync_record_overlay_hittest(phase);
-        let active = status.is_some();
-        if active != self.record_active {
-            self.record_active = active;
-            self.refresh_tray_recording(active);
-        }
+        self.sync_tray_recording_state();
         let pending = crate::ui::record::pending_views(&crate::record::pending_recordings());
         let settings = self.settings.recording;
         let interactive = self.record_interactive;
@@ -2051,8 +2050,7 @@ impl NativeApp {
             }
             _ => {}
         }
-        self.record_active = false;
-        self.refresh_tray_recording(false);
+        self.sync_tray_recording_state();
         self.request_redraw(WindowKey::RecordControl);
     }
 
@@ -2084,6 +2082,7 @@ impl NativeApp {
         .unwrap_or((None, None, Vec::new()));
         self.sync_record_escape(phase);
         self.sync_record_overlay_hittest(phase);
+        self.sync_tray_recording_state();
         let interactive = self.record_interactive;
         let capture_protected = window_effects::content_protection_supported();
         let Some(view) = self.views.get_mut(&key).and_then(WindowView::record_border) else {
@@ -2235,6 +2234,7 @@ impl NativeApp {
                     } else {
                         self.record_note(i18n::t("error.record.not_running"), true);
                     }
+                    self.sync_tray_recording_state();
                 }
                 RecordCommand::DiscardPreview => {
                     let parked = crate::ui::record::take_parked_preview().or_else(|| {
@@ -2256,6 +2256,7 @@ impl NativeApp {
                         view.clear_preview();
                         view.clear_notice();
                     }
+                    self.sync_tray_recording_state();
                     self.close_record_if_idle(event_loop);
                 }
                 RecordCommand::RetrySave(path) => {
@@ -2279,8 +2280,7 @@ impl NativeApp {
                 RecordCommand::Close => {
                     self.disarm_record_escape();
                     self.set_record_annotating(false);
-                    self.close_window(event_loop, WindowKey::RecordOverlay);
-                    self.close_window(event_loop, WindowKey::RecordControl);
+                    self.close_record_windows(event_loop);
                 }
             }
         }
@@ -2392,15 +2392,7 @@ impl NativeApp {
             Some(crate::record::RecordingPhase::Ready)
                 | Some(crate::record::RecordingPhase::Countdown)
         ) {
-            if let Some(recording) =
-                crate::capture::session::take_recording_session(&crate::capture::CaptureHost)
-            {
-                recording.cancel();
-            }
-            crate::ui::record::clear_hud_context();
-            if let Some(output) = crate::ui::record::take_parked_preview() {
-                crate::record::discard_recording(&output);
-            }
+            cancel_pre_capture_recording_session();
             if let Some(view) = self
                 .views
                 .get_mut(&WindowKey::RecordControl)
@@ -2408,10 +2400,12 @@ impl NativeApp {
             {
                 view.clear_preview();
             }
+            self.sync_tray_recording_state();
             self.close_record_windows(event_loop);
             return;
         }
         if phase.is_none() {
+            self.sync_tray_recording_state();
             self.record_note(i18n::t("error.record.not_running"), true);
             return;
         }
@@ -2623,6 +2617,7 @@ impl NativeApp {
     }
 
     fn close_record_windows(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_tray_recording_state();
         self.close_window(event_loop, WindowKey::RecordOverlay);
         self.close_window(event_loop, WindowKey::RecordControl);
     }
@@ -4384,8 +4379,10 @@ impl NativeApp {
         let previous = menu::state();
         let mut state = MenuState::from_settings(&self.settings);
         state.monitors = previous.monitors;
-        state.recording_active =
+        let recording_active =
             crate::capture::session::recording_active(&crate::capture::CaptureHost);
+        self.record_active = recording_active;
+        state.recording_active = recording_active;
         state.click_through = crate::pin::has_click_through();
         state.has_closed_pins = crate::pin::has_closed_pins();
         state.pin_count = crate::pin::native_pin_count();
@@ -5031,6 +5028,9 @@ impl NativeApp {
                 self.poll_history_jobs(event_loop);
                 self.pump_feedback_requests(event_loop);
                 self.sync_update_state(event_loop);
+                if self.sync_tray_recording_state() {
+                    self.request_redraw(WindowKey::RecordControl);
+                }
             }
             UiCommand::Event(event) => self.handle_app_event(event_loop, event),
             UiCommand::ShowToast(payload) => self.show_toast_payload(event_loop, payload),
@@ -5090,24 +5090,42 @@ impl NativeApp {
         }
     }
 
+    fn escape_hotkey() -> global_hotkey::hotkey::HotKey {
+        global_hotkey::hotkey::HotKey::new(None, global_hotkey::hotkey::Code::Escape)
+    }
+
     fn arm_delay_escape(&mut self) {
         if self.delay_escape.is_none() {
-            self.delay_escape = TempEscapeHotkey::register();
+            match self.hotkeys.register_temp(Self::escape_hotkey()) {
+                Ok(hotkey) => self.delay_escape = Some(hotkey),
+                Err(error) => {
+                    log::warn!("temporary delay escape hotkey registration failed: {error}");
+                }
+            }
         }
     }
 
     fn disarm_delay_escape(&mut self) {
-        self.delay_escape = None;
+        if let Some(hotkey) = self.delay_escape.take() {
+            self.hotkeys.unregister_temp(hotkey);
+        }
     }
 
     fn arm_record_escape(&mut self) {
         if self.record_escape.is_none() {
-            self.record_escape = TempEscapeHotkey::register();
+            match self.hotkeys.register_temp(Self::escape_hotkey()) {
+                Ok(hotkey) => self.record_escape = Some(hotkey),
+                Err(error) => {
+                    log::warn!("temporary record escape hotkey registration failed: {error}");
+                }
+            }
         }
     }
 
     fn disarm_record_escape(&mut self) {
-        self.record_escape = None;
+        if let Some(hotkey) = self.record_escape.take() {
+            self.hotkeys.unregister_temp(hotkey);
+        }
     }
 
     /// 取走抓取宿主投递的延时/失败窗请求。两者都不带自己的计时线程，
@@ -5640,6 +5658,9 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
                 if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay) {
                     self.disarm_record_escape();
+                    if self.sync_tray_recording_state() && key == WindowKey::RecordOverlay {
+                        self.request_redraw(WindowKey::RecordControl);
+                    }
                 }
                 if key == WindowKey::Scroll {
                     crate::capture::scroll::handle_window_destroyed(&crate::capture::CaptureHost);
@@ -5827,6 +5848,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.disarm_delay_escape();
         self.disarm_record_escape();
+        self.hotkeys.unregister_all_temp();
         self.hotkeys.unregister_active();
         crate::capture::scroll::shutdown(&crate::capture::CaptureHost);
         self.tray = None;
@@ -7277,5 +7299,131 @@ mod tests {
             ),
             None
         );
+    }
+
+    struct StaticFrameSource {
+        monitor: crate::capture::geometry::MonitorGeom,
+    }
+
+    impl crate::record::FrameSource for StaticFrameSource {
+        fn capture(
+            &mut self,
+        ) -> Result<crate::capture::buffer::Frame, crate::capture::error::CaptureError> {
+            Ok(crate::capture::buffer::Frame {
+                width: self.monitor.physical_width,
+                height: self.monitor.physical_height,
+                rgba: vec![0; (self.monitor.physical_width * self.monitor.physical_height * 4) as usize],
+                scale: self.monitor.scale,
+            })
+        }
+
+        fn monitor_geometry(&self) -> Option<crate::capture::geometry::MonitorGeom> {
+            Some(self.monitor.clone())
+        }
+    }
+
+    fn tray_menu_has_id(nodes: &[crate::system::menu::MenuNode], target_id: &str) -> bool {
+        nodes.iter().any(|node| match node {
+            crate::system::menu::MenuNode::Item(item) => item.id == target_id,
+            crate::system::menu::MenuNode::Submenu(sub) => tray_menu_has_id(&sub.items, target_id),
+            crate::system::menu::MenuNode::Separator => false,
+        })
+    }
+
+    #[test]
+    fn cancelling_ready_and_countdown_recording_resets_record_active_and_restores_idle_menu() {
+        use crate::capture::{session, CaptureHost};
+        use crate::record::{RecordConfig, RecordFormat, RecordRegion, RecordingPhase, RecordingSession};
+        use crate::system::menu::{tray_menu, RECORDING_ID, RECORDING_STOP_ID};
+
+        // 清空可能残留的全局录制会话。
+        if let Some(prev) = session::take_recording_session(&CaptureHost) {
+            prev.cancel();
+        }
+
+        let monitor =
+            crate::capture::geometry::MonitorGeom::from_physical("test", 0, 0, 1280, 720, 1.0);
+        let region = RecordRegion::new(100, 100, 320, 240);
+        let config = RecordConfig {
+            format: RecordFormat::Gif,
+            fps: 10,
+            max_duration_ms: 60_000,
+            ..RecordConfig::default()
+        };
+
+        for enter_countdown in [false, true] {
+            let recording = RecordingSession::start_ready_native(
+                region,
+                config,
+                StaticFrameSource {
+                    monitor: monitor.clone(),
+                },
+            )
+            .expect("ready session starts");
+            if enter_countdown {
+                let status = recording.begin().expect("enters countdown");
+                assert_eq!(status.phase, RecordingPhase::Countdown);
+            } else {
+                assert_eq!(recording.status().phase, RecordingPhase::Ready);
+            }
+
+            assert!(session::install_recording(&CaptureHost, recording));
+            assert!(session::recording_active(&CaptureHost));
+
+            let mut record_active = false;
+            let mut state = MenuState {
+                recording_enabled: true,
+                ..MenuState::default()
+            };
+
+            // 模拟进入 Ready/Countdown 时 sync_record_view 打开录制态红点与「停止录屏」菜单。
+            assert!(reconcile_tray_recording_state(
+                &mut record_active,
+                &mut state,
+                session::recording_active(&CaptureHost),
+            ));
+            assert!(record_active);
+            assert!(state.recording_active);
+            let active_menu = tray_menu(&state);
+            assert!(tray_menu_has_id(&active_menu, RECORDING_STOP_ID));
+            assert!(!tray_menu_has_id(&active_menu, RECORDING_ID));
+
+            // 幂等校验：状态未变时不重复刷新。
+            assert!(!reconcile_tray_recording_state(
+                &mut record_active,
+                &mut state,
+                session::recording_active(&CaptureHost),
+            ));
+
+            // 模拟 Esc / Cancel / CloseRequested / 托盘停止 取消 Ready 或 Countdown 会话。
+            cancel_pre_capture_recording_session();
+            assert!(!session::recording_active(&CaptureHost));
+
+            assert!(reconcile_tray_recording_state(
+                &mut record_active,
+                &mut state,
+                session::recording_active(&CaptureHost),
+            ));
+            assert!(!record_active);
+            assert!(!state.recording_active);
+
+            let idle_menu = tray_menu(&state);
+            assert!(tray_menu_has_id(&idle_menu, RECORDING_ID));
+            assert!(!tray_menu_has_id(&idle_menu, RECORDING_STOP_ID));
+        }
+    }
+
+    #[test]
+    fn reconcile_tray_recording_state_heals_drift_between_mirror_and_menu_state() {
+        let mut record_active = false;
+        let mut state = MenuState {
+            recording_enabled: true,
+            recording_active: true,
+            ..MenuState::default()
+        };
+        assert!(reconcile_tray_recording_state(&mut record_active, &mut state, false));
+        assert!(!record_active);
+        assert!(!state.recording_active);
+        assert!(!reconcile_tray_recording_state(&mut record_active, &mut state, false));
     }
 }

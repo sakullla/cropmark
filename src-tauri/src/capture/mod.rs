@@ -153,18 +153,29 @@ async fn stop_recording_inner(host: CaptureHost) {
     let output = match stopped {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => {
-            ui::show_toast(&host, &error.user_message());
-            host.refresh_tray();
+            report_stop_recording_error(&host, &error.user_message());
             return;
         }
         Err(_) => {
             ui::show_toast_key(&host, "error.record.thread");
-            host.refresh_tray();
+            notify_tray_recording_changed(&host);
             return;
         }
     };
     // 托盘停止和满时自动停止都先在控制条里播放,不立刻写入保存目录。
     crate::host::present_recording_preview(output);
+}
+
+fn report_stop_recording_error(host: &CaptureHost, message: &str) {
+    ui::show_toast_with_tone(host, message, ui::ToastTone::Danger);
+    notify_tray_recording_changed(host);
+}
+
+fn notify_tray_recording_changed(host: &CaptureHost) {
+    host.refresh_tray();
+    if let Some(dispatch) = crate::host::native_dispatch() {
+        let _ = dispatch.dispatch(crate::ui::dispatch::UiCommand::Task(Box::new(|| {})));
+    }
 }
 
 fn begin_with_target(
@@ -213,5 +224,25 @@ pub fn open_pin_ocr_preview(host: &impl HostArg, frame: Frame) -> Result<(), Cap
 impl From<CaptureError> for String {
     fn from(value: CaptureError) -> Self {
         value.user_message()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_recording_error_emits_explicit_danger_toast() {
+        let (_, commands) = crate::host::record_dispatched_commands_on_current_thread(|| {
+            report_stop_recording_error(&CaptureHost, "muxer closed unexpectedly");
+        });
+        assert!(
+            commands.iter().any(|cmd| {
+                cmd.contains("ShowToast")
+                    && cmd.contains("muxer closed unexpectedly")
+                    && cmd.contains("tone: Danger")
+            }),
+            "stop_recording_inner error must use explicit ToastTone::Danger, got {commands:?}"
+        );
     }
 }

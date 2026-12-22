@@ -49,6 +49,8 @@ pub fn effective_fullscreen_target(
 pub struct CaptureRuntime {
     inner: Mutex<Option<ActiveSession>>,
     last_error: Mutex<Option<CaptureError>>,
+    /// R8: 最近一次失败抓取是否来自「直接区域 OCR」，供错误窗重试精确恢复 `direct_ocr`。
+    last_error_direct_ocr: AtomicBool,
     /// R3:活动录制会话。选区入口启动;托盘(停止/保存)与后续录制 HUD 消费,
     /// 同一时间最多一个。
     recording: Mutex<Option<crate::record::RecordingSession>>,
@@ -67,6 +69,7 @@ impl Default for CaptureRuntime {
         Self {
             inner: Mutex::new(None),
             last_error: Mutex::new(None),
+            last_error_direct_ocr: AtomicBool::new(false),
             recording: Mutex::new(None),
         }
     }
@@ -340,7 +343,7 @@ fn begin_inner(
                 if error.retry.is_none() {
                     error.retry = Some(fallback_retry);
                 }
-                let _ = finish_error(&app, error);
+                let _ = finish_error_with_direct_ocr(&app, error, direct_ocr);
             }
         }
     });
@@ -364,8 +367,27 @@ pub fn begin_last_region(app: &CaptureHost, delay_ms: u64) {
     });
 }
 
-/// 按失败前保留的上下文重新发起抓取（R9 错误恢复闭环）。
+fn retry_should_use_direct_ocr(request: &super::error::RetryRequest, direct_ocr: bool) -> bool {
+    direct_ocr
+        && matches!(
+            request,
+            super::error::RetryRequest::Capture {
+                mode: CaptureMode::Region,
+                target: FullscreenTarget::Pointer,
+                ..
+            }
+        )
+}
+
+/// 按失败前保留的上下文重新发起抓取（R9 错误恢复闭环，保留 Direct OCR 语义）。
 pub fn retry(app: &CaptureHost, request: super::error::RetryRequest) {
+    let direct_ocr = take_last_error_direct_ocr(app);
+    if retry_should_use_direct_ocr(&request, direct_ocr) {
+        if let super::error::RetryRequest::Capture { delay_ms, .. } = request {
+            begin_direct_ocr(app, delay_ms);
+            return;
+        }
+    }
     match request {
         super::error::RetryRequest::Capture {
             mode,
@@ -3938,18 +3960,27 @@ pub fn last_error(_app: &CaptureHost) -> Option<CaptureError> {
     error.map(|error| error.localized())
 }
 
-fn finish_error(app: &CaptureHost, mut error: CaptureError) -> Result<(), CaptureError> {
+fn finish_error(app: &CaptureHost, error: CaptureError) -> Result<(), CaptureError> {
+    finish_error_with_direct_ocr(app, error, false)
+}
+
+fn finish_error_with_direct_ocr(
+    app: &CaptureHost,
+    mut error: CaptureError,
+    fallback_direct_ocr: bool,
+) -> Result<(), CaptureError> {
     // 取消不是失败:取消路径已经恢复表面并释放槽位,不再弹错误窗。
     if error.is_cancelled() {
         return Ok(());
     }
-    let (restore, retry) = with_session(app, |session| {
+    let (restore, retry, session_direct_ocr) = with_session(app, |session| {
         let restore = session
             .as_ref()
             .map(|current| current.hide.restore_on_cancel())
             .unwrap_or_default();
         let retry = session.as_ref().map(ActiveSession::retry_request);
-        (restore, retry)
+        let direct_ocr = session.as_ref().is_some_and(|current| current.direct_ocr);
+        (restore, retry, direct_ocr)
     });
     if error.retry.is_none() {
         error.retry = retry;
@@ -3963,6 +3994,7 @@ fn finish_error(app: &CaptureHost, mut error: CaptureError) -> Result<(), Captur
     host::restore_pins();
     with_session_mut(app, |session| *session = None);
     set_last_error(app, Some(error.clone()));
+    set_last_error_direct_ocr(app, session_direct_ocr || fallback_direct_ocr);
     log::warn!("capture failed kind={:?}", error.kind);
     let opened = ui::open_error(app, &error);
     if capture_timing_enabled() {
@@ -4419,7 +4451,22 @@ fn with_session_mut<R>(_app: &CaptureHost, f: impl FnOnce(&mut Option<ActiveSess
 
 fn set_last_error(_app: &CaptureHost, error: Option<CaptureError>) {
     let runtime = capture_runtime();
+    if error.is_none() {
+        runtime.last_error_direct_ocr.store(false, Ordering::Release);
+    }
     *lock(&runtime.last_error) = error;
+}
+
+fn set_last_error_direct_ocr(_app: &CaptureHost, direct_ocr: bool) {
+    capture_runtime()
+        .last_error_direct_ocr
+        .store(direct_ocr, Ordering::Release);
+}
+
+fn take_last_error_direct_ocr(_app: &CaptureHost) -> bool {
+    capture_runtime()
+        .last_error_direct_ocr
+        .swap(false, Ordering::AcqRel)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -6052,6 +6099,57 @@ mod tests {
             session.retry_request(),
             super::super::error::RetryRequest::LastRegion { delay_ms: 3000 }
         );
+    }
+
+    #[test]
+    fn finish_error_preserves_direct_ocr_flag_for_retry_and_clears_on_reset() {
+        let _guard = GLOBAL_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut session = ActiveSession::new(CaptureMode::Region, 1500, Instant::now());
+        session.direct_ocr = true;
+        with_session_mut(&CaptureHost, |slot| *slot = Some(session));
+        set_last_error(&CaptureHost, None);
+
+        let _ = finish_error(&CaptureHost, CaptureError::api("error.capture.api"));
+        let retry = last_error(&CaptureHost)
+            .and_then(|err| err.retry)
+            .expect("direct_ocr error carries retry request");
+        assert!(retry_should_use_direct_ocr(
+            &retry,
+            take_last_error_direct_ocr(&CaptureHost)
+        ));
+        // 消费一次后归零，不污染后续重试。
+        assert!(!take_last_error_direct_ocr(&CaptureHost));
+
+        // 即使会话尚未建立（try_begin 阶段失败），fallback_direct_ocr 也能保留 direct_ocr 标记。
+        let _ = finish_error_with_direct_ocr(
+            &CaptureHost,
+            CaptureError::api("error.capture.api"),
+            true,
+        );
+        assert!(retry_should_use_direct_ocr(
+            &super::super::error::RetryRequest::Capture {
+                mode: CaptureMode::Region,
+                delay_ms: 0,
+                target: FullscreenTarget::Pointer,
+            },
+            take_last_error_direct_ocr(&CaptureHost)
+        ));
+
+        // 普通区域失败与 LastRegion 重试均不得误触发 direct_ocr。
+        let _ = finish_error(&CaptureHost, CaptureError::api("error.capture.api"));
+        assert!(!take_last_error_direct_ocr(&CaptureHost));
+        assert!(!retry_should_use_direct_ocr(
+            &super::super::error::RetryRequest::LastRegion { delay_ms: 0 },
+            true
+        ));
+
+        // 新抓取清空 last_error 时同步清空 direct_ocr 标记。
+        set_last_error_direct_ocr(&CaptureHost, true);
+        set_last_error(&CaptureHost, None);
+        assert!(!take_last_error_direct_ocr(&CaptureHost));
+        let _ = crate::ui::error::take_request();
     }
 
     #[test]

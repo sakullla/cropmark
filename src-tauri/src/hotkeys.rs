@@ -522,6 +522,45 @@ pub fn finalize_plan(
 pub struct NativeHotkeys {
     manager: Option<GlobalHotKeyManager>,
     active: Vec<(HotKey, HotkeyTarget)>,
+    temp: Vec<(HotKey, usize)>,
+}
+
+fn register_temp_with(
+    temp: &mut Vec<(HotKey, usize)>,
+    hotkey: HotKey,
+    register: impl FnOnce(HotKey) -> Result<(), String>,
+) -> Result<HotKey, String> {
+    if let Some((_, count)) = temp
+        .iter_mut()
+        .find(|(existing, _)| existing.id() == hotkey.id())
+    {
+        *count += 1;
+        return Ok(hotkey);
+    }
+    register(hotkey)?;
+    temp.push((hotkey, 1));
+    Ok(hotkey)
+}
+
+fn unregister_temp_with(
+    temp: &mut Vec<(HotKey, usize)>,
+    hotkey: HotKey,
+    unregister: impl FnOnce(HotKey) -> Result<(), String>,
+) {
+    let Some(index) = temp
+        .iter()
+        .position(|(existing, _)| existing.id() == hotkey.id())
+    else {
+        return;
+    };
+    if temp[index].1 > 1 {
+        temp[index].1 -= 1;
+        return;
+    }
+    let (key, _) = temp.remove(index);
+    if let Err(error) = unregister(key) {
+        log::warn!("temporary global hotkey unregister failed: {error}");
+    }
 }
 
 impl NativeHotkeys {
@@ -541,14 +580,46 @@ impl NativeHotkeys {
             .map(|(_, target)| *target)
     }
 
-    pub fn apply(&mut self, hotkeys: &Hotkeys) -> HotkeyErrors {
-        self.unregister_active();
+    fn ensure_manager(&mut self) -> Result<(), String> {
         if self.manager.is_none() {
             match GlobalHotKeyManager::new() {
                 Ok(manager) => self.manager = Some(manager),
-                Err(error) => log::warn!("global hotkey manager unavailable: {error}"),
+                Err(error) => {
+                    log::warn!("global hotkey manager unavailable: {error}");
+                    return Err(error.to_string());
+                }
             }
         }
+        Ok(())
+    }
+
+    /// 复用已有 `GlobalHotKeyManager` 注册会话级临时热键（如倒计时期间的 Escape），
+    /// 避免在 Linux 额外派生 X11 线程或在 macOS 重复安装 Carbon 事件处理器。
+    pub fn register_temp(&mut self, hotkey: HotKey) -> Result<HotKey, String> {
+        self.ensure_manager()?;
+        let manager = self.manager.as_ref();
+        register_temp_with(&mut self.temp, hotkey, |key| {
+            manager
+                .ok_or_else(|| "global hotkey manager unavailable".to_owned())?
+                .register(key)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    pub fn unregister_temp(&mut self, hotkey: HotKey) {
+        let manager = self.manager.as_ref();
+        unregister_temp_with(&mut self.temp, hotkey, |key| {
+            if let Some(manager) = manager {
+                manager.unregister(key).map_err(|error| error.to_string())
+            } else {
+                Ok(())
+            }
+        });
+    }
+
+    pub fn apply(&mut self, hotkeys: &Hotkeys) -> HotkeyErrors {
+        self.unregister_active();
+        let _ = self.ensure_manager();
         let manager = self.manager.as_ref();
         let errors = finalize_plan(plan_bindings(hotkeys), |key, target| {
             manager
@@ -570,6 +641,18 @@ impl NativeHotkeys {
                     log::warn!("global hotkey unregister failed: {error}");
                 }
             }
+        }
+    }
+
+    pub fn unregister_all_temp(&mut self) {
+        if let Some(manager) = &self.manager {
+            for (key, _) in self.temp.drain(..) {
+                if let Err(error) = manager.unregister(key) {
+                    log::warn!("temporary global hotkey unregister failed: {error}");
+                }
+            }
+        } else {
+            self.temp.clear();
         }
     }
 }
@@ -1039,5 +1122,54 @@ mod tests {
         assert!(plan
             .iter()
             .any(|item| item.target == HotkeyTarget::Recording && item.error.is_none()));
+    }
+
+    #[test]
+    fn temp_hotkey_refcounts_shared_registration_without_duplicate_os_calls() {
+        let mut temp = Vec::new();
+        let esc = HotKey::new(None, Code::Escape);
+        let mut register_calls = 0usize;
+        let mut unregister_calls = 0usize;
+
+        // 首次注册调用底层注册一次。
+        register_temp_with(&mut temp, esc, |_| {
+            register_calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(register_calls, 1);
+        assert_eq!(temp.len(), 1);
+
+        // 重叠注册（如延时与录屏倒计时复用同一键）仅增加引用计数，不重复向 OS 注册。
+        register_temp_with(&mut temp, esc, |_| {
+            register_calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(register_calls, 1);
+        assert_eq!(temp[0].1, 2);
+
+        // 首次注销只递减计数，保持 OS 注册。
+        unregister_temp_with(&mut temp, esc, |_| {
+            unregister_calls += 1;
+            Ok(())
+        });
+        assert_eq!(unregister_calls, 0);
+        assert_eq!(temp[0].1, 1);
+
+        // 最后一次注销才调用底层注销并清空。
+        unregister_temp_with(&mut temp, esc, |_| {
+            unregister_calls += 1;
+            Ok(())
+        });
+        assert_eq!(unregister_calls, 1);
+        assert!(temp.is_empty());
+
+        // 幂等：再次注销为 no-op。
+        unregister_temp_with(&mut temp, esc, |_| {
+            unregister_calls += 1;
+            Ok(())
+        });
+        assert_eq!(unregister_calls, 1);
     }
 }
