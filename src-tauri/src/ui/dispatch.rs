@@ -40,6 +40,8 @@ pub enum UiCommand {
     },
     /// R2: 截屏前彻底隐藏当前可见贴图（与用户主动隐藏隔离），结束/取消后恢复可见与置顶态。
     PinCaptureHide(bool),
+    /// R6: 长截图状态或实时缩略图发生变化，事件驱动唤醒 Scroll 控制窗（消除静态态 100ms 空转）。
+    ScrollStatusChanged,
     Quit,
 }
 
@@ -62,6 +64,7 @@ impl fmt::Debug for UiCommand {
                 .field("on_top", on_top)
                 .finish(),
             Self::PinCaptureHide(hide) => formatter.debug_tuple("PinCaptureHide").field(hide).finish(),
+            Self::ScrollStatusChanged => formatter.write_str("ScrollStatusChanged"),
             Self::PinRetained => formatter.write_str("PinRetained"),
             Self::Quit => formatter.write_str("Quit"),
         }
@@ -252,6 +255,10 @@ mod tests {
         assert_eq!(
             format!("{:?}", UiCommand::PinCaptureHide(false)),
             "PinCaptureHide(false)"
+        );
+        assert_eq!(
+            format!("{:?}", UiCommand::ScrollStatusChanged),
+            "ScrollStatusChanged"
         );
         let task: UiTask = Box::new(|| {});
         assert_eq!(format!("{:?}", UiCommand::Task(task)), "Task(..)");

@@ -5,11 +5,12 @@
 //! [`ScrollCommand`]。视图不直接调用命令函数，因此可以用 `egui_kittest`
 //! 无头覆盖方向单选、开始/回退/完成/取消、状态、进度与错误文案。
 
-use egui::{CornerRadius, FontId, Frame, Id, Margin, RichText, Stroke, Ui, Vec2};
+use egui::{CornerRadius, CursorIcon, FontId, Frame, Id, Margin, RichText, Sense, Stroke, Ui, Vec2};
 
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
-use crate::capture::scroll::{self, CaptureAxis, ScrollStatus};
+use crate::capture::scroll::{self, CaptureAxis, ScrollPreviewThumbnail, ScrollStatus};
 use crate::i18n;
 
 use super::design::{self, BadgeTone};
@@ -26,6 +27,8 @@ pub enum ScrollCommand {
     Finish,
     Cancel,
     SetAxis(CaptureAxis),
+    /// 用户拖动长截图控制卡标题区移动窗口位置。
+    StartDrag,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -72,6 +75,10 @@ pub struct ScrollView {
     status: Option<ScrollStatus>,
     axis: CaptureAxis,
     notice: Option<ScrollNotice>,
+    /// 实时降采样拼接缩略图快照。
+    preview: Option<ScrollPreviewThumbnail>,
+    /// 对应的 GPU 纹理缓存 `(revision, TextureHandle)`。
+    preview_texture: Option<(u64, egui::TextureHandle)>,
     /// 控制窗首次拿到状态后通知核心开始自动滚动计时；只发一次。
     ready_signal: bool,
     focused: Option<Id>,
@@ -86,6 +93,8 @@ impl Default for ScrollView {
             status: None,
             axis: CaptureAxis::Vertical,
             notice: None,
+            preview: None,
+            preview_texture: None,
             ready_signal: false,
             focused: None,
             dirty: true,
@@ -121,7 +130,7 @@ impl ScrollView {
         i18n::tp(key, params)
     }
 
-    /// 核心状态快照（运行时每帧灌入；测试可显式设置）。
+    /// 核心状态快照（运行时按事件驱动灌入；测试可显式设置）。
     pub fn apply_status(&mut self, status: Option<ScrollStatus>) {
         if let Some(status) = status.as_ref() {
             self.axis = status.axis;
@@ -129,9 +138,36 @@ impl ScrollView {
             if self.status.is_none() {
                 self.ready_signal = true;
             }
+        } else {
+            self.preview = None;
+            self.preview_texture = None;
         }
-        self.status = status;
+        if self.status != status {
+            self.status = status;
+            self.dirty = true;
+        }
+    }
+
+    /// 应用新的实时拼接缩略图（仅版本号变化时更新并触发重绘）。
+    pub fn apply_preview(&mut self, preview: Option<ScrollPreviewThumbnail>) {
+        let incoming_rev = preview.as_ref().map(|item| item.revision);
+        let current_rev = self.preview.as_ref().map(|item| item.revision);
+        if incoming_rev == current_rev && preview.is_some() == self.preview.is_some() {
+            return;
+        }
+        if preview.is_none() {
+            self.preview_texture = None;
+        }
+        self.preview = preview;
         self.dirty = true;
+    }
+
+    pub fn preview_revision(&self) -> u64 {
+        self.preview.as_ref().map(|item| item.revision).unwrap_or(0)
+    }
+
+    pub fn preview(&self) -> Option<&ScrollPreviewThumbnail> {
+        self.preview.as_ref()
     }
 
     pub fn status(&self) -> Option<&ScrollStatus> {
@@ -234,6 +270,12 @@ impl ScrollView {
     }
 }
 
+/// 控制窗的重绘周期：长截图控制卡已全面升级为 `UiCommand::ScrollStatusChanged`
+/// 事件驱动刷新，静态态（ready/limit/failed/unchanged）与运行态均零轮询空转。
+pub(crate) fn repaint_interval(_view: &ScrollView) -> Option<Duration> {
+    None
+}
+
 /// 画精简状态胶囊控制卡。返回用户动作；不修改核心状态且不抢占键盘焦点。
 pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
     let mut commands = Vec::new();
@@ -248,6 +290,30 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
 
     ui.spacing_mut().item_spacing.y = 6.0;
     ui.horizontal(|ui| {
+        // 顶部抓手：按住拖动即可自由移动长截图控制卡。
+        let (grip_rect, grip_resp) =
+            ui.allocate_exact_size(Vec2::new(14.0, 20.0), Sense::drag());
+        let grip_color = if grip_resp.hovered() || grip_resp.dragged() {
+            palette.ink
+        } else {
+            palette.muted
+        };
+        for row in 0..3 {
+            for col in 0..2 {
+                let cx = grip_rect.left() + 4.5 + col as f32 * 5.0;
+                let cy = grip_rect.top() + 5.0 + row as f32 * 5.0;
+                ui.painter()
+                    .circle_filled(egui::pos2(cx, cy), 1.25, grip_color);
+            }
+        }
+        if grip_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
+        if grip_resp.drag_started() {
+            commands.push(ScrollCommand::StartDrag);
+        }
+        grip_resp.on_hover_text(view.t("scroll.drag_hint"));
+
         design::panel_title(ui, "long", view.t("scroll.title"));
         if let Some(status) = &view.status {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -305,8 +371,8 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
             let state_name = view
                 .status
                 .as_ref()
-                .map(|status| status.state.as_str())
-                .unwrap_or("");
+                .map(|status| status.state.clone())
+                .unwrap_or_default();
             let is_failed = state_name == "failed"
                 || view.notice.as_ref().is_some_and(|notice| notice.is_error);
             let dot_color = if is_failed {
@@ -413,6 +479,54 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                         }
                     }
 
+                    if let Some(thumb) = view.preview.clone() {
+                        if thumb.width > 0
+                            && thumb.height > 0
+                            && thumb.rgba.len() >= (thumb.width as usize * thumb.height as usize * 4)
+                        {
+                            let needs_upload = view
+                                .preview_texture
+                                .as_ref()
+                                .is_none_or(|(rev, _)| *rev != thumb.revision);
+                            if needs_upload {
+                                let image = egui::ColorImage::from_rgba_unmultiplied(
+                                    [thumb.width as usize, thumb.height as usize],
+                                    &thumb.rgba[..thumb.width as usize * thumb.height as usize * 4],
+                                );
+                                let handle = ui.ctx().load_texture(
+                                    "cropmark-scroll-preview",
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                );
+                                view.preview_texture = Some((thumb.revision, handle));
+                            }
+                            if let Some((_, handle)) = view.preview_texture.as_ref() {
+                                let max_w = (ui.available_width() - 8.0).max(40.0);
+                                let max_h = 68.0_f32;
+                                let aspect = thumb.width as f32 / thumb.height as f32;
+                                let (draw_w, draw_h) = if max_w / max_h > aspect {
+                                    ((max_h * aspect).max(8.0), max_h)
+                                } else {
+                                    (max_w, (max_w / aspect).max(8.0))
+                                };
+                                Frame::new()
+                                    .fill(palette.card)
+                                    .stroke(Stroke::new(1.0, palette.line))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::same(3))
+                                    .show(ui, |ui| {
+                                        ui.centered_and_justified(|ui| {
+                                            ui.add(
+                                                egui::Image::from_texture(handle)
+                                                    .fit_to_exact_size(Vec2::new(draw_w, draw_h)),
+                                            )
+                                            .on_hover_text(view.t("scroll.preview.title"));
+                                        });
+                                    });
+                            }
+                        }
+                    }
+
                     if let Some(notice) = view.notice.as_ref() {
                         let color = if notice.is_error {
                             palette.danger
@@ -447,9 +561,8 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                     }
                 });
 
-            if view.status.is_some() {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(100));
+            if let Some(interval) = repaint_interval(view) {
+                ui.ctx().request_repaint_after(interval);
             }
         });
 

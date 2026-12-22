@@ -44,10 +44,18 @@ static HUD_CONTEXT: Mutex<Option<HudContext>> = Mutex::new(None);
 struct HudContext {
     region: crate::record::RecordRegion,
     monitor: crate::capture::geometry::MonitorGeom,
-    /// native chrome 规划后的捕获矩形：边框、工具行、提示与控制条都在它之外。
+    /// native chrome 规划后的捕获矩形：保留用户选区（仅偶数对齐）。
     capture: crate::record::RecordRegion,
+    /// 边框覆盖层窗口逻辑矩形 `(x, y, width, height)`（外扩紧贴捕获区外缘）。
+    overlay: (f64, f64, f64, f64),
+    /// 边框窗口四边到捕获区的逻辑内边距 `(left, top, right, bottom)`。
+    capture_insets: (f32, f32, f32, f32),
     /// 控制条逻辑屏幕矩形 `(x, y, width, height)`。
     control: (f64, f64, f64, f64),
+    /// 控制条是否因全屏/贴边不得不位于捕获区内部。
+    control_inside: bool,
+    /// 用户手动拖动控制条后记录的逻辑左上角位置，避免自动重定位覆盖偏移。
+    control_manual_pos: Option<(f64, f64)>,
 }
 
 fn parked_lock() -> MutexGuard<'static, Option<RecordingOutput>> {
@@ -83,33 +91,131 @@ pub fn clear_parked_preview() {
     }
 }
 
+fn build_hud_context(
+    region: crate::record::RecordRegion,
+    monitor: crate::capture::geometry::MonitorGeom,
+    control_manual_pos: Option<(f64, f64)>,
+) -> (HudContext, Option<native_chrome::NativeChromePlan>) {
+    let scale = if monitor.scale.is_finite() && monitor.scale > 0.0 {
+        monitor.scale
+    } else {
+        1.0
+    };
+    match native_chrome::plan(region, &monitor) {
+        Some(plan) => {
+            let overlay = screen_to_logical(plan.overlay, &monitor);
+            let control = screen_to_logical(plan.control, &monitor);
+            let capture_x = monitor.physical_x.saturating_add(plan.capture.x as i32);
+            let capture_y = monitor.physical_y.saturating_add(plan.capture.y as i32);
+            let pad_l = ((capture_x - plan.overlay.x).max(0) as f64 / scale) as f32;
+            let pad_t = ((capture_y - plan.overlay.y).max(0) as f64 / scale) as f32;
+            let pad_r = (((plan.overlay.x + plan.overlay.width)
+                - (capture_x + plan.capture.width as i32))
+                .max(0) as f64
+                / scale) as f32;
+            let pad_b = (((plan.overlay.y + plan.overlay.height)
+                - (capture_y + plan.capture.height as i32))
+                .max(0) as f64
+                / scale) as f32;
+            let ctx = HudContext {
+                region: plan.capture,
+                monitor,
+                capture: plan.capture,
+                overlay,
+                capture_insets: (pad_l, pad_t, pad_r, pad_b),
+                control,
+                control_inside: plan.control_inside,
+                control_manual_pos,
+            };
+            (ctx, Some(plan))
+        }
+        None => {
+            let overlay = (
+                (f64::from(monitor.physical_x) + f64::from(region.x)) / scale,
+                (f64::from(monitor.physical_y) + f64::from(region.y)) / scale,
+                f64::from(region.width) / scale,
+                f64::from(region.height) / scale,
+            );
+            let control = fallback_control_bounds(region, &monitor);
+            let ctx = HudContext {
+                region,
+                monitor,
+                capture: region,
+                overlay,
+                capture_insets: (0.0, 0.0, 0.0, 0.0),
+                control,
+                control_inside: false,
+                control_manual_pos,
+            };
+            (ctx, None)
+        }
+    }
+}
+
 /// 记录录制区域；`clear_hud_context` 在会话结束时收起边框。
 pub fn set_hud_context(
     region: crate::record::RecordRegion,
     monitor: crate::capture::geometry::MonitorGeom,
 ) {
-    let (capture, control) = match native_chrome::plan(region, &monitor) {
-        Some(plan) => (plan.capture, screen_to_logical(plan.control, &monitor)),
-        None => (region, fallback_control_bounds(region, &monitor)),
+    let (ctx, _) = build_hud_context(region, monitor, None);
+    *context_lock() = Some(ctx);
+}
+
+/// 就绪态拖移/缩放录制框后更新 HUD 上下文并重新规划外扩边框与控制条；
+/// 若用户已手动拖动过控制条，则保留其手动偏移位置。
+pub fn update_hud_region(
+    region: crate::record::RecordRegion,
+) -> Option<native_chrome::NativeChromePlan> {
+    let mut guard = context_lock();
+    let existing = guard.as_ref()?;
+    let monitor = existing.monitor.clone();
+    let manual = existing.control_manual_pos;
+    let clamped = clamp_region_to_monitor(region, &monitor)?;
+    let (ctx, plan) = build_hud_context(clamped, monitor, manual);
+    let plan = plan?;
+    *guard = Some(ctx);
+    Some(plan)
+}
+
+/// 记录用户手动拖动后的控制条逻辑左上角坐标。
+pub fn set_control_manual_position(pos: (f64, f64)) {
+    if let Some(context) = context_lock().as_mut() {
+        context.control_manual_pos = Some(pos);
+    }
+}
+
+/// 将目标录制矩形钳制到显示器物理像素边界内，保证最小尺寸与偶数像素对齐。
+pub fn clamp_region_to_monitor(
+    region: crate::record::RecordRegion,
+    monitor: &crate::capture::geometry::MonitorGeom,
+) -> Option<crate::record::RecordRegion> {
+    let mon_w = monitor.physical_width;
+    let mon_h = monitor.physical_height;
+    if mon_w < 2 || mon_h < 2 {
+        return None;
+    }
+    let scale = if monitor.scale.is_finite() && monitor.scale > 0.0 {
+        monitor.scale
+    } else {
+        1.0
     };
-    *context_lock() = Some(HudContext {
-        region,
-        monitor,
-        capture,
-        control,
-    });
+    let min_edge = ((32.0 * scale).round() as u32).max(16).min(mon_w).min(mon_h);
+    let width = (region.width.clamp(min_edge, mon_w) & !1).max(2);
+    let height = (region.height.clamp(min_edge, mon_h) & !1).max(2);
+    let x = region.x.min(mon_w.saturating_sub(width));
+    let y = region.y.min(mon_h.saturating_sub(height));
+    Some(crate::record::RecordRegion::new(x, y, width, height))
 }
 
 pub fn clear_hud_context() {
     *context_lock() = None;
 }
 
-/// native 宿主能力：winit 没有 `set_content_protected` 对应能力，窗口本身
-/// 不能从录制画面里排除；录制引擎改用向内收的捕获矩形。能力标志必须与
-/// 实际布局一致，否则 chrome 规划会误以为边框可以压在捕获帧边缘。
+/// native 宿主能力：Windows/macOS 经 `window_effects::set_content_protected` 支持
+/// 防录屏内容保护，Linux 保持 `false` 并通过外扩边框与绘制期自动暂停避免污染画面。
 pub fn native_capabilities() -> HudCapabilities {
     let mut capabilities = capabilities_for(current_platform());
-    capabilities.capture_protection = false;
+    capabilities.capture_protection = crate::platform::window_effects::content_protection_supported();
     capabilities
 }
 
@@ -125,17 +231,27 @@ pub fn hud_region() -> Option<HudRegion> {
     })
 }
 
-/// 边框窗口的逻辑位置与尺寸（左上原点、逻辑像素）。
+pub fn hud_monitor() -> Option<crate::capture::geometry::MonitorGeom> {
+    context_lock().as_ref().map(|context| context.monitor.clone())
+}
+
+pub fn hud_control_inside() -> bool {
+    context_lock()
+        .as_ref()
+        .is_some_and(|context| context.control_inside)
+}
+
+/// 边框窗口的逻辑位置与尺寸（左上原点、逻辑像素，外扩紧贴捕获区外缘）。
 pub fn overlay_bounds() -> Option<(f64, f64, f64, f64)> {
-    let context = context_lock();
-    let context = context.as_ref()?;
-    let scale = context_monitor_scale(context);
-    Some((
-        (f64::from(context.monitor.physical_x) + f64::from(context.region.x)) / scale,
-        (f64::from(context.monitor.physical_y) + f64::from(context.region.y)) / scale,
-        f64::from(context.region.width) / scale,
-        f64::from(context.region.height) / scale,
-    ))
+    context_lock().as_ref().map(|context| context.overlay)
+}
+
+/// 边框窗口四边到捕获区外缘的逻辑内边距 `(left, top, right, bottom)`。
+pub fn overlay_capture_insets() -> (f32, f32, f32, f32) {
+    context_lock()
+        .as_ref()
+        .map(|context| context.capture_insets)
+        .unwrap_or((0.0, 0.0, 0.0, 0.0))
 }
 
 fn context_monitor_scale(context: &HudContext) -> f64 {
@@ -151,20 +267,30 @@ pub fn hud_capture_region() -> Option<crate::record::RecordRegion> {
     context_lock().as_ref().map(|context| context.capture)
 }
 
-/// 控制条的逻辑位置与尺寸：与 native chrome 规划一致，永远不进入捕获矩形。
+/// 控制条的逻辑位置与尺寸：若用户已手动拖动则保留手动位置，否则按规划位置摆放。
 pub fn control_bounds() -> Option<(f64, f64, f64, f64)> {
-    context_lock().as_ref().map(|context| context.control)
+    let context = context_lock();
+    let context = context.as_ref()?;
+    let (x, y, width, height) = context.control;
+    if let Some((mx, my)) = context.control_manual_pos {
+        Some((mx, my, width, height))
+    } else {
+        Some((x, y, width, height))
+    }
 }
 
-/// 按实际内容高度放置控制条。控制条位于录制区域上方时向上展开，避免
-/// 展开后的窗口压进捕获矩形；其余情况保持规划位置向下展开。
+/// 按实际内容高度放置控制条。若用户手动拖动过则保持其左上角不变；否则位于
+/// 录制区域上方时向上展开，避免展开后的窗口压进捕获矩形。
 pub fn control_bounds_for_height(height: f32) -> Option<(f64, f64, f64, f64)> {
     let context = context_lock();
     let context = context.as_ref()?;
     let (x, y, width, planned_height) = context.control;
+    let height = f64::from(height.max(1.0));
+    if let Some((mx, my)) = context.control_manual_pos {
+        return Some((mx, my, width, height));
+    }
     let scale = context_monitor_scale(context);
     let display_top = (f64::from(context.monitor.physical_y) + f64::from(context.region.y)) / scale;
-    let height = f64::from(height.max(1.0));
     let grow_up = y + planned_height <= display_top + 0.5;
     let y = if grow_up {
         (y + planned_height - height).max(f64::from(context.monitor.physical_y) / scale)
@@ -225,7 +351,8 @@ fn fallback_control_bounds(
 }
 
 pub const COMPACT_HEIGHT: f32 = 96.0;
-pub const EXPANDED_MAX_HEIGHT: f32 = 420.0;
+pub const READY_COMPACT_HEIGHT: f32 = 128.0;
+pub const EXPANDED_MAX_HEIGHT: f32 = 440.0;
 const CONTROL_WIDTH: f32 = 420.0;
 /// 控制条放置时预留展开高度，避免展开后盖住录制区域。
 const CONTROL_PLACEMENT_HEIGHT: f64 = 248.0;
@@ -238,6 +365,15 @@ pub enum RecordCommand {
     Resume,
     Stop,
     ToggleExpanded,
+    /// 用户拖动控制条顶部抓手移动窗口。
+    StartDrag,
+    /// 就绪态切换输出格式与帧率。
+    SetConfig {
+        format: RecordFormat,
+        fps: u32,
+    },
+    /// 就绪态拖移或缩放录制框（显示器物理像素坐标）。
+    UpdateRegion(crate::record::RecordRegion),
     Annotate(bool),
     /// 录制中再标注的完整图元（物理像素，相对录制区域）。
     SetAnnotations(Vec<crate::annotate::Annotation>),
@@ -359,6 +495,16 @@ impl RecordView {
 
     pub fn confirming_discard(&self) -> bool {
         self.confirm.is_some()
+    }
+
+    /// 退出丢弃二次确认弹窗（用于 Esc 快捷键闭环，确保取消确认而非误丢弃）。
+    pub fn cancel_discard_confirm(&mut self) -> bool {
+        if self.confirm.take().is_some() {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_expanded(&self) -> bool {
@@ -530,6 +676,17 @@ impl RecordView {
         if let Some(key) = self.capabilities.notice_key {
             return Some((i18n::t(key), false));
         }
+        if hud_control_inside()
+            && !self.capabilities.capture_protection
+            && matches!(
+                self.phase(),
+                Some(RecordingPhase::Ready)
+                    | Some(RecordingPhase::Recording)
+                    | Some(RecordingPhase::Paused)
+            )
+        {
+            return Some((i18n::t("record.hud.fullscreen_inside"), false));
+        }
         if matches!(
             self.phase(),
             Some(RecordingPhase::Recording) | Some(RecordingPhase::Paused)
@@ -540,12 +697,17 @@ impl RecordView {
     }
 
     fn desired_height(&self) -> f32 {
+        let base = if self.phase() == Some(RecordingPhase::Ready) {
+            READY_COMPACT_HEIGHT
+        } else {
+            COMPACT_HEIGHT
+        };
         if !self.expanded {
-            return COMPACT_HEIGHT;
+            return base;
         }
-        let mut height = 96.0;
+        let mut height = base;
         if !self.pending.is_empty() {
-            height += 22.0 + self.pending.len() as f32 * 32.0;
+            height += 26.0 + self.pending.len() as f32 * 44.0;
         }
         if self.preview.is_some() {
             height += 222.0;
@@ -553,7 +715,7 @@ impl RecordView {
         if self.notice_line().is_some() {
             height += 36.0;
         }
-        height.clamp(COMPACT_HEIGHT, EXPANDED_MAX_HEIGHT)
+        height.clamp(base, EXPANDED_MAX_HEIGHT)
     }
 }
 
@@ -616,6 +778,30 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                // 顶部抓手：按住拖动即可自由移动控制条（保留手动偏移位置）。
+                let (grip_rect, grip_resp) =
+                    ui.allocate_exact_size(Vec2::new(14.0, 20.0), egui::Sense::drag());
+                let grip_color = if grip_resp.hovered() || grip_resp.dragged() {
+                    palette.ink
+                } else {
+                    palette.muted
+                };
+                for row in 0..3 {
+                    for col in 0..2 {
+                        let cx = grip_rect.left() + 4.5 + col as f32 * 5.0;
+                        let cy = grip_rect.top() + 5.0 + row as f32 * 5.0;
+                        ui.painter()
+                            .circle_filled(egui::pos2(cx, cy), 1.25, grip_color);
+                    }
+                }
+                if grip_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if grip_resp.drag_started() {
+                    commands.push(RecordCommand::StartDrag);
+                }
+                grip_resp.on_hover_text(i18n::t("record.bar.drag_hint"));
+
                 let (indicator, tone, pulse) = match phase {
                     Some(RecordingPhase::Recording) => (palette.danger, BadgeTone::Danger, true),
                     Some(RecordingPhase::Paused) => (palette.warning, BadgeTone::Warning, false),
@@ -672,6 +858,34 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                     }
                 });
             });
+
+            if matches!(phase, Some(RecordingPhase::Ready)) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for candidate in [RecordFormat::Mp4, RecordFormat::Gif, RecordFormat::Webp] {
+                        let selected = format == candidate;
+                        if design::pill_filter(ui, candidate.label(), selected, None).clicked()
+                            && !selected
+                        {
+                            commands.push(RecordCommand::SetConfig {
+                                format: candidate,
+                                fps,
+                            });
+                        }
+                    }
+                    ui.separator();
+                    for candidate_fps in crate::settings::RECORDING_FPS_CHOICES {
+                        let selected = fps == candidate_fps;
+                        let label = format!("{candidate_fps}fps");
+                        if design::pill_filter(ui, &label, selected, None).clicked() && !selected {
+                            commands.push(RecordCommand::SetConfig {
+                                format,
+                                fps: candidate_fps,
+                            });
+                        }
+                    }
+                });
+            }
 
             let reviewing = view.reviewing();
             let cancelling = matches!(
@@ -841,25 +1055,10 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                             let mut retry = None;
                             for pending in view.pending.clone() {
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&pending.file_name)
-                                            .small()
-                                            .color(palette.ink),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {} · {}×{}",
-                                            pending.format.label(),
-                                            format_time(pending.duration_ms),
-                                            pending.width,
-                                            pending.height
-                                        ))
-                                        .small()
-                                        .color(palette.muted),
-                                    );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
                                             if ui
                                                 .button(i18n::t("record.pending.discard"))
                                                 .clicked()
@@ -873,6 +1072,37 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                                             {
                                                 retry = Some(pending.temp_path.clone());
                                             }
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&pending.file_name)
+                                                                    .small()
+                                                                    .color(palette.ink),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&pending.file_name);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "{} · {} · {}×{}",
+                                                                    pending.format.label(),
+                                                                    format_time(pending.duration_ms),
+                                                                    pending.width,
+                                                                    pending.height
+                                                                ))
+                                                                .small()
+                                                                .color(palette.muted),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    });
+                                                },
+                                            );
                                         },
                                     );
                                 });

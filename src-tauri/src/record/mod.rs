@@ -84,20 +84,21 @@ impl RecordRegion {
     }
 }
 
-/// 原生录屏 HUD 的几何规划。
+/// 原生录屏 HUD 的几何规划（R6：零静默内缩）。
 ///
-/// 旧 Tauri 壳把边框/控制条放进独立窗口并能尝试内容保护，因此捕获矩形可以
-/// 等于确认矩形。native 的边框窗本身就是确认矩形、边框与标注工具条都画在
-/// 矩形内侧，没有 `set_content_protected` 对应能力；这里按实际 chrome 布局
-/// 把捕获矩形向内收，保证边框、工具条、提示与控制条都在捕获矩形之外。
+/// 捕获矩形严格保留用户框选区域（仅按编码器要求向下偶数像素对齐，绝不静默
+/// 裁掉顶部工具条或底部提示/控制条高度）。边框覆盖层窗口向外扩展紧贴捕获区
+/// 外缘，控制条优先外置在捕获区四侧之外；在 Windows/macOS 上两者同时启用
+/// `window_effects::set_content_protected(true)` 防录屏保护，即使贴边或全屏
+/// 也不会污染录制画面。
 pub mod native_chrome {
     use super::RecordRegion;
     use crate::capture::geometry::MonitorGeom;
     use crate::record::hud::ScreenRect;
 
     /// 边框厚度（逻辑像素），与 `ui::record::border::BORDER_THICKNESS` 对齐。
-    pub const BORDER_LOGICAL: f64 = 4.0;
-    /// 标注工具行高度（逻辑像素），与 `BorderView` 的 top band 对齐。
+    pub const BORDER_LOGICAL: f64 = 3.0;
+    /// 标注工具行高度（逻辑像素），与 `BorderView` 工具栏对齐。
     pub const TOOLBAR_HEIGHT_LOGICAL: f64 = 34.0;
     /// 工具行上下的空隙（逻辑像素）。
     pub const TOOLBAR_GAP_LOGICAL: f64 = 4.0;
@@ -113,12 +114,16 @@ pub mod native_chrome {
     /// 显示器物理像素坐标下的原生 chrome 布局。
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct NativeChromePlan {
-        /// 用户确认/看到的矩形（边框与标注坐标系）。
+        /// 用户确认/看到的矩形（标注坐标系原点与捕获区一致）。
         pub display: RecordRegion,
-        /// worker 实际裁剪的矩形：所有原生 chrome 都在它之外。
+        /// worker 实际裁剪的矩形：保留用户框选区域（仅偶数像素对齐，无静默内缩）。
         pub capture: RecordRegion,
-        /// 控制条屏幕矩形（含显示器原点）。
+        /// 边框覆盖层屏幕矩形（含显示器原点）：向外扩展紧贴捕获区外缘（钳制在显示器内）。
+        pub overlay: ScreenRect,
+        /// 控制条屏幕矩形（含显示器原点）：优先外置在捕获区四侧之外。
         pub control: ScreenRect,
+        /// 控制条是否因全屏/贴边不得不落在捕获区内部（支持防录屏的平台仍不入镜）。
+        pub control_inside: bool,
     }
 
     fn px(logical: f64, scale: f64) -> i32 {
@@ -134,12 +139,12 @@ pub mod native_chrome {
         value & !1
     }
 
-    /// 规划 native 录制的显示/捕获矩形与控制条位置。
+    /// 规划 native 录制的显示/捕获矩形、外扩边框覆盖层与外置控制条位置。
     ///
-    /// 捕获矩形固定从确认矩形向内让出四边边框、顶部标注工具行和底部提示；
-    /// 控制条优先放在显示器上区域外，放不下时占用区域底部并由捕获矩形让出
-    /// 对应高度。因此输出画面不会包含任何原生 chrome。宽高统一收成偶数，
-    /// 使 MP4 与 GIF/WebP 的捕获矩形完全一致。
+    /// 捕获矩形严格保留用户框选区域（仅按编码器要求做偶数像素对齐 `& !1`，
+    /// 绝不向内静默裁切 42px/104px）。边框覆盖层向外扩展 `BORDER_LOGICAL`
+    /// 紧贴捕获区外缘并钳制到显示器内；控制条优先摆放在边框外侧四边，
+    /// 仅在全屏/贴边等四侧皆无空间时退回底部内侧并标记 `control_inside = true`。
     pub fn plan(display: RecordRegion, monitor: &MonitorGeom) -> Option<NativeChromePlan> {
         let mon_w = i32::try_from(monitor.physical_width).ok()?;
         let mon_h = i32::try_from(monitor.physical_height).ok()?;
@@ -159,52 +164,66 @@ pub mod native_chrome {
         {
             return None;
         }
+        let capture_w = even(w);
+        let capture_h = even(h);
+        if capture_w < 2 || capture_h < 2 {
+            return None;
+        }
+        let capture = RecordRegion::new(
+            u32::try_from(x).ok()?,
+            u32::try_from(y).ok()?,
+            u32::try_from(capture_w).ok()?,
+            u32::try_from(capture_h).ok()?,
+        );
+
         let scale = monitor.scale;
         let border = px(BORDER_LOGICAL, scale);
-        let top_band = px(BORDER_LOGICAL, scale)
-            + px(TOOLBAR_GAP_LOGICAL, scale)
-            + px(TOOLBAR_HEIGHT_LOGICAL, scale);
-        let hint_band = px(BORDER_LOGICAL, scale) + px(HINT_HEIGHT_LOGICAL, scale);
+        let pad_left = border.min(x);
+        let pad_top = border.min(y);
+        let pad_right = border.min((mon_w - (x + capture_w)).max(0));
+        let pad_bottom = border.min((mon_h - (y + capture_h)).max(0));
+        let ox = x - pad_left;
+        let oy = y - pad_top;
+        let ow = capture_w + pad_left + pad_right;
+        let oh = capture_h + pad_top + pad_bottom;
+        let overlay = ScreenRect {
+            x: monitor.physical_x.saturating_add(ox),
+            y: monitor.physical_y.saturating_add(oy),
+            width: ow,
+            height: oh,
+        };
+
         let control_w = px(CONTROL_WIDTH_LOGICAL, scale).min(mon_w);
         let control_h = px(CONTROL_HEIGHT_LOGICAL, scale).min(mon_h);
         let placement_h = px(CONTROL_PLACEMENT_HEIGHT_LOGICAL, scale);
         let margin = px(CONTROL_MARGIN_LOGICAL, scale);
 
-        let below_space = mon_h - (y + h);
-        let above_space = y;
-        // 优先把控制条放到区域外；预留展开高度，展开后也不会压到捕获矩形。
-        // 上下都放不下时占用区域底部，并从捕获矩形让出整条控制带。
-        let (control_y, control_inside) = if below_space >= placement_h + margin {
-            (y + h + margin, false)
+        let below_space = mon_h - (oy + oh);
+        let above_space = oy;
+        let right_space = mon_w - (ox + ow);
+        let left_space = ox;
+        let centered_x = (x + (capture_w - control_w) / 2).clamp(0, (mon_w - control_w).max(0));
+        let clamped_y = y.clamp(0, (mon_h - control_h).max(0));
+
+        // 优先把控制条放到外扩边框之外：下方(展开空间) → 上方(展开空间) →
+        // 下方(紧凑空间) → 上方(紧凑空间) → 右侧 → 左侧；全屏/贴边兜底时落在底部内侧，
+        // 但绝不裁切捕获矩形。
+        let (control_x, control_y, control_inside) = if below_space >= placement_h + margin {
+            (centered_x, oy + oh + margin, false)
         } else if above_space >= placement_h + margin {
-            (y - control_h - margin, false)
-        } else if h > control_h + margin {
-            (y + h - control_h, true)
+            (centered_x, oy - control_h - margin, false)
+        } else if below_space >= control_h + margin {
+            (centered_x, oy + oh + margin, false)
+        } else if above_space >= control_h + margin {
+            (centered_x, oy - control_h - margin, false)
+        } else if right_space >= control_w + margin {
+            (ox + ow + margin, clamped_y, false)
+        } else if left_space >= control_w + margin {
+            (ox - control_w - margin, clamped_y, false)
         } else {
-            return None;
+            (centered_x, (y + capture_h - control_h - margin).max(0), true)
         };
-        // 控制条在区域内侧时必须从捕获矩形让出整条控制带。
-        let bottom_band = if control_inside {
-            hint_band.max(control_h + margin)
-        } else {
-            hint_band
-        };
-        let left = border.min(w / 2);
-        let right = border.min(w / 2);
-        let top = top_band.min(h / 2);
-        let bottom = bottom_band.min(h / 2);
-        let capture_w = even(w - left - right);
-        let capture_h = even(h - top - bottom);
-        if capture_w < 2 || capture_h < 2 {
-            return None;
-        }
-        let capture = RecordRegion::new(
-            u32::try_from(x + left).ok()?,
-            u32::try_from(y + top).ok()?,
-            u32::try_from(capture_w).ok()?,
-            u32::try_from(capture_h).ok()?,
-        );
-        let control_x = (x + (w - control_w) / 2).clamp(0, (mon_w - control_w).max(0));
+        let control_x = control_x.clamp(0, (mon_w - control_w).max(0));
         let control_y = control_y.clamp(0, (mon_h - control_h).max(0));
         let control = ScreenRect {
             x: monitor.physical_x.saturating_add(control_x),
@@ -215,7 +234,9 @@ pub mod native_chrome {
         Some(NativeChromePlan {
             display,
             capture,
+            overlay,
             control,
+            control_inside,
         })
     }
 
@@ -526,6 +547,9 @@ impl Phase {
 
 struct WorkerState {
     phase: Phase,
+    /// 当前会话录制配置：就绪态可通过 `RecordingSession::update_config` 动态修改，
+    /// worker 在倒计时结束开录首帧时读取并锁死至编码器。
+    config: RecordConfig,
     /// 当前活跃录制段起点:墙钟时间轴按活跃段累计,暂停时段不计入。
     segment_started_at: Instant,
     /// 已冻结的活跃录制时长(暂停、停止或失败时并入)。
@@ -541,9 +565,10 @@ struct WorkerState {
 }
 
 impl WorkerState {
-    fn new() -> Self {
+    fn new(config: RecordConfig) -> Self {
         Self {
             phase: Phase::Recording,
+            config,
             segment_started_at: Instant::now(),
             elapsed_frozen: Duration::ZERO,
             annotations: Vec::new(),
@@ -618,7 +643,6 @@ pub struct RecordingSession {
     confirmed: RecordRegion,
     /// 标注仍用确认矩形的坐标系;捕获矩形让出边框或控制条时,合成前平移这段差值。
     annotation_inset: (i32, i32),
-    config: RecordConfig,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -681,7 +705,7 @@ impl RecordingSession {
         };
         let region = region.for_format(config.format)?;
         let shared = Arc::new(Shared {
-            state: Mutex::new(WorkerState::new()),
+            state: Mutex::new(WorkerState::new(config)),
             wake: Condvar::new(),
         });
         if ready {
@@ -692,7 +716,7 @@ impl RecordingSession {
         let worker_slot = Arc::clone(&region_slot);
         let worker = std::thread::Builder::new()
             .name("cropmark-record".into())
-            .spawn(move || run_worker(worker_shared, worker_slot, config, source))
+            .spawn(move || run_worker(worker_shared, worker_slot, source))
             .map_err(|_| RecordError::Thread)?;
         Ok(Self {
             shared,
@@ -700,7 +724,6 @@ impl RecordingSession {
             region,
             confirmed,
             annotation_inset,
-            config,
             worker: Mutex::new(Some(worker)),
         })
     }
@@ -725,6 +748,30 @@ impl RecordingSession {
     /// 钳制到合法范围与 chrome(边框/overlay/控制条)重放。
     pub fn update_region(&self, display: RecordRegion, capture: RecordRegion) {
         self.region_slot.store(display, capture);
+    }
+
+    /// 就绪态动态切换输出格式与帧率；进入倒计时或录制后拒绝修改。
+    pub fn update_config(
+        &self,
+        format: RecordFormat,
+        fps: u32,
+    ) -> Result<RecordingStatus, RecordError> {
+        let (_, capture) = self.region_slot.load();
+        capture.for_format(format)?;
+        {
+            let mut state = self.shared.lock();
+            if state.phase != Phase::Ready {
+                return Err(RecordError::NotRunning);
+            }
+            state.config.format = format;
+            state.config.fps = fps.clamp(1, 60);
+        }
+        Ok(self.status())
+    }
+
+    /// 当前会话录制配置快照。
+    pub fn config(&self) -> RecordConfig {
+        self.shared.lock().config
     }
 
     /// 就绪 → 倒计时:倒计时走完后 worker 才抓第一帧。非就绪态幂等返回当前状态。
@@ -772,7 +819,7 @@ impl RecordingSession {
 
     /// 这次会话实际使用的帧率档。
     pub fn fps(&self) -> u32 {
-        self.config.fps
+        self.shared.lock().config.fps
     }
 
     /// 捕获矩形相对确认矩形的原点差值。标注合成前按它平移。
@@ -795,12 +842,12 @@ impl RecordingSession {
         let state = self.shared.lock();
         RecordingStatus {
             phase: state.phase.public(),
-            format: self.config.format,
+            format: state.config.format,
             frame_count: state.frame_count,
             elapsed_ms: millis(state.elapsed(now)),
             width,
             height,
-            fps: self.config.fps,
+            fps: state.config.fps,
             behind: state.behind,
             auto_stopped: state.auto_stopped,
             error: state.error.as_ref().map(RecordError::user_message),
@@ -1015,17 +1062,18 @@ fn wait_for_slot(shared: &Shared, deadline: Instant) -> bool {
 fn run_worker(
     shared: Arc<Shared>,
     slot: Arc<RegionSlot>,
-    config: RecordConfig,
     mut source: impl FrameSource,
 ) {
-    // R4/R5:编码器延迟到第一张帧才打开——就绪/倒计时中拖框改的宽高
-    // 才能生效;编码器打开后宽高被 `current` 锁死,槽位只取原点移动。
+    // R4/R5/R6:编码器延迟到第一张帧才打开——就绪/倒计时中拖框改的宽高
+    // 以及就绪态切换的格式/帧率才能生效；编码器打开后配置与宽高锁死，
+    // 槽位只取原点移动。
     let mut encoder: Option<Box<dyn encoder::FrameEncoder>> = None;
     let mut current = slot.load().1;
-    let interval = Duration::from_micros(1_000_000 / u64::from(config.fps.max(1)));
-    let max_duration = Duration::from_millis(config.max_duration_ms);
+    let mut active_config = shared.lock().config;
+    let mut interval = Duration::from_micros(1_000_000 / u64::from(active_config.fps.max(1)));
+    let mut max_duration = Duration::from_millis(active_config.max_duration_ms);
     // 连续抓帧失败达到约 10 秒:保留已完成内容并中断,避免空转。
-    let failure_limit = u64::from(config.fps).saturating_mul(10).max(10);
+    let mut failure_limit = u64::from(active_config.fps).saturating_mul(10).max(10);
     let mut consecutive_failures = 0u64;
     let mut interrupted: Option<CaptureError> = None;
     let mut auto_stopped = false;
@@ -1039,6 +1087,12 @@ fn run_worker(
             let state = shared.lock();
             if state.phase == Phase::Paused {
                 continue;
+            }
+            if encoder.is_none() {
+                active_config = state.config.sanitized();
+                interval = Duration::from_micros(1_000_000 / u64::from(active_config.fps.max(1)));
+                max_duration = Duration::from_millis(active_config.max_duration_ms);
+                failure_limit = u64::from(active_config.fps).saturating_mul(10).max(10);
             }
             // 上限按墙钟已录时长判定:低帧率/大区域下单帧耗时超过 1/fps 时,
             // 不等到攒满 标称帧率 × 上限 的帧数,而是真实时间到点即停。
@@ -1067,14 +1121,14 @@ fn run_worker(
         if encoder.is_none() {
             // 槽位宽高绕过 spawn 的 for_format 校验(就绪期拖框可写入任意尺寸),
             // 打开编码器前补一次:MP4 向下收成偶数并校验格式上限。
-            match current.for_format(config.format) {
+            match current.for_format(active_config.format) {
                 Ok(adjusted) => current = adjusted,
                 Err(error) => {
                     finish_failed(&shared, error);
                     return;
                 }
             }
-            match encoder::open(&config, current) {
+            match encoder::open(&active_config, current) {
                 Ok(opened) => encoder = Some(opened),
                 Err(error) => {
                     finish_failed(&shared, error);
@@ -1150,13 +1204,13 @@ fn run_worker(
     match encoder.finish(duration_ms) {
         Ok(()) => {
             let output = RecordingOutput {
-                format: config.format,
+                format: active_config.format,
                 temp_path,
                 width: current.width,
                 height: current.height,
                 frame_count,
                 duration_ms,
-                fps: config.fps,
+                fps: active_config.fps,
                 auto_stopped,
                 interrupted: interrupted.map(|error| error.user_message()),
             };
@@ -1341,7 +1395,7 @@ mod tests {
 
     #[test]
     fn wall_clock_timeline_excludes_paused_segments() {
-        let mut state = WorkerState::new();
+        let mut state = WorkerState::new(RecordConfig::default());
         // 以活跃段起点为基准,墙钟增量原样计入已录时长。
         let base = state.segment_started_at;
         assert_eq!(
@@ -1917,15 +1971,17 @@ mod tests {
     #[test]
     fn native_capture_excludes_all_chrome_when_control_is_outside() {
         let monitor = native_monitor(1920, 1080);
-        let display = RecordRegion::new(80, 60, 900, 640);
+        let display = RecordRegion::new(80, 60, 901, 641);
         let plan = native_chrome::plan(display, &monitor).expect("plan");
-        assert_eq!(plan.capture.x, 84, "left border must stay outside");
-        assert_eq!(plan.capture.y, 102, "toolbar band must stay outside");
-        assert_eq!(plan.capture.width % 2, 0);
-        assert_eq!(plan.capture.height % 2, 0);
-        assert!(plan.capture.y > display.y);
-        assert!(plan.capture.x + plan.capture.width < display.x + display.width);
-        assert!(plan.capture.y + plan.capture.height < display.y + display.height);
+        // R6: 保留用户完整选区，仅向下偶数对齐，绝不静默内缩 42px/104px。
+        assert_eq!(plan.capture, RecordRegion::new(80, 60, 900, 640));
+        assert_eq!(native_chrome::annotation_inset(&plan), (0, 0));
+        // 边框外扩紧贴捕获区外缘（1x DPI 下外扩 3px）。
+        assert_eq!(plan.overlay.x, 77);
+        assert_eq!(plan.overlay.y, 57);
+        assert_eq!(plan.overlay.width, 906);
+        assert_eq!(plan.overlay.height, 646);
+        assert!(!plan.control_inside);
         let capture = crate::record::hud::ScreenRect {
             x: plan.capture.x as i32,
             y: plan.capture.y as i32,
@@ -1934,34 +1990,71 @@ mod tests {
         };
         assert!(!intersects(capture, plan.control), "control entered capture");
         assert!(
-            plan.control.y >= plan.capture.y as i32 + plan.capture.height as i32,
-            "control should sit below the yielded capture"
+            plan.control.y >= plan.overlay.y + plan.overlay.height,
+            "control should sit outside the expanded overlay"
         );
     }
 
     #[test]
-    fn native_capture_yields_control_band_when_region_fills_the_monitor() {
+    fn native_capture_fullscreen_preserves_full_area_and_marks_control_inside() {
         let monitor = native_monitor(800, 600);
         let display = RecordRegion::new(0, 0, 800, 600);
         let plan = native_chrome::plan(display, &monitor).expect("plan");
-        assert!(plan.capture.height < display.height);
-        let capture = crate::record::hud::ScreenRect {
-            x: plan.capture.x as i32,
-            y: plan.capture.y as i32,
-            width: plan.capture.width as i32,
-            height: plan.capture.height as i32,
-        };
-        assert!(!intersects(capture, plan.control), "control entered capture");
-        assert!(
-            plan.capture.y as i32 + plan.capture.height as i32 <= plan.control.y,
-            "capture must end above the in-region control band"
+        assert_eq!(plan.capture, display, "fullscreen must not silently crop");
+        assert_eq!(
+            (plan.overlay.x, plan.overlay.y, plan.overlay.width, plan.overlay.height),
+            (0, 0, 800, 600)
         );
+        assert!(plan.control_inside);
     }
 
     #[test]
-    fn native_plan_rejects_regions_without_room_for_chrome() {
-        let monitor = native_monitor(40, 40);
-        assert!(native_chrome::plan(RecordRegion::new(0, 0, 40, 40), &monitor).is_none());
+    fn native_plan_rejects_degenerate_or_out_of_bounds_regions() {
+        let monitor = native_monitor(100, 100);
+        assert!(native_chrome::plan(RecordRegion::new(0, 0, 1, 10), &monitor).is_none());
+        assert!(native_chrome::plan(RecordRegion::new(0, 0, 10, 1), &monitor).is_none());
+        assert!(native_chrome::plan(RecordRegion::new(50, 0, 60, 40), &monitor).is_none());
+    }
+
+    #[test]
+    fn ready_update_config_switches_format_and_fps_before_begin() {
+        let source = SyntheticSource::new(64, 48);
+        let region = RecordRegion::new(2, 2, 64, 48);
+        let session = RecordingSession::start_ready(
+            region,
+            RecordConfig {
+                format: RecordFormat::Gif,
+                fps: 15,
+                quality: 75,
+                max_duration_ms: 60_000,
+            },
+            source,
+        )
+        .expect("start_ready");
+        let updated = session
+            .update_config(RecordFormat::Webp, 30)
+            .expect("update_config in Ready");
+        assert_eq!(updated.format, RecordFormat::Webp);
+        assert_eq!(updated.fps, 30);
+        assert_eq!(session.fps(), 30);
+
+        session.begin().expect("begin");
+        assert!(
+            matches!(
+                session.update_config(RecordFormat::Mp4, 10),
+                Err(RecordError::NotRunning)
+            ),
+            "update_config must be rejected once countdown starts"
+        );
+        let recording = wait_until(Duration::from_secs(5), || {
+            session.status().phase == RecordingPhase::Recording
+        });
+        assert!(recording, "countdown must enter recording");
+        run_until_frames(&session, 1);
+        let output = session.stop().expect("stop");
+        assert_eq!(output.format, RecordFormat::Webp);
+        assert_eq!(output.fps, 30);
+        let _ = std::fs::remove_file(&output.temp_path);
     }
 
     #[test]

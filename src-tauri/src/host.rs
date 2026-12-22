@@ -541,7 +541,8 @@ pub fn dismiss_scroll_control() {
 }
 
 pub fn emit_scroll_status(_status: &crate::capture::scroll::ScrollStatus) {
-    // native 控制窗直接轮询 `scroll::get_scroll_status`。
+    // R6: 事件驱动唤醒 Scroll 控制窗，彻底消除静态态 100ms 轮询空转。
+    dispatch_ui(UiCommand::ScrollStatusChanged);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

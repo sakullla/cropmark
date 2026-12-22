@@ -4202,5 +4202,33 @@
   "tray.show_all_pins": {
     "zh-CN": "显示全部贴图",
     "en": "Show all pins"
+  },
+  "record.overlay.ready_hint": {
+    "zh-CN": "拖动边框调整录制区域，空格或点击开始录制",
+    "en": "Drag border or handles to resize; Space or Start to record"
+  },
+  "record.overlay.countdown_cancel": {
+    "zh-CN": "按 Esc 取消",
+    "en": "Press Esc to cancel"
+  },
+  "record.overlay.clear": {
+    "zh-CN": "清空",
+    "en": "Clear"
+  },
+  "record.bar.drag_hint": {
+    "zh-CN": "拖动移动控制条",
+    "en": "Drag to move controls"
+  },
+  "record.hud.fullscreen_inside": {
+    "zh-CN": "当前区域贴边，控制条位于框内，可拖动移开。",
+    "en": "Area touches screen edge; controls sit inside and can be dragged."
+  },
+  "scroll.drag_hint": {
+    "zh-CN": "拖动移动控制窗",
+    "en": "Drag to move card"
+  },
+  "scroll.preview.title": {
+    "zh-CN": "实时拼接预览",
+    "en": "Live stitch preview"
   }
 }

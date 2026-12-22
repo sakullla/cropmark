@@ -42,6 +42,9 @@ mod highlight;
 #[cfg(target_os = "macos")]
 #[path = "scroll_highlight_macos.rs"]
 mod highlight;
+#[cfg(target_os = "linux")]
+#[path = "scroll_highlight_linux.rs"]
+mod highlight;
 
 /// 控制窗标签:滚动会话期间唯一,结束后隐藏复用(toast/error 同模式)。
 pub const WINDOW: &str = "scroll";
@@ -103,9 +106,24 @@ const STATE_FINISH: u8 = 2;
 const STATE_FINISHING: u8 = 3;
 const STATE_CANCEL: u8 = 4;
 
+/// 实时拼接预览缩略图的长边上限（物理像素）：轻量降采样，不拖慢拼接主循环。
+pub const PREVIEW_MAX_EDGE: u32 = 240;
+
+/// 实时拼接预览缩略图快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrollPreviewThumbnail {
+    pub revision: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 static SCROLL_STATE: AtomicU8 = AtomicU8::new(STATE_IDLE);
 static SCROLL_GENERATION: AtomicU64 = AtomicU64::new(0);
 static LAST_STATUS: Mutex<Option<ScrollStatus>> = Mutex::new(None);
+static LAST_PREVIEW: Mutex<Option<ScrollPreviewThumbnail>> = Mutex::new(None);
+static PREVIEW_REVISION: AtomicU64 = AtomicU64::new(0);
+static LAST_EMITTED_PREVIEW_REV: AtomicU64 = AtomicU64::new(0);
 /// 控制窗请求的滚动轴:会话线程在下一次循环应用到拼接器;首个内容变化后
 /// 请求被拒绝(见 `set_scroll_axis`/`Stitcher::set_axis`)。
 static SCROLL_AXIS_REQUEST: AtomicU8 = AtomicU8::new(0);
@@ -651,6 +669,55 @@ impl Stitcher {
             scale: self.scale,
         }
     }
+
+    /// 增量产出降采样实时拼接缩略图（长边不超过 `max_edge`），保持原始宽高比。
+    pub(crate) fn preview_thumbnail(&self, max_edge: u32) -> ScrollPreviewThumbnail {
+        downsample_rgba_preview(&self.rgba, self.width, self.height, max_edge, 0)
+    }
+}
+
+/// 轻量最近邻降采样，将拼接结果压缩至长边 ≤ `max_edge` 的 RGBA 缩略图。
+fn downsample_rgba_preview(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_edge: u32,
+    revision: u64,
+) -> ScrollPreviewThumbnail {
+    let max_edge = max_edge.max(1);
+    let sw = src_w.max(1);
+    let sh = src_h.max(1);
+    let longest = sw.max(sh);
+    let (dst_w, dst_h) = if longest <= max_edge {
+        (sw, sh)
+    } else {
+        let scale = f64::from(max_edge) / f64::from(longest);
+        (
+            ((f64::from(sw) * scale).round() as u32).clamp(1, max_edge),
+            ((f64::from(sh) * scale).round() as u32).clamp(1, max_edge),
+        )
+    };
+    let mut out = vec![0u8; dst_w as usize * dst_h as usize * 4];
+    let expected = sw as usize * sh as usize * 4;
+    if rgba.len() >= expected {
+        for y in 0..dst_h {
+            let sy = ((u64::from(y) * u64::from(sh)) / u64::from(dst_h)).min(u64::from(sh - 1)) as usize;
+            let dst_row = y as usize * dst_w as usize * 4;
+            let src_row = sy * sw as usize * 4;
+            for x in 0..dst_w {
+                let sx = ((u64::from(x) * u64::from(sw)) / u64::from(dst_w)).min(u64::from(sw - 1)) as usize;
+                let s = src_row + sx * 4;
+                let d = dst_row + x as usize * 4;
+                out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+            }
+        }
+    }
+    ScrollPreviewThumbnail {
+        revision,
+        width: dst_w,
+        height: dst_h,
+        rgba: out,
+    }
 }
 
 /// 控制窗最终放置:逻辑尺寸(建窗/改尺寸)与物理位置(最终定位,避免混合
@@ -868,17 +935,73 @@ pub(crate) fn mark_session_started(app: &CaptureHost, axis: CaptureAxis) {
     }
 }
 
-fn emit_status(_app: &CaptureHost, status: ScrollStatus) {
-    *LAST_STATUS
+fn update_preview_from_rgba(rgba: &[u8], width: u32, height: u32) {
+    let rev = PREVIEW_REVISION.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let thumb = downsample_rgba_preview(rgba, width, height, PREVIEW_MAX_EDGE, rev);
+    *LAST_PREVIEW
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status.clone());
-    host::emit_scroll_status(&status);
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(thumb);
+}
+
+fn update_preview(stitcher: &Stitcher) {
+    let rev = PREVIEW_REVISION.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let mut thumb = stitcher.preview_thumbnail(PREVIEW_MAX_EDGE);
+    thumb.revision = rev;
+    *LAST_PREVIEW
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(thumb);
+}
+
+fn clear_preview() {
+    *LAST_PREVIEW
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// 读取当前实时拼接缩略图快照（仅当版本号高于 `since_revision` 时克隆像素缓冲）。
+pub fn get_scroll_preview_if_newer(since_revision: u64) -> Option<ScrollPreviewThumbnail> {
+    let guard = LAST_PREVIEW
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .as_ref()
+        .filter(|thumb| thumb.revision > since_revision)
+        .cloned()
+}
+
+/// 读取当前实时拼接缩略图快照。
+pub fn get_scroll_preview() -> Option<ScrollPreviewThumbnail> {
+    LAST_PREVIEW
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn emit_status(_app: &CaptureHost, status: ScrollStatus) {
+    let preview_rev = PREVIEW_REVISION.load(Ordering::SeqCst);
+    let changed = {
+        let mut slot = LAST_STATUS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let same_status = slot.as_ref() == Some(&status);
+        let prev_emitted = LAST_EMITTED_PREVIEW_REV.load(Ordering::SeqCst);
+        let preview_changed = preview_rev != prev_emitted;
+        *slot = Some(status.clone());
+        if preview_changed {
+            LAST_EMITTED_PREVIEW_REV.store(preview_rev, Ordering::SeqCst);
+        }
+        !same_status || preview_changed
+    };
+    if changed {
+        host::emit_scroll_status(&status);
+    }
 }
 
 fn clear_status() {
     *LAST_STATUS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    clear_preview();
 }
 
 /// 自动滚动开始门:首个自动 nudge 必须在控制窗可用于交互且方向选择落定之后。
@@ -974,6 +1097,7 @@ pub(crate) fn start(
     }
     // 确认选区后先进入待开始态:不自动滚动不拼接,等待开始按钮、
     // 范围框内滚轮或就绪期内容变化兜底任一触发。
+    update_preview_from_rgba(&initial.rgba, initial.width, initial.height);
     emit_status(
         app,
         ScrollStatus::new("ready", axis, initial.width, initial.height, 0, false, 1),
@@ -1089,11 +1213,11 @@ fn run_session(
     let cap = stitch_cap(axis, &initial);
     let mut stitcher = Stitcher::new(initial, axis, cap);
     // 选区壳已经关掉。留一层点击穿透的范围框，让人看见正在截哪一块。
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     let highlight = highlight::Guard::open(&monitor, &region, axis);
     #[cfg(target_os = "macos")]
     crate::capture::native_overlay::raise_scroll_control();
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     let mut painted_length = stitcher.axis_length();
     // Windows 自动滚动的开闸状态:控制窗就绪且方向选择落定后,本循环才允许
     // 范围框定时器发送首个滚轮消息(见 `auto_scroll_start_allowed`)。
@@ -1128,6 +1252,7 @@ fn run_session(
                 undone = stitcher.undo_last_segment() || undone;
             }
             if undone {
+                update_preview(&stitcher);
                 let state = if SCROLL_SESSION_STARTED.load(Ordering::SeqCst) {
                     "running"
                 } else {
@@ -1149,7 +1274,7 @@ fn run_session(
         let requested = CaptureAxis::from_u8(SCROLL_AXIS_REQUEST.load(Ordering::SeqCst));
         if requested != stitcher.axis() {
             if stitcher.set_axis(requested) {
-                #[cfg(any(windows, target_os = "macos"))]
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 if let Some(frame) = highlight.as_ref() {
                     frame.set_axis(requested);
                 }
@@ -1219,17 +1344,21 @@ fn run_session(
                 &app,
                 status_from(&stitcher, if hint { "unchanged" } else { "running" }),
             ),
-            ScrollTick::Appended { fast } => emit_status(
-                &app,
-                status_from(&stitcher, if fast { "fast" } else { "running" }),
-            ),
+            ScrollTick::Appended { fast } => {
+                update_preview(&stitcher);
+                emit_status(
+                    &app,
+                    status_from(&stitcher, if fast { "fast" } else { "running" }),
+                );
+            }
             ScrollTick::NoMatch => emit_status(&app, status_from(&stitcher, "no_match")),
             ScrollTick::LimitReached => {
+                update_preview(&stitcher);
                 emit_status(&app, status_from(&stitcher, "limit"));
                 break;
             }
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if let Some(frame) = highlight.as_ref() {
             let stitched = stitcher.axis_length();
             if stitched != painted_length {
@@ -1238,7 +1367,7 @@ fn run_session(
             }
         }
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     drop(highlight);
     SCROLL_STATE.store(STATE_FINISHING, Ordering::SeqCst);
     emit_status(&app, status_from(&stitcher, "finishing"));
@@ -2589,6 +2718,66 @@ mod tests {
         assert_eq!(SCROLL_SESSION_STARTED.load(Ordering::SeqCst), !previous);
         SCROLL_SESSION_STARTED.store(previous, Ordering::SeqCst);
         assert_eq!(scroll_session_started(), previous);
+    }
+
+    #[test]
+    fn stitcher_preview_thumbnail_downsamples_and_reflects_growth_and_undo() {
+        let full = page(480, 960, 11);
+        let initial = viewport(&full, 0, 320);
+        let mut stitcher = Stitcher::new(initial, CaptureAxis::Vertical, 4000);
+        let t0 = stitcher.preview_thumbnail(PREVIEW_MAX_EDGE);
+        assert_eq!(t0.width, 240);
+        assert_eq!(t0.height, 160);
+        assert_eq!(t0.rgba.len(), (t0.width * t0.height * 4) as usize);
+
+        assert!(matches!(
+            stitcher.tick(viewport(&full, 120, 320)),
+            ScrollTick::Appended { .. }
+        ));
+        assert!(matches!(
+            stitcher.tick(viewport(&full, 240, 320)),
+            ScrollTick::Appended { .. }
+        ));
+        let t1 = stitcher.preview_thumbnail(PREVIEW_MAX_EDGE);
+        assert!(t1.width.max(t1.height) <= PREVIEW_MAX_EDGE);
+        assert!(
+            t1.height > t1.width,
+            "stitched vertical result (480x560) should produce portrait thumbnail: {}x{}",
+            t1.width,
+            t1.height
+        );
+
+        assert!(stitcher.undo_last_segment());
+        let t2 = stitcher.preview_thumbnail(PREVIEW_MAX_EDGE);
+        assert!(t2.width.max(t2.height) <= PREVIEW_MAX_EDGE);
+        assert_eq!(t2.rgba.len(), (t2.width * t2.height * 4) as usize);
+    }
+
+    #[test]
+    fn emit_status_wakes_on_change_and_suppresses_identical_static_ticks() {
+        clear_status();
+        let ready = ScrollStatus::new("ready", CaptureAxis::Vertical, 320, 240, 0, false, 1);
+        let (_, first) = host::record_dispatched_commands_on_current_thread(|| {
+            emit_status(&CaptureHost, ready.clone());
+        });
+        assert_eq!(first, vec!["ScrollStatusChanged".to_string()]);
+
+        // 连续相同的静态状态不再触发多余重绘唤醒。
+        let (_, duplicate) = host::record_dispatched_commands_on_current_thread(|| {
+            emit_status(&CaptureHost, ready.clone());
+        });
+        assert!(
+            duplicate.is_empty(),
+            "identical static status must not emit redundant wakeups: {duplicate:?}"
+        );
+
+        // 状态推进到 running 时立刻唤醒。
+        let running = ScrollStatus::new("running", CaptureAxis::Vertical, 320, 300, 60, true, 2);
+        let (_, next) = host::record_dispatched_commands_on_current_thread(|| {
+            emit_status(&CaptureHost, running);
+        });
+        assert_eq!(next, vec!["ScrollStatusChanged".to_string()]);
+        clear_status();
     }
 }
 

@@ -308,3 +308,65 @@ fn english_scroll_hud_fits_within_320x232_without_horizontal_overflow() {
         }
     }
 }
+
+#[test]
+fn scroll_static_and_active_states_do_not_poll_hundred_ms() {
+    let mut view = ScrollView::new();
+    assert_eq!(repaint_interval(&view), None);
+    for state_name in [
+        "ready",
+        "running",
+        "unchanged",
+        "fast",
+        "no_match",
+        "limit",
+        "finishing",
+        "failed",
+    ] {
+        view.apply_status(Some(status(
+            state_name,
+            CaptureAxis::Vertical,
+            800,
+            1200,
+            400,
+            true,
+        )));
+        assert_eq!(
+            repaint_interval(&view),
+            None,
+            "{state_name} must rely on event-driven wakeups instead of 100ms polling"
+        );
+    }
+}
+
+#[test]
+fn scroll_preview_thumbnail_renders_cleanly_and_clears_on_reset() {
+    let mut view = ScrollView::new();
+    view.apply_status(Some(status(
+        "running",
+        CaptureAxis::Vertical,
+        400,
+        900,
+        500,
+        true,
+    )));
+    let thumb = crate::capture::scroll::ScrollPreviewThumbnail {
+        revision: 3,
+        width: 80,
+        height: 180,
+        rgba: vec![120u8; 80 * 180 * 4],
+    };
+    view.apply_preview(Some(thumb.clone()));
+    assert_eq!(view.preview_revision(), 3);
+    assert_eq!(view.preview(), Some(&thumb));
+    let mut harness = harness(view);
+    harness.run();
+    assert_eq!(
+        harness.state().0.focused,
+        None,
+        "preview thumbnail must not steal focus"
+    );
+    harness.state_mut().0.apply_status(None);
+    assert_eq!(harness.state().0.preview_revision(), 0);
+    assert!(harness.state().0.preview().is_none());
+}

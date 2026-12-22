@@ -1406,7 +1406,7 @@ fn start_recording_from_selection(
     Ok(())
 }
 
-/// 格式校验与 `RecordingSession::start` 用的是同一次 `for_format`。
+/// 格式校验与 `RecordingSession::start_ready_native` 共用 `native_chrome::plan` 与 `for_format`。
 /// 失败返回说明,调用方留在选区,不取消会话。
 fn prepare_recording_region(
     selection: &RegionSelection,
@@ -1419,8 +1419,7 @@ fn prepare_recording_region(
         selection.width,
         selection.height,
     );
-    let spec = crate::record::hud::chrome_spec_for(monitor, format);
-    let planned = crate::record::hud::plan_recording_chrome(region, monitor, spec)
+    let planned = crate::record::native_chrome::plan(region, monitor)
         .ok_or_else(|| crate::i18n::t("error.record.region"))?;
     planned
         .capture
@@ -4660,7 +4659,19 @@ mod tests {
 
         let gif = prepare_recording_region(&odd, crate::record::RecordFormat::Gif, &monitor)
             .expect("gif");
-        assert_eq!((gif.width, gif.height), (odd.width, odd.height));
+        // R6: native_chrome::plan 统一做偶数对齐，确保就绪态切换格式时捕获尺寸不变且无静默裁切。
+        assert_eq!((gif.width, gif.height), (100, 80));
+
+        let full = RegionSelection {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let full_checked =
+            prepare_recording_region(&full, crate::record::RecordFormat::Mp4, &monitor)
+                .expect("fullscreen must stay uncropped");
+        assert_eq!((full_checked.width, full_checked.height), (1920, 1080));
     }
 
     #[test]

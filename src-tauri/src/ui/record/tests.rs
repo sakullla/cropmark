@@ -315,11 +315,18 @@ fn control_and_overlay_bounds_follow_monitor_origin() {
         crate::record::native_chrome::plan(region, &monitor).expect("native chrome plan");
     assert_eq!(
         hud_capture_region().expect("capture"),
+        region,
+        "R6: capture must preserve user region without silent cropping"
+    );
+    assert_eq!(
+        hud_capture_region().expect("capture"),
         expected.capture,
         "HUD capture geometry must match the session planner"
     );
+    // 2x DPI 下外扩 3px 逻辑边框（6px 物理像素），逻辑覆盖层矩形四边各外扩 3pt。
     let (x, y, width, height) = overlay_bounds().expect("overlay bounds");
-    assert_eq!((x, y, width, height), (550.0, 50.0, 200.0, 150.0));
+    assert_eq!((x, y, width, height), (547.0, 47.0, 206.0, 156.0));
+    assert_eq!(overlay_capture_insets(), (3.0, 3.0, 3.0, 3.0));
     let (x, y, width, height) = control_bounds().expect("control bounds");
     assert_eq!((width, height), (420.0, COMPACT_HEIGHT as f64));
     assert!(x >= 500.0, "control must stay on the monitor: {x}");
@@ -327,6 +334,123 @@ fn control_and_overlay_bounds_follow_monitor_origin() {
     clear_hud_context();
     assert!(overlay_bounds().is_none());
     assert!(control_bounds().is_none());
+}
+
+#[test]
+fn control_manual_drag_position_is_preserved_across_region_resize_and_expand() {
+    let _guard = lock_hud_context();
+    let monitor = crate::capture::geometry::MonitorGeom::from_physical("m", 0, 0, 1920, 1080, 1.0);
+    let region = crate::record::RecordRegion::new(100, 100, 400, 300);
+    set_hud_context(region, monitor);
+    set_control_manual_position((820.0, 40.0));
+    assert_eq!(
+        control_bounds(),
+        Some((820.0, 40.0, 420.0, COMPACT_HEIGHT as f64))
+    );
+    // 调整录制框后仍保留用户手动拖放的控制条偏移。
+    let updated = update_hud_region(crate::record::RecordRegion::new(120, 140, 480, 320))
+        .expect("updated plan");
+    assert_eq!(updated.capture, crate::record::RecordRegion::new(120, 140, 480, 320));
+    assert_eq!(
+        control_bounds(),
+        Some((820.0, 40.0, 420.0, COMPACT_HEIGHT as f64))
+    );
+    assert_eq!(
+        control_bounds_for_height(260.0),
+        Some((820.0, 40.0, 420.0, 260.0))
+    );
+    clear_hud_context();
+}
+
+#[test]
+fn ready_state_switches_format_and_fps_and_preserves_compact_actions() {
+    let settings = RecordingSettings::default();
+    let mut view = RecordView::new(settings);
+    view.sync(Some(status(RecordingPhase::Ready)), vec![], false, settings);
+    let mut harness = make_harness(view);
+    harness.run();
+
+    harness.get_by_label("GIF").click();
+    harness.run();
+    assert_eq!(
+        harness.state().1.last(),
+        Some(&RecordCommand::SetConfig {
+            format: RecordFormat::Gif,
+            fps: 30,
+        })
+    );
+
+    harness.get_by_label("15fps").click();
+    harness.run();
+    assert_eq!(
+        harness.state().1.last(),
+        Some(&RecordCommand::SetConfig {
+            format: RecordFormat::Mp4,
+            fps: 15,
+        })
+    );
+}
+
+#[test]
+fn long_pending_filename_truncates_without_pushing_actions_off_card() {
+    let settings = RecordingSettings::default();
+    let mut item = pending("/tmp/very-long-pending.mp4");
+    item.file_name = "cropmark-recording-2026-12-22-extremely-long-export-filename-that-must-truncate-cleanly.mp4".into();
+    let mut view = RecordView::new(settings);
+    view.sync(None, vec![item], false, settings);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(420.0, 260.0))
+        .with_context_setup(|context| context.set_fonts(fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| match record_ui(ui, &mut state.0) {
+                RecordOutcome::Commands(commands) => state.1.extend(commands),
+                RecordOutcome::Close => state.1.push(RecordCommand::Close),
+                RecordOutcome::None => {}
+            },
+            (view, Vec::new()),
+        );
+    harness.run();
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 260.0));
+    let retry_rect = harness
+        .get_by_label(&i18n::t("record.pending.retry"))
+        .rect();
+    let discard_rect = harness
+        .get_by_label(&i18n::t("record.pending.discard"))
+        .rect();
+    assert!(
+        bounds.contains_rect(retry_rect),
+        "retry button {retry_rect:?} must stay inside 420px card"
+    );
+    assert!(
+        bounds.contains_rect(discard_rect),
+        "discard button {discard_rect:?} must stay inside 420px card"
+    );
+}
+
+#[test]
+fn cancel_discard_confirm_exits_confirmation_without_discarding() {
+    let settings = RecordingSettings::default();
+    let mut view = RecordView::new(settings);
+    view.sync(
+        None,
+        vec![pending("/tmp/cropmark-pending-esc.mp4")],
+        false,
+        settings,
+    );
+    let mut harness = make_harness(view);
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("record.pending.discard"))
+        .click();
+    harness.run();
+    assert!(harness.state().0.confirming_discard());
+    assert!(harness.state_mut().0.cancel_discard_confirm());
+    assert!(!harness.state().0.confirming_discard());
+    harness.run();
+    assert!(
+        harness.state().1.is_empty(),
+        "cancelling discard confirmation must never emit DiscardPending"
+    );
 }
 
 #[test]
@@ -541,11 +665,243 @@ fn border_toolbar_uses_localized_labels() {
 }
 
 #[test]
-fn native_capabilities_do_not_claim_capture_protection() {
+fn native_capabilities_match_platform_content_protection() {
     let capabilities = native_capabilities();
+    assert_eq!(
+        capabilities.capture_protection,
+        crate::platform::window_effects::content_protection_supported()
+    );
+}
+
+#[test]
+fn border_ready_handles_and_drag_resize_stay_clamped_and_even() {
+    use super::border::{apply_ready_drag, hit_ready_handle, ReadyHandle};
+    use crate::record::RecordRegion;
+
+    let capture = egui::Rect::from_min_size(egui::pos2(3.0, 3.0), egui::vec2(200.0, 120.0));
+    assert_eq!(
+        hit_ready_handle(capture, capture.left_top()),
+        Some(ReadyHandle::NorthWest)
+    );
+    assert_eq!(
+        hit_ready_handle(capture, capture.right_bottom()),
+        Some(ReadyHandle::SouthEast)
+    );
+    assert_eq!(
+        hit_ready_handle(capture, egui::pos2(103.0, capture.top())),
+        Some(ReadyHandle::North)
+    );
+    assert_eq!(
+        hit_ready_handle(capture, egui::pos2(capture.right(), 63.0)),
+        Some(ReadyHandle::East)
+    );
+    assert_eq!(
+        hit_ready_handle(capture, capture.center()),
+        Some(ReadyHandle::Move)
+    );
+
+    let start = RecordRegion::new(100, 100, 400, 300);
+    let moved = apply_ready_drag(start, ReadyHandle::Move, (25, -30), Some((1920, 1080)), 1.0);
+    assert_eq!(moved, RecordRegion::new(125, 70, 400, 300));
+
+    let resized = apply_ready_drag(
+        start,
+        ReadyHandle::SouthEast,
+        (51, 33),
+        Some((1920, 1080)),
+        1.0,
+    );
+    assert_eq!(resized, RecordRegion::new(100, 100, 450, 332));
+    assert_eq!(resized.width % 2, 0);
+    assert_eq!(resized.height % 2, 0);
+
+    // 拖到显示器左上外侧时自动钳制不越界。
+    let clamped = apply_ready_drag(start, ReadyHandle::Move, (-500, -500), Some((1920, 1080)), 1.0);
+    assert_eq!(clamped, RecordRegion::new(0, 0, 400, 300));
+}
+
+#[test]
+fn border_toolbar_supports_pen_highlighter_clear_and_disables_empty_undo() {
+    use super::border::BorderTool;
+
+    let mut view = border_view();
+    view.set_phase(Some(RecordingPhase::Recording));
+    view.set_interactive(true);
+    let mut harness = make_border_harness(view);
+    harness.run();
+
+    // 空栈时点击撤销与清空均被禁用，不产生 SetAnnotations。
+    harness.get_by_label(&i18n::t("selection.tool.undo")).click();
+    harness.get_by_label(&i18n::t("record.overlay.clear")).click();
+    harness.run();
+    assert!(harness.state().1.is_empty());
+
+    // 切换画笔与荧光笔工具。
+    harness.get_by_label(&i18n::t("selection.tool.pen")).click();
+    harness.run();
+    assert_eq!(harness.state().0.tool(), BorderTool::Pen);
+    harness
+        .get_by_label(&i18n::t("selection.tool.highlighter"))
+        .click();
+    harness.run();
+    assert_eq!(harness.state().0.tool(), BorderTool::Highlighter);
+
+    // 存在标注后清空生效并发射空标注列表。
+    harness.state_mut().0.set_interactive(false);
+    harness.state_mut().0.seed_annotations(vec![seeded_annotation()]);
+    harness.state_mut().0.set_interactive(true);
+    harness.run();
+    harness.get_by_label(&i18n::t("record.overlay.clear")).click();
+    harness.run();
+    assert!(harness.state().0.annotations().is_empty());
+    assert_eq!(
+        harness.state().1.last(),
+        Some(&RecordCommand::SetAnnotations(Vec::new()))
+    );
+}
+
+#[test]
+fn border_countdown_and_all_fifteen_annotation_variants_render_cleanly() {
+    use crate::annotate::{Annotation, Point};
+
+    let all_variants = vec![
+        Annotation::Arrow {
+            from: Point { x: 10.0, y: 10.0 },
+            to: Point { x: 80.0, y: 40.0 },
+            color: "#e5484d".into(),
+            stroke_width: Some(3.0),
+        },
+        Annotation::Line {
+            from: Point { x: 10.0, y: 50.0 },
+            to: Point { x: 80.0, y: 50.0 },
+            color: "#3b82f6".into(),
+            stroke_width: Some(2.0),
+        },
+        Annotation::Rect {
+            x: 20.0,
+            y: 20.0,
+            width: 50.0,
+            height: 30.0,
+            color: "#22c55e".into(),
+            stroke_width: Some(2.0),
+            filled: true,
+        },
+        Annotation::Ellipse {
+            x: 90.0,
+            y: 20.0,
+            width: 50.0,
+            height: 30.0,
+            color: "#f59e0b".into(),
+            stroke_width: Some(2.0),
+            filled: false,
+        },
+        Annotation::Mosaic {
+            x: 150.0,
+            y: 20.0,
+            width: 40.0,
+            height: 30.0,
+            block: 12,
+        },
+        Annotation::Blur {
+            x: 200.0,
+            y: 20.0,
+            width: 40.0,
+            height: 30.0,
+            sigma: 8.0,
+        },
+        Annotation::Spotlight {
+            x: 20.0,
+            y: 70.0,
+            width: 60.0,
+            height: 40.0,
+            dim: 0.5,
+        },
+        Annotation::Magnifier {
+            x: 100.0,
+            y: 70.0,
+            width: 40.0,
+            height: 40.0,
+            zoom: 2.0,
+            color: "#3b82f6".into(),
+        },
+        Annotation::Erase {
+            x: 140.0,
+            y: 70.0,
+            width: 30.0,
+            height: 20.0,
+            color: None,
+        },
+        Annotation::Highlighter {
+            points: vec![Point { x: 10.0, y: 120.0 }, Point { x: 90.0, y: 120.0 }],
+            color: "#f59e0b".into(),
+            stroke_width: Some(14.0),
+        },
+        Annotation::Pen {
+            points: vec![Point { x: 10.0, y: 140.0 }, Point { x: 60.0, y: 160.0 }],
+            color: "#a855f7".into(),
+            stroke_width: Some(3.0),
+        },
+        Annotation::Text {
+            x: 100.0,
+            y: 120.0,
+            text: "Hello".into(),
+            color: "#ffffff".into(),
+            size: 16.0,
+            background: true,
+        },
+        Annotation::Number {
+            x: 200.0,
+            y: 120.0,
+            value: 1,
+            color: "#e5484d".into(),
+            size: 18.0,
+        },
+        Annotation::Bubble {
+            x: 240.0,
+            y: 100.0,
+            width: 72.0,
+            height: 44.0,
+            text: "Note".into(),
+            color: "#18181b".into(),
+            size: 14.0,
+        },
+        Annotation::Sticker {
+            x: 260.0,
+            y: 40.0,
+            width: 32.0,
+            height: 32.0,
+            sticker: "check".into(),
+        },
+    ];
+
+    let mut view = border_view();
+    view.set_layout(Some((1920, 1080)), (0.0, 0.0), (3.0, 3.0, 3.0, 3.0), true);
+    view.set_phase(Some(RecordingPhase::Countdown));
+    view.set_countdown_ms(Some(2400));
+    view.seed_annotations(all_variants);
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(fonts());
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(326.0, 246.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let _ = border_ui(ui, &mut view);
+                });
+        },
+    );
+    output.textures_delta.clear();
     assert!(
-        !capabilities.capture_protection,
-        "winit windows cannot be excluded from capture; geometry must yield instead"
+        !output.shapes.is_empty(),
+        "countdown + 15 annotation variants should produce visible shapes"
     );
 }
 
@@ -629,33 +985,36 @@ fn auto_stopped_preview_offers_discard_and_reports_reason() {
 }
 
 #[test]
-fn border_interactive_chrome_stays_outside_capture_rect() {
-    use crate::record::native_chrome::{
-        BORDER_LOGICAL, HINT_HEIGHT_LOGICAL, TOOLBAR_GAP_LOGICAL, TOOLBAR_HEIGHT_LOGICAL,
-    };
+fn border_recording_chrome_stays_outside_capture_rect() {
+    use crate::record::native_chrome::BORDER_LOGICAL;
 
-    let top_band = (BORDER_LOGICAL + TOOLBAR_GAP_LOGICAL + TOOLBAR_HEIGHT_LOGICAL) as f32;
-    let hint_band = (BORDER_LOGICAL + HINT_HEIGHT_LOGICAL) as f32;
     let border = BORDER_LOGICAL as f32;
-
-    for (width, height) in [(360.0f32, 240.0f32), (200.0f32, 180.0f32)] {
+    for (capture_w, capture_h) in [(360.0f32, 240.0f32), (200.0f32, 180.0f32)] {
+        let overlay_w = capture_w + border * 2.0;
+        let overlay_h = capture_h + border * 2.0;
         let mut view = BorderView::new();
         view.set_context(Some(crate::record::hud::HudRegion {
-            x: 0,
-            y: 0,
-            width: width as u32,
-            height: height as u32,
+            x: 40,
+            y: 40,
+            width: capture_w as u32,
+            height: capture_h as u32,
             scale: 1.0,
         }));
+        view.set_layout(
+            Some((1920, 1080)),
+            (40.0 - f64::from(border), 40.0 - f64::from(border)),
+            (border, border, border, border),
+            false,
+        );
         view.set_phase(Some(RecordingPhase::Recording));
-        view.set_interactive(true);
+        view.set_interactive(false);
 
         let ctx = egui::Context::default();
         ctx.set_fonts(fonts());
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(width, height),
+                egui::vec2(overlay_w, overlay_h),
             )),
             ..Default::default()
         };
@@ -669,8 +1028,8 @@ fn border_interactive_chrome_stays_outside_capture_rect() {
         output.textures_delta.clear();
 
         let capture_interior = egui::Rect::from_min_max(
-            egui::Pos2::new(border, top_band),
-            egui::Pos2::new(width - border, height - hint_band),
+            egui::Pos2::new(border, border),
+            egui::Pos2::new(overlay_w - border, overlay_h - border),
         );
         let primitives = ctx.tessellate(output.shapes, 1.0);
         for clipped in primitives {
@@ -699,7 +1058,7 @@ fn border_interactive_chrome_stays_outside_capture_rect() {
                 let overlap = painted.intersect(capture_interior);
                 assert!(
                     !overlap.is_positive(),
-                    "border chrome leaked into capture interior {capture_interior:?} on {width}x{height}: painted={painted:?}, overlap={overlap:?}"
+                    "outward border leaked into capture interior {capture_interior:?} on {capture_w}x{capture_h}: painted={painted:?}, overlap={overlap:?}"
                 );
             }
         }

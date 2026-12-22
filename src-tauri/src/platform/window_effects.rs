@@ -140,6 +140,34 @@ pub fn set_visible_on_all_workspaces(window: &Window, enabled: bool) {
     }
 }
 
+/// 当前平台是否支持窗口级防录屏/防截屏内容保护：
+/// - Windows：`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`；
+/// - macOS：`NSWindow::setSharingType(NSWindowSharingType::None)`；
+/// - Linux / 其它：不支持（返回 `false`）。
+pub fn content_protection_supported() -> bool {
+    cfg!(any(target_os = "windows", target_os = "macos"))
+}
+
+/// 开启或关闭窗口防捕获内容保护，让录屏边框、控制条、倒计时与长截图控制卡
+/// 在支持平台上自动排除出屏幕抓取成片。
+///
+/// 返回 `true` 表示原生系统调用成功生效；不支持的平台或句柄无效时返回 `false`。
+pub fn set_content_protected(window: &Window, protected: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32::set_content_protected(window, protected)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_content_protected(window, protected)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (window, protected);
+        false
+    }
+}
+
 /// 为无边框浮窗（贴图、贴图菜单）启用原生柔和投影：
 /// - Windows：DWM 非客户区渲染策略 + 1px 客户区帧扩展触发原生投影 + Win11 轻圆角；
 /// - macOS：`NSWindow::setHasShadow(true)` + `invalidateShadow()`；
@@ -177,8 +205,31 @@ mod win32 {
         DwmSetWindowAttribute, DWMNCRP_ENABLED, DWMWA_NCRENDERING_POLICY,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WINDOW_DISPLAY_AFFINITY,
+    };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
+
+    const WDA_NONE: u32 = 0x00;
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
+
+    pub fn set_content_protected(window: &Window, protected: bool) -> bool {
+        let Ok(handle) = window.window_handle() else {
+            return false;
+        };
+        let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+            return false;
+        };
+        let hwnd = HWND(raw.hwnd.get() as *mut _);
+        let affinity = WINDOW_DISPLAY_AFFINITY(if protected {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        });
+        // SAFETY: hwnd 来自存活中的 winit 窗口句柄，只设置其显示捕获亲和性标志。
+        unsafe { SetWindowDisplayAffinity(hwnd, affinity).is_ok() }
+    }
 
     #[repr(C)]
     struct Margins {
@@ -347,9 +398,30 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use objc2_app_kit::{NSView, NSWindowCollectionBehavior};
+    use objc2_app_kit::{NSView, NSWindowCollectionBehavior, NSWindowSharingType};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
+
+    pub fn set_content_protected(window: &Window, protected: bool) -> bool {
+        let Ok(handle) = window.window_handle() else {
+            return false;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return false;
+        };
+        // SAFETY: winit 在主线程持有 NSView；这里只读取其所属 NSWindow 并设置共享类型。
+        let view: &NSView = unsafe { &*(appkit.ns_view.as_ptr() as *const NSView) };
+        let Some(ns_window) = view.window() else {
+            return false;
+        };
+        let sharing = if protected {
+            NSWindowSharingType::None
+        } else {
+            NSWindowSharingType::ReadOnly
+        };
+        ns_window.setSharingType(sharing);
+        true
+    }
 
     /// AppKit 的 `CanJoinAllSpaces | FullScreenAuxiliary`：贴图跟随用户
     /// 切换空间，并且不因为进入全屏应用而消失。
@@ -433,6 +505,14 @@ mod tests {
             std::env::var_os("WAYLAND_DISPLAY").is_some(),
         );
         assert_eq!(click_through_supported(), !wayland);
+    }
+
+    #[test]
+    fn content_protection_capability_matches_platform() {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        assert!(content_protection_supported());
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        assert!(!content_protection_supported());
     }
 
     #[test]

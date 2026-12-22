@@ -258,6 +258,23 @@ enum PinJob {
     },
 }
 
+/// 录屏异步保存后台任务结果（文件对话框 + 原子移动不在 UI 线程阻塞）。
+enum RecordJob {
+    Saved {
+        name: String,
+        path: std::path::PathBuf,
+        last_dir: Option<String>,
+    },
+    Cancelled {
+        output: crate::record::RecordingOutput,
+        retry: bool,
+    },
+    Failed {
+        output: crate::record::RecordingOutput,
+        message: String,
+    },
+}
+
 /// 历史画廊后台任务结果：全图解码、复制、保存、贴图、再编辑与磁盘变更均不在 UI 线程阻塞。
 enum HistoryJob {
     StatusKey(&'static str),
@@ -592,6 +609,8 @@ struct NativeApp {
     hotkeys: hotkeys::NativeHotkeys,
     /// 延时倒计时活跃期间注册的会话级临时 Escape 热键，退出/取消后立即注销。
     delay_escape: Option<TempEscapeHotkey>,
+    /// 录屏 3-2-1 倒计时期间注册的会话级临时 Escape 热键，离开倒计时立即注销。
+    record_escape: Option<TempEscapeHotkey>,
     renderers: BTreeMap<WindowKey, WindowRenderer>,
     views: BTreeMap<WindowKey, WindowView>,
     window_keys: HashMap<WindowId, WindowKey>,
@@ -646,6 +665,14 @@ struct NativeApp {
     known_update: Option<String>,
     /// 录制标注模式：控制条切换，边框窗口据此打开命中测试。
     record_interactive: bool,
+    /// 边框窗口当前是否开启指针命中测试（Ready 调框或录制标注时为 true）。
+    record_overlay_hittest: bool,
+    /// 用户是否通过顶部抓手手动拖动过录屏控制条（开启后保留手动位置）。
+    record_control_user_moved: bool,
+    /// 录屏异步保存后台任务结果队列。
+    record_jobs: Arc<Mutex<Vec<RecordJob>>>,
+    /// 是否正在等待异步保存文件对话框/落盘完成。
+    record_saving: bool,
     /// 降级平台在标注绘制期间自动暂停录制；退出标注时只恢复这次暂停。
     record_paused_for_draw: bool,
     /// 托盘菜单的录屏状态镜像：会话开始/结束时即时刷新。
@@ -675,6 +702,7 @@ impl NativeApp {
                 let _ = hotkey_proxy.send_event(NativeEvent::Hotkey(id));
             }),
             delay_escape: None,
+            record_escape: None,
             proxy,
             manager: WindowManager::new(),
             renderers: BTreeMap::new(),
@@ -710,6 +738,10 @@ impl NativeApp {
             monitor_signature: String::new(),
             known_update: None,
             record_interactive: false,
+            record_overlay_hittest: false,
+            record_control_user_moved: false,
+            record_jobs: Arc::new(Mutex::new(Vec::new())),
+            record_saving: false,
             record_paused_for_draw: false,
             record_active: false,
             startup_started,
@@ -1255,17 +1287,23 @@ impl NativeApp {
             self.seed_preview_view(key);
         }
         if key == WindowKey::Scroll {
+            window_effects::set_content_protected(&window, true);
             place_scroll_control(&window);
             self.sync_scroll_view(key);
         }
         if key == WindowKey::RecordControl {
+            window_effects::set_content_protected(&window, true);
+            self.record_control_user_moved = false;
             place_record_control(&window);
             self.sync_record_view(key);
         }
         if key == WindowKey::RecordOverlay {
+            window_effects::set_content_protected(&window, true);
             place_record_overlay(&window);
             self.sync_record_border(key);
-            let _ = window.set_cursor_hittest(self.record_interactive);
+            let hittest = self.record_overlay_should_hit_test();
+            self.record_overlay_hittest = hittest;
+            let _ = window.set_cursor_hittest(hittest);
         }
         self.manager.created(key);
         if key == WindowKey::Toast {
@@ -1296,7 +1334,9 @@ impl NativeApp {
             restore_scroll_focus(&window);
         }
         crate::host::set_native_window_visible(key, true);
-        if spec.focus_on_create {
+        if spec.focus_on_create
+            || (key == WindowKey::RecordControl && self.record_control_needs_focus())
+        {
             window.focus_window();
         }
         window.request_redraw();
@@ -1645,18 +1685,26 @@ impl NativeApp {
                 self.seed_preview_view(key);
             }
             if key == WindowKey::Scroll {
+                window_effects::set_content_protected(&window, true);
                 place_scroll_control(&window);
                 restore_scroll_focus(&window);
                 self.sync_scroll_view(key);
             }
             if key == WindowKey::RecordControl {
+                window_effects::set_content_protected(&window, true);
                 place_record_control(&window);
                 self.sync_record_view(key);
+                if self.record_control_needs_focus() {
+                    window.focus_window();
+                }
             }
             if key == WindowKey::RecordOverlay {
+                window_effects::set_content_protected(&window, true);
                 place_record_overlay(&window);
                 self.sync_record_border(key);
-                let _ = window.set_cursor_hittest(self.record_interactive);
+                let hittest = self.record_overlay_should_hit_test();
+                self.record_overlay_hittest = hittest;
+                let _ = window.set_cursor_hittest(hittest);
             }
             return;
         }
@@ -1730,6 +1778,9 @@ impl NativeApp {
         if key == WindowKey::CaptureDelay {
             self.disarm_delay_escape();
         }
+        if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay) {
+            self.disarm_record_escape();
+        }
         #[cfg(target_os = "macos")]
         if key == WindowKey::Scroll {
             crate::capture::native_overlay::disarm_scroll_focus_restore();
@@ -1795,7 +1846,17 @@ impl NativeApp {
         let Some(view) = self.views.get_mut(&key).and_then(WindowView::scroll) else {
             return;
         };
-        view.apply_status(status);
+        let prev_rev = view.preview_revision();
+        view.apply_status(status.clone());
+        if status.is_some() {
+            if let Some(preview) = crate::capture::scroll::get_scroll_preview_if_newer(prev_rev) {
+                view.apply_preview(Some(preview));
+            } else if prev_rev == 0 {
+                if let Some(preview) = crate::capture::scroll::get_scroll_preview() {
+                    view.apply_preview(Some(preview));
+                }
+            }
+        }
         // 控制窗首次拿到状态即视为可交互；核心据此开始自动滚动宽限计时。
         if view.take_ready_signal() {
             crate::capture::scroll::scroll_control_ready();
@@ -1813,6 +1874,47 @@ impl NativeApp {
         self.request_redraw(WindowKey::Scroll);
     }
 
+    fn record_overlay_should_hit_test(&self) -> bool {
+        if self.record_interactive {
+            return true;
+        }
+        crate::capture::session::with_recording(&crate::capture::CaptureHost, |recording| {
+            recording.status().phase == crate::record::RecordingPhase::Ready
+        })
+        .unwrap_or(false)
+    }
+
+    fn record_control_needs_focus(&self) -> bool {
+        let ready = crate::capture::session::with_recording(
+            &crate::capture::CaptureHost,
+            |recording| recording.status().phase == crate::record::RecordingPhase::Ready,
+        )
+        .unwrap_or(false);
+        let confirming = self
+            .views
+            .get(&WindowKey::RecordControl)
+            .is_some_and(|view| matches!(view, WindowView::Record(record) if record.confirming_discard()));
+        ready || confirming
+    }
+
+    fn sync_record_overlay_hittest(&mut self, phase: Option<crate::record::RecordingPhase>) {
+        let should_hit = self.record_interactive || phase == Some(crate::record::RecordingPhase::Ready);
+        if should_hit != self.record_overlay_hittest {
+            self.record_overlay_hittest = should_hit;
+            if let Some(renderer) = self.renderers.get(&WindowKey::RecordOverlay) {
+                let _ = renderer.window().set_cursor_hittest(should_hit);
+            }
+        }
+    }
+
+    fn sync_record_escape(&mut self, phase: Option<crate::record::RecordingPhase>) {
+        if phase == Some(crate::record::RecordingPhase::Countdown) {
+            self.arm_record_escape();
+        } else {
+            self.disarm_record_escape();
+        }
+    }
+
     fn sync_record_view(&mut self, key: WindowKey) {
         // 自动停止/抓帧持续失败由 worker 自己收尾；控制条轮询到这里时把
         // 已完成产物转成预览并提示，失败则取出会话显示错误，避免窗口悬挂。
@@ -1821,6 +1923,9 @@ impl NativeApp {
             &crate::capture::CaptureHost,
             |recording| recording.status(),
         );
+        let phase = status.as_ref().map(|item| item.phase);
+        self.sync_record_escape(phase);
+        self.sync_record_overlay_hittest(phase);
         let active = status.is_some();
         if active != self.record_active {
             self.record_active = active;
@@ -1904,17 +2009,41 @@ impl NativeApp {
 
     fn sync_record_border(&mut self, key: WindowKey) {
         let region = crate::ui::record::hud_region();
-        let (phase, annotations) = crate::capture::session::with_recording(
+        let monitor_size = crate::ui::record::hud_monitor()
+            .map(|monitor| (monitor.physical_width, monitor.physical_height));
+        let capture_insets = crate::ui::record::overlay_capture_insets();
+        let overlay_origin = self
+            .renderers
+            .get(&key)
+            .and_then(|renderer| {
+                let window = renderer.window();
+                let scale = window.scale_factor().max(f64::EPSILON);
+                window.outer_position().ok().map(|pos| {
+                    let logical = pos.to_logical::<f64>(scale);
+                    (logical.x, logical.y)
+                })
+            })
+            .or_else(|| crate::ui::record::overlay_bounds().map(|(x, y, _, _)| (x, y)))
+            .unwrap_or((0.0, 0.0));
+        let (phase, countdown_ms, annotations) = crate::capture::session::with_recording(
             &crate::capture::CaptureHost,
-            |recording| (Some(recording.status().phase), recording.annotations()),
+            |recording| {
+                let status = recording.status();
+                (Some(status.phase), status.countdown_ms, recording.annotations())
+            },
         )
-        .unwrap_or((None, Vec::new()));
+        .unwrap_or((None, None, Vec::new()));
+        self.sync_record_escape(phase);
+        self.sync_record_overlay_hittest(phase);
         let interactive = self.record_interactive;
+        let capture_protected = window_effects::content_protection_supported();
         let Some(view) = self.views.get_mut(&key).and_then(WindowView::record_border) else {
             return;
         };
         view.set_context(region);
+        view.set_layout(monitor_size, overlay_origin, capture_insets, capture_protected);
         view.set_phase(phase);
+        view.set_countdown_ms(countdown_ms);
         view.set_interactive(interactive);
         // 选区阶段带入的标注是本次录制的初始状态；标注模式中不同步，避免
         // 覆盖用户正在画的内容。退出标注模式后运行时已回写，也不会丢。
@@ -1955,6 +2084,12 @@ impl NativeApp {
                     Ok(())
                 }
                 ScrollCommand::SetAxis(axis) => crate::capture::scroll::set_scroll_axis(axis),
+                ScrollCommand::StartDrag => {
+                    if let Some(renderer) = self.renderers.get(&WindowKey::Scroll) {
+                        let _ = renderer.window().drag_window();
+                    }
+                    Ok(())
+                }
             };
             if let Err(error) = result {
                 if !error.is_cancelled() {
@@ -1964,6 +2099,7 @@ impl NativeApp {
                         ScrollCommand::Finish => "scroll.action.finish_failed",
                         ScrollCommand::Cancel => "scroll.action.cancel_failed",
                         ScrollCommand::SetAxis(_) => "scroll.action.axis_failed",
+                        ScrollCommand::StartDrag => "scroll.action.start_failed",
                     };
                     let message = error.user_message();
                     let message = if message.trim().is_empty() {
@@ -2000,6 +2136,30 @@ impl NativeApp {
                     }
                     self.request_redraw(WindowKey::RecordControl);
                 }
+                RecordCommand::StartDrag => {
+                    self.record_control_user_moved = true;
+                    if let Some(renderer) = self.renderers.get(&WindowKey::RecordControl) {
+                        let _ = renderer.window().drag_window();
+                    }
+                }
+                RecordCommand::SetConfig { format, fps } => {
+                    let result = crate::capture::session::with_recording(
+                        &crate::capture::CaptureHost,
+                        |recording| recording.update_config(format, fps),
+                    );
+                    match result {
+                        Some(Ok(_)) => {
+                            self.record_clear_notice();
+                            self.request_redraw(WindowKey::RecordControl);
+                            self.request_redraw(WindowKey::RecordOverlay);
+                        }
+                        Some(Err(error)) => self.record_note(error.user_message(), true),
+                        None => self.record_note(i18n::t("error.record.not_running"), true),
+                    }
+                }
+                RecordCommand::UpdateRegion(region) => {
+                    self.update_record_region(region);
+                }
                 RecordCommand::Annotate(interactive) => {
                     self.set_record_annotating(interactive);
                 }
@@ -2010,14 +2170,17 @@ impl NativeApp {
                     );
                 }
                 RecordCommand::SavePreview => {
+                    if self.record_saving {
+                        continue;
+                    }
                     if let Some(output) = crate::ui::record::take_parked_preview() {
-                        self.save_record_output(event_loop, output, false);
+                        self.save_record_output(output, false);
                     } else if let Some(recording) =
                         crate::capture::session::take_recording_session(&crate::capture::CaptureHost)
                     {
                         // 自动停止后状态已是 Finished：stop() 立即取回产物。
                         match recording.stop() {
-                            Ok(output) => self.save_record_output(event_loop, output, false),
+                            Ok(output) => self.save_record_output(output, false),
                             Err(error) => self.record_note(error.user_message(), true),
                         }
                     } else {
@@ -2047,10 +2210,13 @@ impl NativeApp {
                     self.close_record_if_idle(event_loop);
                 }
                 RecordCommand::RetrySave(path) => {
+                    if self.record_saving {
+                        continue;
+                    }
                     if let Some(output) =
                         crate::record::remove_pending_recording(std::path::Path::new(&path))
                     {
-                        self.save_record_output(event_loop, output, true);
+                        self.save_record_output(output, true);
                     }
                 }
                 RecordCommand::DiscardPending(path) => {
@@ -2062,6 +2228,7 @@ impl NativeApp {
                     self.close_record_if_idle(event_loop);
                 }
                 RecordCommand::Close => {
+                    self.disarm_record_escape();
                     self.set_record_annotating(false);
                     self.close_window(event_loop, WindowKey::RecordOverlay);
                     self.close_window(event_loop, WindowKey::RecordControl);
@@ -2081,9 +2248,32 @@ impl NativeApp {
                         |recording| recording.set_annotations(annotations),
                     );
                 }
+                RecordCommand::UpdateRegion(region) => {
+                    self.update_record_region(region);
+                }
                 _ => {}
             }
         }
+    }
+
+    fn update_record_region(&mut self, region: crate::record::RecordRegion) {
+        let Some(plan) = crate::ui::record::update_hud_region(region) else {
+            return;
+        };
+        let _ = crate::capture::session::with_recording(
+            &crate::capture::CaptureHost,
+            |recording| recording.update_region(plan.display, plan.capture),
+        );
+        if let Some(renderer) = self.renderers.get(&WindowKey::RecordOverlay) {
+            place_record_overlay(renderer.window());
+        }
+        if !self.record_control_user_moved {
+            if let Some(renderer) = self.renderers.get(&WindowKey::RecordControl) {
+                place_record_control(renderer.window());
+            }
+        }
+        self.request_redraw(WindowKey::RecordOverlay);
+        self.request_redraw(WindowKey::RecordControl);
     }
 
     fn record_begin(&mut self) {
@@ -2093,7 +2283,12 @@ impl NativeApp {
                 recording.begin()
             });
         match result {
-            Some(Ok(_)) => self.record_clear_notice(),
+            Some(Ok(status)) => {
+                self.record_clear_notice();
+                self.sync_record_escape(Some(status.phase));
+                self.sync_record_overlay_hittest(Some(status.phase));
+                self.request_redraw(WindowKey::RecordOverlay);
+            }
             Some(Err(error)) => self.record_note(error.user_message(), true),
             None => self.record_note(i18n::t("error.record.not_running"), true),
         }
@@ -2127,6 +2322,7 @@ impl NativeApp {
     }
 
     fn record_stop(&mut self, event_loop: &ActiveEventLoop) {
+        self.disarm_record_escape();
         self.reset_record_annotation();
         let phase =
             crate::capture::session::with_recording(&crate::capture::CaptureHost, |recording| {
@@ -2196,8 +2392,10 @@ impl NativeApp {
             );
             self.record_paused_for_draw = false;
         }
+        let hittest = interactive || phase == Some(crate::record::RecordingPhase::Ready);
+        self.record_overlay_hittest = hittest;
         if let Some(renderer) = self.renderers.get(&WindowKey::RecordOverlay) {
-            let _ = renderer.window().set_cursor_hittest(interactive);
+            let _ = renderer.window().set_cursor_hittest(hittest);
             renderer.window().request_redraw();
         }
         if let Some(view) = self
@@ -2211,82 +2409,147 @@ impl NativeApp {
         self.request_redraw(WindowKey::RecordOverlay);
     }
 
-    /// 原生保存对话框。`retry` 时失败/取消要放回待保存列表；首次保存取消
-    /// 则把产物重新暂存为预览，用户仍可再次保存或丢弃。
-    fn save_record_output(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        output: crate::record::RecordingOutput,
-        retry: bool,
-    ) {
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter(
-                i18n::t("dialog.recordings_filter"),
-                &[output.format.extension()],
-            )
-            .set_file_name(crate::export::default_capture_file_name(
-                output.format.extension(),
-            ))
-            .set_title(i18n::t("dialog.save_recording_title"));
-        if let Some(directory) = self.settings.export.existing_directory() {
-            dialog = dialog.set_directory(directory);
-        }
-        let Some(file) = dialog.save_file() else {
-            if retry {
-                crate::record::keep_pending_recording(output);
-            } else {
-                crate::ui::record::park_preview(output);
+    /// 异步原生保存对话框（R6）：打开文件对话框与原子移动全部在后台执行，
+    /// 不阻塞预览播放器与主应用交互；完成后经 `RecordJob` 发射带 `RevealFile` 的 Toast。
+    fn save_record_output(&mut self, output: crate::record::RecordingOutput, retry: bool) {
+        self.record_saving = true;
+        let filter_label = i18n::t("dialog.recordings_filter");
+        let title = i18n::t("dialog.save_recording_title");
+        let default_name = crate::export::default_capture_file_name(output.format.extension());
+        let initial_dir = self
+            .settings
+            .export
+            .existing_directory()
+            .map(std::path::Path::to_path_buf);
+        let jobs = Arc::clone(&self.record_jobs);
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .add_filter(filter_label, &[output.format.extension()])
+                .set_file_name(default_name)
+                .set_title(title);
+            if let Some(directory) = initial_dir {
+                dialog = dialog.set_directory(directory);
             }
-            self.request_redraw(WindowKey::RecordControl);
+            let job = match dialog.save_file().await {
+                None => RecordJob::Cancelled { output, retry },
+                Some(file) => {
+                    let chosen = file.path().to_path_buf();
+                    let outcome = crate::host::spawn_blocking(move || {
+                        let target = crate::filename_template::unique_path(
+                            &crate::record::resolve_recording_target(chosen, output.format),
+                        );
+                        match crate::record::move_output_atomic(&output, &target) {
+                            Ok(()) => {
+                                let name = target
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("cropmark")
+                                    .to_owned();
+                                let last_dir = target
+                                    .parent()
+                                    .map(|dir| dir.to_string_lossy().into_owned());
+                                Ok((name, target, last_dir))
+                            }
+                            Err(message) => Err((output, message)),
+                        }
+                    })
+                    .await;
+                    match outcome {
+                        Ok(Ok((name, path, last_dir))) => RecordJob::Saved {
+                            name,
+                            path,
+                            last_dir,
+                        },
+                        Ok(Err((output, message))) => RecordJob::Failed { output, message },
+                        Err(()) => RecordJob::Failed {
+                            output: crate::record::RecordingOutput {
+                                format: crate::record::RecordFormat::Mp4,
+                                temp_path: std::path::PathBuf::new(),
+                                width: 0,
+                                height: 0,
+                                frame_count: 0,
+                                duration_ms: 0,
+                                fps: 0,
+                                auto_stopped: false,
+                                interrupted: None,
+                            },
+                            message: i18n::t("error.capture.export"),
+                        },
+                    }
+                }
+            };
+            if let Ok(mut guard) = jobs.lock() {
+                guard.push(job);
+            }
+            wake_event_loop(&proxy);
+        });
+    }
+
+    fn poll_record_jobs(&mut self, event_loop: &ActiveEventLoop) {
+        let jobs = self
+            .record_jobs
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        if jobs.is_empty() {
             return;
-        };
-        let target = crate::filename_template::unique_path(&crate::record::resolve_recording_target(
-            file,
-            output.format,
-        ));
-        match crate::record::move_output_atomic(&output, &target) {
-            Ok(()) => {
-                let name = target
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("cropmark")
-                    .to_owned();
-                crate::capture::ui::show_saved_toast(
-                    &crate::capture::CaptureHost,
-                    &name,
-                    target.clone(),
-                );
-                if let Some(directory) = target.parent() {
-                    let mut settings = self.settings.clone();
-                    settings.export.last_dir = Some(directory.to_string_lossy().into_owned());
-                    self.apply_settings(settings, true);
+        }
+        for job in jobs {
+            self.record_saving = false;
+            match job {
+                RecordJob::Saved {
+                    name,
+                    path,
+                    last_dir,
+                } => {
+                    crate::capture::ui::show_saved_toast(
+                        &crate::capture::CaptureHost,
+                        &name,
+                        path,
+                    );
+                    if let Some(dir) = last_dir {
+                        let mut settings = self.settings.clone();
+                        settings.export.last_dir = Some(dir);
+                        self.apply_settings(settings, true);
+                    }
+                    if let Some(view) = self
+                        .views
+                        .get_mut(&WindowKey::RecordControl)
+                        .and_then(WindowView::record)
+                    {
+                        view.clear_preview();
+                    }
+                    self.close_record_if_idle(event_loop);
                 }
-                if let Some(view) = self
-                    .views
-                    .get_mut(&WindowKey::RecordControl)
-                    .and_then(WindowView::record)
-                {
-                    view.clear_preview();
+                RecordJob::Cancelled { output, retry } => {
+                    if retry {
+                        crate::record::keep_pending_recording(output);
+                    } else {
+                        crate::ui::record::park_preview(output);
+                    }
                 }
-                self.close_record_if_idle(event_loop);
-            }
-            Err(message) => {
-                crate::record::keep_pending_recording(output);
-                if let Some(view) = self
-                    .views
-                    .get_mut(&WindowKey::RecordControl)
-                    .and_then(WindowView::record)
-                {
-                    view.clear_preview();
+                RecordJob::Failed { output, message } => {
+                    if !output.temp_path.as_os_str().is_empty() {
+                        crate::record::keep_pending_recording(output);
+                    }
+                    if let Some(view) = self
+                        .views
+                        .get_mut(&WindowKey::RecordControl)
+                        .and_then(WindowView::record)
+                    {
+                        view.clear_preview();
+                    }
+                    self.record_note(message, true);
                 }
-                self.record_note(message, true);
             }
         }
         self.request_redraw(WindowKey::RecordControl);
     }
 
     fn close_record_if_idle(&mut self, event_loop: &ActiveEventLoop) {
-        let busy = crate::ui::record::parked_preview().is_some()
+        let busy = self.record_saving
+            || crate::ui::record::parked_preview().is_some()
             || !crate::record::pending_recordings().is_empty()
             || crate::capture::session::with_recording(
                 &crate::capture::CaptureHost,
@@ -2294,6 +2557,7 @@ impl NativeApp {
             )
             .unwrap_or(false);
         if !busy {
+            self.disarm_record_escape();
             self.set_record_annotating(false);
             self.close_record_windows(event_loop);
         }
@@ -4551,6 +4815,7 @@ impl NativeApp {
             UiCommand::Task(task) => {
                 task();
                 self.poll_pin_jobs();
+                self.poll_record_jobs(event_loop);
                 self.poll_preview_jobs(event_loop);
                 self.poll_history_jobs(event_loop);
                 self.pump_feedback_requests(event_loop);
@@ -4606,6 +4871,10 @@ impl NativeApp {
                     }
                 }
             }
+            UiCommand::ScrollStatusChanged => {
+                self.sync_scroll_view(WindowKey::Scroll);
+                self.request_redraw(WindowKey::Scroll);
+            }
             UiCommand::Quit => event_loop.exit(),
         }
     }
@@ -4618,6 +4887,16 @@ impl NativeApp {
 
     fn disarm_delay_escape(&mut self) {
         self.delay_escape = None;
+    }
+
+    fn arm_record_escape(&mut self) {
+        if self.record_escape.is_none() {
+            self.record_escape = TempEscapeHotkey::register();
+        }
+    }
+
+    fn disarm_record_escape(&mut self) {
+        self.record_escape = None;
     }
 
     /// 取走抓取宿主投递的延时/失败窗请求。两者都不带自己的计时线程，
@@ -4868,18 +5147,43 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay)
                 && input.state.is_pressed()
                 && !input.repeat
-                && !self
+            {
+                let confirming = self
                     .views
                     .get_mut(&WindowKey::RecordControl)
                     .and_then(WindowView::record)
-                    .is_some_and(|view| view.confirming_discard())
-            {
-                let phase = session::with_recording(&crate::capture::CaptureHost, |recording| {
-                    recording.status().phase
-                });
-                if let Some(command) = record_shortcut(&input.logical_key, phase) {
-                    self.handle_record_commands(event_loop, vec![command]);
+                    .is_some_and(|view| view.confirming_discard());
+                if confirming {
+                    if matches!(
+                        &input.logical_key,
+                        winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+                    ) {
+                        if let Some(view) = self
+                            .views
+                            .get_mut(&WindowKey::RecordControl)
+                            .and_then(WindowView::record)
+                        {
+                            view.cancel_discard_confirm();
+                        }
+                        self.request_redraw(WindowKey::RecordControl);
+                        return;
+                    }
+                } else if self.record_interactive
+                    && matches!(
+                        &input.logical_key,
+                        winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+                    )
+                {
+                    self.set_record_annotating(false);
                     return;
+                } else {
+                    let phase = session::with_recording(&crate::capture::CaptureHost, |recording| {
+                        recording.status().phase
+                    });
+                    if let Some(command) = record_shortcut(&input.logical_key, phase) {
+                        self.handle_record_commands(event_loop, vec![command]);
+                        return;
+                    }
                 }
             }
         }
@@ -4952,6 +5256,16 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
             }
             WindowEvent::Moved(position) => {
+                if key == WindowKey::RecordControl && self.record_control_user_moved {
+                    let scale = self
+                        .renderers
+                        .get(&key)
+                        .map(|renderer| renderer.window().scale_factor())
+                        .unwrap_or(1.0)
+                        .max(f64::EPSILON);
+                    let logical = position.to_logical::<f64>(scale);
+                    crate::ui::record::set_control_manual_position((logical.x, logical.y));
+                }
                 if let WindowKey::Pin(_) = key {
                     let label = key.label().into_owned();
                     let scale = self
@@ -5034,6 +5348,9 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 if key == WindowKey::CaptureDelay {
                     self.disarm_delay_escape();
                 }
+                if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay) {
+                    self.disarm_record_escape();
+                }
                 if key == WindowKey::Scroll {
                     crate::capture::scroll::handle_window_destroyed(&crate::capture::CaptureHost);
                 }
@@ -5110,6 +5427,15 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                     self.close_window(event_loop, WindowKey::CaptureDelay);
                     return;
                 }
+                if self
+                    .record_escape
+                    .as_ref()
+                    .is_some_and(|escape| escape.id() == id)
+                {
+                    self.disarm_record_escape();
+                    self.record_stop(event_loop);
+                    return;
+                }
                 let Some(target) = self.hotkeys.target(id) else {
                     return;
                 };
@@ -5139,6 +5465,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             }
             NativeEvent::RedrawAll => {
                 self.poll_pin_jobs();
+                self.poll_record_jobs(event_loop);
                 self.poll_preview_jobs(event_loop);
                 self.poll_history_jobs(event_loop);
                 self.request_all_redraw();
@@ -5149,6 +5476,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // 事件循环醒来时的兜底：宿主也可能通过 `run_on_ui` 以外的路径投递。
         self.poll_pin_jobs();
+        self.poll_record_jobs(event_loop);
         self.poll_preview_jobs(event_loop);
         self.poll_history_jobs(event_loop);
         self.pump_feedback_requests(event_loop);
@@ -5191,6 +5519,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.disarm_delay_escape();
+        self.disarm_record_escape();
         self.hotkeys.unregister_active();
         crate::capture::scroll::shutdown(&crate::capture::CaptureHost);
         self.tray = None;
