@@ -5878,6 +5878,16 @@ struct GpuShared {
 }
 
 impl GpuShared {
+    fn instance_descriptor() -> wgpu::InstanceDescriptor {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        if cfg!(target_os = "windows") {
+            // wgpu 创建实例时就会初始化 Vulkan。部分 Intel 驱动在选择适配器前
+            // 就可能在 igvk64.dll 中崩溃，因此 Windows 只初始化 DX12。
+            descriptor.backends = wgpu::Backends::DX12;
+        }
+        descriptor
+    }
+
     fn new(
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'static>>,
@@ -5960,7 +5970,7 @@ impl WindowRenderer {
         init: &RenderInit<'_>,
         transparent: bool,
     ) -> Result<(Self, GpuShared), NativeError> {
-        let instance = wgpu::Instance::default();
+        let instance = wgpu::Instance::new(GpuShared::instance_descriptor());
         let surface = create_surface(&instance, &window)?;
         let gpu = GpuShared::new(instance, Some(&surface))?;
         let renderer = Self::build(&gpu, surface, window, init, transparent)?;
@@ -6590,6 +6600,14 @@ fn winit_hotkey_key_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_ui_initializes_only_dx12() {
+        let backends = GpuShared::instance_descriptor().backends;
+        assert_eq!(backends, wgpu::Backends::DX12);
+        assert!(wgpu::Instance::enabled_backend_features().contains(backends));
+    }
 
     #[test]
     fn recording_shortcuts_follow_the_current_phase() {

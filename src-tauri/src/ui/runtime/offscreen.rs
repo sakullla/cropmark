@@ -893,7 +893,8 @@ pub fn render_ui(args: &[String]) -> Result<(), NativeError> {
         WindowView::Hub(hub) => hub.settings.section = section,
         _ => {}
     }
-    let gpu = GpuShared::new(wgpu::Instance::default(), None)?;
+    let instance = wgpu::Instance::new(GpuShared::instance_descriptor());
+    let gpu = GpuShared::new(instance, None)?;
     if pw.max(ph) as usize > gpu.max_texture_side {
         return Err(NativeError("超过设备纹理上限".into()));
     }
