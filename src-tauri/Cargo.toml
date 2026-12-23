@@ -196,6 +196,16 @@ opt-level = 3
 [profile.dev.package.image]
 opt-level = 3
 
+# OCR 逐像素归一化、轮廓提取和张量访问在调试构建中也走优化路径。
+[profile.dev.package.paddle-ocr-rs]
+opt-level = 3
+
+[profile.dev.package.imageproc]
+opt-level = 3
+
+[profile.dev.package.ndarray]
+opt-level = 3
+
 [profile.dev.package.png]
 opt-level = 3
 

@@ -1,5 +1,6 @@
 mod engine;
 pub mod hit;
+mod models;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +13,7 @@ use crate::capture::buffer::Frame;
 use crate::clipboard;
 use crate::i18n;
 
+pub(crate) use engine::models_present;
 pub use engine::OcrStage;
 use engine::Engine;
 use hit::{

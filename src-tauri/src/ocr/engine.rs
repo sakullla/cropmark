@@ -4,18 +4,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::capture::buffer::Frame;
 use image::RgbImage;
+use ort::execution_providers::CPUExecutionProvider;
+use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use paddle_ocr_rs::ocr_lite::OcrLite;
 use paddle_ocr_rs::ocr_result::TextBlock;
 use serde::Serialize;
 
 use super::hit::{aabb, all_indices, expand_for_selection, join_spans, Orientation, TextSpan};
+use super::models::MODELS;
 use super::{OcrDocument, OcrError};
 
-pub const DET_MODEL: &str = "ch_PP-OCRv3_det_infer.onnx";
-pub const REC_MODEL: &str = "ch_PP-OCRv3_rec_infer.onnx";
-pub const CLS_MODEL: &str = "ch_ppocr_mobile_v2.0_cls_infer.onnx";
-
-const MODEL_FILES: [&str; 3] = [DET_MODEL, REC_MODEL, CLS_MODEL];
+// 截图尺寸和每行文本长度经常变化，避免各会话常驻历史最大张量的分配。
+fn ocr_session(builder: SessionBuilder) -> Result<SessionBuilder, ort::Error> {
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
+    builder
+        .with_intra_threads(threads)?
+        .with_inter_threads(1)?
+        .with_intra_op_spinning(false)?
+        .with_memory_pattern(false)?
+        .with_optimization_level(GraphOptimizationLevel::Level3)?
+        .with_execution_providers([CPUExecutionProvider::default()
+            .with_arena_allocator(false)
+            .build()])
+}
 
 /// 检测参数沿用原实现:padding=50、max_side_len=960、box_score=0.5、
 /// box_thresh=0.3、un_clip_ratio=1.6;`do_angle=true` 用内置角度网逐行做
@@ -159,13 +170,22 @@ impl Engine {
             return Err(OcrError::MissingModels);
         }
         let mut lite = OcrLite::new();
-        {
-            let det = read_model(dir, DET_MODEL)?;
-            let cls = read_model(dir, CLS_MODEL)?;
-            let rec = read_model(dir, REC_MODEL)?;
-            lite.init_models_from_memory(&det, &cls, &rec, 2)
-                .map_err(|_| OcrError::Failed)?;
+        // 直接从磁盘加载，避免同时保留三个 ONNX 文件的副本。
+        let [det, rec, cls] = MODELS.map(|name| dir.join(name));
+        match (det.to_str(), cls.to_str(), rec.to_str()) {
+            (Some(det), Some(cls), Some(rec)) => lite.init_models_custom(det, cls, rec, ocr_session),
+            _ => {
+                // 非 UTF-8 路径不能传给 OcrLite 的文件接口。
+                let read = |path| std::fs::read(path).map_err(|_| OcrError::MissingModels);
+                lite.init_models_from_memory_custom(
+                    &read(det)?,
+                    &read(cls)?,
+                    &read(rec)?,
+                    ocr_session,
+                )
+            }
         }
+        .map_err(|_| OcrError::Failed)?;
         Ok(Self { lite })
     }
 
@@ -316,7 +336,7 @@ pub fn crate_model_dir() -> PathBuf {
 }
 
 pub fn models_present(dir: &Path) -> bool {
-    MODEL_FILES.iter().all(|name| dir.join(name).is_file())
+    MODELS.iter().all(|name| dir.join(name).is_file())
 }
 
 /// 在资源目录、可执行文件目录与编译期源码目录中查找随包模型。
@@ -337,14 +357,6 @@ pub fn resolve_model_dir(resource_dir: Option<&Path>, executable_dir: Option<&Pa
         }
     }
     crate_model_dir()
-}
-
-fn read_model(dir: &Path, name: &str) -> Result<Vec<u8>, OcrError> {
-    let path = dir.join(name);
-    if !path.is_file() {
-        return Err(OcrError::MissingModels);
-    }
-    std::fs::read(&path).map_err(|_| OcrError::MissingModels)
 }
 
 fn frame_to_rgb(frame: &Frame) -> Result<RgbImage, OcrError> {
@@ -389,16 +401,27 @@ mod tests {
     use crate::capture::buffer::{accept_buffer, RawBuffer};
 
     #[test]
-    fn bundled_models_are_local_files_when_present() {
-        let dir = crate_model_dir();
-        let path = dir.to_string_lossy();
-        assert!(!path.contains("://"));
-        if models_present(&dir) {
-            for name in MODEL_FILES {
-                let file = dir.join(name);
-                assert!(file.is_file());
-                assert!(std::fs::metadata(&file).unwrap().len() > 1024);
-            }
+    fn bundled_models_read_simplified_traditional_and_mixed_text_offline() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+        let mut engine = Engine::load(&dir).expect("bundled OCR models");
+        let image = image::load_from_memory(include_bytes!("fixtures/chinese.png"))
+            .unwrap()
+            .into_rgba8();
+        let frame = accept_buffer(RawBuffer::ready(
+            image.width(),
+            image.height(),
+            image.into_raw(),
+        ))
+        .unwrap();
+        let doc = engine.recognize_reporting(&frame, true, &mut |_| {}).unwrap();
+        let text: String = doc.full_text.split_whitespace().collect();
+        for line in [
+            "截图工具支持中文识别",
+            "繁體中文螢幕截圖與設定",
+            "离线OCR2026版本更新",
+            "复制到剪贴板，保存为图片。",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in {:?}", doc.full_text);
         }
     }
 
@@ -439,7 +462,7 @@ mod tests {
     /// 不出现 retrying,重试只夹在两者之间(顺序单调,无阶段回跳)。
     #[test]
     fn recognize_reporting_emits_monotonic_stages_or_skip() {
-        let dir = crate_model_dir();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
         if !models_present(&dir) {
             return;
         }
@@ -684,7 +707,7 @@ mod tests {
 
     #[test]
     fn rotated_samples_recognize_with_source_frame_coordinates_or_skip() {
-        let dir = crate_model_dir();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
         if !models_present(&dir) {
             return;
         }
@@ -743,7 +766,7 @@ mod tests {
 
     #[test]
     fn recognize_printed_sample_or_skip() {
-        let dir = crate_model_dir();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
         if !models_present(&dir) {
             return;
         }

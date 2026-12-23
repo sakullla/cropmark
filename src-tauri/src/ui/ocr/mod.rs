@@ -4,7 +4,7 @@
 //! 面板状态：搜索、上一条/下一条、复制所选/全部、命中高亮与识别失败提示。
 //! 面板不直接写剪贴板，复制由运行时执行，便于无头测试。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
 
@@ -15,18 +15,11 @@ use crate::annotate::Point;
 use crate::capture::buffer::Frame;
 use crate::i18n;
 use crate::ocr::hit::{self, PanelMatch, Rect as HitRect};
-use crate::ocr::{self as core, OcrDocument, OcrError, OcrRuntime, OcrStage};
+use crate::ocr::{self as core, models_present, OcrDocument, OcrError, OcrRuntime, OcrStage};
 use crate::ui::design::{self, BadgeTone};
 use crate::ui::theme::Palette;
 
 use super::annotation::FrameView;
-
-/// 随包模型文件名；与 `ocr::engine` 一致，用于判定模型是否可用。
-const MODEL_FILES: [&str; 3] = [
-    "ch_PP-OCRv3_det_infer.onnx",
-    "ch_PP-OCRv3_rec_infer.onnx",
-    "ch_ppocr_mobile_v2.0_cls_infer.onnx",
-];
 
 /// 进程级 OCR 运行时：模型与引擎懒加载后跨预览会话复用。
 pub fn runtime() -> &'static OcrRuntime {
@@ -74,11 +67,15 @@ pub fn model_dir() -> PathBuf {
             break;
         }
     }
+    // 开发环境可能使用仓库外的共享 Cargo 缓存。
+    #[cfg(debug_assertions)]
+    {
+        let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models");
+        if models_present(&local) {
+            return local;
+        }
+    }
     PathBuf::new()
-}
-
-fn models_present(dir: &Path) -> bool {
-    MODEL_FILES.iter().all(|name| dir.join(name).is_file())
 }
 
 /// 识别当前帧。阻塞调用，放在运行时后台线程执行；失败返回本地化文案。

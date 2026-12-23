@@ -7,12 +7,9 @@ use std::path::Path;
 
 use crate::xtask::util;
 
-/// 随包分发的离线 OCR 模型（顺序与 OCR 引擎一致）。
-pub const MODELS: [&str; 3] = [
-    "ch_PP-OCRv3_det_infer.onnx",
-    "ch_PP-OCRv3_rec_infer.onnx",
-    "ch_ppocr_mobile_v2.0_cls_infer.onnx",
-];
+#[path = "../src/ocr/models.rs"]
+mod models;
+pub use models::MODELS;
 
 /// 模型文件的最小合理体积；更小的要么是 LFS 指针，要么是空文件。
 pub const MIN_MODEL_BYTES: u64 = 1024;

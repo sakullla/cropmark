@@ -793,6 +793,8 @@ impl NativeApp {
         }
         let had_gpu = self.gpu.take().is_some();
         let had_fonts = self.fonts.take().is_some();
+        // 回到托盘时与窗口资源一起释放空闲模型；在途识别由引擎引用计数保护。
+        super::ocr::runtime().unload_engine();
         let released_cjk = super::fonts::release_system_cjk();
         let trimmed_icons = super::icons::trim_idle_masks();
         if had_gpu || had_fonts || released_cjk || trimmed_icons > 0 {
