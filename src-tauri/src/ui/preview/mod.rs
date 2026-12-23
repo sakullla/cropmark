@@ -406,7 +406,7 @@ pub struct PreviewView {
     frame_rev: u64,
     baked_key: Option<(u64, Vec<Annotation>, bool)>,
     baked_texture: Option<egui::TextureHandle>,
-    pending_frame: Option<Frame>,
+    upload_pending: bool,
     pan_target: Option<Vec2>,
     loaded: bool,
     load_error: Option<String>,
@@ -459,7 +459,7 @@ impl PreviewView {
             frame_rev: 0,
             baked_key: None,
             baked_texture: None,
-            pending_frame: None,
+            upload_pending: false,
             pan_target: None,
             loaded: false,
             load_error: None,
@@ -572,11 +572,11 @@ impl PreviewView {
         self.size = (frame.width, frame.height);
         self.editor.set_frame_size(self.size.0, self.size.1);
         self.editor.set_frame_scale(frame.scale);
-        self.source_frame = Some(frame.clone());
+        self.source_frame = Some(frame);
         self.frame_rev = self.frame_rev.wrapping_add(1);
         self.baked_key = None;
         self.baked_texture = None;
-        self.pending_frame = Some(frame);
+        self.upload_pending = true;
         self.editor.set_annotations(annotations);
         self.writeback = writeback;
         self.mode = mode;
@@ -608,7 +608,7 @@ impl PreviewView {
     pub fn set_load_error(&mut self, message: impl Into<String>) {
         self.loaded = false;
         self.load_error = Some(message.into());
-        self.pending_frame = None;
+        self.upload_pending = false;
         self.source_frame = None;
         self.baked_key = None;
         self.baked_texture = None;
@@ -625,11 +625,11 @@ impl PreviewView {
         }
         self.editor.set_frame_scale(frame.scale);
         self.size = (frame.width, frame.height);
-        self.source_frame = Some(frame.clone());
+        self.source_frame = Some(frame);
         self.frame_rev = self.frame_rev.wrapping_add(1);
         self.baked_key = None;
         self.baked_texture = None;
-        self.pending_frame = Some(frame);
+        self.upload_pending = true;
         self.pan_target = None;
         self.dirty = true;
     }
@@ -880,7 +880,10 @@ impl PreviewView {
     }
 
     fn upload_pending(&mut self, ctx: &egui::Context) {
-        let Some(frame) = self.pending_frame.take() else {
+        if !std::mem::take(&mut self.upload_pending) {
+            return;
+        }
+        let Some(frame) = self.source_frame.as_ref() else {
             return;
         };
         let expected = frame.width as usize * frame.height as usize * 4;

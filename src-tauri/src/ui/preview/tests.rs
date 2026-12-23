@@ -12,6 +12,21 @@ use crate::settings::StoredSettings;
 
 type TestState = (PreviewView, Vec<PreviewOutcome>);
 
+#[test]
+fn preview_upload_reuses_original_pixels_and_keeps_only_latest_frame() {
+    let initial = frame(40, 30);
+    let pixels = initial.rgba.as_ptr();
+    let mut view = PreviewView::with_frame(&StoredSettings::default(), initial, vec![]);
+    assert_eq!(view.source_frame.as_ref().unwrap().rgba.as_ptr(), pixels);
+    let replacement = frame(30, 40);
+    let pixels = replacement.rgba.as_ptr();
+    view.set_frame_pixels(replacement);
+    view.upload_pending(&egui::Context::default());
+    assert_eq!(view.source_frame.as_ref().unwrap().rgba.as_ptr(), pixels);
+    assert_eq!(view.texture.as_ref().unwrap().resolution(), [30, 40]);
+    assert!(!view.upload_pending);
+}
+
 fn frame(width: u32, height: u32) -> Frame {
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
