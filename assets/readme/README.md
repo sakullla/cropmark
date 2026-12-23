@@ -13,3 +13,12 @@ python assets/readme/render.py
 ```
 
 Windows 默认使用本机 Microsoft YaHei 字体；其他系统通过 `CROPMARK_ART_FONT` 和 `CROPMARK_ART_FONT_BOLD` 指定中文常规与粗体字体文件。字体不会打包进仓库。生成过程只读取图标和字体，并覆盖本目录中的三张 PNG；不会启动应用、访问网络、截屏、读取剪贴板或更改系统设置。输出不附带 EXIF 或文本元数据。
+
+## 当前首页封面
+
+`showcase.png` 使用应用自带的美化预览样图与图标。先用离屏渲染导出示例界面，再用 Pillow 排版。命令从仓库根目录运行，预览文件名需尚未使用。
+
+```sh
+cargo run --locked --manifest-path src-tauri/Cargo.toml -- --render-ui preview-beautify preview-beautify.png --size 1060x680 --language zh-CN --scale 1.25
+python -B assets/readme/showcase.py preview-beautify.png
+```
