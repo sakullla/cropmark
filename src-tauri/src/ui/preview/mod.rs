@@ -423,10 +423,11 @@ pub struct PreviewView {
     /// 窗口销毁时随视图自动释放。
     source_frame: Option<Frame>,
     frame_rev: u64,
-    /// 已确认前缀标注的底图缓存（R9）：拖拽像素标注草稿期间直接复用，避免 4K 全图重烘。
+    /// 已确认前缀标注的底图缓存（R9）：拖拽绘制或缩放/移动像素标注期间直接复用，避免 4K 全图重烘。
     pre_draft_key: Option<(u64, Vec<Annotation>)>,
     pre_draft_rgba: Option<Arc<Vec<u8>>>,
     working_rgba: Vec<u8>,
+    working_tail_key: Option<Vec<Annotation>>,
     last_draft_dirty: Option<PixelDirtyRect>,
     baked_key: Option<(u64, Vec<Annotation>, Option<Annotation>)>,
     baked_texture: Option<egui::TextureHandle>,
@@ -498,6 +499,7 @@ impl PreviewView {
             pre_draft_key: None,
             pre_draft_rgba: None,
             working_rgba: Vec::new(),
+            working_tail_key: None,
             last_draft_dirty: None,
             baked_key: None,
             baked_texture: None,
@@ -649,6 +651,7 @@ impl PreviewView {
         self.pre_draft_key = None;
         self.pre_draft_rgba = None;
         self.working_rgba.clear();
+        self.working_tail_key = None;
         self.last_draft_dirty = None;
         self.baked_key = None;
         self.baked_texture = None;
@@ -906,8 +909,9 @@ impl PreviewView {
             return;
         }
         let scale = self.scale_for(self.canvas_rect);
-        let display = self.image_size() * scale;
-        let desired = display / 2.0 - Vec2::new(point.x as f32, point.y as f32) * scale;
+        let (display, frame_offset) = self.display_geometry_for_scale(scale);
+        let desired =
+            display / 2.0 - (frame_offset + Vec2::new(point.x as f32, point.y as f32) * scale);
         let clamped = clamped_pan_with(desired, self.image_viewport(self.canvas_rect), display);
         self.pan_target = Some(clamped);
         self.dirty = true;
@@ -937,14 +941,16 @@ impl PreviewView {
 
     /// 当存在像素类标注（马赛克/模糊/放大镜/擦除）、像素类草稿，或美化圆角开启且存在标注时，
     /// 将需要烘焙的标注按原始 Z-order 合成到底图纹理：
-    /// - 已确认前缀 `ops[..baked_prefix]` 缓存为 `pre_draft_rgba`，草稿拖动期间零全图克隆与零重复重烘；
-    /// - 拖动马赛克/模糊/放大镜/擦除等草稿时仅还原上一帧脏区并重算当前脏区，通过 `set_partial`
-    ///   局部更新 GPU 纹理，显著降低 4K 截图拖动帧耗时（R9）。
+    /// - 拖拽新建草稿或拖拽缩放/移动已有图元时，将静态前缀 `base_slice` 缓存为 `pre_draft_rgba`，
+    ///   拖动期间零全图克隆与零重复重烘；
+    /// - 仅还原上一帧脏区并增量重算受影响的局部区域，通过 `set_partial` 局部更新 GPU 纹理，
+    ///   显著降低 4K 截图绘制与缩放/移动拖动帧耗时（R9）。
     fn update_pixel_preview(
         &mut self,
         ctx: &egui::Context,
         ops: &[Annotation],
         draft: Option<&Annotation>,
+        active_edit_index: Option<usize>,
         force_bake_all: bool,
     ) -> Option<PixelPreviewBake> {
         let Some((baked_prefix, draft_baked)) = pixel_bake_plan_ex(ops, draft, force_bake_all)
@@ -973,40 +979,87 @@ impl PreviewView {
             });
         }
 
-        // 1. 维护已确认前缀的 `pre_draft_rgba` 缓存：仅在帧或已提交前缀变化时重建。
+        // 切分静态底图前缀、当前正在编辑/拖画的动态图元，以及其上方受影响的静态尾段。
+        let (base_slice, edited_op, edited_is_draft, tail_after) = if active_draft.is_some() {
+            (committed_slice, active_draft, true, &committed_slice[0..0])
+        } else if let Some(edit_idx) = active_edit_index.filter(|&idx| idx < baked_prefix) {
+            (
+                &committed_slice[..edit_idx],
+                Some(&committed_slice[edit_idx]),
+                false,
+                &committed_slice[edit_idx + 1..],
+            )
+        } else {
+            (committed_slice, None, false, &committed_slice[0..0])
+        };
+
+        // 1. 维护静态前缀 `pre_draft_rgba` 缓存：仅在帧或静态前缀变化时重建。
         let base_hit = self.pre_draft_key.as_ref().is_some_and(|(rev, prev_ops)| {
-            *rev == self.frame_rev && prev_ops.as_slice() == committed_slice
+            *rev == self.frame_rev && prev_ops.as_slice() == base_slice
         });
         let mut need_full_upload = self.baked_texture.is_none();
         if !base_hit || self.pre_draft_rgba.is_none() {
-            let base = render_committed_bake_rgba(source, committed_slice);
-            self.working_rgba.clear();
-            self.working_rgba.extend_from_slice(&base);
+            let base = render_committed_bake_rgba(source, base_slice);
             self.pre_draft_rgba = Some(Arc::new(base));
-            self.pre_draft_key = Some((self.frame_rev, committed_slice.to_vec()));
+            self.pre_draft_key = Some((self.frame_rev, base_slice.to_vec()));
+            self.working_tail_key = None;
             self.last_draft_dirty = None;
             need_full_upload = true;
         }
 
         let base_arc = self.pre_draft_rgba.as_ref()?;
-        if self.working_rgba.len() != base_arc.len() {
+        let tail_after_hit = self.working_tail_key.as_deref() == Some(tail_after);
+        let upload_dirty = if !tail_after_hit || self.working_rgba.len() != base_arc.len() {
             self.working_rgba.clear();
             self.working_rgba.extend_from_slice(base_arc);
-            self.last_draft_dirty = None;
+            if let Some(op) = edited_op {
+                if edited_is_draft || op.is_exportable() {
+                    let _ = crate::annotate::raster::apply_annotation(
+                        &mut self.working_rgba,
+                        source.width,
+                        source.height,
+                        source.scale,
+                        op,
+                    );
+                }
+            }
+            for op in tail_after {
+                if op.is_exportable() {
+                    let _ = crate::annotate::raster::apply_annotation(
+                        &mut self.working_rgba,
+                        source.width,
+                        source.height,
+                        source.scale,
+                        op,
+                    );
+                }
+            }
+            self.last_draft_dirty = edited_op.and_then(|op| {
+                if edited_is_draft || op.is_exportable() {
+                    annotation_dirty_rect(op, source.width, source.height, source.scale)
+                } else {
+                    None
+                }
+            });
+            self.working_tail_key = Some(tail_after.to_vec());
             need_full_upload = true;
-        }
-
-        // 2. 增量应用/还原当前草稿脏矩形。
-        let (upload_dirty, next_dirty) = apply_draft_incremental(
-            &mut self.working_rgba,
-            base_arc,
-            source.width,
-            source.height,
-            source.scale,
-            self.last_draft_dirty,
-            active_draft,
-        );
-        self.last_draft_dirty = next_dirty;
+            None
+        } else {
+            // 2. 增量还原并重算当前脏矩形（含其上方交叠尾段）。
+            let (dirty, next_dirty) = apply_tail_incremental(
+                &mut self.working_rgba,
+                base_arc,
+                source.width,
+                source.height,
+                source.scale,
+                self.last_draft_dirty,
+                edited_op,
+                edited_is_draft,
+                tail_after,
+            );
+            self.last_draft_dirty = next_dirty;
+            dirty
+        };
 
         // 3. 按需全量或局部 `set_partial` 上传纹理。
         if need_full_upload {
@@ -1163,6 +1216,20 @@ impl PreviewView {
         rect
     }
 
+    /// 返回指定缩放倍率下的画布显示尺寸与原图在美化画布中的左上偏移。
+    /// 美化开启时使用 `beautify::layout` 的真实输出宽高，保证缩放/拖移/聚焦与渲染严格同源。
+    fn display_geometry_for_scale(&self, scale: f32) -> (Vec2, Vec2) {
+        if self.export.apply_beautify {
+            let layout = crate::beautify::layout(self.size.0, self.size.1, &self.export.beautify);
+            (
+                Vec2::new(layout.output_width as f32, layout.output_height as f32) * scale,
+                Vec2::new(layout.origin_x as f32, layout.origin_y as f32) * scale,
+            )
+        } else {
+            (self.image_size() * scale, Vec2::ZERO)
+        }
+    }
+
     fn scale_for(&self, rect: Rect) -> f32 {
         let size = self.image_size();
         if size.x <= 0.0 || size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
@@ -1171,13 +1238,7 @@ impl PreviewView {
         match self.zoom {
             ZoomMode::Manual(scale) => scale.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]),
             ZoomMode::Fit => {
-                let output = if self.export.apply_beautify {
-                    let layout =
-                        crate::beautify::layout(self.size.0, self.size.1, &self.export.beautify);
-                    Vec2::new(layout.output_width as f32, layout.output_height as f32)
-                } else {
-                    size
-                };
+                let (output, _) = self.display_geometry_for_scale(1.0);
                 let rect = self.image_viewport(rect);
                 let margin = (rect.width().min(rect.height()) * 0.04).min(16.0);
                 (rect.shrink(margin).size() / output).min_elem().min(1.0)
@@ -1188,19 +1249,9 @@ impl PreviewView {
     fn frame_view(&self, rect: Rect) -> FrameView {
         let scale = self.scale_for(rect);
         let rect = self.image_viewport(rect);
-        if self.export.apply_beautify {
-            let layout = crate::beautify::layout(self.size.0, self.size.1, &self.export.beautify);
-            let output_display =
-                Vec2::new(layout.output_width as f32, layout.output_height as f32) * scale;
-            let pan = clamped_pan_with(self.pan, rect, output_display);
-            let canvas_origin = rect.center() - output_display / 2.0 + pan;
-            let origin =
-                canvas_origin + Vec2::new(layout.origin_x as f32, layout.origin_y as f32) * scale;
-            return FrameView { origin, scale };
-        }
-        let display = self.image_size() * scale;
+        let (display, frame_offset) = self.display_geometry_for_scale(scale);
         let pan = clamped_pan_with(self.pan, rect, display);
-        let origin = rect.center() - display / 2.0 + pan;
+        let origin = rect.center() - display / 2.0 + pan + frame_offset;
         FrameView { origin, scale }
     }
 
@@ -1239,15 +1290,7 @@ impl PreviewView {
         let anchor = anchor.unwrap_or_else(|| rect.center());
         let (fx, fy) = before.to_frame(anchor);
         self.zoom = ZoomMode::Manual(scale);
-        let (display, frame_offset) = if self.export.apply_beautify {
-            let layout = crate::beautify::layout(self.size.0, self.size.1, &self.export.beautify);
-            (
-                Vec2::new(layout.output_width as f32, layout.output_height as f32) * scale,
-                Vec2::new(layout.origin_x as f32, layout.origin_y as f32) * scale,
-            )
-        } else {
-            (self.image_size() * scale, Vec2::ZERO)
-        };
+        let (display, frame_offset) = self.display_geometry_for_scale(scale);
         let pan = anchor - rect.center() + display / 2.0
             - (frame_offset + Vec2::new(fx as f32, fy as f32) * scale);
         self.pan = clamped_pan_with(pan, rect, display);
@@ -1357,6 +1400,35 @@ impl PixelDirtyRect {
             height: y1.saturating_sub(y0),
         }
     }
+
+    pub(crate) fn intersects(self, other: Self) -> bool {
+        let ax1 = self.x.saturating_add(self.width);
+        let ay1 = self.y.saturating_add(self.height);
+        let bx1 = other.x.saturating_add(other.width);
+        let by1 = other.y.saturating_add(other.height);
+        self.x < bx1 && other.x < ax1 && self.y < by1 && other.y < ay1
+    }
+
+    pub(crate) fn expanded(self, pad: u32, frame_w: u32, frame_h: u32) -> Self {
+        let x0 = self.x.saturating_sub(pad);
+        let y0 = self.y.saturating_sub(pad);
+        let x1 = self
+            .x
+            .saturating_add(self.width)
+            .saturating_add(pad)
+            .min(frame_w);
+        let y1 = self
+            .y
+            .saturating_add(self.height)
+            .saturating_add(pad)
+            .min(frame_h);
+        Self {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0),
+            height: y1.saturating_sub(y0),
+        }
+    }
 }
 
 fn is_pixel_effect(op: &Annotation) -> bool {
@@ -1444,14 +1516,27 @@ fn render_pixel_bake_rgba(source: &Frame, baked_ops: &[Annotation], draft_baked:
     rgba
 }
 
-/// 估算单个草稿图元可能改写的保守像素包围盒（用于增量还原与 `set_partial` 局部上传）。
+/// 估算单个图元可能改写的保守像素包围盒（用于增量还原与 `set_partial` 局部上传）。
+/// 覆盖所有 `Annotation` 变体的真实光栅化范围（含粗线宽箭头/荧光笔、像素标尺读数胶囊与端点刻度、
+/// 序号投影与外描边、文字底块与气泡尾尖），杜绝局部更新裁切或残影。
 pub(crate) fn annotation_dirty_rect(
     op: &Annotation,
     frame_w: u32,
     frame_h: u32,
     scale: f64,
 ) -> Option<PixelDirtyRect> {
-    let stroke_pad = f64::from(crate::annotate::raster::resolve_stroke(scale, None)) + 6.0;
+    let polyline_bounds = |points: &[crate::annotate::Point]| -> Option<(f64, f64, f64, f64)> {
+        let first = points.first()?;
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.x, first.y, first.x, first.y);
+        for p in points {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        Some((min_x, min_y, max_x, max_y))
+    };
+
     match op {
         Annotation::Mosaic {
             x,
@@ -1466,6 +1551,20 @@ pub(crate) fn annotation_dirty_rect(
             width,
             height,
             ..
+        }
+        | Annotation::Erase {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | Annotation::Sticker {
+            x,
+            y,
+            width,
+            height,
+            ..
         } => PixelDirtyRect::from_bounds(*x, *y, *x + *width, *y + *height, 2.0, frame_w, frame_h),
         Annotation::Magnifier {
             x,
@@ -1473,22 +1572,10 @@ pub(crate) fn annotation_dirty_rect(
             width,
             height,
             ..
-        } => PixelDirtyRect::from_bounds(
-            *x,
-            *y,
-            *x + *width,
-            *y + *height,
-            stroke_pad,
-            frame_w,
-            frame_h,
-        ),
-        Annotation::Erase {
-            x,
-            y,
-            width,
-            height,
-            ..
-        } => PixelDirtyRect::from_bounds(*x, *y, *x + *width, *y + *height, 2.0, frame_w, frame_h),
+        } => {
+            let pad = f64::from(crate::annotate::raster::resolve_stroke(scale, None)) * 0.5 + 4.0;
+            PixelDirtyRect::from_bounds(*x, *y, *x + *width, *y + *height, pad, frame_w, frame_h)
+        }
         Annotation::Spotlight { .. } => {
             // 聚光灯压暗选区外部，影响整幅画面。
             (frame_w > 0 && frame_h > 0).then_some(PixelDirtyRect {
@@ -1498,10 +1585,176 @@ pub(crate) fn annotation_dirty_rect(
                 height: frame_h,
             })
         }
-        _ => {
-            let (bx, by, bw, bh) = super::annotation::bounds_of(op)?;
-            let extra = stroke_pad.max(32.0);
-            PixelDirtyRect::from_bounds(bx, by, bx + bw, by + bh, extra, frame_w, frame_h)
+        Annotation::Rect {
+            x,
+            y,
+            width,
+            height,
+            stroke_width,
+            ..
+        }
+        | Annotation::Ellipse {
+            x,
+            y,
+            width,
+            height,
+            stroke_width,
+            ..
+        } => {
+            let pad =
+                f64::from(crate::annotate::raster::resolve_stroke(scale, *stroke_width)) * 0.5
+                    + 4.0;
+            PixelDirtyRect::from_bounds(*x, *y, *x + *width, *y + *height, pad, frame_w, frame_h)
+        }
+        Annotation::Line {
+            from,
+            to,
+            stroke_width,
+            ..
+        } => {
+            let pad =
+                f64::from(crate::annotate::raster::resolve_stroke(scale, *stroke_width)) * 0.5
+                    + 4.0;
+            PixelDirtyRect::from_bounds(from.x, from.y, to.x, to.y, pad, frame_w, frame_h)
+        }
+        Annotation::Arrow {
+            from,
+            to,
+            stroke_width,
+            curve_offset,
+            ..
+        } => {
+            let thickness = crate::annotate::raster::resolve_stroke(scale, *stroke_width);
+            let head = crate::annotate::raster::resolve_arrow_head(thickness);
+            let mut min_x = from.x.min(to.x);
+            let mut min_y = from.y.min(to.y);
+            let mut max_x = from.x.max(to.x);
+            let mut max_y = from.y.max(to.y);
+            if let Some(ctrl) = crate::annotate::arrow_control_point(*from, *to, *curve_offset) {
+                min_x = min_x.min(ctrl.x);
+                min_y = min_y.min(ctrl.y);
+                max_x = max_x.max(ctrl.x);
+                max_y = max_y.max(ctrl.y);
+            }
+            let pad = f64::from(head) + f64::from(thickness) * 0.5 + 4.0;
+            PixelDirtyRect::from_bounds(min_x, min_y, max_x, max_y, pad, frame_w, frame_h)
+        }
+        Annotation::Highlighter {
+            points,
+            stroke_width,
+            ..
+        } => {
+            let (min_x, min_y, max_x, max_y) = polyline_bounds(points)?;
+            let thickness = crate::annotate::raster::resolve_stroke(scale, *stroke_width) * 2.4;
+            let pad = f64::from(thickness) * 0.5 + 4.0;
+            PixelDirtyRect::from_bounds(min_x, min_y, max_x, max_y, pad, frame_w, frame_h)
+        }
+        Annotation::Pen {
+            points,
+            stroke_width,
+            ..
+        } => {
+            let (min_x, min_y, max_x, max_y) = polyline_bounds(points)?;
+            let thickness = crate::annotate::raster::resolve_stroke(scale, *stroke_width);
+            let pad = f64::from(thickness) * 0.5 + 4.0;
+            PixelDirtyRect::from_bounds(min_x, min_y, max_x, max_y, pad, frame_w, frame_h)
+        }
+        Annotation::Number { x, y, size, .. } => {
+            let dpi = scale.max(1.0);
+            let radius = f64::from((*size as f32 * 0.5).clamp(7.0, 64.0));
+            let ring = f64::from((1.5 * dpi as f32).clamp(1.2, 6.0));
+            let pad = radius + ring * 0.5 + 0.5 * dpi + 4.0;
+            PixelDirtyRect::from_bounds(
+                *x - pad,
+                *y - pad,
+                *x + pad,
+                *y + pad + 1.5 * dpi,
+                0.0,
+                frame_w,
+                frame_h,
+            )
+        }
+        Annotation::Text {
+            x,
+            y,
+            text,
+            size,
+            background,
+            ..
+        } => {
+            let px_size = (*size as f32).max(10.0);
+            let (tw, th) = crate::annotate::raster::measure_text_bounds(text, px_size);
+            let bg_x = if *background {
+                (px_size * 0.32).max(4.0)
+            } else {
+                0.0
+            };
+            let bg_y = if *background {
+                (px_size * 0.18).max(3.0)
+            } else {
+                0.0
+            };
+            let pad_x = f64::from(bg_x) + f64::from(px_size * 0.25) + 8.0;
+            let pad_y = f64::from(bg_y) + f64::from(px_size * 0.25) + 8.0;
+            PixelDirtyRect::from_bounds(
+                *x - pad_x,
+                *y - pad_y,
+                *x + f64::from(tw) + pad_x,
+                *y + f64::from(th) + pad_y,
+                0.0,
+                frame_w,
+                frame_h,
+            )
+        }
+        Annotation::Bubble {
+            x,
+            y,
+            width,
+            height,
+            tail,
+            ..
+        } => {
+            let geom = crate::annotate::bubble_geometry(*x, *y, *width, *height, *tail);
+            let min_x = geom.x.min(geom.apex.0);
+            let min_y = geom.y.min(geom.apex.1);
+            let max_x = (geom.x + geom.width).max(geom.apex.0);
+            let max_y = (geom.y + geom.height).max(geom.apex.1);
+            let pad = f64::from(crate::annotate::raster::resolve_stroke(scale, None)) * 0.5 + 6.0;
+            PixelDirtyRect::from_bounds(min_x, min_y, max_x, max_y, pad, frame_w, frame_h)
+        }
+        Annotation::Ruler {
+            x1,
+            y1,
+            x2,
+            y2,
+            scale_factor,
+            ..
+        } => {
+            let dpi = scale.max(1.0) as f32;
+            let thickness = (2.0 * dpi).clamp(1.5, 8.0);
+            let tick = (6.0 * dpi).clamp(5.0, 20.0);
+            let line_pad = f64::from(tick + thickness * 0.5 + 3.0);
+            let mut min_x = x1.min(*x2) - line_pad;
+            let mut min_y = y1.min(*y2) - line_pad;
+            let mut max_x = x1.max(*x2) + line_pad;
+            let mut max_y = y1.max(*y2) + line_pad;
+
+            let label = crate::annotate::format_ruler_label(*x2 - *x1, *y2 - *y1, *scale_factor);
+            let font_size = (12.0 * dpi).clamp(11.0, 32.0);
+            let (tw, th) = crate::annotate::raster::measure_text_bounds(&label, font_size);
+            let pad_x = (6.0 * dpi).max(4.0);
+            let pad_y = (3.0 * dpi).max(2.0);
+            let pill_w = tw + pad_x * 2.0;
+            let pill_h = th + pad_y * 2.0;
+            let mid_x = (*x1 as f32 + *x2 as f32) * 0.5;
+            let mid_y = (*y1 as f32 + *y2 as f32) * 0.5;
+            let px = (mid_x - pill_w * 0.5).clamp(2.0, (frame_w as f32 - pill_w - 2.0).max(2.0));
+            let py = (mid_y - pill_h * 0.5).clamp(2.0, (frame_h as f32 - pill_h - 2.0).max(2.0));
+            min_x = min_x.min(f64::from(px) - 4.0);
+            min_y = min_y.min(f64::from(py) - 4.0);
+            max_x = max_x.max(f64::from(px + pill_w) + 4.0);
+            max_y = max_y.max(f64::from(py + pill_h) + 4.0);
+            PixelDirtyRect::from_bounds(min_x, min_y, max_x, max_y, 2.0, frame_w, frame_h)
         }
     }
 }
@@ -1532,8 +1785,96 @@ fn extract_rgba_patch(rgba: &[u8], frame_w: u32, rect: PixelDirtyRect) -> Vec<u8
     patch
 }
 
+/// 增量应用草稿或正在移动/缩放的已提交图元及其上方交叠尾段：
+/// - 仅从 `base` 恢复受影响脏区 `region`（`prev_dirty ∪ curr_dirty` 及其在 `tail_after` 上的交叠闭包），
+/// - 按原 Z-order 仅重算被编辑图元与交叠尾段图元（不触碰画面中其余不相交图元），
+/// - 返回 `(需要局部上传的脏区, 本帧被编辑图元脏区)`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_tail_incremental(
+    working: &mut [u8],
+    base: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    scale: f64,
+    prev_dirty: Option<PixelDirtyRect>,
+    edited: Option<&Annotation>,
+    edited_is_draft: bool,
+    tail_after: &[Annotation],
+) -> (Option<PixelDirtyRect>, Option<PixelDirtyRect>) {
+    let curr_dirty = edited.and_then(|op| {
+        if edited_is_draft || op.is_exportable() {
+            annotation_dirty_rect(op, frame_w, frame_h, scale)
+        } else {
+            None
+        }
+    });
+    let Some(mut region) = (match (prev_dirty, curr_dirty) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }) else {
+        return (None, None);
+    };
+
+    let mut reapply = vec![false; tail_after.len()];
+    if !tail_after.is_empty() {
+        let tail_rects: Vec<Option<(PixelDirtyRect, PixelDirtyRect)>> = tail_after
+            .iter()
+            .map(|op| {
+                if !op.is_exportable() {
+                    return None;
+                }
+                let write_rect = annotation_dirty_rect(op, frame_w, frame_h, scale)?;
+                let read_rect = if matches!(op, Annotation::Erase { color: None, .. }) {
+                    write_rect.expanded(crate::annotate::ERASE_SAMPLE_RING, frame_w, frame_h)
+                } else {
+                    write_rect
+                };
+                Some((write_rect, read_rect))
+            })
+            .collect();
+        loop {
+            let mut grew = false;
+            for (i, rects) in tail_rects.iter().enumerate() {
+                if reapply[i] {
+                    continue;
+                }
+                if let Some((write_rect, read_rect)) = *rects {
+                    if read_rect.intersects(region) || write_rect.intersects(region) {
+                        reapply[i] = true;
+                        region = region.union(write_rect);
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+
+    copy_rgba_rect(working, base, frame_w, region);
+    if let Some(op) = edited {
+        if edited_is_draft || op.is_exportable() {
+            let _ = crate::annotate::raster::apply_annotation(
+                working, frame_w, frame_h, scale, op,
+            );
+        }
+    }
+    for (i, op) in tail_after.iter().enumerate() {
+        if reapply[i] && op.is_exportable() {
+            let _ = crate::annotate::raster::apply_annotation(
+                working, frame_w, frame_h, scale, op,
+            );
+        }
+    }
+    (Some(region), curr_dirty)
+}
+
 /// 增量应用草稿标注：仅从 `base` 恢复上一帧脏区 `prev_dirty`，再把当前 `draft`
 /// 应用到 `working`，返回 `(需要上传的并集脏区, 本帧脏区)`。
+#[cfg(test)]
 pub(crate) fn apply_draft_incremental(
     working: &mut [u8],
     base: &[u8],
@@ -1543,21 +1884,9 @@ pub(crate) fn apply_draft_incremental(
     prev_dirty: Option<PixelDirtyRect>,
     draft: Option<&Annotation>,
 ) -> (Option<PixelDirtyRect>, Option<PixelDirtyRect>) {
-    if let Some(prev) = prev_dirty {
-        copy_rgba_rect(working, base, frame_w, prev);
-    }
-    let Some(draft_op) = draft else {
-        return (prev_dirty, None);
-    };
-    let curr_dirty = annotation_dirty_rect(draft_op, frame_w, frame_h, scale);
-    let _ = crate::annotate::raster::apply_annotation(working, frame_w, frame_h, scale, draft_op);
-    let upload_dirty = match (prev_dirty, curr_dirty) {
-        (Some(a), Some(b)) => Some(a.union(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    (upload_dirty, curr_dirty)
+    apply_tail_incremental(
+        working, base, frame_w, frame_h, scale, prev_dirty, draft, true, &[],
+    )
 }
 
 /// 撤销一次变换所需的逆映射；`width`/`height` 是变换后的帧尺寸。
@@ -3637,10 +3966,33 @@ fn paint_rounded_gradient_rect_angled(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-fn paint_checkerboard(painter: &egui::Painter, rect: Rect, dark_theme: bool) {
-    if !rect.is_positive() {
-        return;
+/// 计算棋盘格在当前裁剪视口 `clip_rect` 内实际可见的矩形与行列索引区间，
+/// 避免 4K 放大 200%–400% 时遍历整个 `backdrop_rect` 生成数十万个不可见矩形（R4/R9）。
+pub(crate) fn checkerboard_visible_grid(
+    rect: Rect,
+    clip_rect: Rect,
+    cell: f32,
+) -> Option<(Rect, usize, usize, usize, usize)> {
+    if !rect.is_positive() || cell <= 0.0 {
+        return None;
     }
+    let vis = rect.intersect(clip_rect);
+    if !vis.is_positive() {
+        return None;
+    }
+    let c0 = ((vis.min.x - rect.min.x) / cell).floor().max(0.0) as usize;
+    let c1 = ((vis.max.x - rect.min.x) / cell).ceil().max(0.0) as usize;
+    let r0 = ((vis.min.y - rect.min.y) / cell).floor().max(0.0) as usize;
+    let r1 = ((vis.max.y - rect.min.y) / cell).ceil().max(0.0) as usize;
+    Some((vis, r0, r1, c0, c1))
+}
+
+fn paint_checkerboard(painter: &egui::Painter, rect: Rect, dark_theme: bool) {
+    let cell = 12.0f32;
+    let Some((vis, r0, r1, c0, c1)) = checkerboard_visible_grid(rect, painter.clip_rect(), cell)
+    else {
+        return;
+    };
     let light = if dark_theme {
         Color32::from_rgb(56, 62, 74)
     } else {
@@ -3651,18 +4003,15 @@ fn paint_checkerboard(painter: &egui::Painter, rect: Rect, dark_theme: bool) {
     } else {
         Color32::from_rgb(218, 222, 230)
     };
-    painter.rect_filled(rect, CornerRadius::ZERO, light);
-    let cell = 12.0f32;
-    let cols = (rect.width() / cell).ceil() as usize;
-    let rows = (rect.height() / cell).ceil() as usize;
-    for r in 0..rows {
-        for c in 0..cols {
+    painter.rect_filled(vis, CornerRadius::ZERO, light);
+    for r in r0..r1 {
+        for c in c0..c1 {
             if (r + c) % 2 == 1 {
                 let tile = Rect::from_min_size(
                     rect.min + Vec2::new(c as f32 * cell, r as f32 * cell),
                     Vec2::splat(cell),
                 )
-                .intersect(rect);
+                .intersect(vis);
                 if tile.is_positive() {
                     painter.rect_filled(tile, CornerRadius::ZERO, dark);
                 }
@@ -3803,10 +4152,8 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
 
         if layout.shadow_margin > 0 && options.shadow_strength > 0.0 {
             let dy = crate::beautify::shadow_offset_y(layout.shadow_margin) * scale;
-            let blur = (crate::beautify::shadow_blur_radius(layout.shadow_margin)
-                * options.shadow_blur
-                * 2.4
-                * scale)
+            // `layout.shadow_margin` 已按 `options.shadow_blur` 线性缩放，不再重复乘算 `shadow_blur`。
+            let blur = (crate::beautify::shadow_blur_radius(layout.shadow_margin) * 2.4 * scale)
                 .clamp(2.0, 128.0);
             let alpha = (options.shadow_strength * 255.0).round().clamp(0.0, 230.0) as u8;
             painter.add(
@@ -3922,8 +4269,14 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
 
     let annotations = view.editor.annotations();
     let draft = view.editor.draft_annotation();
-    let pixel_bake =
-        view.update_pixel_preview(ui.ctx(), &annotations, draft.as_ref(), clip_annotations_to_radius);
+    let active_edit_index = view.editor.active_edit_index();
+    let pixel_bake = view.update_pixel_preview(
+        ui.ctx(),
+        &annotations,
+        draft.as_ref(),
+        active_edit_index,
+        clip_annotations_to_radius,
+    );
     let active_texture = if pixel_bake.is_some() {
         view.baked_texture.as_ref().or(view.texture.as_ref())
     } else {
@@ -4591,12 +4944,9 @@ fn interaction(
     if panning {
         let delta = pointer.delta();
         let scale = view.scale_for(rect);
+        let (display, _) = view.display_geometry_for_scale(scale);
         view.zoom = ZoomMode::Manual(scale);
-        view.pan = clamped_pan_with(
-            view.pan + delta,
-            view.image_viewport(rect),
-            view.image_size() * scale,
-        );
+        view.pan = clamped_pan_with(view.pan + delta, view.image_viewport(rect), display);
         view.pan_target = None;
         view.dirty = true;
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);

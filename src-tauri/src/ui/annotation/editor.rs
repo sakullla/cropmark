@@ -847,6 +847,15 @@ impl AnnotationEditor {
         self.selected.filter(|index| *index < self.ops.len())
     }
 
+    /// 当前正在拖拽移动或缩放的已提交图元索引（供预览像素烘焙增量缓存复用，R9）。
+    pub fn active_edit_index(&self) -> Option<usize> {
+        self.resize_state
+            .as_ref()
+            .map(|state| state.index)
+            .or_else(|| self.move_state.as_ref().map(|state| state.index))
+            .filter(|&index| index < self.ops.len())
+    }
+
     /// 当前选中的图元引用。
     pub fn selected_annotation(&self) -> Option<&Annotation> {
         self.selected_index().and_then(|index| self.ops.get(index))

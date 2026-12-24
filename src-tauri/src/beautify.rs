@@ -1047,7 +1047,10 @@ fn paint_shadow(
             }
         }
     }
-    let sigma = (shadow_blur_radius(geom.shadow_margin) * options.shadow_blur).max(1.0);
+    // `geom.shadow_margin` 已由 `shadow_margin_scaled` 按 `options.shadow_blur` 线性缩放，
+    // 直接取 `shadow_blur_radius(geom.shadow_margin)` 维持 `3 * sigma <= shadow_margin` 不变量，
+    // 避免 `shadow_blur > 1.0` 且 `padding == 0` 时阴影尾迹在画布边缘被硬裁切。
+    let sigma = shadow_blur_radius(geom.shadow_margin).max(1.0);
     let radii = box_blur_radii_for_sigma(sigma);
     blur_f32_3pass(&mut alpha, width, height, radii);
 
@@ -1659,5 +1662,39 @@ mod tests {
             let without = apply(&frame, &no_wm).unwrap();
             assert_ne!(out.rgba, without.rgba, "watermark should render pixels");
         }
+    }
+
+    #[test]
+    fn large_shadow_blur_with_zero_padding_does_not_clip_hard_at_canvas_edge() {
+        let frame = solid(80, 60, [240, 240, 240, 255]);
+        let opt = BeautifyOptions {
+            padding: 0,
+            radius: 12,
+            shadow: true,
+            shadow_strength: 0.6,
+            shadow_blur: 2.0,
+            background_mode: BeautifyBackgroundMode::Transparent,
+            ..Default::default()
+        };
+        let geom = layout(frame.width, frame.height, &opt);
+        let sigma = shadow_blur_radius(geom.shadow_margin);
+        assert!(
+            sigma * 3.0 <= geom.shadow_margin as f32 + 1.0,
+            "3*sigma ({}) must fit inside shadow_margin ({})",
+            sigma * 3.0,
+            geom.shadow_margin
+        );
+        let out = apply(&frame, &opt).unwrap();
+        // 顶边与左右边最外圈像素应接近完全透明（未发生阴影硬裁切）
+        let max_edge_alpha = (0..out.width)
+            .map(|x| pixel(&out, x, 0)[3])
+            .chain((0..out.height).map(|y| pixel(&out, 0, y)[3]))
+            .chain((0..out.height).map(|y| pixel(&out, out.width - 1, y)[3]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_edge_alpha <= 8,
+            "outer canvas edge alpha should fade smoothly without hard clipping, got {max_edge_alpha}"
+        );
     }
 }

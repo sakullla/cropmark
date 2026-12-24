@@ -1543,14 +1543,22 @@ impl SettingsView {
                     if next_kind != current_kind {
                         export.beautify.background_mode = match next_kind {
                             0 => crate::beautify::BeautifyBackgroundMode::Preset,
-                            1 => crate::beautify::BeautifyBackgroundMode::Solid {
-                                color: crate::beautify::DEFAULT_SOLID_COLOR.into(),
-                            },
-                            2 => crate::beautify::BeautifyBackgroundMode::Gradient {
-                                start: crate::beautify::DEFAULT_GRADIENT_START.into(),
-                                end: crate::beautify::DEFAULT_GRADIENT_END.into(),
-                                angle_deg: crate::beautify::DEFAULT_GRADIENT_ANGLE,
-                            },
+                            1 => {
+                                let color = crate::beautify::DEFAULT_SOLID_COLOR.to_string();
+                                self.beautify_solid_draft = color.clone();
+                                crate::beautify::BeautifyBackgroundMode::Solid { color }
+                            }
+                            2 => {
+                                let start = crate::beautify::DEFAULT_GRADIENT_START.to_string();
+                                let end = crate::beautify::DEFAULT_GRADIENT_END.to_string();
+                                self.beautify_grad_start_draft = start.clone();
+                                self.beautify_grad_end_draft = end.clone();
+                                crate::beautify::BeautifyBackgroundMode::Gradient {
+                                    start,
+                                    end,
+                                    angle_deg: crate::beautify::DEFAULT_GRADIENT_ANGLE,
+                                }
+                            }
                             3 => crate::beautify::BeautifyBackgroundMode::Image {
                                 path: String::new(),
                                 blur: 0.0,
@@ -1572,13 +1580,22 @@ impl SettingsView {
                                     );
                                     let edit = ui
                                         .add(
-                                            TextEdit::singleline(color)
+                                            TextEdit::singleline(&mut self.beautify_solid_draft)
                                                 .desired_width(92.0)
                                                 .char_limit(9),
                                         )
                                         .labelled_by(lbl.id);
-                                    if edit.changed() && parse_hex_color(color.trim()).is_some() {
-                                        non_slider_export_changed = true;
+                                    if edit.changed() {
+                                        let trimmed = self.beautify_solid_draft.trim();
+                                        if parse_hex_color(trimmed).is_some() {
+                                            *color = trimmed.to_string();
+                                            non_slider_export_changed = true;
+                                        }
+                                    } else if edit.lost_focus()
+                                        && parse_hex_color(self.beautify_solid_draft.trim())
+                                            .is_none()
+                                    {
+                                        self.beautify_solid_draft = color.clone();
                                     }
                                 });
                             });
@@ -1597,13 +1614,24 @@ impl SettingsView {
                                     );
                                     let s_edit = ui
                                         .add(
-                                            TextEdit::singleline(start)
-                                                .desired_width(82.0)
-                                                .char_limit(9),
+                                            TextEdit::singleline(
+                                                &mut self.beautify_grad_start_draft,
+                                            )
+                                            .desired_width(82.0)
+                                            .char_limit(9),
                                         )
                                         .labelled_by(s_lbl.id);
-                                    if s_edit.changed() && parse_hex_color(start.trim()).is_some() {
-                                        non_slider_export_changed = true;
+                                    if s_edit.changed() {
+                                        let trimmed = self.beautify_grad_start_draft.trim();
+                                        if parse_hex_color(trimmed).is_some() {
+                                            *start = trimmed.to_string();
+                                            non_slider_export_changed = true;
+                                        }
+                                    } else if s_edit.lost_focus()
+                                        && parse_hex_color(self.beautify_grad_start_draft.trim())
+                                            .is_none()
+                                    {
+                                        self.beautify_grad_start_draft = start.clone();
                                     }
                                     let e_lbl = ui.label(
                                         RichText::new(i18n::t("preview.beautify.gradient_end"))
@@ -1612,13 +1640,24 @@ impl SettingsView {
                                     );
                                     let e_edit = ui
                                         .add(
-                                            TextEdit::singleline(end)
-                                                .desired_width(82.0)
-                                                .char_limit(9),
+                                            TextEdit::singleline(
+                                                &mut self.beautify_grad_end_draft,
+                                            )
+                                            .desired_width(82.0)
+                                            .char_limit(9),
                                         )
                                         .labelled_by(e_lbl.id);
-                                    if e_edit.changed() && parse_hex_color(end.trim()).is_some() {
-                                        non_slider_export_changed = true;
+                                    if e_edit.changed() {
+                                        let trimmed = self.beautify_grad_end_draft.trim();
+                                        if parse_hex_color(trimmed).is_some() {
+                                            *end = trimmed.to_string();
+                                            non_slider_export_changed = true;
+                                        }
+                                    } else if e_edit.lost_focus()
+                                        && parse_hex_color(self.beautify_grad_end_draft.trim())
+                                            .is_none()
+                                    {
+                                        self.beautify_grad_end_draft = end.clone();
                                     }
                                     let a_lbl = ui.label(
                                         RichText::new(i18n::t("preview.beautify.gradient_angle"))
@@ -4280,5 +4319,143 @@ mod tests {
             vec![dragged_padding],
             "releasing slider must commit exactly 1 Save with final value"
         );
+    }
+
+    #[test]
+    fn settings_beautify_solid_and_gradient_hex_inputs_allow_incremental_editing() {
+        use crate::autostart::AutostartState;
+        use crate::beautify::BeautifyBackgroundMode;
+        use crate::settings::StoredSettings;
+        use crate::ui::settings::{settings_ui, Section, SettingsCommand, SettingsOutcome, SettingsView};
+        use egui_kittest::kittest::Queryable;
+
+        // 1. 自定义单色：在已有自定义颜色上按退格产生不完整 Hex 时不得重置为默认色，补全合法字符后才保存。
+        let mut stored = StoredSettings::default();
+        stored.export.apply_beautify = true;
+        stored.export.beautify.background_mode = BeautifyBackgroundMode::Solid {
+            color: "#112233".into(),
+        };
+        let mut view = SettingsView::new(
+            stored,
+            AutostartState {
+                enabled: false,
+                message: None,
+                rejection: None,
+            },
+        );
+        view.section = Section::Export;
+
+        let mut harness = Harness::builder()
+            .with_size(vec2(960.0, 1100.0))
+            .with_context_setup(|ctx| {
+                crate::ui::fonts::install(ctx);
+                Theme::with(ThemeMode::Light, Accent::Cobalt).apply(ctx, false);
+            })
+            .build_ui_state(
+                |ui, state: &mut (SettingsView, Vec<SettingsCommand>)| {
+                    if let SettingsOutcome::Commands(cmds) = settings_ui(ui, &mut state.0) {
+                        state.1.extend(cmds);
+                    }
+                },
+                (view, Vec::new()),
+            );
+        harness.run_steps(2);
+        harness.state_mut().1.clear();
+
+        let solid_label = i18n::t("preview.beautify.solid_color");
+        let solid_input =
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, &solid_label);
+        solid_input.focus();
+        harness.run_steps(1);
+        harness.key_press(egui::Key::End);
+        harness.key_press(egui::Key::Backspace);
+        harness.run_steps(2);
+
+        // 退格后草稿应保留 "#11223"，且已存储色值不被 sanitized() 覆写为默认色、也不触发误落盘。
+        assert_eq!(harness.state().0.beautify_solid_draft, "#11223");
+        assert_eq!(
+            harness.state().0.settings.export.beautify.background_mode,
+            BeautifyBackgroundMode::Solid {
+                color: "#112233".into()
+            }
+        );
+        assert!(
+            harness.state().1.is_empty(),
+            "incomplete hex must not emit Save: {:?}",
+            harness.state().1
+        );
+
+        // 键入合法末尾字符 'a' -> "#11223a"，立即更新并触发 Save。
+        harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::TextInput,
+                &i18n::t("preview.beautify.solid_color"),
+            )
+            .type_text("a");
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().0.settings.export.beautify.background_mode,
+            BeautifyBackgroundMode::Solid {
+                color: "#11223a".into()
+            }
+        );
+        assert!(
+            harness.state().1.iter().any(|cmd| matches!(
+                cmd,
+                SettingsCommand::Save(s)
+                    if s.export.beautify.background_mode
+                        == BeautifyBackgroundMode::Solid { color: "#11223a".into() }
+            )),
+            "completing valid solid hex must emit Save"
+        );
+
+        // 2. 自定义双色渐变：起止色输入框同样允许退格与逐字编辑而不被重置。
+        harness.state_mut().1.clear();
+        let mut grad_settings = harness.state().0.settings.clone();
+        grad_settings.export.beautify.background_mode = BeautifyBackgroundMode::Gradient {
+            start: "#102030".into(),
+            end: "#405060".into(),
+            angle_deg: 135.0,
+        };
+        harness.state_mut().0.sync(&grad_settings);
+        harness.run_steps(2);
+        harness.state_mut().1.clear();
+
+        let grad_start_label = i18n::t("preview.beautify.gradient_start");
+        let start_input =
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, &grad_start_label);
+        start_input.focus();
+        harness.run_steps(1);
+        harness.key_press(egui::Key::End);
+        harness.key_press(egui::Key::Backspace);
+        harness.run_steps(2);
+        assert_eq!(harness.state().0.beautify_grad_start_draft, "#10203");
+        assert!(harness.state().1.is_empty());
+
+        harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::TextInput,
+                &i18n::t("preview.beautify.gradient_start"),
+            )
+            .type_text("f");
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().0.settings.export.beautify.background_mode,
+            BeautifyBackgroundMode::Gradient {
+                start: "#10203f".into(),
+                end: "#405060".into(),
+                angle_deg: 135.0,
+            }
+        );
+        assert!(harness.state().1.iter().any(|cmd| matches!(
+            cmd,
+            SettingsCommand::Save(s)
+                if s.export.beautify.background_mode
+                    == BeautifyBackgroundMode::Gradient {
+                        start: "#10203f".into(),
+                        end: "#405060".into(),
+                        angle_deg: 135.0,
+                    }
+        )));
     }
 }

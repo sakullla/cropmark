@@ -265,6 +265,9 @@ pub struct SettingsView {
     history_draft: String,
     history_error: Option<String>,
     template_draft: String,
+    beautify_solid_draft: String,
+    beautify_grad_start_draft: String,
+    beautify_grad_end_draft: String,
     error: Option<String>,
     saved_until: Option<Instant>,
     quit_armed_at: Option<Instant>,
@@ -282,15 +285,39 @@ struct AppliedHotkeys {
     errors: HotkeyErrors,
 }
 
+fn beautify_color_drafts(
+    mode: &crate::beautify::BeautifyBackgroundMode,
+) -> (String, String, String) {
+    let mut solid = crate::beautify::DEFAULT_SOLID_COLOR.to_string();
+    let mut start = crate::beautify::DEFAULT_GRADIENT_START.to_string();
+    let mut end = crate::beautify::DEFAULT_GRADIENT_END.to_string();
+    match mode {
+        crate::beautify::BeautifyBackgroundMode::Solid { color } => solid = color.clone(),
+        crate::beautify::BeautifyBackgroundMode::Gradient {
+            start: s, end: e, ..
+        } => {
+            start = s.clone();
+            end = e.clone();
+        }
+        _ => {}
+    }
+    (solid, start, end)
+}
+
 impl SettingsView {
     pub fn new(settings: StoredSettings, autostart: AutostartState) -> Self {
         let hotkey_errors = compute_hotkey_errors(&settings.hotkeys);
+        let (beautify_solid_draft, beautify_grad_start_draft, beautify_grad_end_draft) =
+            beautify_color_drafts(&settings.export.beautify.background_mode);
         Self {
             section: Section::default(),
             search: String::new(),
             delay_draft: settings.capture.delay_seconds.to_string(),
             history_draft: settings.history.limit.to_string(),
             template_draft: settings.export.filename_template.clone(),
+            beautify_solid_draft,
+            beautify_grad_start_draft,
+            beautify_grad_end_draft,
             settings,
             autostart_rejection: autostart.rejection.clone(),
             autostart,
@@ -416,6 +443,16 @@ impl SettingsView {
         self.history_draft = settings.history.limit.to_string();
         self.history_error = None;
         self.template_draft = settings.export.filename_template.clone();
+        match &settings.export.beautify.background_mode {
+            crate::beautify::BeautifyBackgroundMode::Solid { color } => {
+                self.beautify_solid_draft = color.clone();
+            }
+            crate::beautify::BeautifyBackgroundMode::Gradient { start, end, .. } => {
+                self.beautify_grad_start_draft = start.clone();
+                self.beautify_grad_end_draft = end.clone();
+            }
+            _ => {}
+        }
         if language_changed {
             self.autostart = crate::autostart::merge_autostart_ui(
                 crate::autostart::current_state(),

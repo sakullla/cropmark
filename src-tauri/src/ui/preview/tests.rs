@@ -2461,3 +2461,364 @@ fn preview_beautify_sliders_never_emit_disk_persist_commands_while_dragging() {
         commands(&harness)
     );
 }
+
+#[test]
+fn checkerboard_visible_grid_culls_to_viewport_on_zoomed_4k_transparent_canvas() {
+    // 4K 画面放大 400% 后 backdrop 尺寸达 15360×8640，但当前视口仅 1000×700。
+    let backdrop = Rect::from_min_size(egui::pos2(-4200.0, -2800.0), Vec2::new(15360.0, 8640.0));
+    let viewport = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1000.0, 700.0));
+    let (vis, r0, r1, c0, c1) =
+        checkerboard_visible_grid(backdrop, viewport, 12.0).expect("visible checkerboard");
+    assert_eq!(vis, viewport);
+    let cells = (r1 - r0) * (c1 - c0);
+    assert!(
+        cells < 6_000,
+        "clipped checkerboard must iterate only visible cells, got {cells} (rows {r0}..{r1}, cols {c0}..{c1})"
+    );
+    assert!(r0 > 200 && c0 > 300, "grid indices must preserve world origin offset");
+
+    // 完全在视口外时不产生任何绘制。
+    let offscreen = Rect::from_min_size(egui::pos2(2000.0, 2000.0), Vec2::new(500.0, 500.0));
+    assert!(checkerboard_visible_grid(offscreen, viewport, 12.0).is_none());
+}
+
+#[test]
+fn annotation_dirty_rect_covers_ruler_pill_and_thick_hidpi_strokes_without_ghosting() {
+    // 3x HiDPI 画布验证垂直/靠边标尺（居中宽胶囊）、粗线宽弯曲双向箭头、粗荧光笔、序号、带底文字与气泡：
+    // 每个图元增量绘制后都不得写脏区外像素，且清除草稿后必须 100% 还原底图无任何残影。
+    let src = Frame {
+        width: 480,
+        height: 360,
+        rgba: vec![240u8; 480 * 360 * 4],
+        scale: 3.0,
+    };
+    let base = src.rgba.clone();
+    let cases = vec![
+        // 垂直像素标尺：线段宽仅 1px，居中胶囊远宽于线段
+        Annotation::Ruler {
+            x1: 240.0,
+            y1: 40.0,
+            x2: 240.0,
+            y2: 300.0,
+            color: "#0ea5e9".into(),
+            scale_factor: 3.0,
+        },
+        // 贴近左边界的标尺：读数胶囊会被 clamp 到 x=2.0
+        Annotation::Ruler {
+            x1: 6.0,
+            y1: 50.0,
+            x2: 6.0,
+            y2: 260.0,
+            color: "#e11d48".into(),
+            scale_factor: 3.0,
+        },
+        // 3x HiDPI 粗线宽弯曲双向箭头（线宽 15px，箭头长度 70px）
+        Annotation::Arrow {
+            from: crate::annotate::Point { x: 100.0, y: 120.0 },
+            to: crate::annotate::Point { x: 360.0, y: 240.0 },
+            color: "#e11d48".into(),
+            stroke_width: Some(5.0),
+            bidirectional: true,
+            curve_offset: Some((20.0, -70.0)),
+        },
+        // 3x HiDPI 粗荧光笔（线宽 15 * 2.4 = 36px）
+        Annotation::Highlighter {
+            points: vec![
+                crate::annotate::Point { x: 80.0, y: 180.0 },
+                crate::annotate::Point { x: 380.0, y: 180.0 },
+            ],
+            color: "#facc15".into(),
+            stroke_width: Some(5.0),
+        },
+        // 3x HiDPI 序号步骤徽章
+        Annotation::Number {
+            x: 200.0,
+            y: 160.0,
+            value: 12,
+            size: 48.0,
+            color: "#2563eb".into(),
+        },
+        // 带背景文字
+        Annotation::Text {
+            x: 90.0,
+            y: 110.0,
+            text: "HiDPI Label 123".into(),
+            size: 32.0,
+            color: "#111827".into(),
+            background: true,
+        },
+        // 带自定义尾尖气泡
+        Annotation::Bubble {
+            x: 120.0,
+            y: 80.0,
+            width: 180.0,
+            height: 70.0,
+            text: "Callout".into(),
+            size: 18.0,
+            color: "#e11d48".into(),
+            tail: Some((70.0, 220.0)),
+        },
+    ];
+
+    for op in &cases {
+        let mut working = base.clone();
+        let (upload_dirty, curr_dirty) = apply_draft_incremental(
+            &mut working,
+            &base,
+            src.width,
+            src.height,
+            src.scale,
+            None,
+            Some(op),
+        );
+        let dirty = curr_dirty.expect("annotation must produce dirty rect");
+        assert_eq!(upload_dirty, Some(dirty));
+        // 验证不存在脏区之外被改写的像素（否则 set_partial 会截断且下次恢复残留鬼影）
+        for py in 0..src.height {
+            for px in 0..src.width {
+                let in_dirty = px >= dirty.x
+                    && px < dirty.x + dirty.width
+                    && py >= dirty.y
+                    && py < dirty.y + dirty.height;
+                if !in_dirty {
+                    let i = ((py * src.width + px) * 4) as usize;
+                    assert_eq!(
+                        &working[i..i + 4],
+                        &base[i..i + 4],
+                        "pixel ({px}, {py}) outside dirty {dirty:?} was modified by {op:?}"
+                    );
+                }
+            }
+        }
+        // 清除草稿后必须 100% 恢复原底图，零残影
+        let (restore_dirty, next_dirty) = apply_draft_incremental(
+            &mut working,
+            &base,
+            src.width,
+            src.height,
+            src.scale,
+            curr_dirty,
+            None,
+        );
+        assert_eq!(restore_dirty, Some(dirty));
+        assert!(next_dirty.is_none());
+        assert_eq!(
+            working, base,
+            "clearing draft must leave zero ghost pixels for {op:?}"
+        );
+    }
+}
+
+#[test]
+fn resizing_and_moving_existing_pixel_annotation_reuses_pre_draft_cache_and_partial_dirty_rect() {
+    // 1. 底层增量逻辑：在 4K 缓冲上移动位于底层索引 0 的马赛克，其上方有一个近邻重叠模糊与一个远端不相交马赛克。
+    let src = frame(320, 200);
+    let blur_top = Annotation::Blur {
+        x: 70.0,
+        y: 40.0,
+        width: 60.0,
+        height: 50.0,
+        sigma: 4.0,
+    };
+    let far_mosaic = Annotation::Mosaic {
+        x: 240.0,
+        y: 130.0,
+        width: 50.0,
+        height: 40.0,
+        block: 8,
+    };
+    let tail_after = vec![blur_top.clone(), far_mosaic.clone()];
+    let base = src.rgba.clone();
+
+    let pos0 = Annotation::Mosaic {
+        x: 20.0,
+        y: 20.0,
+        width: 70.0,
+        height: 50.0,
+        block: 8,
+    };
+    let mut working = render_committed_bake_rgba(
+        &src,
+        &[pos0.clone(), blur_top.clone(), far_mosaic.clone()],
+    );
+    let mut prev_dirty = annotation_dirty_rect(&pos0, src.width, src.height, src.scale);
+
+    // 逐步移动/缩放索引 0 的马赛克（先重叠 blur_top，再移离 blur_top 但仍与 far_mosaic 不相交）。
+    let moved_positions = [
+        Annotation::Mosaic {
+            x: 35.0,
+            y: 25.0,
+            width: 85.0,
+            height: 60.0,
+            block: 8,
+        },
+        Annotation::Mosaic {
+            x: 10.0,
+            y: 110.0,
+            width: 55.0,
+            height: 45.0,
+            block: 8,
+        },
+        Annotation::Mosaic {
+            x: 18.0,
+            y: 116.0,
+            width: 58.0,
+            height: 48.0,
+            block: 8,
+        },
+    ];
+    for (step, moved) in moved_positions.iter().enumerate() {
+        let (upload_dirty, next_dirty) = apply_tail_incremental(
+            &mut working,
+            &base,
+            src.width,
+            src.height,
+            src.scale,
+            prev_dirty,
+            Some(moved),
+            false,
+            &tail_after,
+        );
+        prev_dirty = next_dirty;
+        let expected = render_committed_bake_rgba(
+            &src,
+            &[moved.clone(), blur_top.clone(), far_mosaic.clone()],
+        );
+        assert_eq!(working, expected, "step {step} diverged from full bake");
+        // 最后一步完全远离 blur_top 与 far_mosaic，上传脏区不得波及远端马赛克区域。
+        if step == 2 {
+            let dirty = upload_dirty.expect("step 2 dirty rect");
+            assert!(
+                dirty.x + dirty.width < 120,
+                "disjoint move must not expand dirty rect to far ops, got {dirty:?}"
+            );
+        }
+    }
+
+    // 2. PreviewView 端到端验证：选中已有马赛克并拖拽右下角手柄连续缩放时，
+    //    `pre_draft_rgba` 指针在后续帧保持复用（零重建），且 `working_rgba` 逐像素等价全量烘焙。
+    let mosaic_initial = Annotation::Mosaic {
+        x: 30.0,
+        y: 30.0,
+        width: 80.0,
+        height: 60.0,
+        block: 8,
+    };
+    let mut view = view_with(vec![rect(10.0, 10.0, 40.0, 20.0), mosaic_initial]);
+    let ctx = egui::Context::default();
+    let init_ops = view.editor.annotations();
+    let _ = view.update_pixel_preview(&ctx, &init_ops, None, None, false);
+
+    // 选中索引 1（马赛克）并按住右下角手柄 (110, 90) 拖拽缩放。
+    assert!(view.editor.select_at(60.0, 60.0));
+    assert_eq!(view.editor.selected_index(), Some(1));
+    view.editor.pointer_down(110.0, 90.0);
+    assert_eq!(view.editor.active_edit_index(), Some(1));
+
+    // 第 1 次拖动：切分出 ops[..1] 作为 pre_draft_rgba 底图缓存。
+    view.editor.pointer_move(130.0, 105.0);
+    let ops1 = view.editor.annotations();
+    let _ = view.update_pixel_preview(&ctx, &ops1, None, view.editor.active_edit_index(), false);
+    let cached_ptr = Arc::as_ptr(view.pre_draft_rgba.as_ref().expect("cached base"));
+    let expected1 = render_committed_bake_rgba(view.source_frame.as_ref().unwrap(), &ops1);
+    assert_eq!(view.working_rgba, expected1);
+
+    // 后续连续缩放拖动帧必须命中同一份 pre_draft_rgba（零整图重烘），且输出逐字节一致。
+    for (tx, ty) in [(145.0, 115.0), (160.0, 120.0), (120.0, 95.0)] {
+        view.editor.pointer_move(tx, ty);
+        let ops_now = view.editor.annotations();
+        let _ = view.update_pixel_preview(
+            &ctx,
+            &ops_now,
+            None,
+            view.editor.active_edit_index(),
+            false,
+        );
+        let ptr_now = Arc::as_ptr(view.pre_draft_rgba.as_ref().expect("cached base"));
+        assert_eq!(
+            ptr_now, cached_ptr,
+            "resizing existing pixel annotation must reuse pre_draft_rgba without rebuilding"
+        );
+        let expected = render_committed_bake_rgba(view.source_frame.as_ref().unwrap(), &ops_now);
+        assert_eq!(view.working_rgba, expected);
+    }
+
+    // 抬起鼠标完成缩放后，active_edit_index 为 None 且 baked_key 精确命中，无需重新烘焙。
+    assert!(view.editor.pointer_up());
+    assert_eq!(view.editor.active_edit_index(), None);
+}
+
+#[test]
+fn beautify_panning_and_focus_clamp_to_beautify_output_size() {
+    let mut view = view_with(Vec::new());
+    view.export.apply_beautify = true;
+    view.export.beautify.padding = 96;
+    view.export.beautify.aspect_ratio = crate::beautify::BeautifyAspectRatio::Ratio16x9;
+    view.zoom = ZoomMode::Manual(2.0);
+
+    let mut harness = harness(view);
+    harness.run_steps(2);
+
+    let canvas = harness.state().0.canvas_rect;
+    let viewport = harness.state().0.image_viewport(canvas);
+    let scale = harness.state().0.scale_for(canvas);
+    let raw_max_x = ((harness.state().0.image_size().x * scale - viewport.width()) / 2.0).max(0.0);
+    let (beautify_display, _) = harness.state().0.display_geometry_for_scale(scale);
+    let beautify_max_x = ((beautify_display.x - viewport.width()) / 2.0).max(0.0);
+    assert!(
+        beautify_max_x > raw_max_x + 40.0,
+        "test setup must have larger beautify output ({beautify_max_x}) than raw image ({raw_max_x})"
+    );
+
+    // 模拟中键向左大幅拖移画布，验证平移量可突破原图尺寸限制到达美化画布边缘。
+    let start = canvas.center();
+    let end = start + Vec2::new(beautify_max_x + 80.0, 0.0);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(start));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: start,
+        button: egui::PointerButton::Middle,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(end));
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: end,
+        button: egui::PointerButton::Middle,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+
+    let panned_x = harness.state().0.pan.x;
+    assert!(
+        panned_x > raw_max_x + 20.0,
+        "middle-drag panning must clamp to beautify output ({beautify_max_x}), not raw image ({raw_max_x}), got {panned_x}"
+    );
+    assert!(
+        (panned_x - beautify_max_x).abs() < 2.0,
+        "expected pan.x near {beautify_max_x}, got {panned_x}"
+    );
+
+    // focus_frame_point 同样按美化输出尺寸与 origin 偏移计算并夹紧，不会把边缘点误夹紧回原图范围。
+    harness
+        .state_mut()
+        .0
+        .focus_frame_point(crate::annotate::Point { x: 0.0, y: 0.0 });
+    let target = harness
+        .state()
+        .0
+        .pan_target
+        .expect("focus_frame_point sets pan_target");
+    assert!(
+        target.x.abs() <= beautify_max_x + 0.5,
+        "focus_frame_point target {target:?} must respect beautify bounds ({beautify_max_x})"
+    );
+}
