@@ -1069,6 +1069,7 @@ fn draft_annotation(
                 color,
                 stroke_width: sw,
                 filled: false,
+                dashed: false,
             })
         }
         (BorderTool::Arrow, Draft::TwoPoint { start, current }) => {
@@ -1080,6 +1081,8 @@ fn draft_annotation(
                 to: to_physical(*current),
                 color,
                 stroke_width: sw,
+                bidirectional: false,
+                curve_offset: None,
             })
         }
         (BorderTool::Pen, Draft::Freehand { points }) => {

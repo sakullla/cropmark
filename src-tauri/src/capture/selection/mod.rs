@@ -16,7 +16,39 @@ mod text;
 
 pub use snap_worker::SnapWorker;
 
+use std::sync::Mutex;
 use std::time::Instant;
+
+/// 选区历史回溯最大记录条数（R3：支持 `,` / `.` 步进复用最近 12 次选区）。
+pub const SELECTION_HISTORY_CAP: usize = 12;
+
+static SELECTION_HISTORY: Mutex<Vec<PhysicalRect>> = Mutex::new(Vec::new());
+
+/// 将一次成功确认的选区写入近期选区历史（连续去重，最多保留 `SELECTION_HISTORY_CAP` 条）。
+pub fn record_selection_history(rect: PhysicalRect) {
+    if rect.width < MIN_SELECTION_SIZE || rect.height < MIN_SELECTION_SIZE {
+        return;
+    }
+    let mut guard = SELECTION_HISTORY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.last().copied() == Some(rect) {
+        return;
+    }
+    guard.push(rect);
+    if guard.len() > SELECTION_HISTORY_CAP {
+        let excess = guard.len() - SELECTION_HISTORY_CAP;
+        guard.drain(..excess);
+    }
+}
+
+/// 读取当前进程内近期选区历史快照（按时间由旧到新）。
+pub fn selection_history_snapshot() -> Vec<PhysicalRect> {
+    SELECTION_HISTORY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
 
 use crate::annotate::{Annotation, Point, DEFAULT_COLOR};
 use crate::capture::geometry::{project_logical_rect_to_frame, MonitorGeom, PhysicalRect};
@@ -141,6 +173,10 @@ pub fn logical_key_from_evdev(code: u32) -> Option<LogicalKey> {
         31 => Some(LogicalKey::Tool(AnnotationTool::Spotlight)),
         34 => Some(LogicalKey::Tool(AnnotationTool::Magnifier)),
         46 => Some(LogicalKey::CopyColor),
+        32 => Some(LogicalKey::ToggleEyedropper),
+        22 => Some(LogicalKey::ToggleRuler),
+        51 => Some(LogicalKey::HistoryPrev),
+        52 => Some(LogicalKey::HistoryNext),
         37 => Some(LogicalKey::Tool(AnnotationTool::Sticker)),
         45 => Some(LogicalKey::Tool(AnnotationTool::Erase)),
         38 => Some(LogicalKey::Mode(ToolMode::Line)),
@@ -549,6 +585,12 @@ pub struct AnnotationOverlay<'a> {
     pub spotlight_dim: f64,
     pub sticker_id: &'a str,
     pub erase_color: Option<&'a str>,
+    /// R3: 选区像素标尺模式是否激活。
+    pub ruler_active: bool,
+    /// R3: 像素标尺手动拉线起止点（物理像素）；`None` 时走四向对比度边缘自动测距。
+    pub ruler_line: Option<((i32, i32), (i32, i32))>,
+    /// R3: 选定态临时取色放大镜是否激活（不与气泡 `C` 快捷键冲突）。
+    pub eyedropper_active: bool,
 }
 
 /// 选区壳能力集(默认全开);操作条/菜单动作集由此决定。
@@ -729,6 +771,14 @@ pub enum LogicalKey {
     End,
     /// R2:内联文本粘贴（Cmd/Ctrl+V）。
     PasteAction,
+    /// R3:选区历史回溯上一条（`,`）。
+    HistoryPrev,
+    /// R3:选区历史回溯下一条（`.`）。
+    HistoryNext,
+    /// R3:切换选区像素标尺模式（`U`）。
+    ToggleRuler,
+    /// R3:切换选定态独立取色放大镜（`D`）。
+    ToggleEyedropper,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1291,6 +1341,18 @@ pub struct SelectionEngine {
     modifiers: KeyModifiers,
     /// R2:开始角点缩放前的原始选区，供 Shift 锁定纵横比计算基准比例。
     adjust_origin: Option<PhysicalRect>,
+    /// R3:本次会话可见的近期选区历史（最多 12 条，由旧到新）。
+    selection_history: Vec<PhysicalRect>,
+    /// R3:选区历史回溯游标（指向 `selection_history` 中的当前回放项）。
+    history_cursor: Option<usize>,
+    /// R3:像素标尺模式开关。
+    ruler_active: bool,
+    /// R3:像素标尺手动拉线起止点（物理像素）。
+    ruler_line: Option<((i32, i32), (i32, i32))>,
+    /// R3:像素标尺正在左键拉线中。
+    ruler_dragging: bool,
+    /// R3:选定态独立取色放大镜开关（允许在已选定状态下临时吸色且不与气泡 C 键冲突）。
+    eyedropper_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1401,7 +1463,44 @@ impl SelectionEngine {
             color_format: ColorFormat::Hex,
             modifiers: KeyModifiers::default(),
             adjust_origin: None,
+            selection_history: selection_history_snapshot(),
+            history_cursor: None,
+            ruler_active: false,
+            ruler_line: None,
+            ruler_dragging: false,
+            eyedropper_active: false,
         }
+    }
+
+    /// 注入确定性选区历史队列（供单测或外部会话初始化），自动截断至最多 `SELECTION_HISTORY_CAP` 条。
+    pub fn with_selection_history(mut self, mut history: Vec<PhysicalRect>) -> Self {
+        if history.len() > SELECTION_HISTORY_CAP {
+            let excess = history.len() - SELECTION_HISTORY_CAP;
+            history.drain(..excess);
+        }
+        self.selection_history = history;
+        self.history_cursor = None;
+        self
+    }
+
+    /// R3:像素标尺模式是否处于激活态。
+    pub fn ruler_active(&self) -> bool {
+        self.ruler_active
+    }
+
+    /// R3:像素标尺手动拉线起止点（物理像素）。
+    pub fn ruler_line(&self) -> Option<((i32, i32), (i32, i32))> {
+        self.ruler_line
+    }
+
+    /// R3:选定态独立取色放大镜是否处于激活态。
+    pub fn eyedropper_active(&self) -> bool {
+        self.eyedropper_active
+    }
+
+    /// 当前冻结帧 DPI 缩放倍率。
+    pub fn scale(&self) -> f32 {
+        self.scale
     }
 
     /// 配置工作区形态(ADR-2):Window 悬停/锁定/速搜窗口,Fullscreen 整帧已定。
@@ -1816,9 +1915,13 @@ impl SelectionEngine {
 
     /// 放大镜当前是否处于可见状态（与 `composer::magnifier_visible` 同源判定）。
     fn magnifier_visible(&self) -> bool {
-        self.cursor_valid
-            && self.flags.magnifier
-            && !self.workspace_fixed
+        if !self.cursor_valid || !self.flags.magnifier {
+            return false;
+        }
+        if self.eyedropper_active && self.workspace_mode != WorkspaceMode::Window {
+            return true;
+        }
+        !self.workspace_fixed
             && self.workspace_mode != WorkspaceMode::Window
             && !self.toolbar_visible()
             && self.state != EngineState::Menu
@@ -1852,6 +1955,9 @@ impl SelectionEngine {
             spotlight_dim: self.spotlight_dim,
             sticker_id: &self.sticker_id,
             erase_color: self.erase_color.as_deref(),
+            ruler_active: self.ruler_active,
+            ruler_line: self.ruler_line,
+            eyedropper_active: self.eyedropper_active,
         }
     }
 
@@ -1993,11 +2099,18 @@ impl SelectionEngine {
     }
 
     pub fn handle_event(&mut self, event: InputEvent) -> EngineOutcome {
-        match event {
+        let outcome = match event {
             InputEvent::PointerMove { x, y } => {
                 self.note_hover_cursor(x, y);
-                self.update_drag();
-                EngineOutcome::Redraw
+                if self.ruler_active && self.ruler_dragging {
+                    if let Some((start, _)) = self.ruler_line {
+                        self.ruler_line = Some((start, self.cursor));
+                    }
+                    EngineOutcome::Redraw
+                } else {
+                    self.update_drag();
+                    EngineOutcome::Redraw
+                }
             }
             InputEvent::LeftDown { x, y } => {
                 self.note_hover_cursor(x, y);
@@ -2042,7 +2155,28 @@ impl SelectionEngine {
                 }
                 EngineOutcome::Redraw
             }
+        };
+        if !self.workspace_fixed {
+            match outcome {
+                EngineOutcome::Confirmed(rect) => record_selection_history(rect),
+                EngineOutcome::Action(
+                    SelectionAction::Copy
+                    | SelectionAction::Save
+                    | SelectionAction::Pin
+                    | SelectionAction::Annotate
+                    | SelectionAction::Ocr
+                    | SelectionAction::Qr
+                    | SelectionAction::LongCapture
+                    | SelectionAction::Recording,
+                ) => {
+                    if let Some(rect) = self.selection {
+                        record_selection_history(rect);
+                    }
+                }
+                _ => {}
+            }
         }
+        outcome
     }
 
     /// 悬停态更新光标:移出当前高亮矩形时立刻清空,并只记录查询请求。
@@ -3044,6 +3178,14 @@ impl SelectionEngine {
         if self.workspace_mode == WorkspaceMode::Window {
             return self.window_on_left_down();
         }
+        if self.eyedropper_active {
+            return EngineOutcome::Action(SelectionAction::CopyColor);
+        }
+        if self.ruler_active {
+            self.ruler_line = Some(((x, y), (x, y)));
+            self.ruler_dragging = true;
+            return EngineOutcome::Redraw;
+        }
         match self.state {
             EngineState::Idle => {
                 if self.workspace_fixed {
@@ -3145,6 +3287,21 @@ impl SelectionEngine {
     fn on_left_up(&mut self) -> EngineOutcome {
         if self.workspace_mode == WorkspaceMode::Window {
             return self.window_on_left_up();
+        }
+        if self.eyedropper_active {
+            return EngineOutcome::Redraw;
+        }
+        if self.ruler_active && self.ruler_dragging {
+            self.ruler_dragging = false;
+            if let Some((start, end)) = self.ruler_line {
+                let dist = (end.0 - start.0).abs().max((end.1 - start.1).abs());
+                if dist < 3 {
+                    // 单击未拉线：回到自动边缘测距并复制当前尺寸读数。
+                    self.ruler_line = None;
+                    return EngineOutcome::Action(SelectionAction::CopyColor);
+                }
+            }
+            return EngineOutcome::Redraw;
         }
         match self.state {
             EngineState::Dragging { anchor_x, anchor_y } => {
@@ -3388,10 +3545,49 @@ impl SelectionEngine {
             | LogicalKey::Home
             | LogicalKey::End
             | LogicalKey::PasteAction => EngineOutcome::Redraw,
-            // Esc 分层(各层均保留选区与标注):文字编辑 → 右键菜单 → 「更多」面板 →
-            // 工具选中 → 取消截图。
+            LogicalKey::ToggleRuler => {
+                self.ruler_active = !self.ruler_active;
+                if self.ruler_active {
+                    self.eyedropper_active = false;
+                    self.more_open = false;
+                } else {
+                    self.ruler_line = None;
+                    self.ruler_dragging = false;
+                }
+                EngineOutcome::Redraw
+            }
+            LogicalKey::ToggleEyedropper => {
+                if self.flags.magnifier {
+                    self.eyedropper_active = !self.eyedropper_active;
+                    if self.eyedropper_active {
+                        self.ruler_active = false;
+                        self.ruler_line = None;
+                        self.ruler_dragging = false;
+                        self.more_open = false;
+                    }
+                }
+                EngineOutcome::Redraw
+            }
+            LogicalKey::HistoryPrev => {
+                self.step_selection_history(false);
+                EngineOutcome::Redraw
+            }
+            LogicalKey::HistoryNext => {
+                self.step_selection_history(true);
+                EngineOutcome::Redraw
+            }
+            // Esc 分层(各层均保留选区与标注):文字编辑 → 独立取色/像素标尺 → 右键菜单 →
+            // 「更多」面板 → 工具选中 → 取消截图。
             LogicalKey::Escape => {
-                if self.state == EngineState::Menu {
+                if self.eyedropper_active {
+                    self.eyedropper_active = false;
+                    EngineOutcome::Redraw
+                } else if self.ruler_active {
+                    self.ruler_active = false;
+                    self.ruler_line = None;
+                    self.ruler_dragging = false;
+                    EngineOutcome::Redraw
+                } else if self.state == EngineState::Menu {
                     self.state = if self.selection.is_some() {
                         EngineState::Selected
                     } else {
@@ -3409,6 +3605,9 @@ impl SelectionEngine {
                 }
             }
             LogicalKey::Enter => {
+                if self.ruler_active {
+                    return EngineOutcome::Action(SelectionAction::CopyColor);
+                }
                 if self.flags.recording_entry && self.flags.record_format.is_some() {
                     if self.selection.is_none() {
                         return EngineOutcome::Redraw;
@@ -3457,7 +3656,9 @@ impl SelectionEngine {
                 EngineOutcome::Redraw
             }
             LogicalKey::CopyColor => {
-                if self.state == EngineState::Selected && self.selection.is_some() {
+                if self.ruler_active || self.eyedropper_active {
+                    EngineOutcome::Action(SelectionAction::CopyColor)
+                } else if self.state == EngineState::Selected && self.selection.is_some() {
                     self.select_tool(AnnotationTool::Bubble);
                     EngineOutcome::Redraw
                 } else if self.magnifier_visible() {
@@ -3503,6 +3704,47 @@ impl SelectionEngine {
                 dy,
                 (self.width as i32, self.height as i32),
             ));
+        }
+    }
+
+    /// R3: 按 `,` / `.` 在近期选区历史队列（最多 12 条）中前后切换并钳制至当前帧内。
+    fn step_selection_history(&mut self, forward: bool) {
+        if self.workspace_fixed
+            || !matches!(self.state, EngineState::Idle | EngineState::Selected)
+            || self.selection_history.is_empty()
+        {
+            return;
+        }
+        let len = self.selection_history.len();
+        let next_idx = match (self.history_cursor, forward) {
+            (None, false) => len - 1,
+            (None, true) => 0,
+            (Some(idx), false) => idx.saturating_sub(1),
+            (Some(idx), true) => (idx + 1).min(len - 1),
+        };
+        self.history_cursor = Some(next_idx);
+        let raw = self.selection_history[next_idx];
+        let clamped = self.clamp_history_rect(raw);
+        self.clear_snap();
+        self.clear_annotations();
+        self.tool = None;
+        self.more_open = false;
+        self.assign_selection(clamped);
+        if self.selection.is_some() {
+            self.state = EngineState::Selected;
+        }
+    }
+
+    fn clamp_history_rect(&self, rect: PhysicalRect) -> PhysicalRect {
+        let w = rect.width.clamp(MIN_SELECTION_SIZE, self.width.max(MIN_SELECTION_SIZE));
+        let h = rect.height.clamp(MIN_SELECTION_SIZE, self.height.max(MIN_SELECTION_SIZE));
+        let x = rect.x.min(self.width.saturating_sub(w));
+        let y = rect.y.min(self.height.saturating_sub(h));
+        PhysicalRect {
+            x,
+            y,
+            width: w,
+            height: h,
         }
     }
 
@@ -3746,6 +3988,7 @@ impl SelectionEngine {
                     to,
                     color,
                     stroke_width,
+                    dashed: false,
                 }
             } else {
                 Annotation::Arrow {
@@ -3753,6 +3996,8 @@ impl SelectionEngine {
                     to,
                     color,
                     stroke_width,
+                    bidirectional: false,
+                    curve_offset: None,
                 }
             };
         }
@@ -3788,6 +4033,7 @@ impl SelectionEngine {
                 color,
                 stroke_width,
                 filled: false,
+                dashed: false,
             },
             AnnotationTool::Spotlight => Annotation::Spotlight {
                 x,
@@ -3812,6 +4058,7 @@ impl SelectionEngine {
                 text: String::new(),
                 size: self.resolved_text_size() as f64,
                 color,
+                tail: None,
             },
             AnnotationTool::Erase => Annotation::Erase {
                 x,
@@ -3828,6 +4075,7 @@ impl SelectionEngine {
                 color,
                 stroke_width,
                 filled: false,
+                dashed: false,
             },
         }
     }
@@ -4298,7 +4546,9 @@ impl SelectionEngine {
         })
     }
 
-    /// 与录制会话同一套边框和控制条让位。显示器就是当前冻结帧。
+    /// 与原生录制会话 (`record::native_chrome::plan`) 对齐的录制区域校验：
+    /// 仅做编码器要求的偶数像素对齐与尺寸上限验证，绝不再调用旧版 `plan_recording_chrome`
+    /// 静默向内裁切选区高度。
     fn planned_recording_rect(&self, rect: PhysicalRect) -> Result<PhysicalRect, String> {
         let Some(format) = self.flags.record_format else {
             return Ok(rect);
@@ -4321,8 +4571,7 @@ impl SelectionEngine {
             scale,
         };
         let region = crate::record::RecordRegion::new(rect.x, rect.y, rect.width, rect.height);
-        let spec = crate::record::hud::chrome_spec_for(&monitor, format);
-        match crate::record::hud::plan_recording_chrome(region, &monitor, spec) {
+        match crate::record::native_chrome::plan(region, &monitor) {
             Some(plan) => match plan.capture.for_format(format) {
                 Ok(capture) => Ok(PhysicalRect {
                     x: capture.x,
@@ -4712,6 +4961,9 @@ fn annotation_bounds(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
             from.x.max(to.x),
             from.y.max(to.y),
         )),
+        Annotation::Ruler { x1, y1, x2, y2, .. } => {
+            Some((x1.min(*x2), y1.min(*y2), x1.max(*x2), y1.max(*y2)))
+        }
         Annotation::Text {
             x, y, text, size, ..
         } => {
@@ -4793,7 +5045,7 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_recording_yields_the_control_bar_before_confirm() {
+    fn fullscreen_recording_preserves_full_selection_without_legacy_chrome_shrinking() {
         let mut engine = SelectionEngine::new(
             800,
             600,
@@ -4808,17 +5060,17 @@ mod tests {
         );
         drag(&mut engine, (0, 0), (799, 599));
         let selection = engine.selection().expect("选区");
-        assert!(
-            selection.height < 600,
-            "整屏录制要在确认前让出控制条, 实际高度 {}",
-            selection.height
+        assert_eq!(
+            (selection.width, selection.height),
+            (800, 600),
+            "整屏录制必须与选区 1:1 对齐，绝不再静默内缩控制条高度"
         );
         assert_eq!(selection.width % 2, 0);
         assert_eq!(selection.height % 2, 0);
     }
 
     #[test]
-    fn region_recording_shows_the_yielded_rect_before_it_starts() {
+    fn region_recording_starts_immediately_without_shrinking_valid_fullscreen_rect() {
         let mut engine = SelectionEngine::new(
             800,
             600,
@@ -4831,7 +5083,7 @@ mod tests {
         );
         drag(&mut engine, (0, 0), (799, 599));
         let seen = engine.selection().expect("选区");
-        assert_eq!(seen.height, 600, "普通选区在按下录屏前不提前让出");
+        assert_eq!((seen.width, seen.height), (800, 600));
         let click_recording = |engine: &mut SelectionEngine| {
             engine.handle_event(InputEvent::RightDown { x: 100, y: 100 });
             let items = engine.current_menu_items();
@@ -4849,13 +5101,14 @@ mod tests {
             engine.handle_event(InputEvent::LeftDown { x, y });
             engine.handle_event(InputEvent::LeftUp { x, y })
         };
-        assert_eq!(click_recording(&mut engine), EngineOutcome::Redraw);
-        let yielded = engine.selection().expect("让出后的选区");
-        assert!(yielded.height < seen.height);
-        assert!(engine.take_notice().is_some());
         assert_eq!(
             click_recording(&mut engine),
             EngineOutcome::Action(SelectionAction::Recording)
+        );
+        assert_eq!(
+            engine.selection(),
+            Some(seen),
+            "录屏启动后选区尺寸保持原样不被静默内缩"
         );
     }
 
@@ -6991,6 +7244,7 @@ mod tests {
             color: DEFAULT_COLOR.to_string(),
             stroke_width: None,
             filled: false,
+            dashed: false,
         };
         assert!(!is_meaningful_draft(&rect(3.0, 2.0)));
         assert!(is_meaningful_draft(&rect(3.0, 3.0)));
@@ -7000,12 +7254,16 @@ mod tests {
             to: Point { x: 2.0, y: 2.0 },
             color: DEFAULT_COLOR.to_string(),
             stroke_width: None,
+            bidirectional: false,
+            curve_offset: None,
         }));
         assert!(is_meaningful_draft(&Annotation::Arrow {
             from: Point { x: 0.0, y: 0.0 },
             to: Point { x: 3.0, y: 4.0 },
             color: DEFAULT_COLOR.to_string(),
             stroke_width: None,
+            bidirectional: false,
+            curve_offset: None,
         }));
         assert!(!is_meaningful_draft(&Annotation::Pen {
             points: vec![Point { x: 0.0, y: 0.0 }],
@@ -8877,5 +9135,147 @@ mod tests {
         engine.handle_event(InputEvent::LeftUp { x: vx, y: vy });
         assert_eq!(engine.selection(), Some(initial_selection));
         assert_eq!(engine.options.number_start, before_start);
+    }
+
+    #[test]
+    fn selection_history_recall_steps_through_up_to_12_clamped_rects() {
+        let mut history = Vec::new();
+        for i in 0..15u32 {
+            history.push(PhysicalRect {
+                x: i * 10,
+                y: i * 5,
+                width: 80 + i,
+                height: 60 + i,
+            });
+        }
+        // 截断至最多 12 条（保留最新索引 3..=14），且超出帧尺寸时安全钳制。
+        let mut engine = SelectionEngine::new(200, 150, FeatureFlags::default())
+            .with_selection_history(history);
+        assert_eq!(engine.selection_history.len(), SELECTION_HISTORY_CAP);
+
+        // 首次按 `,` 回溯最近一条（原索引 14: x=140, y=70, w=94, h=74 -> 钳制到 200x150 内）
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::HistoryPrev,
+                shift: false,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(engine.state(), &EngineState::Selected);
+        let latest = engine.selection().expect("recalled latest");
+        assert!(latest.x + latest.width <= 200 && latest.y + latest.height <= 150);
+        assert_eq!((latest.width, latest.height), (94, 74));
+
+        // 再按 `,` 回溯上一条（原索引 13: w=93, h=73）
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::HistoryPrev,
+            shift: false,
+        });
+        let prev = engine.selection().expect("recalled prev");
+        assert_eq!((prev.width, prev.height), (93, 73));
+
+        // 按 `.` 前进回最新一条（w=94, h=74）
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::HistoryNext,
+            shift: false,
+        });
+        assert_eq!(engine.selection(), Some(latest));
+    }
+
+    #[test]
+    fn selection_pixel_ruler_measures_auto_and_manual_and_exits_on_escape() {
+        let mut engine = SelectionEngine::new(400, 300, FeatureFlags::default());
+        drag(&mut engine, (40, 40), (240, 180));
+        let sel = engine.selection().expect("selection");
+
+        // 按 U 进入像素标尺模式
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::ToggleRuler,
+                shift: false,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert!(engine.ruler_active());
+
+        // 拖动拉出手动测距线，不破坏已有选区
+        engine.handle_event(InputEvent::LeftDown { x: 50, y: 60 });
+        engine.handle_event(InputEvent::PointerMove { x: 170, y: 60 });
+        engine.handle_event(InputEvent::LeftUp { x: 170, y: 60 });
+        assert_eq!(engine.ruler_line(), Some(((50, 60), (170, 60))));
+        assert_eq!(engine.selection(), Some(sel));
+
+        // 按 C 复制当前标尺读数
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyColor,
+                shift: false,
+            }),
+            EngineOutcome::Action(SelectionAction::CopyColor)
+        );
+
+        // Esc 先退出标尺模式，保留选区不取消截图
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Escape,
+                shift: false,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert!(!engine.ruler_active());
+        assert_eq!(engine.selection(), Some(sel));
+    }
+
+    #[test]
+    fn selected_state_independent_eyedropper_does_not_conflict_with_bubble_c_key() {
+        let mut engine = inline_engine(400, 300);
+        drag_selection(&mut engine, (40, 40), (240, 180));
+        assert_eq!(engine.state(), &EngineState::Selected);
+        assert!(!engine.magnifier_visible());
+
+        // 选定态未开独立取色时，C 键选择气泡工具不冲突。
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::CopyColor,
+            shift: false,
+        });
+        assert_eq!(engine.tool, Some(AnnotationTool::Bubble));
+
+        // 按 D 唤出选定态独立取色放大镜
+        engine.handle_event(InputEvent::PointerMove { x: 120, y: 100 });
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::ToggleEyedropper,
+            shift: false,
+        });
+        assert!(engine.eyedropper_active());
+        assert!(engine.magnifier_visible());
+
+        // 独立取色激活时，F 切格式、C 与左键均可复制色值
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::CycleColorFormat,
+            shift: false,
+        });
+        assert_eq!(engine.color_format(), ColorFormat::Rgb);
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::CopyColor,
+                shift: false,
+            }),
+            EngineOutcome::Action(SelectionAction::CopyColor)
+        );
+        assert_eq!(
+            engine.handle_event(InputEvent::LeftDown { x: 120, y: 100 }),
+            EngineOutcome::Action(SelectionAction::CopyColor)
+        );
+
+        // Esc 退出独立取色，仍保留选区
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::Escape,
+                shift: false,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert!(!engine.eyedropper_active());
+        assert_eq!(engine.state(), &EngineState::Selected);
     }
 }

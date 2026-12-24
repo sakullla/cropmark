@@ -577,6 +577,7 @@ fn seeded_annotation() -> crate::annotate::Annotation {
         color: "#e5484d".into(),
         stroke_width: None,
         filled: false,
+        dashed: false,
     }
 }
 
@@ -770,12 +771,15 @@ fn border_countdown_and_all_fifteen_annotation_variants_render_cleanly() {
             to: Point { x: 80.0, y: 40.0 },
             color: "#e5484d".into(),
             stroke_width: Some(3.0),
+            bidirectional: false,
+            curve_offset: None,
         },
         Annotation::Line {
             from: Point { x: 10.0, y: 50.0 },
             to: Point { x: 80.0, y: 50.0 },
             color: "#3b82f6".into(),
             stroke_width: Some(2.0),
+            dashed: false,
         },
         Annotation::Rect {
             x: 20.0,
@@ -785,6 +789,7 @@ fn border_countdown_and_all_fifteen_annotation_variants_render_cleanly() {
             color: "#22c55e".into(),
             stroke_width: Some(2.0),
             filled: true,
+            dashed: false,
         },
         Annotation::Ellipse {
             x: 90.0,
@@ -794,6 +799,7 @@ fn border_countdown_and_all_fifteen_annotation_variants_render_cleanly() {
             color: "#f59e0b".into(),
             stroke_width: Some(2.0),
             filled: false,
+            dashed: false,
         },
         Annotation::Mosaic {
             x: 150.0,
@@ -864,6 +870,7 @@ fn border_countdown_and_all_fifteen_annotation_variants_render_cleanly() {
             text: "Note".into(),
             color: "#18181b".into(),
             size: 14.0,
+            tail: None,
         },
         Annotation::Sticker {
             x: 260.0,

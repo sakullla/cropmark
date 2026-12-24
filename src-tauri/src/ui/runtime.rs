@@ -3975,9 +3975,11 @@ impl NativeApp {
                 false
             }
             PreviewCommand::CopyQr(text) => {
-                let known = self
-                    .preview_view()
-                    .is_some_and(|view| view.qr.codes.iter().any(|code| code.text == text));
+                let known = self.preview_view().is_some_and(|view| {
+                    let contents: Vec<String> =
+                        view.qr.codes.iter().map(|code| code.text.clone()).collect();
+                    crate::qr::is_accepted_copy(&contents, &text)
+                });
                 if !known {
                     self.preview_error(crate::qr::QrError::NoResult.user_message());
                 } else {
@@ -3999,6 +4001,13 @@ impl NativeApp {
                         Ok(()) => self.preview_note("preview.note.qr_opened"),
                         Err(message) => self.preview_error(message),
                     }
+                }
+                false
+            }
+            PreviewCommand::CopyText { text, note_key } => {
+                match crate::clipboard::copy_text(&text) {
+                    Ok(()) => self.preview_note(note_key),
+                    Err(error) => self.preview_error(error.user_message()),
                 }
                 false
             }

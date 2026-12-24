@@ -47,6 +47,7 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> Annotation {
         color: crate::annotate::DEFAULT_COLOR.into(),
         stroke_width: None,
         filled: false,
+        dashed: false,
     }
 }
 
@@ -1654,7 +1655,9 @@ fn selected_annotation_supports_keyboard_nudge_and_duplicate() {
     let view = view_with(vec![rect(40.0, 40.0, 80.0, 50.0)]);
     let mut harness = harness(view);
     harness.run();
-    assert!(harness.state_mut().0.editor.select_at(60.0, 60.0));
+    // 空心矩形按描边边缘命中选中，中心不截胡绘制。
+    assert!(!harness.state_mut().0.editor.select_at(80.0, 65.0));
+    assert!(harness.state_mut().0.editor.select_at(40.0, 60.0));
     harness.run();
 
     // 方向键微调 1px，Shift+方向键微调 10px。
@@ -1698,7 +1701,7 @@ fn escape_clears_selected_annotation_before_closing_preview() {
     let view = view_with(vec![rect(10.0, 10.0, 60.0, 40.0)]);
     let mut harness = harness(view);
     harness.run();
-    assert!(harness.state_mut().0.editor.select_at(25.0, 25.0));
+    assert!(harness.state_mut().0.editor.select_at(10.0, 25.0));
     harness.run();
 
     // 第一次按 Esc 先取消选中，不关闭窗口。
@@ -2007,6 +2010,7 @@ fn pixel_bake_preserves_annotation_z_order_identical_to_rasterize() {
         color: "#ff0000".into(),
         stroke_width: None,
         filled: true,
+        dashed: false,
     };
     let mosaic_over = Annotation::Mosaic {
         x: 20.0,
@@ -2225,4 +2229,52 @@ fn custom_color_drag_defers_defaults_persistence_until_commit() {
         .filter(|cmd| matches!(cmd, PreviewCommand::SaveAnnotationDefaults(d) if d.color == "#234567"))
         .collect();
     assert_eq!(saves.len(), 1, "松手后应合并发射一次 SaveAnnotationDefaults");
+}
+
+#[test]
+fn select_eyedropper_ruler_shortcuts_z_order_and_shift_c_crop_work() {
+    let mut harness = harness(view_with(vec![
+        rect(10.0, 10.0, 40.0, 30.0),
+        rect(60.0, 10.0, 40.0, 30.0),
+    ]));
+    harness.run();
+
+    // V 切选择工具，D 切吸管取色并按 F 切换格式，U 切像素标尺。
+    harness.key_press(egui::Key::V);
+    harness.run();
+    assert_eq!(harness.state().0.editor.tool, ToolId::Select);
+    assert!(harness.state().0.crop.is_none());
+
+    harness.key_press(egui::Key::D);
+    harness.run();
+    assert_eq!(harness.state().0.editor.tool, ToolId::Eyedropper);
+    assert_eq!(
+        harness.state().0.eyedropper_format,
+        crate::capture::selection::ColorFormat::Hex
+    );
+    harness.key_press(egui::Key::F);
+    harness.run();
+    assert_eq!(
+        harness.state().0.eyedropper_format,
+        crate::capture::selection::ColorFormat::Rgb
+    );
+
+    harness.key_press(egui::Key::U);
+    harness.run();
+    assert_eq!(harness.state().0.editor.tool, ToolId::Ruler);
+
+    // 选中索引 0 按 ] 置前到索引 1，按 [ 退回索引 0。
+    assert!(harness.state_mut().0.editor.select_at(10.0, 20.0));
+    assert_eq!(harness.state().0.editor.selected_index(), Some(0));
+    harness.key_press(egui::Key::CloseBracket);
+    harness.run();
+    assert_eq!(harness.state().0.editor.selected_index(), Some(1));
+    harness.key_press(egui::Key::OpenBracket);
+    harness.run();
+    assert_eq!(harness.state().0.editor.selected_index(), Some(0));
+
+    // Shift+C 进入裁剪模式
+    harness.key_press_modifiers(Modifiers::SHIFT, egui::Key::C);
+    harness.run();
+    assert!(harness.state().0.crop.is_some());
 }

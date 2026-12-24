@@ -13,7 +13,7 @@ use crate::i18n::{self, Language};
 pub const MIN_NUMBER_START: u32 = 1;
 pub const MAX_NUMBER_START: u32 = 999;
 /// 选区工具与录屏格式的一次性迁移修订号。写过之后不再猜测旧默认。
-pub const CHROME_REVISION: u32 = 1;
+pub const CHROME_REVISION: u32 = 2;
 /// 录屏帧率只允许这三档。`None` 表示还没单独选过。
 pub const RECORDING_FPS_CHOICES: [u32; 3] = [10, 15, 30];
 
@@ -646,18 +646,41 @@ impl Default for RegionTools {
             highlighter: true,
             mosaic: true,
             text: true,
-            number: false,
-            spotlight: false,
-            magnifier: false,
-            bubble: false,
+            number: true,
+            spotlight: true,
+            magnifier: true,
+            bubble: true,
             sticker: false,
-            erase: false,
+            erase: true,
             line: false,
             blur: false,
             pin: false,
             ocr: true,
-            qr: false,
+            qr: true,
         }
+    }
+}
+
+/// 修订 1 时的默认工具集合（用于区分未自定义过的旧默认与用户显式关闭）。
+fn v1_default_region_tools() -> RegionTools {
+    RegionTools {
+        arrow: true,
+        rect: true,
+        ellipse: true,
+        highlighter: true,
+        mosaic: true,
+        text: true,
+        number: false,
+        spotlight: false,
+        magnifier: false,
+        bubble: false,
+        sticker: false,
+        erase: false,
+        line: false,
+        blur: false,
+        pin: false,
+        ocr: true,
+        qr: false,
     }
 }
 
@@ -702,20 +725,46 @@ impl RegionTools {
             && self.ocr
             && self.qr
     }
+
+    /// 修订 1 的未改动默认集合（忽略已废弃的 line/blur/pin 字段）。
+    fn is_v1_default(self) -> bool {
+        let v1 = v1_default_region_tools();
+        self.arrow == v1.arrow
+            && self.rect == v1.rect
+            && self.ellipse == v1.ellipse
+            && self.highlighter == v1.highlighter
+            && self.mosaic == v1.mosaic
+            && self.text == v1.text
+            && self.number == v1.number
+            && self.spotlight == v1.spotlight
+            && self.magnifier == v1.magnifier
+            && self.bubble == v1.bubble
+            && self.sticker == v1.sticker
+            && self.erase == v1.erase
+            && self.ocr == v1.ocr
+            && self.qr == v1.qr
+    }
 }
 
-/// 没有修订号时迁移一次:全开的工具改成新默认,仍是 GIF 的格式改成 MP4。
-/// 已经不同的组合、以及 WebP/MP4 保持原样。修订号写过之后不再改写。
-/// 返回 true 表示这次写入了修订号。
+/// 修订号迁移：
+/// - `chrome_revision == 0`：旧版全开工具迁到新默认，GIF 迁到 MP4（用户自定义组合保持原样）；
+/// - `chrome_revision == 1`：仅当工具仍为未改动过的 v1 默认时升级到新默认（开启高频标注与二维码），
+///   绝不覆写用户已显式自定义的工具开关。
+///
+/// 返回 true 表示本次写入了新修订号。
 pub fn migrate_chrome_defaults(stored: &mut StoredSettings) -> bool {
     if stored.chrome_revision >= CHROME_REVISION {
         return false;
     }
-    if stored.region_tools.is_legacy_all_enabled() {
+    if stored.chrome_revision == 0 {
+        if stored.region_tools.is_legacy_all_enabled() {
+            stored.region_tools = RegionTools::default();
+        }
+        if stored.recording.format == crate::record::RecordFormat::Gif {
+            stored.recording.format = crate::record::RecordFormat::Mp4;
+        }
+    } else if stored.region_tools.is_v1_default() {
         stored.region_tools = RegionTools::default();
-    }
-    if stored.recording.format == crate::record::RecordFormat::Gif {
-        stored.recording.format = crate::record::RecordFormat::Mp4;
     }
     stored.chrome_revision = CHROME_REVISION;
     true
@@ -1859,17 +1908,42 @@ mod tests {
                 && tools.highlighter
                 && tools.mosaic
                 && tools.text
+                && tools.number
+                && tools.spotlight
+                && tools.magnifier
+                && tools.bubble
+                && tools.erase
                 && tools.ocr
+                && tools.qr
         );
-        assert!(
-            !tools.number
-                && !tools.spotlight
-                && !tools.magnifier
-                && !tools.bubble
-                && !tools.sticker
-                && !tools.erase
-                && !tools.qr
-        );
+        assert!(!tools.sticker);
+    }
+
+    #[test]
+    fn v1_default_upgrades_to_v2_while_explicit_user_preferences_stay_intact() {
+        let mut untouched = StoredSettings {
+            chrome_revision: 1,
+            region_tools: v1_default_region_tools(),
+            ..StoredSettings::default()
+        };
+        assert!(migrate_chrome_defaults(&mut untouched));
+        assert_eq!(untouched.region_tools, RegionTools::default());
+        assert_eq!(untouched.chrome_revision, CHROME_REVISION);
+
+        // 用户在 v1 中显式关闭了 arrow（或打开了某项自定义组合），升级 v2 时不得覆写。
+        let mut custom = StoredSettings {
+            chrome_revision: 1,
+            region_tools: RegionTools {
+                arrow: false,
+                ..v1_default_region_tools()
+            },
+            ..StoredSettings::default()
+        };
+        assert!(migrate_chrome_defaults(&mut custom));
+        assert!(!custom.region_tools.arrow);
+        assert!(!custom.region_tools.number);
+        assert!(!custom.region_tools.qr);
+        assert_eq!(custom.chrome_revision, CHROME_REVISION);
     }
 
     #[test]

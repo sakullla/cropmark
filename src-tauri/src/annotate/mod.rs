@@ -57,6 +57,12 @@ pub enum Annotation {
         /// 线宽档位（逻辑像素）；None = 沿用既有 3×scale 推导。
         #[serde(default)]
         stroke_width: Option<f64>,
+        /// 双向箭头开关（起点与终点均绘制箭头）。
+        #[serde(default)]
+        bidirectional: bool,
+        /// 二次贝塞尔曲线相对中点的控制点偏移（帧物理像素）；None 表示直线箭头。
+        #[serde(default)]
+        curve_offset: Option<(f64, f64)>,
     },
     Rect {
         x: f64,
@@ -69,6 +75,8 @@ pub enum Annotation {
         stroke_width: Option<f64>,
         #[serde(default)]
         filled: bool,
+        #[serde(default)]
+        dashed: bool,
     },
     Mosaic {
         x: f64,
@@ -100,6 +108,8 @@ pub enum Annotation {
         stroke_width: Option<f64>,
         #[serde(default)]
         filled: bool,
+        #[serde(default)]
+        dashed: bool,
     },
     Line {
         from: Point,
@@ -108,6 +118,8 @@ pub enum Annotation {
         color: String,
         #[serde(default)]
         stroke_width: Option<f64>,
+        #[serde(default)]
+        dashed: bool,
     },
     Number {
         x: f64,
@@ -160,7 +172,7 @@ pub enum Annotation {
         #[serde(default = "default_color")]
         color: String,
     },
-    /// R5:对话气泡。圆角矩形 + 左下指向尾，文本按框宽自动换行。
+    /// R5:对话气泡。圆角矩形 + 可调指向尾，文本按框宽自动换行。
     Bubble {
         x: f64,
         y: f64,
@@ -172,6 +184,9 @@ pub enum Annotation {
         size: f64,
         #[serde(default = "default_color")]
         color: String,
+        /// 自定义尾尖锚点（帧物理像素绝对坐标）；None 使用默认左下尾尖。
+        #[serde(default)]
+        tail: Option<(f64, f64)>,
     },
     /// R5:贴纸。`sticker` 为随包素材 id（`annotate::stickers`）。
     Sticker {
@@ -190,6 +205,21 @@ pub enum Annotation {
         #[serde(default)]
         color: Option<String>,
     },
+    /// R3:像素标尺标注，记录起止两点并在画面与导出中渲染测距标尺线及物理/逻辑像素读数。
+    Ruler {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        #[serde(default = "default_color")]
+        color: String,
+        #[serde(default = "default_ruler_scale")]
+        scale_factor: f64,
+    },
+}
+
+fn default_ruler_scale() -> f64 {
+    1.0
 }
 
 fn default_block() -> u32 {
@@ -281,6 +311,9 @@ impl Annotation {
                     && height.abs() >= MIN_MASK_EDGE
                     && !sticker.trim().is_empty()
             }
+            Self::Ruler { x1, y1, x2, y2, .. } => {
+                (x1 - x2).abs() >= 1.0 || (y1 - y2).abs() >= 1.0
+            }
         }
     }
 }
@@ -306,11 +339,15 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             to,
             color,
             stroke_width,
+            bidirectional,
+            curve_offset,
         } => Annotation::Arrow {
             from: point(from),
             to: point(to),
             color: color.clone(),
             stroke_width: *stroke_width,
+            bidirectional: *bidirectional,
+            curve_offset: *curve_offset,
         },
         Annotation::Rect {
             x,
@@ -320,6 +357,7 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             color,
             stroke_width,
             filled,
+            dashed,
         } => Annotation::Rect {
             x: x + dx,
             y: y + dy,
@@ -328,6 +366,7 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             color: color.clone(),
             stroke_width: *stroke_width,
             filled: *filled,
+            dashed: *dashed,
         },
         Annotation::Mosaic {
             x,
@@ -365,6 +404,7 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             color,
             stroke_width,
             filled,
+            dashed,
         } => Annotation::Ellipse {
             x: x + dx,
             y: y + dy,
@@ -373,17 +413,20 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             color: color.clone(),
             stroke_width: *stroke_width,
             filled: *filled,
+            dashed: *dashed,
         },
         Annotation::Line {
             from,
             to,
             color,
             stroke_width,
+            dashed,
         } => Annotation::Line {
             from: point(from),
             to: point(to),
             color: color.clone(),
             stroke_width: *stroke_width,
+            dashed: *dashed,
         },
         Annotation::Number {
             x,
@@ -465,6 +508,7 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             text,
             size,
             color,
+            tail,
         } => Annotation::Bubble {
             x: x + dx,
             y: y + dy,
@@ -473,6 +517,7 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             text: text.clone(),
             size: *size,
             color: color.clone(),
+            tail: tail.map(|(tx, ty)| (tx + dx, ty + dy)),
         },
         Annotation::Sticker {
             x,
@@ -499,6 +544,21 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             width: *width,
             height: *height,
             color: color.clone(),
+        },
+        Annotation::Ruler {
+            x1,
+            y1,
+            x2,
+            y2,
+            color,
+            scale_factor,
+        } => Annotation::Ruler {
+            x1: x1 + dx,
+            y1: y1 + dy,
+            x2: x2 + dx,
+            y2: y2 + dy,
+            color: color.clone(),
+            scale_factor: *scale_factor,
         },
     }
 }
@@ -534,6 +594,14 @@ impl FrameTransform {
         let top = y0.min(y1);
         (left, top, (x1 - x0).abs(), (y1 - y0).abs())
     }
+    /// 向量（相对位移）的旋转映射：用于弯曲箭头 `curve_offset` 跟随旋转/裁剪。
+    pub fn map_vector(self, vx: f64, vy: f64) -> (f64, f64) {
+        match self {
+            Self::RotateCw { .. } => (-vy, vx),
+            Self::RotateCcw { .. } => (vy, -vx),
+            Self::Crop { .. } => (vx, vy),
+        }
+    }
 }
 
 /// 单个图元的重映射:包围盒类图元按 `map_bounds` 换位,折线/箭头按点映射,
@@ -552,11 +620,15 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
             to,
             color,
             stroke_width,
+            bidirectional,
+            curve_offset,
         } => Annotation::Arrow {
             from: point(from),
             to: point(to),
             color: color.clone(),
             stroke_width: *stroke_width,
+            bidirectional: *bidirectional,
+            curve_offset: curve_offset.map(|(vx, vy)| transform.map_vector(vx, vy)),
         },
         Annotation::Rect {
             x,
@@ -566,6 +638,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
             color,
             stroke_width,
             filled,
+            dashed,
         } => {
             let (x, y, width, height) = bounds(*x, *y, *width, *height);
             Annotation::Rect {
@@ -576,6 +649,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
                 color: color.clone(),
                 stroke_width: *stroke_width,
                 filled: *filled,
+                dashed: *dashed,
             }
         }
         Annotation::Mosaic {
@@ -620,6 +694,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
             color,
             stroke_width,
             filled,
+            dashed,
         } => {
             let (x, y, width, height) = bounds(*x, *y, *width, *height);
             Annotation::Ellipse {
@@ -630,6 +705,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
                 color: color.clone(),
                 stroke_width: *stroke_width,
                 filled: *filled,
+                dashed: *dashed,
             }
         }
         Annotation::Line {
@@ -637,11 +713,13 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
             to,
             color,
             stroke_width,
+            dashed,
         } => Annotation::Line {
             from: point(from),
             to: point(to),
             color: color.clone(),
             stroke_width: *stroke_width,
+            dashed: *dashed,
         },
         Annotation::Number {
             x,
@@ -735,6 +813,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
             text,
             size,
             color,
+            tail,
         } => {
             let (x, y, width, height) = bounds(*x, *y, *width, *height);
             Annotation::Bubble {
@@ -745,6 +824,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
                 text: text.clone(),
                 size: *size,
                 color: color.clone(),
+                tail: tail.map(|(tx, ty)| transform.map_point(tx, ty)),
             }
         }
         Annotation::Sticker {
@@ -779,6 +859,25 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
                 color: color.clone(),
             }
         }
+        Annotation::Ruler {
+            x1,
+            y1,
+            x2,
+            y2,
+            color,
+            scale_factor,
+        } => {
+            let (nx1, ny1) = transform.map_point(*x1, *y1);
+            let (nx2, ny2) = transform.map_point(*x2, *y2);
+            Annotation::Ruler {
+                x1: nx1,
+                y1: ny1,
+                x2: nx2,
+                y2: ny2,
+                color: color.clone(),
+                scale_factor: *scale_factor,
+            }
+        }
     }
 }
 
@@ -808,6 +907,275 @@ pub(crate) fn text_background_color(fg: [u8; 4]) -> [u8; 4] {
     } else {
         [0xff, 0xff, 0xff, 236]
     }
+}
+
+/// 气泡尾尖附着的矩形边，用于绘边时避开尾尖开口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BubbleEdge {
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+/// 气泡归一化主体与尾尖几何：预览、导出、命中与手柄共用同一计算，确保严格 WYSIWYG。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BubbleGeometry {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub radius: f64,
+    pub edge: BubbleEdge,
+    pub base_a: (f64, f64),
+    pub base_b: (f64, f64),
+    pub apex: (f64, f64),
+}
+
+pub(crate) fn bubble_geometry(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    tail: Option<(f64, f64)>,
+) -> BubbleGeometry {
+    let (nx, nw) = if width < 0.0 {
+        (x + width, -width)
+    } else {
+        (x, width)
+    };
+    let (ny, nh) = if height < 0.0 {
+        (y + height, -height)
+    } else {
+        (y, height)
+    };
+    let nw = nw.max(1.0);
+    let nh = nh.max(1.0);
+    let radius = (nw.min(nh) * 0.22).clamp(4.0, 18.0).min(nw * 0.5).min(nh * 0.5);
+    let default_tail = (nh * 0.45).clamp(10.0, 40.0);
+    let custom_apex = tail.filter(|(tx, ty)| tx.is_finite() && ty.is_finite());
+    let apex = custom_apex.unwrap_or((nx - default_tail * 0.35, ny + nh + default_tail));
+
+    let (edge, base_a, base_b) = if custom_apex.is_none() {
+        let min_x = nx + radius;
+        let max_x = (nx + nw - radius).max(min_x);
+        let a = (nx + nw * 0.14).clamp(min_x, max_x);
+        let b = (nx + nw * 0.42).clamp(a, max_x);
+        (BubbleEdge::Bottom, (a, ny + nh), (b, ny + nh))
+    } else {
+        let cx = nx + nw * 0.5;
+        let cy = ny + nh * 0.5;
+        let dx = (apex.0 - cx) / (nw * 0.5).max(1.0);
+        let dy = (apex.1 - cy) / (nh * 0.5).max(1.0);
+        if dy.abs() >= dx.abs() {
+            let min_x = nx + radius;
+            let max_x = (nx + nw - radius).max(min_x);
+            let span = (max_x - min_x).max(0.0);
+            let half = (nw * 0.14).clamp(5.0, 22.0).min(span * 0.45);
+            let center = apex.0.clamp(min_x + half, (max_x - half).max(min_x + half));
+            let y_edge = if dy >= 0.0 { ny + nh } else { ny };
+            let edge = if dy >= 0.0 {
+                BubbleEdge::Bottom
+            } else {
+                BubbleEdge::Top
+            };
+            (
+                edge,
+                ((center - half).clamp(min_x, max_x), y_edge),
+                ((center + half).clamp(min_x, max_x), y_edge),
+            )
+        } else {
+            let min_y = ny + radius;
+            let max_y = (ny + nh - radius).max(min_y);
+            let span = (max_y - min_y).max(0.0);
+            let half = (nh * 0.16).clamp(5.0, 20.0).min(span * 0.45);
+            let center = apex.1.clamp(min_y + half, (max_y - half).max(min_y + half));
+            let x_edge = if dx >= 0.0 { nx + nw } else { nx };
+            let edge = if dx >= 0.0 {
+                BubbleEdge::Right
+            } else {
+                BubbleEdge::Left
+            };
+            (
+                edge,
+                (x_edge, (center - half).clamp(min_y, max_y)),
+                (x_edge, (center + half).clamp(min_y, max_y)),
+            )
+        }
+    };
+    BubbleGeometry {
+        x: nx,
+        y: ny,
+        width: nw,
+        height: nh,
+        radius,
+        edge,
+        base_a,
+        base_b,
+        apex,
+    }
+}
+
+/// 弯曲箭头的二次贝塞尔控制点；若偏移小于 1px 则视为直线返回 `None`。
+pub(crate) fn arrow_control_point(
+    from: Point,
+    to: Point,
+    curve_offset: Option<(f64, f64)>,
+) -> Option<Point> {
+    let (dx, dy) = curve_offset?;
+    if !dx.is_finite() || !dy.is_finite() || dx.hypot(dy) < 1.0 {
+        return None;
+    }
+    Some(Point {
+        x: (from.x + to.x) * 0.5 + dx,
+        y: (from.y + to.y) * 0.5 + dy,
+    })
+}
+
+/// 弯曲箭头上的中点（供曲线控制手柄显示与拖拽，拖到哪里曲线中点就到哪里）。
+pub(crate) fn arrow_curve_midpoint(
+    from: Point,
+    to: Point,
+    curve_offset: Option<(f64, f64)>,
+) -> Point {
+    let mid_x = (from.x + to.x) * 0.5;
+    let mid_y = (from.y + to.y) * 0.5;
+    if let Some(ctrl) = arrow_control_point(from, to, curve_offset) {
+        Point {
+            x: 0.25 * from.x + 0.5 * ctrl.x + 0.25 * to.x,
+            y: 0.25 * from.y + 0.5 * ctrl.y + 0.25 * to.y,
+        }
+    } else {
+        Point { x: mid_x, y: mid_y }
+    }
+}
+
+/// 采样二次贝塞尔箭头路径（含起止点）。
+pub(crate) fn sample_arrow_points(
+    from: Point,
+    to: Point,
+    curve_offset: Option<(f64, f64)>,
+    steps: usize,
+) -> Vec<Point> {
+    let Some(ctrl) = arrow_control_point(from, to, curve_offset) else {
+        return vec![from, to];
+    };
+    let steps = steps.max(4);
+    let mut out = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        let inv = 1.0 - t;
+        out.push(Point {
+            x: inv * inv * from.x + 2.0 * inv * t * ctrl.x + t * t * to.x,
+            y: inv * inv * from.y + 2.0 * inv * t * ctrl.y + t * t * to.y,
+        });
+    }
+    out
+}
+
+/// 格式化像素标尺读数：显示物理像素，在 HiDPI (`scale_factor > 1.05`) 下同步显示逻辑像素。
+pub(crate) fn format_ruler_label(dx: f64, dy: f64, scale_factor: f64) -> String {
+    let dist_px = dx.hypot(dy).round().max(0.0) as u32;
+    let scale = if scale_factor.is_finite() && scale_factor > 1.05 {
+        Some(scale_factor)
+    } else {
+        None
+    };
+    match scale {
+        Some(s) => {
+            let logical = (dx.hypot(dy) / s).round().max(0.0) as u32;
+            format!("{dist_px}px ({logical}pt)")
+        }
+        None => format!("{dist_px}px"),
+    }
+}
+
+/// 像素标尺四向边缘对比度自动测距结果（帧物理像素坐标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContrastEdges {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub left_x: i32,
+    pub right_x: i32,
+    pub top_y: i32,
+    pub bottom_y: i32,
+}
+
+impl ContrastEdges {
+    pub fn horizontal_px(self) -> u32 {
+        (self.right_x - self.left_x).max(0) as u32
+    }
+
+    pub fn vertical_px(self) -> u32 {
+        (self.bottom_y - self.top_y).max(0) as u32
+    }
+}
+
+/// 从光标位置向四向扫描高对比边界，自动识别 UI 元素间距（纯离线、无堆分配）。
+pub(crate) fn measure_contrast_edges(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+) -> Option<ContrastEdges> {
+    if width < 2 || height < 2 {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    if rgba.len() < w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    let ox = x.clamp(0, width as i32 - 1);
+    let oy = y.clamp(0, height as i32 - 1);
+    let pixel = |px: i32, py: i32| -> [i32; 3] {
+        let idx = (py as usize * w + px as usize) * 4;
+        [
+            i32::from(rgba[idx]),
+            i32::from(rgba[idx + 1]),
+            i32::from(rgba[idx + 2]),
+        ]
+    };
+    let diff = |a: [i32; 3], b: [i32; 3]| -> i32 {
+        (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
+    };
+    const STEP_THRESHOLD: i32 = 36;
+    const ORIGIN_THRESHOLD: i32 = 60;
+    let origin_rgb = pixel(ox, oy);
+
+    let scan = |dx: i32, dy: i32| -> (i32, i32) {
+        let mut prev = origin_rgb;
+        let mut cx = ox;
+        let mut cy = oy;
+        loop {
+            let nx = cx + dx;
+            let ny = cy + dy;
+            if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
+                return (cx, cy);
+            }
+            let cur = pixel(nx, ny);
+            if diff(cur, prev) >= STEP_THRESHOLD || diff(cur, origin_rgb) >= ORIGIN_THRESHOLD {
+                return (nx, ny);
+            }
+            prev = cur;
+            cx = nx;
+            cy = ny;
+        }
+    };
+
+    let (left_x, _) = scan(-1, 0);
+    let (right_x, _) = scan(1, 0);
+    let (_, top_y) = scan(0, -1);
+    let (_, bottom_y) = scan(0, 1);
+    Some(ContrastEdges {
+        origin_x: ox,
+        origin_y: oy,
+        left_x,
+        right_x,
+        top_y,
+        bottom_y,
+    })
 }
 
 #[cfg(test)]
@@ -841,6 +1209,7 @@ mod tests {
                 color: default_color(),
                 stroke_width: None,
                 filled: false,
+                dashed: false,
             },
         ];
         let kept = exportable(&ops);
@@ -907,6 +1276,8 @@ mod tests {
             to: Point { x: 5.0, y: 5.0 },
             color: "#2563eb".into(),
             stroke_width: Some(5.0),
+            bidirectional: false,
+            curve_offset: None,
         };
         let json = serde_json::to_string(&op).unwrap();
         assert!(json.contains("\"strokeWidth\":5.0"), "got {json}");
@@ -926,12 +1297,14 @@ mod tests {
                 color: "#2563eb".into(),
                 stroke_width: Some(5.0),
                 filled: true,
+                dashed: false,
             },
             Annotation::Line {
                 from: Point { x: 1.0, y: 2.0 },
                 to: Point { x: 9.0, y: 8.0 },
                 color: "#10b981".into(),
                 stroke_width: None,
+                dashed: false,
             },
             Annotation::Number {
                 x: 3.0,
@@ -1021,6 +1394,7 @@ mod tests {
             to: Point { x: 5.0, y: 5.0 },
             color: default_color(),
             stroke_width: None,
+            dashed: false,
         }
         .is_exportable());
         assert!(!Annotation::Ellipse {
@@ -1031,6 +1405,7 @@ mod tests {
             color: default_color(),
             stroke_width: None,
             filled: false,
+            dashed: false,
         }
         .is_exportable());
         assert!(!Annotation::Number {
@@ -1124,6 +1499,7 @@ mod tests {
                 text: "你好\nworld".into(),
                 size: 18.0,
                 color: "#10b981".into(),
+                tail: None,
             },
             Annotation::Sticker {
                 x: 8.0,
@@ -1228,6 +1604,7 @@ mod tests {
             text: "hi".into(),
             size: 22.0,
             color: default_color(),
+            tail: None,
         }
         .is_exportable());
         assert!(!Annotation::Erase {
@@ -1266,6 +1643,7 @@ mod tests {
                 text: "hi".into(),
                 size: 22.0,
                 color: "#2563eb".into(),
+                tail: None,
             },
             Annotation::Sticker {
                 x: 1.0,
@@ -1367,6 +1745,7 @@ mod tests {
             color: default_color(),
             stroke_width: None,
             filled: true,
+            dashed: false,
         };
         match transformed(&rect, transform) {
             Annotation::Rect {
@@ -1388,11 +1767,21 @@ mod tests {
             to: Point { x: 3.0, y: 4.0 },
             color: default_color(),
             stroke_width: Some(2.0),
+            bidirectional: true,
+            curve_offset: Some((4.0, -2.0)),
         };
         match transformed(&arrow, transform) {
-            Annotation::Arrow { from, to, .. } => {
+            Annotation::Arrow {
+                from,
+                to,
+                bidirectional,
+                curve_offset,
+                ..
+            } => {
                 assert_eq!((from.x, from.y), (18.0, 1.0));
                 assert_eq!((to.x, to.y), (16.0, 3.0));
+                assert!(bidirectional);
+                assert_eq!(curve_offset, Some((2.0, 4.0)));
             }
             other => panic!("arrow changed variant: {other:?}"),
         }
@@ -1456,5 +1845,86 @@ mod tests {
         let moved = transformed_all(&ops, crop);
         let restored = transformed_all(&moved, FrameTransform::Crop { dx: 3.0, dy: 4.0 });
         assert_eq!(restored, ops);
+    }
+
+    #[test]
+    fn r3_extensions_roundtrip_and_transform_accurately() {
+        let ops = vec![
+            Annotation::Arrow {
+                from: Point { x: 10.0, y: 20.0 },
+                to: Point { x: 80.0, y: 40.0 },
+                color: "#2563eb".into(),
+                stroke_width: Some(3.0),
+                bidirectional: true,
+                curve_offset: Some((0.0, -24.0)),
+            },
+            Annotation::Rect {
+                x: 10.0,
+                y: 12.0,
+                width: 40.0,
+                height: 20.0,
+                color: "#10b981".into(),
+                stroke_width: Some(2.0),
+                filled: false,
+                dashed: true,
+            },
+            Annotation::Bubble {
+                x: 20.0,
+                y: 30.0,
+                width: 80.0,
+                height: 40.0,
+                text: "hi".into(),
+                size: 18.0,
+                color: DEFAULT_COLOR.into(),
+                tail: Some((120.0, 50.0)),
+            },
+            Annotation::Ruler {
+                x1: 10.0,
+                y1: 20.0,
+                x2: 110.0,
+                y2: 20.0,
+                color: "#e11d48".into(),
+                scale_factor: 2.0,
+            },
+        ];
+        for op in &ops {
+            let json = serde_json::to_string(op).unwrap();
+            let back: Annotation = serde_json::from_str(&json).unwrap();
+            assert_eq!(&back, op);
+            assert!(op.is_exportable());
+        }
+        // 旋转 4 次 90° 回到原位
+        let (w, h) = (200.0, 120.0);
+        let mut current = ops.clone();
+        let mut cur_h = h;
+        let mut cur_w = w;
+        for _ in 0..4 {
+            current = transformed_all(&current, FrameTransform::RotateCw { height: cur_h });
+            std::mem::swap(&mut cur_w, &mut cur_h);
+        }
+        assert_eq!(current, ops);
+        assert_eq!(format_ruler_label(200.0, 0.0, 2.0), "200px (100pt)");
+        assert_eq!(format_ruler_label(100.0, 0.0, 1.0), "100px");
+    }
+
+    #[test]
+    fn contrast_edge_scanner_detects_box_boundaries() {
+        // 40x20 浅灰底，中间 x=10..30, y=5..15 放一块深色按钮
+        let (w, h) = (40u32, 20u32);
+        let mut rgba = vec![240u8; (w * h * 4) as usize];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        for y in 5..15 {
+            for x in 10..30 {
+                let idx = ((y * w + x) * 4) as usize;
+                rgba[idx..idx + 3].copy_from_slice(&[20, 40, 80]);
+            }
+        }
+        let edges = measure_contrast_edges(&rgba, w, h, 20, 10).expect("edges");
+        assert_eq!((edges.left_x, edges.right_x), (9, 30));
+        assert_eq!((edges.top_y, edges.bottom_y), (4, 15));
+        assert_eq!(edges.horizontal_px(), 21);
+        assert_eq!(edges.vertical_px(), 11);
     }
 }

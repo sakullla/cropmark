@@ -244,14 +244,23 @@ pub fn encode_jpeg(frame: &Frame, quality: u8) -> Result<Vec<u8>, CaptureError> 
     Ok(jpeg)
 }
 
-/// 有损 WebP(R3):image/image-webp 编码器仅支持无损,质量档位无法改变
-/// 文件大小,因此走 libwebp(webp crate),与 JPEG 相同先压白 alpha。
+/// 有损 WebP(R1/R3):走 libwebp(webp crate) 按质量档位压缩。
+/// 帧含透明/半透明像素时使用 `from_rgba` 保留真实 Alpha 通道（窗口投影、透明背景美化等）；
+/// 全不透明帧走 `from_rgb` 保持更小体积。
 pub fn encode_webp(frame: &Frame, quality: u8) -> Result<Vec<u8>, CaptureError> {
-    let rgb = flatten_rgba_over_white(frame)?;
-    let encoder = webp::Encoder::from_rgb(&rgb, frame.width, frame.height);
-    let memory = encoder
-        .encode_simple(false, f32::from(quality.clamp(1, 100)))
-        .map_err(|_| CaptureError::api("error.capture.encode_webp"))?;
+    validate_frame(frame)?;
+    let has_alpha = frame.rgba.chunks_exact(4).any(|px| px[3] < 255);
+    let q = f32::from(quality.clamp(1, 100));
+    let memory = if has_alpha {
+        webp::Encoder::from_rgba(&frame.rgba, frame.width, frame.height)
+            .encode_simple(false, q)
+            .map_err(|_| CaptureError::api("error.capture.encode_webp"))?
+    } else {
+        let rgb = flatten_rgba_over_white(frame)?;
+        webp::Encoder::from_rgb(&rgb, frame.width, frame.height)
+            .encode_simple(false, q)
+            .map_err(|_| CaptureError::api("error.capture.encode_webp"))?
+    };
     let bytes: &[u8] = &memory;
     if bytes.is_empty() {
         return Err(CaptureError::invalid_buffer("error.capture.buffer_empty"));
@@ -780,17 +789,33 @@ mod tests {
     }
 
     #[test]
-    fn webp_encodes_alpha_over_white_instead_of_black() {
-        let frame = accept_buffer(RawBuffer::ready(4, 4, vec![0u8; 4 * 4 * 4])).unwrap();
+    fn webp_preserves_alpha_for_transparent_frames() {
+        // 半透明与全透明混合帧应保留 Alpha 通道，不再强行压白。
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        // 左半全透明 (0,0,0,0)，右半不透明红色 (220,30,40,255)，中间一像素半透明 (20,180,90,128)
+        for y in 0..4 {
+            for x in 2..4 {
+                let i = (y * 4 + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[220, 30, 40, 255]);
+            }
+        }
+        let semi_idx = 5 * 4;
+        rgba[semi_idx..semi_idx + 4].copy_from_slice(&[20, 180, 90, 128]);
+        let frame = accept_buffer(RawBuffer::ready(4, 4, rgba)).unwrap();
         let webp = encode_webp(&frame, 95).unwrap();
         let decoded = webp::Decoder::new(&webp).decode().expect("webp decode");
+        assert!(decoded.is_alpha(), "transparent WebP must keep alpha channel");
         let bytes: &[u8] = &decoded;
-        for pixel in bytes.chunks_exact(3) {
-            assert!(
-                pixel[0] > 245 && pixel[1] > 245 && pixel[2] > 245,
-                "transparent pixel must flatten to white, got {pixel:?}"
-            );
-        }
+        // (0,0) 保持透明
+        assert_eq!(bytes[3], 0, "fully transparent pixel must remain alpha=0");
+        // (1,1) 保持半透明
+        let semi_a = bytes[semi_idx + 3];
+        assert!(
+            semi_a > 60 && semi_a < 200,
+            "semi-transparent pixel must stay semi-transparent, got alpha={semi_a}"
+        );
+        // (3,0) 保持不透明
+        assert_eq!(bytes[3 * 4 + 3], 255);
     }
 
     #[test]

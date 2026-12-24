@@ -96,10 +96,14 @@ const VK_SPACE: u32 = 0x20;
 const VK_END: u32 = 0x23;
 const VK_HOME: u32 = 0x24;
 const VK_C: u32 = 0x43;
+const VK_D: u32 = 0x44;
 const VK_F: u32 = 0x46;
+const VK_U: u32 = 0x55;
 const VK_V: u32 = 0x56;
 const VK_Y: u32 = 0x59;
 const VK_Z: u32 = 0x5A;
+const VK_OEM_COMMA: u32 = 0xBC;
+const VK_OEM_PERIOD: u32 = 0xBE;
 const VK_DELETE: u32 = 0x2E;
 const VK_LEFT: u32 = 0x25;
 const VK_UP: u32 = 0x26;
@@ -698,9 +702,19 @@ fn quiet_action_for(action: SelectionAction) -> Option<QuietAction> {
     }
 }
 
-/// C 键取色:按引擎光标与当前激活色值格式（HEX/RGB/HSL）采样并触发反馈。
+/// C 键取色或像素标尺复制尺寸读数:按当前模式采样并触发反馈。
 fn copy_color_value(state: &mut ShellState) {
     let cursor = state.canvas.engine.cursor();
+    if state.canvas.engine.ruler_active() {
+        if let Some(readout) = state.canvas.composer.ruler_readout(
+            cursor,
+            state.canvas.engine.ruler_line(),
+            state.canvas.engine.scale(),
+        ) {
+            (state.hooks.copy_color)(&readout, &readout);
+        }
+        return;
+    }
     let pixel = state.canvas.composer.sample(cursor.0, cursor.1);
     let formatted = composer::format_color(pixel, state.canvas.engine.color_format());
     (state.hooks.copy_color)(&formatted, &formatted);
@@ -1002,7 +1016,11 @@ fn map_virtual_key(vk: u32) -> Option<LogicalKey> {
         VK_RIGHT => Some(LogicalKey::ArrowRight),
         VK_DOWN => Some(LogicalKey::ArrowDown),
         VK_C => Some(LogicalKey::CopyColor),
+        VK_D => Some(LogicalKey::ToggleEyedropper),
         VK_F => Some(LogicalKey::CycleColorFormat),
+        VK_U => Some(LogicalKey::ToggleRuler),
+        VK_OEM_COMMA => Some(LogicalKey::HistoryPrev),
+        VK_OEM_PERIOD => Some(LogicalKey::HistoryNext),
         // 文本编辑的退格/删除(非编辑态下引擎忽略)。
         VK_BACK | VK_DELETE => Some(LogicalKey::Delete),
         // R5 注册表:工具快捷键(A/R/E/H/M/T/N/S/G/K/X)进入标注模式并选工具;
@@ -1707,6 +1725,10 @@ unsafe extern "system" fn wnd_proc(
                                     | LogicalKey::Mode(_)
                                     | LogicalKey::CopyColor
                                     | LogicalKey::CycleColorFormat
+                                    | LogicalKey::ToggleRuler
+                                    | LogicalKey::ToggleEyedropper
+                                    | LogicalKey::HistoryPrev
+                                    | LogicalKey::HistoryNext
                                     | LogicalKey::Space
                             )
                         {
@@ -1720,6 +1742,10 @@ unsafe extern "system" fn wnd_proc(
                                     | LogicalKey::Mode(_)
                                     | LogicalKey::CopyColor
                                     | LogicalKey::CycleColorFormat
+                                    | LogicalKey::ToggleRuler
+                                    | LogicalKey::ToggleEyedropper
+                                    | LogicalKey::HistoryPrev
+                                    | LogicalKey::HistoryNext
                                     | LogicalKey::Space
                             )
                         {

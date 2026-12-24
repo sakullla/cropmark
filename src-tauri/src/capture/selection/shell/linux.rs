@@ -100,14 +100,20 @@ const XK_KP_DOWN: u32 = 0xff99;
 const XK_KP_END: u32 = 0xff9c;
 const XK_C_LOWER: u32 = 0x63;
 const XK_C_UPPER: u32 = 0x43;
+const XK_D_LOWER: u32 = 0x64;
+const XK_D_UPPER: u32 = 0x44;
 const XK_F_LOWER: u32 = 0x66;
 const XK_F_UPPER: u32 = 0x46;
+const XK_U_LOWER: u32 = 0x75;
+const XK_U_UPPER: u32 = 0x55;
 const XK_V_LOWER: u32 = 0x76;
 const XK_V_UPPER: u32 = 0x56;
 const XK_Y_LOWER: u32 = 0x79;
 const XK_Y_UPPER: u32 = 0x59;
 const XK_Z_LOWER: u32 = 0x7a;
 const XK_Z_UPPER: u32 = 0x5a;
+const XK_COMMA: u32 = 0x2c;
+const XK_PERIOD: u32 = 0x2e;
 const XK_SHIFT_L: u32 = 0xffe1;
 const XK_SHIFT_R: u32 = 0xffe2;
 const XK_CONTROL_L: u32 = 0xffe3;
@@ -888,7 +894,11 @@ impl KeyboardMap {
             XK_RIGHT | XK_KP_RIGHT => Some(LogicalKey::ArrowRight),
             XK_DOWN | XK_KP_DOWN => Some(LogicalKey::ArrowDown),
             XK_C_LOWER | XK_C_UPPER => Some(LogicalKey::CopyColor),
+            XK_D_LOWER | XK_D_UPPER => Some(LogicalKey::ToggleEyedropper),
             XK_F_LOWER | XK_F_UPPER => Some(LogicalKey::CycleColorFormat),
+            XK_U_LOWER | XK_U_UPPER => Some(LogicalKey::ToggleRuler),
+            XK_COMMA => Some(LogicalKey::HistoryPrev),
+            XK_PERIOD => Some(LogicalKey::HistoryNext),
             // 文本编辑的退格/删除(非编辑态下引擎忽略)。
             XK_BACKSPACE | XK_DELETE => Some(LogicalKey::Delete),
             // R5 注册表:工具快捷键(A/R/E/H/M/T/N/S/G/K/X)进入标注模式并选工具;
@@ -2222,6 +2232,10 @@ fn handle_key_event(
                         | LogicalKey::Mode(_)
                         | LogicalKey::CopyColor
                         | LogicalKey::CycleColorFormat
+                        | LogicalKey::ToggleRuler
+                        | LogicalKey::ToggleEyedropper
+                        | LogicalKey::HistoryPrev
+                        | LogicalKey::HistoryNext
                         | LogicalKey::Space
                 )
             ) && (typing || ctrl || alt)
@@ -2505,6 +2519,16 @@ fn quiet_action_for(action: SelectionAction) -> Option<QuietAction> {
 /// C 键取色:按引擎光标与当前激活色值格式（HEX/RGB/HSL）采样并触发反馈。
 fn copy_color_value(state: &mut ShellState) {
     let cursor = state.canvas.engine.cursor();
+    if state.canvas.engine.ruler_active() {
+        if let Some(readout) = state.canvas.composer.ruler_readout(
+            cursor,
+            state.canvas.engine.ruler_line(),
+            state.canvas.engine.scale(),
+        ) {
+            (state.hooks.copy_color)(&readout, &readout);
+        }
+        return;
+    }
     let pixel = state.canvas.composer.sample(cursor.0, cursor.1);
     let formatted = composer::format_color(pixel, state.canvas.engine.color_format());
     (state.hooks.copy_color)(&formatted, &formatted);

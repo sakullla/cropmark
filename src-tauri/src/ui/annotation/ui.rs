@@ -14,7 +14,9 @@ use crate::annotate::Annotation;
 use crate::ui::design::{self, BadgeTone};
 use crate::ui::theme::Palette;
 
-use super::editor::{bounds_of, handle_points, AnnotationEditor, STICKER_SIZES};
+use super::editor::{
+    bounds_of, handle_points, AnnotationEditor, ResizeHandle, ZOrderOp, STICKER_SIZES,
+};
 use super::registry::{self, ToolId, ToolMode};
 
 /// 帧坐标 → 屏幕坐标。
@@ -56,9 +58,9 @@ fn faint(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
-fn stroke_width(value: Option<f64>, scale: f32) -> f32 {
-    let logical = value.unwrap_or(3.0).clamp(1.0, 20.0) as f32;
-    (logical * scale).clamp(1.5, 24.0)
+fn stroke_width(value: Option<f64>, frame_scale: f32, view_scale: f32) -> f32 {
+    let phys = crate::annotate::raster::resolve_stroke(f64::from(frame_scale.max(1.0)), value);
+    (phys * view_scale).max(1.0)
 }
 
 /// 画一份图元列表（含进行中的草稿与选中框）。
@@ -70,13 +72,23 @@ pub fn paint_annotations(
     selection: Option<(usize, Color32)>,
     scale: f32,
 ) {
-    paint_annotations_with_options(painter, view, ops, draft, selection, scale, (0, false));
+    paint_annotations_with_options(
+        painter,
+        view,
+        ops,
+        draft,
+        selection,
+        scale,
+        1.0,
+        (0, false),
+    );
 }
 
 /// 分层绘制图元列表：`baked = (baked_prefix, skip_draft_pixel_fill)` 指定
 /// `ops[..baked_prefix]` 已按原始 Z-order 由 `annotate::raster` 烘焙进底图纹理，
 /// 此处仅绘制其后的非像素图元；当 `skip_draft_pixel_fill` 为真时像素类草稿仅绘制轻量边框参考线，
-/// 选中框与手柄始终基于完整 `ops` 叠在最上层。
+/// 选中框与手柄始终基于完整 `ops` 叠在最上层。`frame_scale` 与导出 `resolve_stroke` 对齐。
+#[allow(clippy::too_many_arguments)]
 pub fn paint_annotations_with_options(
     painter: &Painter,
     view: FrameView,
@@ -84,15 +96,24 @@ pub fn paint_annotations_with_options(
     draft: Option<&Annotation>,
     selection: Option<(usize, Color32)>,
     scale: f32,
+    frame_scale: f32,
     baked: (usize, bool),
 ) {
     let (baked_prefix, skip_draft_pixel_fill) = baked;
     let start = baked_prefix.min(ops.len());
     for op in &ops[start..] {
-        paint_annotation_ex(painter, view, op, scale, false, false);
+        paint_annotation_ex(painter, view, op, scale, frame_scale, false, false);
     }
     if let Some(draft) = draft {
-        paint_annotation_ex(painter, view, draft, scale, true, skip_draft_pixel_fill);
+        paint_annotation_ex(
+            painter,
+            view,
+            draft,
+            scale,
+            frame_scale,
+            true,
+            skip_draft_pixel_fill,
+        );
     }
     if let Some((index, color)) = selection {
         if let Some(op) = ops.get(index) {
@@ -101,27 +122,50 @@ pub fn paint_annotations_with_options(
     }
 }
 
-/// 选中框：矢量端点或四角可拖拽缩放手柄（与 `editor::handle_points` 坐标同源）。
+/// 选中框：矢量端点、四边+四角缩放手柄、气泡尾尖与箭头弯曲控制点（与 `editor::handle_points` 坐标同源）。
 fn paint_selection_box(painter: &Painter, view: FrameView, op: &Annotation, color: Color32) {
     let handles = handle_points(op);
     let stroke = Stroke::new(1.25, color);
-    if matches!(op, Annotation::Arrow { .. } | Annotation::Line { .. }) && handles.len() == 2 {
+    if matches!(
+        op,
+        Annotation::Arrow { .. } | Annotation::Line { .. } | Annotation::Ruler { .. }
+    ) && handles.len() >= 2
+    {
         let p0 = view.to_screen(handles[0].1 .0, handles[0].1 .1);
         let p1 = view.to_screen(handles[1].1 .0, handles[1].1 .1);
         painter.extend(egui::Shape::dashed_line(&[p0, p1], stroke, 5.0, 3.5));
-        for (_, (hx, hy)) in handles {
+        for (kind, (hx, hy)) in handles {
             let pos = view.to_screen(hx, hy);
-            painter.circle(pos, 4.5, Color32::WHITE, Stroke::new(1.5, color));
+            if kind == ResizeHandle::CurveControl {
+                painter.circle(pos, 5.0, color, Stroke::new(1.5, Color32::WHITE));
+            } else {
+                painter.circle(pos, 4.5, Color32::WHITE, Stroke::new(1.5, color));
+            }
         }
         return;
     }
-    let Some((x, y, width, height)) = bounds_of(op) else {
-        return;
-    };
-    let rect = if handles.is_empty() {
-        view.rect(x, y, width, height).expand(4.0)
-    } else {
-        view.rect(x, y, width, height)
+    let rect = match op {
+        Annotation::Bubble {
+            x,
+            y,
+            width,
+            height,
+            tail,
+            ..
+        } => {
+            let geom = crate::annotate::bubble_geometry(*x, *y, *width, *height, *tail);
+            view.rect(geom.x, geom.y, geom.width, geom.height)
+        }
+        _ => {
+            let Some((x, y, width, height)) = bounds_of(op) else {
+                return;
+            };
+            if handles.is_empty() {
+                view.rect(x, y, width, height).expand(4.0)
+            } else {
+                view.rect(x, y, width, height)
+            }
+        }
     };
     let edges = [
         (rect.left_top(), rect.right_top()),
@@ -132,9 +176,13 @@ fn paint_selection_box(painter: &Painter, view: FrameView, op: &Annotation, colo
     for (from, to) in edges {
         painter.extend(egui::Shape::dashed_line(&[from, to], stroke, 5.0, 3.5));
     }
-    for (_, (hx, hy)) in handles {
+    for (kind, (hx, hy)) in handles {
         let pos = view.to_screen(hx, hy);
-        painter.circle(pos, 4.5, Color32::WHITE, Stroke::new(1.5, color));
+        if kind == ResizeHandle::Tail {
+            painter.circle(pos, 5.0, color, Stroke::new(1.5, Color32::WHITE));
+        } else {
+            painter.circle(pos, 4.5, Color32::WHITE, Stroke::new(1.5, color));
+        }
     }
 }
 
@@ -166,7 +214,139 @@ pub fn paint_annotation(
     scale: f32,
     preview: bool,
 ) {
-    paint_annotation_ex(painter, view, op, scale, preview, false);
+    paint_annotation_ex(painter, view, op, scale, 1.0, preview, false);
+}
+
+fn paint_arrow_head(painter: &Painter, tip: Pos2, direction: Vec2, head: f32, color: Color32) {
+    let normal = Vec2::new(-direction.y, direction.x);
+    let base = tip - direction * head;
+    let spread = head * 0.42;
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, base + normal * spread, base - normal * spread],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn trim_screen_polyline(points: &[Pos2], trim_start: f32, trim_end: f32) -> Vec<Pos2> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    let mut cum = Vec::with_capacity(points.len());
+    cum.push(0.0f32);
+    for pair in points.windows(2) {
+        cum.push(cum.last().copied().unwrap_or(0.0) + (pair[1] - pair[0]).length());
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    let start_d = trim_start.max(0.0);
+    let end_d = (total - trim_end.max(0.0)).max(0.0);
+    if end_d <= start_d + 0.5 {
+        return Vec::new();
+    }
+    let sample = |target: f32| -> Pos2 {
+        for i in 0..points.len() - 1 {
+            let d0 = cum[i];
+            let d1 = cum[i + 1];
+            if target <= d1 || i + 2 == points.len() {
+                let seg = (d1 - d0).max(1e-4);
+                let t = ((target - d0) / seg).clamp(0.0, 1.0);
+                return points[i] + (points[i + 1] - points[i]) * t;
+            }
+        }
+        *points.last().unwrap()
+    };
+    let mut out = vec![sample(start_d)];
+    for (i, pt) in points.iter().enumerate() {
+        if cum[i] > start_d && cum[i] < end_d {
+            out.push(*pt);
+        }
+    }
+    out.push(sample(end_d));
+    out
+}
+
+fn paint_rounded_rect_stroke_with_gap(
+    painter: &Painter,
+    rect: Rect,
+    radius: f32,
+    stroke: Stroke,
+    edge: crate::annotate::BubbleEdge,
+    base_a: Pos2,
+    base_b: Pos2,
+) {
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
+    let x0 = rect.left();
+    let y0 = rect.top();
+    let x1 = rect.right();
+    let y1 = rect.bottom();
+
+    let arc = |cx: f32, cy: f32, start: f32, end: f32| -> Vec<Pos2> {
+        let steps = 8usize;
+        (0..=steps)
+            .map(|i| {
+                let t = start + (end - start) * (i as f32 / steps as f32);
+                Pos2::new(cx + r * t.cos(), cy + r * t.sin())
+            })
+            .collect()
+    };
+
+    for (cx, cy, s, e) in [
+        (x0 + r, y0 + r, std::f32::consts::PI, std::f32::consts::PI * 1.5),
+        (x1 - r, y0 + r, std::f32::consts::PI * 1.5, std::f32::consts::TAU),
+        (x1 - r, y1 - r, 0.0, std::f32::consts::FRAC_PI_2),
+        (x0 + r, y1 - r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+    ] {
+        painter.add(egui::Shape::line(arc(cx, cy, s, e), stroke));
+    }
+
+    if edge == crate::annotate::BubbleEdge::Top {
+        let ga = base_a.x.min(base_b.x).clamp(x0 + r, x1 - r);
+        let gb = base_a.x.max(base_b.x).clamp(ga, x1 - r);
+        if ga > x0 + r {
+            painter.line_segment([Pos2::new(x0 + r, y0), Pos2::new(ga, y0)], stroke);
+        }
+        if x1 - r > gb {
+            painter.line_segment([Pos2::new(gb, y0), Pos2::new(x1 - r, y0)], stroke);
+        }
+    } else {
+        painter.line_segment([Pos2::new(x0 + r, y0), Pos2::new(x1 - r, y0)], stroke);
+    }
+    if edge == crate::annotate::BubbleEdge::Right {
+        let ga = base_a.y.min(base_b.y).clamp(y0 + r, y1 - r);
+        let gb = base_a.y.max(base_b.y).clamp(ga, y1 - r);
+        if ga > y0 + r {
+            painter.line_segment([Pos2::new(x1, y0 + r), Pos2::new(x1, ga)], stroke);
+        }
+        if y1 - r > gb {
+            painter.line_segment([Pos2::new(x1, gb), Pos2::new(x1, y1 - r)], stroke);
+        }
+    } else {
+        painter.line_segment([Pos2::new(x1, y0 + r), Pos2::new(x1, y1 - r)], stroke);
+    }
+    if edge == crate::annotate::BubbleEdge::Bottom {
+        let ga = base_a.x.min(base_b.x).clamp(x0 + r, x1 - r);
+        let gb = base_a.x.max(base_b.x).clamp(ga, x1 - r);
+        if ga > x0 + r {
+            painter.line_segment([Pos2::new(x0 + r, y1), Pos2::new(ga, y1)], stroke);
+        }
+        if x1 - r > gb {
+            painter.line_segment([Pos2::new(gb, y1), Pos2::new(x1 - r, y1)], stroke);
+        }
+    } else {
+        painter.line_segment([Pos2::new(x0 + r, y1), Pos2::new(x1 - r, y1)], stroke);
+    }
+    if edge == crate::annotate::BubbleEdge::Left {
+        let ga = base_a.y.min(base_b.y).clamp(y0 + r, y1 - r);
+        let gb = base_a.y.max(base_b.y).clamp(ga, y1 - r);
+        if ga > y0 + r {
+            painter.line_segment([Pos2::new(x0, y0 + r), Pos2::new(x0, ga)], stroke);
+        }
+        if y1 - r > gb {
+            painter.line_segment([Pos2::new(x0, gb), Pos2::new(x0, y1 - r)], stroke);
+        }
+    } else {
+        painter.line_segment([Pos2::new(x0, y0 + r), Pos2::new(x0, y1 - r)], stroke);
+    }
 }
 
 fn paint_annotation_ex(
@@ -174,6 +354,7 @@ fn paint_annotation_ex(
     view: FrameView,
     op: &Annotation,
     scale: f32,
+    frame_scale: f32,
     preview: bool,
     skip_pixel_ops: bool,
 ) {
@@ -184,46 +365,84 @@ fn paint_annotation_ex(
             to,
             color: hex,
             stroke_width: width,
+            bidirectional,
+            curve_offset,
         } => {
-            let from = view.to_screen(from.x, from.y);
-            let to = view.to_screen(to.x, to.y);
-            let color = faint(color(hex), alpha);
-            let width = stroke_width(*width, scale);
-            let vector = to - from;
-            let length = vector.length();
-            if length < 1.5 {
+            let from_screen = view.to_screen(from.x, from.y);
+            let to_screen = view.to_screen(to.x, to.y);
+            let tint = faint(color(hex), alpha);
+            let sw = stroke_width(*width, frame_scale, scale);
+            let chord = to_screen - from_screen;
+            let chord_len = chord.length();
+            if chord_len < 1.5 {
                 return;
             }
-            let direction = vector / length;
-            let normal = Vec2::new(-direction.y, direction.x);
-            // 与 `annotate::raster::draw_arrow` 保持同一实心三角箭头比例，实现所见即所得。
-            let head = (14.0 * (width / 3.0)).clamp(10.0, 28.0);
-            let base = to - direction * head;
-            let shaft_end = base + direction * (width * 0.5);
-            if length > head * 0.7 {
-                painter.line_segment([from, shaft_end], Stroke::new(width, color));
+            let head = (14.0 * (sw / 3.0)).clamp(10.0 * scale.min(1.5), 28.0 * scale.max(1.0));
+            let trim = (head - sw * 0.5).max(0.0);
+            if let Some(ctrl) = crate::annotate::arrow_control_point(*from, *to, *curve_offset) {
+                let ctrl_s = view.to_screen(ctrl.x, ctrl.y);
+                let screen_pts: Vec<Pos2> =
+                    crate::annotate::sample_arrow_points(*from, *to, *curve_offset, 32)
+                        .into_iter()
+                        .map(|pt| view.to_screen(pt.x, pt.y))
+                        .collect();
+                let trimmed = trim_screen_polyline(
+                    &screen_pts,
+                    if *bidirectional { trim } else { 0.0 },
+                    trim,
+                );
+                if trimmed.len() >= 2 {
+                    painter.add(egui::Shape::line(trimmed, Stroke::new(sw, tint)));
+                }
+                let end_dir = (to_screen - ctrl_s).normalized();
+                if end_dir.length_sq() > 0.0 {
+                    paint_arrow_head(painter, to_screen, end_dir, head, tint);
+                }
+                if *bidirectional {
+                    let start_dir = (from_screen - ctrl_s).normalized();
+                    if start_dir.length_sq() > 0.0 {
+                        paint_arrow_head(painter, from_screen, start_dir, head, tint);
+                    }
+                }
+                return;
             }
-            let spread = head * 0.42;
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    to,
-                    base + normal * spread,
-                    base - normal * spread,
-                ],
-                color,
-                Stroke::NONE,
-            ));
+            let direction = chord / chord_len;
+            let start_trim = if *bidirectional { trim } else { 0.0 };
+            if chord_len > start_trim + trim {
+                painter.line_segment(
+                    [
+                        from_screen + direction * start_trim,
+                        to_screen - direction * trim,
+                    ],
+                    Stroke::new(sw, tint),
+                );
+            }
+            paint_arrow_head(painter, to_screen, direction, head, tint);
+            if *bidirectional {
+                paint_arrow_head(painter, from_screen, -direction, head, tint);
+            }
         }
         Annotation::Line {
             from,
             to,
             color: hex,
             stroke_width: width,
+            dashed,
         } => {
-            painter.line_segment(
-                [view.to_screen(from.x, from.y), view.to_screen(to.x, to.y)],
-                Stroke::new(stroke_width(*width, scale), faint(color(hex), alpha)),
-            );
+            let p0 = view.to_screen(from.x, from.y);
+            let p1 = view.to_screen(to.x, to.y);
+            let sw = stroke_width(*width, frame_scale, scale);
+            let stroke = Stroke::new(sw, faint(color(hex), alpha));
+            if *dashed {
+                painter.extend(egui::Shape::dashed_line(
+                    &[p0, p1],
+                    stroke,
+                    (sw * 3.2).max(4.0),
+                    (sw * 2.2).max(3.0),
+                ));
+            } else {
+                painter.line_segment([p0, p1], stroke);
+            }
         }
         Annotation::Rect {
             x,
@@ -233,16 +452,30 @@ fn paint_annotation_ex(
             color: hex,
             stroke_width: sw,
             filled,
+            dashed,
         } => {
             let rect = view.rect(*x, *y, *width, *height);
             let tint = faint(color(hex), alpha);
             if *filled {
                 painter.rect_filled(rect, 0.0, tint);
+            } else if *dashed {
+                let w = stroke_width(*sw, frame_scale, scale);
+                let stroke = Stroke::new(w, tint);
+                let dash = (w * 3.2).max(4.0);
+                let gap = (w * 2.2).max(3.0);
+                for edge in [
+                    [rect.left_top(), rect.right_top()],
+                    [rect.right_top(), rect.right_bottom()],
+                    [rect.right_bottom(), rect.left_bottom()],
+                    [rect.left_bottom(), rect.left_top()],
+                ] {
+                    painter.extend(egui::Shape::dashed_line(&edge, stroke, dash, gap));
+                }
             } else {
                 painter.rect_stroke(
                     rect,
                     0.0,
-                    Stroke::new(stroke_width(*sw, scale), tint),
+                    Stroke::new(stroke_width(*sw, frame_scale, scale), tint),
                     StrokeKind::Middle,
                 );
             }
@@ -255,6 +488,7 @@ fn paint_annotation_ex(
             color: hex,
             stroke_width: sw,
             filled,
+            dashed,
         } => {
             let samples = 48;
             let tint = faint(color(hex), alpha);
@@ -279,10 +513,18 @@ fn paint_annotation_ex(
                         )
                     })
                     .collect();
-                painter.add(egui::Shape::line(
-                    points,
-                    Stroke::new(stroke_width(*sw, scale), tint),
-                ));
+                let w = stroke_width(*sw, frame_scale, scale);
+                let stroke = Stroke::new(w, tint);
+                if *dashed {
+                    painter.extend(egui::Shape::dashed_line(
+                        &points,
+                        stroke,
+                        (w * 3.2).max(4.0),
+                        (w * 2.2).max(3.0),
+                    ));
+                } else {
+                    painter.add(egui::Shape::line(points, stroke));
+                }
             }
         }
         Annotation::Mosaic {
@@ -427,7 +669,10 @@ fn paint_annotation_ex(
                     painter.rect_stroke(
                         rect,
                         0.0,
-                        Stroke::new(stroke_width(None, scale), faint(color(hex), alpha)),
+                        Stroke::new(
+                            stroke_width(None, frame_scale, scale),
+                            faint(color(hex), alpha),
+                        ),
                         StrokeKind::Inside,
                     );
                 }
@@ -460,35 +705,24 @@ fn paint_annotation_ex(
             text,
             size,
             color: hex,
+            tail,
         } => {
-            // 与 `annotate::raster::draw_bubble` 同源几何：圆角白底 + 左下指向尾尖 + 描边 + 自动换行文本。
-            let (nx, nw) = if *width < 0.0 {
-                (*x + *width, -*width)
-            } else {
-                (*x, *width)
-            };
-            let (ny, nh) = if *height < 0.0 {
-                (*y + *height, -*height)
-            } else {
-                (*y, *height)
-            };
-            let rect = view.rect(nx, ny, nw, nh);
+            // 与 `annotate::raster::draw_bubble` 同源几何：圆角白底 + 可调指向尾 + 避开尾尖开口的分段描边。
+            let geom = crate::annotate::bubble_geometry(*x, *y, *width, *height, *tail);
+            let rect = view.rect(geom.x, geom.y, geom.width, geom.height);
             let tint = faint(color(hex), alpha);
             let white = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
-            let radius = ((nw.min(nh) * 0.22).clamp(4.0, 18.0) as f32 * scale).clamp(2.0, 48.0);
-            let tail = (nh * 0.45).clamp(10.0, 40.0);
-            let base_left = view.to_screen(nx + nw * 0.14, ny + nh);
-            let base_right = view.to_screen(nx + nw * 0.42, ny + nh);
-            let apex = view.to_screen(nx - tail * 0.35, ny + nh + tail);
-            let thickness = stroke_width(None, scale);
+            let radius = (geom.radius as f32 * scale).clamp(2.0, 48.0);
+            let base_a = view.to_screen(geom.base_a.0, geom.base_a.1);
+            let base_b = view.to_screen(geom.base_b.0, geom.base_b.1);
+            let apex = view.to_screen(geom.apex.0, geom.apex.1);
+            let thickness = stroke_width(None, frame_scale, scale);
             painter.add(egui::Shape::convex_polygon(
-                vec![apex, base_left, base_right],
+                vec![apex, base_a, base_b],
                 white,
                 Stroke::NONE,
             ));
             painter.rect_filled(rect, radius, white);
-            painter.line_segment([base_left, apex], Stroke::new(thickness, tint));
-            painter.line_segment([apex, base_right], Stroke::new(thickness, tint));
             if !text.trim().is_empty() {
                 let padding = ((*size as f32 * 0.6).max(8.0) * scale).max(4.0);
                 let galley = painter.layout(
@@ -500,7 +734,12 @@ fn paint_annotation_ex(
                 let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
                 clipped.galley(rect.left_top() + Vec2::splat(padding), galley, tint);
             }
-            painter.rect_stroke(rect, radius, Stroke::new(thickness, tint), StrokeKind::Middle);
+            let stroke = Stroke::new(thickness, tint);
+            paint_rounded_rect_stroke_with_gap(
+                painter, rect, radius, stroke, geom.edge, base_a, base_b,
+            );
+            painter.line_segment([base_a, apex], stroke);
+            painter.line_segment([apex, base_b], stroke);
         }
         Annotation::Sticker {
             x,
@@ -613,30 +852,34 @@ fn paint_annotation_ex(
             size,
             color: hex,
         } => {
+            let dpi = frame_scale.max(1.0);
             let center = view.to_screen(*x, *y);
-            let radius = (*size as f32 * scale * 0.5).clamp(7.0, 64.0);
-            let tint = faint(color(hex), alpha);
-            let fg = if color(hex) == Color32::WHITE {
+            let phys_radius = (*size as f32 * 0.5).clamp(7.0, 64.0);
+            let radius = (phys_radius * scale).max(4.0);
+            let base = color(hex);
+            let tint = faint(base, alpha);
+            let fg = if base.r() >= 245 && base.g() >= 245 && base.b() >= 245 {
                 Color32::from_rgb(0x11, 0x18, 0x27)
             } else {
                 Color32::WHITE
             };
             painter.circle_filled(
-                center + Vec2::new(0.0, 1.5),
-                radius + 0.5,
+                center + Vec2::new(0.0, 1.5 * dpi * scale),
+                radius + 0.5 * dpi * scale,
                 Color32::from_black_alpha(if preview { 36 } else { 64 }),
             );
             painter.circle_filled(center, radius, tint);
+            let ring_w = ((1.5 * dpi).clamp(1.2, 6.0) * scale).max(1.0);
             painter.circle_stroke(
                 center,
                 radius,
-                Stroke::new(1.5, faint(fg, if preview { 140 } else { 220 })),
+                Stroke::new(ring_w, faint(fg, if preview { 140 } else { 220 })),
             );
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
                 value.to_string(),
-                FontId::proportional((radius * 1.1).max(8.0)),
+                FontId::proportional((radius * 1.1).max(6.0)),
                 fg,
             );
         }
@@ -656,7 +899,7 @@ fn paint_annotation_ex(
                 );
                 painter.add(egui::Shape::line(
                     points,
-                    Stroke::new(stroke_width(*width, scale) * 2.4, tint),
+                    Stroke::new(stroke_width(*width, frame_scale, scale) * 2.4, tint),
                 ));
             }
         }
@@ -672,9 +915,52 @@ fn paint_annotation_ex(
             if points.len() >= 2 {
                 painter.add(egui::Shape::line(
                     points,
-                    Stroke::new(stroke_width(*width, scale), faint(color(hex), alpha)),
+                    Stroke::new(
+                        stroke_width(*width, frame_scale, scale),
+                        faint(color(hex), alpha),
+                    ),
                 ));
             }
+        }
+        Annotation::Ruler {
+            x1,
+            y1,
+            x2,
+            y2,
+            color: hex,
+            scale_factor,
+        } => {
+            let p1 = view.to_screen(*x1, *y1);
+            let p2 = view.to_screen(*x2, *y2);
+            let diff = p2 - p1;
+            let len = diff.length();
+            if len < 1.0 {
+                return;
+            }
+            let dpi = frame_scale.max(1.0);
+            let base = color(hex);
+            let tint = faint(base, alpha);
+            let sw = ((2.0 * dpi).clamp(1.5, 8.0) * scale).max(1.2);
+            let normal = Vec2::new(-diff.y / len, diff.x / len);
+            let tick = ((6.0 * dpi).clamp(5.0, 20.0) * scale).max(4.0);
+            let stroke = Stroke::new(sw, tint);
+            painter.line_segment([p1, p2], stroke);
+            painter.line_segment([p1 - normal * tick, p1 + normal * tick], stroke);
+            painter.line_segment([p2 - normal * tick, p2 + normal * tick], stroke);
+
+            let label = crate::annotate::format_ruler_label(x2 - x1, y2 - y1, *scale_factor);
+            let font_size = ((12.0 * dpi).clamp(11.0, 32.0) * scale).clamp(10.0, 28.0);
+            let text_color = if base.r() >= 240 && base.g() >= 240 && base.b() >= 240 {
+                Color32::from_rgb(0x11, 0x18, 0x27)
+            } else {
+                Color32::WHITE
+            };
+            let galley = painter.layout_no_wrap(label, FontId::monospace(font_size), text_color);
+            let pad = Vec2::new((6.0 * dpi * scale).max(4.0), (3.0 * dpi * scale).max(2.0));
+            let mid = Pos2::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
+            let pill = Rect::from_center_size(mid, galley.size() + pad * 2.0);
+            painter.rect_filled(pill, CornerRadius::same((pill.height() * 0.45) as u8), tint);
+            painter.galley(pill.min + pad, galley, text_color);
         }
     }
 }
@@ -731,10 +1017,32 @@ fn island_tool_button(
     } else {
         palette.muted
     };
-    design::paint(ui, icon, rect.center(), Vec2::splat(icon_size), tint);
+    if icon == "ruler" {
+        paint_ruler_icon(ui.painter(), rect.center(), icon_size, tint);
+    } else {
+        let icon_slug = if icon == "select" { "cursor" } else { icon };
+        design::paint(ui, icon_slug, rect.center(), Vec2::splat(icon_size), tint);
+    }
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip)
+}
+
+fn paint_ruler_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let half = size * 0.38;
+    let stroke = Stroke::new(1.5, color);
+    let p0 = Pos2::new(center.x - half, center.y + half * 0.35);
+    let p1 = Pos2::new(center.x + half, center.y - half * 0.35);
+    let dir = (p1 - p0).normalized();
+    let n = Vec2::new(-dir.y, dir.x);
+    let h = size * 0.19;
+    let corners = [p0 - n * h, p1 - n * h, p1 + n * h, p0 + n * h, p0 - n * h];
+    painter.add(egui::Shape::line(corners.to_vec(), stroke));
+    for frac in [0.25f32, 0.5, 0.75] {
+        let base = p0 + (p1 - p0) * frac - n * h;
+        let tick = if (frac - 0.5).abs() < 0.05 { h * 1.1 } else { h * 0.7 };
+        painter.line_segment([base, base + n * tick], Stroke::new(1.25, color));
+    }
 }
 
 fn color_swatch(
@@ -1388,6 +1696,39 @@ fn selected_style_panel_ui(
             }
         }
 
+        // 箭头双向与拉直样式就地切换
+        if let Annotation::Arrow {
+            bidirectional,
+            curve_offset,
+            ..
+        } = selected
+        {
+            capsule_divider(ui);
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.bidirectional"),
+                *bidirectional,
+                None,
+            )
+            .clicked()
+                && editor.set_selected_bidirectional(!*bidirectional)
+            {
+                changed = true;
+            }
+            if curve_offset.is_some()
+                && design::choice(
+                    ui,
+                    &crate::i18n::t("preview.style.straighten"),
+                    false,
+                    None,
+                )
+                .clicked()
+                && editor.reset_selected_curve()
+            {
+                changed = true;
+            }
+        }
+
         // 矩形/椭圆描边或填充样式就地切换
         if let Annotation::Rect { filled, .. } | Annotation::Ellipse { filled, .. } = selected {
             capsule_divider(ui);
@@ -1410,6 +1751,33 @@ fn selected_style_panel_ui(
             )
             .clicked()
                 && editor.set_selected_filled(true)
+            {
+                changed = true;
+            }
+        }
+
+        // 实线/虚线样式就地切换（空心矩形/椭圆与直线）
+        if let Annotation::Rect {
+            filled: false,
+            dashed,
+            ..
+        }
+        | Annotation::Ellipse {
+            filled: false,
+            dashed,
+            ..
+        }
+        | Annotation::Line { dashed, .. } = selected
+        {
+            capsule_divider(ui);
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.dashed"),
+                *dashed,
+                None,
+            )
+            .clicked()
+                && editor.set_selected_dashed(!*dashed)
             {
                 changed = true;
             }
@@ -1600,6 +1968,23 @@ fn selected_style_panel_ui(
             }
             _ => {}
         }
+
+        // 叠放层级（Z 序）调整：上移一层 / 下移一层 / 置顶 / 置底
+        if editor.len() >= 2 {
+            capsule_divider(ui);
+            for (op, label_key) in [
+                (ZOrderOp::BringToFront, "preview.style.bring_to_front"),
+                (ZOrderOp::BringForward, "preview.style.bring_forward"),
+                (ZOrderOp::SendBackward, "preview.style.send_backward"),
+                (ZOrderOp::SendToBack, "preview.style.send_to_back"),
+            ] {
+                if design::choice(ui, &crate::i18n::t(label_key), false, None).clicked()
+                    && editor.reorder_selected(op)
+                {
+                    changed = true;
+                }
+            }
+        }
     });
     changed
 }
@@ -1690,6 +2075,25 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
             has_prev = true;
         }
 
+        if matches!(tool, ToolId::Arrow) && editor.mode == ToolMode::Arrow {
+            if has_prev {
+                capsule_divider(ui);
+            }
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.bidirectional"),
+                editor.arrow_bidirectional,
+                None,
+            )
+            .clicked()
+            {
+                editor.arrow_bidirectional = !editor.arrow_bidirectional;
+                editor.mark_dirty();
+                changed = true;
+            }
+            has_prev = true;
+        }
+
         if matches!(tool, ToolId::Rect | ToolId::Ellipse) {
             if has_prev {
                 capsule_divider(ui);
@@ -1715,6 +2119,27 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
             .clicked()
             {
                 editor.rect_filled = true;
+                editor.mark_dirty();
+                changed = true;
+            }
+            has_prev = true;
+        }
+
+        if (matches!(tool, ToolId::Rect | ToolId::Ellipse) && !editor.rect_filled)
+            || (tool == ToolId::Arrow && editor.mode == ToolMode::Line)
+        {
+            if has_prev {
+                capsule_divider(ui);
+            }
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.dashed"),
+                editor.shape_dashed,
+                None,
+            )
+            .clicked()
+            {
+                editor.shape_dashed = !editor.shape_dashed;
                 editor.mark_dirty();
                 changed = true;
             }
@@ -1909,6 +2334,23 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
             }
             _ => {}
         }
+
+        // 叠放层级（Z 序）调整：上移一层 / 下移一层 / 置顶 / 置底
+        if editor.len() >= 2 {
+            capsule_divider(ui);
+            for (op, label_key) in [
+                (ZOrderOp::BringToFront, "preview.style.bring_to_front"),
+                (ZOrderOp::BringForward, "preview.style.bring_forward"),
+                (ZOrderOp::SendBackward, "preview.style.send_backward"),
+                (ZOrderOp::SendToBack, "preview.style.send_to_back"),
+            ] {
+                if design::choice(ui, &crate::i18n::t(label_key), false, None).clicked()
+                    && editor.reorder_selected(op)
+                {
+                    changed = true;
+                }
+            }
+        }
     });
     changed
 }
@@ -1924,7 +2366,8 @@ fn annotation_color(op: &Annotation) -> Option<&str> {
         | Annotation::Text { color, .. }
         | Annotation::Number { color, .. }
         | Annotation::Bubble { color, .. }
-        | Annotation::Magnifier { color, .. } => Some(color.as_str()),
+        | Annotation::Magnifier { color, .. }
+        | Annotation::Ruler { color, .. } => Some(color.as_str()),
         _ => None,
     }
 }
@@ -1989,6 +2432,7 @@ fn tool_uses_color(tool: ToolId) -> bool {
             | ToolId::Number
             | ToolId::Bubble
             | ToolId::Magnifier
+            | ToolId::Ruler
     )
 }
 

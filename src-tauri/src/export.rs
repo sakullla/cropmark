@@ -254,6 +254,7 @@ mod tests {
             color: crate::annotate::DEFAULT_COLOR.into(),
             stroke_width: None,
             filled: false,
+            dashed: false,
         }];
         let rendered = rasterize(&frame, &ops).unwrap();
         let png = encode_png(&rendered).unwrap();
@@ -487,6 +488,8 @@ mod tests {
             to: Point { x: 32.0, y: 8.0 },
             color: crate::annotate::DEFAULT_COLOR.into(),
             stroke_width: None,
+            bidirectional: false,
+            curve_offset: None,
         }];
         let rendered = rasterize(&frame, &ops).unwrap();
         let hit = rendered

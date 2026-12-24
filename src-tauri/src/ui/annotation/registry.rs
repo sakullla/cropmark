@@ -6,9 +6,10 @@
 
 use crate::i18n;
 
-/// 可作为创建入口的标注工具，与 TS `AnnotationTool` 一一对应。
+/// 可作为创建入口的标注工具，与 TS `AnnotationTool` 一一对应，并扩展 R3 选择/吸管/像素标尺工具。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolId {
+    Select,
     Arrow,
     Rect,
     Ellipse,
@@ -21,6 +22,8 @@ pub enum ToolId {
     Bubble,
     Sticker,
     Erase,
+    Eyedropper,
+    Ruler,
 }
 
 /// 合并工具的等效模式：箭头→直线、荧光笔→画笔、马赛克→高斯模糊。
@@ -59,14 +62,16 @@ impl ToolMode {
     }
 }
 
-/// 创建方式决定画布交互：拖拽成一个图元、自由手绘、点击放文字/序号/贴纸。
+/// 创建方式决定画布交互：选择移动、拖拽成一个图元、自由手绘、点击放文字/序号/贴纸、吸管取色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
+    Select,
     Drag,
     Freehand,
     Text,
     Number,
     Sticker,
+    Eyedropper,
 }
 
 pub struct ModeDefinition {
@@ -90,7 +95,8 @@ pub struct ToolDefinition {
 }
 
 impl ToolId {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
+        Self::Select,
         Self::Arrow,
         Self::Rect,
         Self::Ellipse,
@@ -103,6 +109,8 @@ impl ToolId {
         Self::Bubble,
         Self::Sticker,
         Self::Erase,
+        Self::Eyedropper,
+        Self::Ruler,
     ];
 
     pub fn definition(self) -> Option<&'static ToolDefinition> {
@@ -111,6 +119,7 @@ impl ToolId {
 
     pub fn id(self) -> &'static str {
         match self {
+            Self::Select => "select",
             Self::Arrow => "arrow",
             Self::Rect => "rect",
             Self::Ellipse => "ellipse",
@@ -123,6 +132,8 @@ impl ToolId {
             Self::Bubble => "bubble",
             Self::Sticker => "sticker",
             Self::Erase => "erase",
+            Self::Eyedropper => "eyedropper",
+            Self::Ruler => "ruler",
         }
     }
 
@@ -235,8 +246,20 @@ const MOSAIC_MODES: [ModeDefinition; 2] = [
     },
 ];
 
-/// 与 TS `TOOL_REGISTRY` 对齐的完整注册表：顺序即工具条顺序。
-pub static REGISTRY: [ToolDefinition; 12] = [
+/// 与 TS `TOOL_REGISTRY` 对齐并扩展 R3 工具的完整注册表：顺序即工具条顺序。
+pub static REGISTRY: [ToolDefinition; 15] = [
+    ToolDefinition {
+        id: ToolId::Select,
+        primary: true,
+        kind: ToolKind::Select,
+        shortcut: 'v',
+        title_key: "preview.tool.select_title",
+        label_key: "preview.tool.select",
+        hint_key: "preview.note.select_hint",
+        modes: &[],
+        default_mode: None,
+        mode_hints: &[],
+    },
     ToolDefinition {
         id: ToolId::Arrow,
         primary: true,
@@ -377,6 +400,30 @@ pub static REGISTRY: [ToolDefinition; 12] = [
         title_key: "preview.tool.erase_title",
         label_key: "preview.tool.erase",
         hint_key: "preview.note.erase_hint",
+        modes: &[],
+        default_mode: None,
+        mode_hints: &[],
+    },
+    ToolDefinition {
+        id: ToolId::Eyedropper,
+        primary: false,
+        kind: ToolKind::Eyedropper,
+        shortcut: 'd',
+        title_key: "preview.tool.eyedropper_title",
+        label_key: "preview.tool.eyedropper",
+        hint_key: "preview.note.eyedropper_hint",
+        modes: &[],
+        default_mode: None,
+        mode_hints: &[],
+    },
+    ToolDefinition {
+        id: ToolId::Ruler,
+        primary: false,
+        kind: ToolKind::Drag,
+        shortcut: 'u',
+        title_key: "preview.tool.ruler_title",
+        label_key: "preview.tool.ruler",
+        hint_key: "preview.note.ruler_hint",
         modes: &[],
         default_mode: None,
         mode_hints: &[],

@@ -5592,6 +5592,7 @@ mod tests {
             color: "#e11d48".into(),
             stroke_width: None,
             filled: false,
+            dashed: false,
         }];
         let (cropped, translated) =
             crop_selection_with_annotations(&freeze, &selection, &annotations).unwrap();
@@ -5722,6 +5723,7 @@ mod tests {
             color: "#e11d48".into(),
             stroke_width: None,
             filled: false,
+            dashed: false,
         }
     }
 
@@ -6168,6 +6170,7 @@ mod tests {
             color: crate::annotate::DEFAULT_COLOR.into(),
             stroke_width: None,
             filled: false,
+            dashed: false,
         }];
         let metadata = PreviewMetadata {
             annotations: annotations.clone(),

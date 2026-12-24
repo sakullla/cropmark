@@ -336,6 +336,11 @@ pub enum PreviewCommand {
     CopyOcrFragment(String),
     CopyQr(String),
     OpenQrUrl(String),
+    /// 复制取色器色值或像素标尺读数至剪贴板并展示状态提示。
+    CopyText {
+        text: String,
+        note_key: &'static str,
+    },
     SaveAnnotationDefaults(AnnotationDefaults),
     SetQuality(ExportQuality),
     SetBeautify(bool),
@@ -424,6 +429,10 @@ pub struct PreviewView {
     ime_composing: bool,
     /// 当前帧是否处于 IME 保护窗口（进入本帧前在组合态，或本帧收到任一 ImeEvent）。
     ime_active_frame: bool,
+    /// 预览内置吸管取色格式（HEX / RGB / HSL）。
+    pub eyedropper_format: crate::capture::selection::ColorFormat,
+    /// 像素标尺悬停自动边缘测距结果（帧物理像素）。
+    ruler_hover: Option<crate::annotate::ContrastEdges>,
     dirty: bool,
 }
 
@@ -473,6 +482,8 @@ impl PreviewView {
             transform_position: 0,
             ime_composing: false,
             ime_active_frame: false,
+            eyedropper_format: crate::capture::selection::ColorFormat::Hex,
+            ruler_hover: None,
             dirty: true,
         }
     }
@@ -1129,7 +1140,7 @@ fn clamped_pan_with(pan: Vec2, rect: Rect, display: Vec2) -> Vec2 {
 }
 
 fn tool_mask(tools: &RegionTools) -> Vec<ToolId> {
-    let mut enabled = Vec::new();
+    let mut enabled = vec![ToolId::Select];
     for (tool, on) in [
         (ToolId::Arrow, tools.arrow),
         (ToolId::Rect, tools.rect),
@@ -1148,6 +1159,8 @@ fn tool_mask(tools: &RegionTools) -> Vec<ToolId> {
             enabled.push(tool);
         }
     }
+    enabled.push(ToolId::Eyedropper);
+    enabled.push(ToolId::Ruler);
     enabled
 }
 
@@ -1392,12 +1405,38 @@ fn keyboard(
         return;
     }
     let recording = view.mode == CaptureMode::Recording;
-    if !recording && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::V)) {
+    if !recording && root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::C)) {
         if view.crop.is_some() {
             view.exit_crop();
         } else {
             view.enter_crop();
         }
+    }
+    // 叠放层级快捷键：] / [ 上下移一层，Shift+] / Shift+[ 置顶/置底。
+    if view.editor.selected_index().is_some() {
+        if root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::CloseBracket)) {
+            if view.editor.bring_selected_to_front() {
+                view.dirty = true;
+            }
+        } else if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::CloseBracket)) {
+            if view.editor.bring_selected_forward() {
+                view.dirty = true;
+            }
+        } else if root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::OpenBracket)) {
+            if view.editor.send_selected_to_back() {
+                view.dirty = true;
+            }
+        } else if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::OpenBracket))
+            && view.editor.send_selected_backward()
+        {
+            view.dirty = true;
+        }
+    }
+    if view.editor.tool == ToolId::Eyedropper
+        && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F))
+    {
+        view.eyedropper_format = view.eyedropper_format.next();
+        view.dirty = true;
     }
     if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::I)) {
         commands.push(PreviewCommand::Pin);
@@ -1438,8 +1477,9 @@ fn keyboard(
         };
         view.set_scale(rect, 1.0, None);
     }
-    // 单键工具切换（A/R/E/H/M/T/N/S/G/C/K/X + L/P/B 模式）。
+    // 单键工具切换（V/A/R/E/H/M/T/N/S/G/C/K/X/D/U + L/P/B 模式）。
     for key in [
+        Key::V,
         Key::A,
         Key::R,
         Key::E,
@@ -1452,6 +1492,8 @@ fn keyboard(
         Key::C,
         Key::K,
         Key::X,
+        Key::D,
+        Key::U,
         Key::L,
         Key::P,
         Key::B,
@@ -2504,6 +2546,10 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     }
 
     // 标注与草稿：像素类前缀已按原始 Z-order 烘焙进底图纹理，此处仅叠加其后的非像素图元与选中框/手柄。
+    let frame_scale = view
+        .source_frame
+        .as_ref()
+        .map_or(1.0, |frame| frame.scale.max(1.0) as f32);
     paint_annotations_with_options(
         &painter,
         view_transform,
@@ -2513,6 +2559,7 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
             .selected_index()
             .map(|index| (index, palette.accent)),
         view_transform.scale,
+        frame_scale,
         pixel_bake.map_or((0, false), |bake| (bake.baked_prefix, bake.draft_baked)),
     );
     if view.ocr.open {
@@ -2523,6 +2570,15 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     }
 
     interaction(ui, view, &response, rect, view_transform, commands);
+
+    // 预览内置吸管取色放大镜 & 像素标尺悬停自动边缘测距层。
+    if view.crop.is_none() && !view.ocr.open && !view.qr.open {
+        if view.editor.tool == ToolId::Eyedropper {
+            paint_preview_eyedropper(&painter, ui, view, view_transform, rect, palette);
+        } else if view.editor.tool == ToolId::Ruler && draft.is_none() {
+            paint_preview_ruler_hover(&painter, view, view_transform, palette);
+        }
+    }
 
     // 文字编辑：放在画布上层，提交/取消按钮保证鼠标可完成。
     text_editor(ui, view, view_transform, rect);
@@ -2873,9 +2929,65 @@ fn floating_style_capsule(
                     ui.set_max_width(max_inner_width);
                     let editing_selected = view.editor.selected_annotation().is_some();
                     let before_defaults = view.editor.style.to_defaults();
+                    if !editing_selected && view.editor.tool == ToolId::Eyedropper {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                            design::status_badge(
+                                ui,
+                                &i18n::t("preview.tool.eyedropper"),
+                                BadgeTone::Accent,
+                            );
+                            for fmt in [
+                                crate::capture::selection::ColorFormat::Hex,
+                                crate::capture::selection::ColorFormat::Rgb,
+                                crate::capture::selection::ColorFormat::Hsl,
+                            ] {
+                                if design::choice(
+                                    ui,
+                                    fmt.label(),
+                                    view.eyedropper_format == fmt,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    view.eyedropper_format = fmt;
+                                    view.dirty = true;
+                                }
+                            }
+                        });
+                        return;
+                    }
                     let style_changed = ui
                         .add_enabled_ui(!view.busy, |ui| style_panel_ui(ui, &mut view.editor))
                         .inner;
+                    if let Some(Annotation::Ruler {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        scale_factor,
+                        ..
+                    }) = view.editor.selected_annotation()
+                    {
+                        let readout =
+                            crate::annotate::format_ruler_label(x2 - x1, y2 - y1, *scale_factor);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if design::choice(
+                                ui,
+                                &format!("{} ({readout})", i18n::t("preview.ruler.copy")),
+                                false,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                commands.push(PreviewCommand::CopyText {
+                                    text: readout,
+                                    note_key: "preview.note.ruler_copied",
+                                });
+                            }
+                        });
+                    }
                     if style_changed {
                         if !editing_selected {
                             view.style_touched = true;
@@ -3148,6 +3260,63 @@ fn interaction(
         return;
     }
 
+    // 预览吸管取色：点击直接采样并复制色值，不创建标注。
+    if view.editor.tool == ToolId::Eyedropper {
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        if response.clicked() {
+            if let (Some(position), Some(frame)) = (pointer.interact_pos(), view.source_frame.as_ref())
+            {
+                let (fx, fy) = view_transform.to_frame(position);
+                if fx >= 0.0
+                    && fy >= 0.0
+                    && fx < f64::from(frame.width)
+                    && fy < f64::from(frame.height)
+                {
+                    let px = crate::capture::selection::composer::sample_pixel(
+                        frame,
+                        fx.floor() as i32,
+                        fy.floor() as i32,
+                    );
+                    let text = crate::capture::selection::composer::format_color(
+                        px,
+                        view.eyedropper_format,
+                    );
+                    commands.push(PreviewCommand::CopyText {
+                        text,
+                        note_key: "preview.note.color_copied",
+                    });
+                }
+            }
+        }
+        return;
+    }
+
+    // 像素标尺悬停实时边缘测距：更新 `ruler_hover`；无拖拽点击直接复制当前自动测距读数。
+    if view.editor.tool == ToolId::Ruler && hovered {
+        if let (Some(pos), Some(frame)) = (pointer.hover_pos(), view.source_frame.as_ref()) {
+            let (fx, fy) = view_transform.to_frame(pos);
+            if fx >= 0.0
+                && fy >= 0.0
+                && fx < f64::from(frame.width)
+                && fy < f64::from(frame.height)
+            {
+                view.ruler_hover = crate::annotate::measure_contrast_edges(
+                    &frame.rgba,
+                    frame.width,
+                    frame.height,
+                    fx.floor() as i32,
+                    fy.floor() as i32,
+                );
+            } else {
+                view.ruler_hover = None;
+            }
+        }
+    } else {
+        view.ruler_hover = None;
+    }
+
     // 悬停在选中图元缩放手柄上时切换缩放光标。
     if hovered {
         if let Some(pos) = pointer.hover_pos() {
@@ -3156,20 +3325,29 @@ fn interaction(
                 let icon = match handle {
                     ResizeHandle::Nw | ResizeHandle::Se => CursorIcon::ResizeNwSe,
                     ResizeHandle::Ne | ResizeHandle::Sw => CursorIcon::ResizeNeSw,
-                    ResizeHandle::Start | ResizeHandle::End => CursorIcon::Grab,
+                    ResizeHandle::N | ResizeHandle::S => CursorIcon::ResizeVertical,
+                    ResizeHandle::E | ResizeHandle::W => CursorIcon::ResizeHorizontal,
+                    ResizeHandle::Start
+                    | ResizeHandle::End
+                    | ResizeHandle::Tail
+                    | ResizeHandle::CurveControl => CursorIcon::Grab,
                 };
                 ui.ctx().set_cursor_icon(icon);
+            } else if view.editor.tool == ToolId::Ruler {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
             }
         }
     }
 
-    // 标注拖拽与手柄缩放。
+    let alt = ui.input(|input| input.modifiers.alt);
+
+    // 标注拖拽与手柄缩放（支持 Alt+拖拽克隆副本）。
     if response.drag_started_by(egui::PointerButton::Primary) {
         if let Some(origin) = press_origin {
             let (x, y) = view_transform.to_frame(origin);
             if view
                 .editor
-                .pointer_down_with_scale(x, y, view_transform.scale)
+                .pointer_down_ex(x, y, view_transform.scale, alt)
                 == PointerFlow::Drafting
             {
                 view.dirty = true;
@@ -3189,17 +3367,40 @@ fn interaction(
     if response.clicked() {
         if let Some(position) = pointer.interact_pos() {
             let (x, y) = view_transform.to_frame(position);
-            match view
-                .editor
-                .pointer_down_with_scale(x, y, view_transform.scale)
+            if view.editor.tool == ToolId::Ruler
+                && view.editor.hit(x, y).is_none()
+                && view.ruler_hover.is_some()
             {
-                PointerFlow::Drafting => {
-                    view.editor.pointer_up();
-                    view.dirty = true;
+                if let Some(edges) = view.ruler_hover {
+                    let scale = view.source_frame.as_ref().map_or(1.0, |f| f.scale);
+                    let w_str = crate::annotate::format_ruler_label(
+                        f64::from(edges.horizontal_px()),
+                        0.0,
+                        scale,
+                    );
+                    let h_str = crate::annotate::format_ruler_label(
+                        0.0,
+                        f64::from(edges.vertical_px()),
+                        scale,
+                    );
+                    commands.push(PreviewCommand::CopyText {
+                        text: format!("{w_str} × {h_str}"),
+                        note_key: "preview.note.ruler_copied",
+                    });
                 }
-                PointerFlow::Text | PointerFlow::Placed => view.dirty = true,
-                PointerFlow::Ignored => {
-                    // 点击空白处且当前是文字工具：开始输入（pointer_down 已处理）。
+            } else {
+                match view
+                    .editor
+                    .pointer_down_ex(x, y, view_transform.scale, alt)
+                {
+                    PointerFlow::Drafting => {
+                        view.editor.pointer_up();
+                        view.dirty = true;
+                    }
+                    PointerFlow::Text | PointerFlow::Placed => view.dirty = true,
+                    PointerFlow::Ignored => {
+                        // 点击空白处且当前是文字工具：开始输入（pointer_down 已处理）。
+                    }
                 }
             }
         }
@@ -3386,4 +3587,145 @@ fn subtract(outer: Rect, inner: Rect) -> [Rect; 4] {
             Pos2::new(outer.right(), inner.bottom()),
         ),
     ]
+}
+
+fn paint_preview_eyedropper(
+    painter: &egui::Painter,
+    ui: &Ui,
+    view: &PreviewView,
+    view_transform: FrameView,
+    canvas_rect: Rect,
+    palette: Palette,
+) {
+    let Some(frame) = view.source_frame.as_ref() else {
+        return;
+    };
+    let Some(pos) = ui.input(|input| input.pointer.hover_pos()) else {
+        return;
+    };
+    if !canvas_rect.contains(pos) {
+        return;
+    }
+    let (fx, fy) = view_transform.to_frame(pos);
+    if fx < 0.0 || fy < 0.0 || fx >= f64::from(frame.width) || fy >= f64::from(frame.height) {
+        return;
+    }
+    let cx = fx.floor() as i32;
+    let cy = fy.floor() as i32;
+    let center_px = crate::capture::selection::composer::sample_pixel(frame, cx, cy);
+    let color_text =
+        crate::capture::selection::composer::format_color(center_px, view.eyedropper_format);
+
+    const HALF: i32 = 3; // 7x7 像素放大网格
+    const CELL: f32 = 12.0;
+    let grid_side = (HALF * 2 + 1) as f32 * CELL;
+    let box_size = Vec2::new(grid_side.max(124.0) + 12.0, grid_side + 36.0);
+    let desired = Pos2::new(pos.x + 18.0, pos.y + 18.0);
+    let card = clamp_rect(
+        Rect::from_min_size(desired, box_size),
+        canvas_rect.shrink(8.0),
+        box_size,
+    );
+    painter.rect(
+        card,
+        CornerRadius::same(10),
+        palette.card,
+        Stroke::new(1.0, palette.line_strong),
+        StrokeKind::Inside,
+    );
+    let grid_origin = Pos2::new(card.center().x - grid_side * 0.5, card.top() + 6.0);
+    for dy in -HALF..=HALF {
+        for dx in -HALF..=HALF {
+            let px = crate::capture::selection::composer::sample_pixel(frame, cx + dx, cy + dy);
+            let cell_rect = Rect::from_min_size(
+                Pos2::new(
+                    grid_origin.x + (dx + HALF) as f32 * CELL,
+                    grid_origin.y + (dy + HALF) as f32 * CELL,
+                ),
+                Vec2::splat(CELL),
+            );
+            painter.rect_filled(cell_rect, 0.0, Color32::from_rgb(px[0], px[1], px[2]));
+        }
+    }
+    let grid_rect = Rect::from_min_size(grid_origin, Vec2::splat(grid_side));
+    painter.rect_stroke(
+        grid_rect,
+        0.0,
+        Stroke::new(1.0, palette.line_strong),
+        StrokeKind::Inside,
+    );
+    let center_cell = Rect::from_min_size(
+        Pos2::new(
+            grid_origin.x + HALF as f32 * CELL,
+            grid_origin.y + HALF as f32 * CELL,
+        ),
+        Vec2::splat(CELL),
+    );
+    painter.rect_stroke(
+        center_cell,
+        0.0,
+        Stroke::new(1.5, Color32::WHITE),
+        StrokeKind::Inside,
+    );
+    let swatch_center = Pos2::new(card.left() + 14.0, grid_rect.bottom() + 15.0);
+    painter.circle_filled(
+        swatch_center,
+        6.0,
+        Color32::from_rgb(center_px[0], center_px[1], center_px[2]),
+    );
+    painter.circle_stroke(swatch_center, 6.0, Stroke::new(1.0, palette.line_strong));
+    painter.text(
+        Pos2::new(swatch_center.x + 12.0, swatch_center.y),
+        Align2::LEFT_CENTER,
+        color_text,
+        egui::FontId::monospace(11.0),
+        palette.ink,
+    );
+}
+
+fn paint_preview_ruler_hover(
+    painter: &egui::Painter,
+    view: &PreviewView,
+    view_transform: FrameView,
+    palette: Palette,
+) {
+    let Some(edges) = view.ruler_hover else {
+        return;
+    };
+    let scale = view.source_frame.as_ref().map_or(1.0, |f| f.scale);
+    let accent = palette.accent;
+    let stroke = Stroke::new(1.5, accent);
+
+    let hl = view_transform.to_screen(f64::from(edges.left_x), f64::from(edges.origin_y));
+    let hr = view_transform.to_screen(f64::from(edges.right_x), f64::from(edges.origin_y));
+    let vt = view_transform.to_screen(f64::from(edges.origin_x), f64::from(edges.top_y));
+    let vb = view_transform.to_screen(f64::from(edges.origin_x), f64::from(edges.bottom_y));
+
+    if edges.horizontal_px() >= 2 {
+        painter.line_segment([hl, hr], stroke);
+        painter.line_segment([hl + Vec2::new(0.0, -5.0), hl + Vec2::new(0.0, 5.0)], stroke);
+        painter.line_segment([hr + Vec2::new(0.0, -5.0), hr + Vec2::new(0.0, 5.0)], stroke);
+        let label = crate::annotate::format_ruler_label(
+            f64::from(edges.horizontal_px()),
+            0.0,
+            scale,
+        );
+        let galley = painter.layout_no_wrap(label, egui::FontId::monospace(11.0), palette.on_accent);
+        let mid = Pos2::new((hl.x + hr.x) * 0.5, hl.y - 14.0);
+        let pill = Rect::from_center_size(mid, galley.size() + Vec2::new(10.0, 4.0));
+        painter.rect_filled(pill, CornerRadius::same(5), accent);
+        painter.galley(pill.min + Vec2::new(5.0, 2.0), galley, palette.on_accent);
+    }
+    if edges.vertical_px() >= 2 {
+        painter.line_segment([vt, vb], stroke);
+        painter.line_segment([vt + Vec2::new(-5.0, 0.0), vt + Vec2::new(5.0, 0.0)], stroke);
+        painter.line_segment([vb + Vec2::new(-5.0, 0.0), vb + Vec2::new(5.0, 0.0)], stroke);
+        let label =
+            crate::annotate::format_ruler_label(0.0, f64::from(edges.vertical_px()), scale);
+        let galley = painter.layout_no_wrap(label, egui::FontId::monospace(11.0), palette.on_accent);
+        let mid = Pos2::new(vt.x + galley.size().x * 0.5 + 12.0, (vt.y + vb.y) * 0.5);
+        let pill = Rect::from_center_size(mid, galley.size() + Vec2::new(10.0, 4.0));
+        painter.rect_filled(pill, CornerRadius::same(5), accent);
+        painter.galley(pill.min + Vec2::new(5.0, 2.0), galley, palette.on_accent);
+    }
 }

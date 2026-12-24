@@ -120,8 +120,8 @@ fn recognize_inner(runtime: &QrRuntime, frame: &Frame) -> Result<QrPayload, Stri
     }
 }
 
-/// 面板「复制」:只接受本次识别结果中的原文(不做空白裁剪,保留网址与
-/// 大小写)。空串、过期结果与不属于本次识别的文本都不写剪贴板。
+/// 面板「复制」:只接受本次识别结果中的单条原文或按换行拼接的全部原文
+/// (不做空白裁剪,保留网址与大小写)。空串、过期结果与不属于本次识别的文本都不写剪贴板。
 pub fn copy_content(runtime: &QrRuntime, text: &str) -> Result<String, String> {
     let accepted = {
         let inner = runtime.lock();
@@ -129,24 +129,35 @@ pub fn copy_content(runtime: &QrRuntime, text: &str) -> Result<String, String> {
             .last
             .as_ref()
             .ok_or_else(|| QrError::NoResult.user_message())?;
-        accepted_copy(contents, text)
-            .map_err(|error| error.user_message())?
-            .to_string()
+        accepted_copy(contents, text).map_err(|error| error.user_message())?
     };
     clipboard::copy_text(&accepted).map_err(|_| QrError::Copy.user_message())?;
     Ok(accepted)
 }
 
-/// 复制校验(纯逻辑):请求文本必须精确出现在本次识别结果里,空串拒绝。
-fn accepted_copy<'a>(contents: &'a [String], requested: &str) -> Result<&'a str, QrError> {
-    if requested.is_empty() {
+/// 校验请求复制的文本是否属于当前二维码结果（单条精确匹配，或多条 `\n` 拼接全文）。
+pub fn is_accepted_copy(contents: &[String], requested: &str) -> bool {
+    accepted_copy(contents, requested).is_ok()
+}
+
+/// 复制校验(纯逻辑):请求文本必须精确出现在本次识别结果里，或是多条识别结果按 `\n` 拼接的全文；空串拒绝。
+fn accepted_copy(contents: &[String], requested: &str) -> Result<String, QrError> {
+    if requested.is_empty() || contents.is_empty() {
         return Err(QrError::NoResult);
     }
-    contents
+    if let Some(found) = contents
         .iter()
         .find(|content| content.as_str() == requested)
-        .map(String::as_str)
-        .ok_or(QrError::NoResult)
+    {
+        return Ok(found.clone());
+    }
+    if contents.len() >= 2 {
+        let joined = contents.join("\n");
+        if joined == requested {
+            return Ok(joined);
+        }
+    }
+    Err(QrError::NoResult)
 }
 
 /// 对整帧做灰度化与二维码检测、解码。检测到码但解码失败不视为整体失败:
@@ -317,9 +328,21 @@ mod tests {
         let contents = vec!["https://example.com".to_string(), "普通文本".to_string()];
         assert_eq!(
             accepted_copy(&contents, "https://example.com"),
-            Ok("https://example.com")
+            Ok("https://example.com".to_string())
         );
-        assert_eq!(accepted_copy(&contents, "普通文本"), Ok("普通文本"));
+        assert_eq!(
+            accepted_copy(&contents, "普通文本"),
+            Ok("普通文本".to_string())
+        );
+        assert_eq!(
+            accepted_copy(&contents, "https://example.com\n普通文本"),
+            Ok("https://example.com\n普通文本".to_string())
+        );
+        assert!(is_accepted_copy(&contents, "https://example.com\n普通文本"));
+        assert_eq!(
+            accepted_copy(&contents, "普通文本\nhttps://example.com"),
+            Err(QrError::NoResult)
+        );
         assert_eq!(accepted_copy(&contents, ""), Err(QrError::NoResult));
         assert_eq!(accepted_copy(&contents, "不存在"), Err(QrError::NoResult));
         assert_eq!(accepted_copy(&[], "任意"), Err(QrError::NoResult));

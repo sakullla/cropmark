@@ -277,12 +277,7 @@ fn platform_keys(form: InstallForm, arch: MacArch) -> &'static [&'static str] {
     match form {
         InstallForm::WindowsNsis => &["windows-x86_64-nsis", "windows-x86_64"],
         InstallForm::MacOsApp => match arch {
-            MacArch::X86_64 => &[
-                "darwin-x86_64-app",
-                "darwin-x86_64",
-                "darwin-aarch64-app",
-                "darwin-aarch64",
-            ],
+            MacArch::X86_64 => &["darwin-x86_64-app", "darwin-x86_64"],
             MacArch::Aarch64 | MacArch::Other => &[
                 "darwin-aarch64-app",
                 "darwin-aarch64",
@@ -886,11 +881,29 @@ mod tests {
         parsed.platforms.remove("windows-x86_64");
         assert!(platform_entry(InstallForm::WindowsNsis, &parsed).is_err());
         assert_eq!(
-            platform_entry(InstallForm::MacOsApp, &parsed)
+            platform_entry_for_arch(InstallForm::MacOsApp, &parsed, MacArch::Aarch64)
                 .unwrap()
                 .unwrap()
                 .url,
             MAC_URL
+        );
+        assert!(
+            platform_entry_for_arch(InstallForm::MacOsApp, &parsed, MacArch::X86_64).is_err(),
+            "x86_64 Mac must not accept an aarch64-only manifest"
+        );
+        parsed.platforms.insert(
+            "darwin-x86_64".into(),
+            PlatformEntry {
+                signature: "sig-mac-x64".into(),
+                url: MAC_URL.into(),
+            },
+        );
+        assert_eq!(
+            platform_entry_for_arch(InstallForm::MacOsApp, &parsed, MacArch::X86_64)
+                .unwrap()
+                .unwrap()
+                .signature,
+            "sig-mac-x64"
         );
         assert_eq!(
             platform_entry(InstallForm::LinuxAppImage, &parsed)
@@ -1237,13 +1250,18 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
             .unwrap()
             .unwrap();
         assert_eq!(intel.url, x86_url);
-        // 只有 aarch64 条目时 Intel 仍可回退，避免旧清单直接不可用。
+        // 只有 aarch64 条目时 Intel Mac 必须安全拒绝，绝不回退下载无法运行的跨架构安装包。
         parsed.platforms.remove("darwin-x86_64-app");
         parsed.platforms.remove("darwin-x86_64");
-        let fallback = platform_entry_for_arch(InstallForm::MacOsApp, &parsed, MacArch::X86_64)
-            .unwrap()
-            .unwrap();
-        assert_eq!(fallback.url, MAC_URL);
+        let missing = platform_entry_for_arch(InstallForm::MacOsApp, &parsed, MacArch::X86_64);
+        assert!(
+            missing.is_err(),
+            "Intel Mac must never fall back to darwin-aarch64 packages, got {missing:?}"
+        );
+        assert!(
+            missing.unwrap_err().contains("darwin-x86_64"),
+            "error should report missing darwin-x86_64 package"
+        );
     }
 
     /// 启动清理只删除带下载前缀且超过阈值的残留。

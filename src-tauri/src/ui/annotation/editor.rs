@@ -73,15 +73,30 @@ impl AnnotationStyle {
     }
 }
 
-/// 选中图元的可拖拽缩放手柄。
+/// 选中图元的可拖拽缩放/控制手柄。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeHandle {
     Nw,
+    N,
     Ne,
+    E,
     Se,
+    S,
     Sw,
+    W,
     Start,
     End,
+    Tail,
+    CurveControl,
+}
+
+/// 图元叠放层级调整方向（R3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZOrderOp {
+    BringForward,
+    SendBackward,
+    BringToFront,
+    SendToBack,
 }
 
 /// 创建图元时读取的当前工具参数。
@@ -92,10 +107,13 @@ pub struct DraftSettings {
     pub color: String,
     pub stroke_width: Option<f64>,
     pub rect_filled: bool,
+    pub shape_dashed: bool,
+    pub arrow_bidirectional: bool,
     pub text_size: f64,
     pub spotlight_dim: f64,
     pub magnifier_zoom: f64,
     pub erase_fill: Option<String>,
+    pub frame_scale: f64,
 }
 
 /// 文字编辑目标：新建文字，或再编辑已放置文字/气泡的文本。
@@ -140,6 +158,7 @@ enum DragKind {
     Erase,
     Highlighter,
     Pen,
+    Ruler,
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +243,8 @@ pub struct AnnotationEditor {
     pub block: u32,
     pub blur_sigma: f64,
     pub rect_filled: bool,
+    pub shape_dashed: bool,
+    pub arrow_bidirectional: bool,
     pub text_background: bool,
     pub custom_color_open: bool,
     pub custom_color_dragging: bool,
@@ -274,6 +295,8 @@ impl AnnotationEditor {
             block: 12,
             blur_sigma: 12.0,
             rect_filled: false,
+            shape_dashed: false,
+            arrow_bidirectional: false,
             text_background: false,
             custom_color_open: false,
             custom_color_dragging: false,
@@ -552,6 +575,49 @@ impl AnnotationEditor {
         true
     }
 
+    /// 调整当前选中图元的叠放层级（上移/下移/置顶/置底），并推入单步撤销。
+    pub fn reorder_selected(&mut self, op: ZOrderOp) -> bool {
+        self.commit_style_draft();
+        let Some(index) = self.selected_index() else {
+            return false;
+        };
+        let len = self.ops.len();
+        if len < 2 {
+            return false;
+        }
+        let target = match op {
+            ZOrderOp::BringForward => (index + 1).min(len - 1),
+            ZOrderOp::SendBackward => index.saturating_sub(1),
+            ZOrderOp::BringToFront => len - 1,
+            ZOrderOp::SendToBack => 0,
+        };
+        if target == index {
+            return false;
+        }
+        self.snapshot();
+        let item = self.ops.remove(index);
+        self.ops.insert(target, item);
+        self.selected = Some(target);
+        self.dirty = true;
+        true
+    }
+
+    pub fn bring_selected_forward(&mut self) -> bool {
+        self.reorder_selected(ZOrderOp::BringForward)
+    }
+
+    pub fn send_selected_backward(&mut self) -> bool {
+        self.reorder_selected(ZOrderOp::SendBackward)
+    }
+
+    pub fn bring_selected_to_front(&mut self) -> bool {
+        self.reorder_selected(ZOrderOp::BringToFront)
+    }
+
+    pub fn send_selected_to_back(&mut self) -> bool {
+        self.reorder_selected(ZOrderOp::SendToBack)
+    }
+
     /// 命中测试并删除（右键）：返回是否删除。
     pub fn delete_at(&mut self, x: f64, y: f64) -> bool {
         self.commit_style_draft();
@@ -569,8 +635,10 @@ impl AnnotationEditor {
         true
     }
 
-    /// 命中测试：箭头/直线按点到线段距离判定，荧光笔/画笔按折线段最小距离判定，
-    /// 其余图元按包围盒面积最小优先命中（用于选择与右键删除）。
+    /// 命中测试（R1/R3）：
+    /// - 箭头（含弯曲弧线）/直线/标尺：按点到线段/曲线距离判定；
+    /// - 空心矩形、空心椭圆与聚光灯：仅按描边/外框边缘邻近距离命中，允许在内部直接起笔绘制新标注；
+    /// - 实心图形、文字、气泡（主体+尾尖）、遮盖类图元：按包围盒/形状命中，面积小者优先。
     pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
         let scale = self.frame_scale.max(1.0);
         self.ops
@@ -581,9 +649,17 @@ impl AnnotationEditor {
                     from,
                     to,
                     stroke_width,
+                    curve_offset,
                     ..
+                } => {
+                    let tol = (stroke_width.unwrap_or(3.0) * scale * 0.5 + 8.0).max(10.0);
+                    let samples =
+                        crate::annotate::sample_arrow_points(*from, *to, *curve_offset, 24);
+                    let dist = point_polyline_distance((x, y), &samples)?;
+                    let len = polyline_span(&samples).max(1.0);
+                    (dist <= tol).then_some((index, len * tol))
                 }
-                | Annotation::Line {
+                Annotation::Line {
                     from,
                     to,
                     stroke_width,
@@ -593,6 +669,72 @@ impl AnnotationEditor {
                     let dist = point_segment_distance((x, y), *from, *to);
                     let len = (to.x - from.x).hypot(to.y - from.y).max(1.0);
                     (dist <= tol).then_some((index, len * tol))
+                }
+                Annotation::Ruler { x1, y1, x2, y2, .. } => {
+                    let tol = (2.0 * scale + 10.0).max(12.0);
+                    let dist = point_segment_distance(
+                        (x, y),
+                        Point { x: *x1, y: *y1 },
+                        Point { x: *x2, y: *y2 },
+                    );
+                    let len = (x2 - x1).hypot(y2 - y1).max(1.0);
+                    (dist <= tol).then_some((index, len * tol))
+                }
+                Annotation::Rect {
+                    x: rx,
+                    y: ry,
+                    width,
+                    height,
+                    stroke_width,
+                    filled: false,
+                    ..
+                } => {
+                    let (bx, by, bw, bh) = normalized_box(*rx, *ry, *width, *height);
+                    let tol = (stroke_width.unwrap_or(3.0) * scale * 0.5 + 8.0).max(10.0);
+                    let dist = point_rect_border_distance((x, y), bx, by, bw, bh);
+                    (dist <= tol).then_some((index, (bw + bh) * 2.0 * tol))
+                }
+                Annotation::Ellipse {
+                    x: ex,
+                    y: ey,
+                    width,
+                    height,
+                    stroke_width,
+                    filled: false,
+                    ..
+                } => {
+                    let (bx, by, bw, bh) = normalized_box(*ex, *ey, *width, *height);
+                    let tol = (stroke_width.unwrap_or(3.0) * scale * 0.5 + 8.0).max(10.0);
+                    let dist = point_ellipse_border_distance((x, y), bx, by, bw, bh);
+                    (dist <= tol).then_some((index, (bw + bh) * std::f64::consts::PI * tol))
+                }
+                Annotation::Spotlight {
+                    x: sx,
+                    y: sy,
+                    width,
+                    height,
+                    ..
+                } => {
+                    let (bx, by, bw, bh) = normalized_box(*sx, *sy, *width, *height);
+                    let tol = (1.5 * scale + 9.0).max(10.0);
+                    let dist = point_rect_border_distance((x, y), bx, by, bw, bh);
+                    (dist <= tol).then_some((index, (bw + bh) * 2.0 * tol))
+                }
+                Annotation::Bubble {
+                    x: bx,
+                    y: by,
+                    width,
+                    height,
+                    tail,
+                    ..
+                } => {
+                    let geom = crate::annotate::bubble_geometry(*bx, *by, *width, *height, *tail);
+                    let in_body = x >= geom.x
+                        && x <= geom.x + geom.width
+                        && y >= geom.y
+                        && y <= geom.y + geom.height;
+                    let in_tail = point_in_triangle((x, y), geom.apex, geom.base_a, geom.base_b);
+                    (in_body || in_tail).then_some((index, geom.width * geom.height))
                 }
                 Annotation::Highlighter {
                     points,
@@ -696,6 +838,7 @@ impl AnnotationEditor {
             Annotation::Bubble { .. } => ToolId::Bubble,
             Annotation::Sticker { .. } => ToolId::Sticker,
             Annotation::Erase { .. } => ToolId::Erase,
+            Annotation::Ruler { .. } => ToolId::Ruler,
         })
     }
 
@@ -825,6 +968,53 @@ impl AnnotationEditor {
                     false
                 } else {
                     *filled = next_filled;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地切换选中矩形/椭圆/直线的实线/虚线样式并推入单步撤销。
+    pub fn set_selected_dashed(&mut self, next_dashed: bool) -> bool {
+        self.mutate_selected(|op| match op {
+            Annotation::Rect { dashed, .. }
+            | Annotation::Ellipse { dashed, .. }
+            | Annotation::Line { dashed, .. } => {
+                if *dashed == next_dashed {
+                    false
+                } else {
+                    *dashed = next_dashed;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地切换选中箭头的单向/双向样式并推入单步撤销。
+    pub fn set_selected_bidirectional(&mut self, next_bi: bool) -> bool {
+        self.mutate_selected(|op| match op {
+            Annotation::Arrow { bidirectional, .. } => {
+                if *bidirectional == next_bi {
+                    false
+                } else {
+                    *bidirectional = next_bi;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 将选中弯曲箭头拉直并推入单步撤销。
+    pub fn reset_selected_curve(&mut self) -> bool {
+        self.mutate_selected(|op| match op {
+            Annotation::Arrow { curve_offset, .. } => {
+                if curve_offset.is_none() {
+                    false
+                } else {
+                    *curve_offset = None;
                     true
                 }
             }
@@ -1049,6 +1239,8 @@ impl AnnotationEditor {
             color: self.style.color.clone(),
             stroke_width: self.style.width_value(),
             rect_filled: self.rect_filled,
+            shape_dashed: self.shape_dashed,
+            arrow_bidirectional: self.arrow_bidirectional,
             text_size: self.resolved_text_size(),
             spotlight_dim: self.spotlight_dim.clamp(0.05, 0.95),
             magnifier_zoom: self.magnifier_zoom.clamp(
@@ -1056,6 +1248,7 @@ impl AnnotationEditor {
                 crate::annotate::MAX_MAGNIFIER_ZOOM,
             ),
             erase_fill: self.erase_fill.clone(),
+            frame_scale: self.frame_scale,
         }
     }
 
@@ -1073,6 +1266,7 @@ impl AnnotationEditor {
             ToolId::Magnifier => DragKind::Magnifier,
             ToolId::Bubble => DragKind::Bubble,
             ToolId::Erase => DragKind::Erase,
+            ToolId::Ruler => DragKind::Ruler,
             _ => return None,
         };
         Some(kind)
@@ -1095,20 +1289,39 @@ impl AnnotationEditor {
 
     /// 指针按下（默认画布缩放 1.0）。
     pub fn pointer_down(&mut self, x: f64, y: f64) -> PointerFlow {
-        self.pointer_down_with_scale(x, y, 1.0)
+        self.pointer_down_ex(x, y, 1.0, false)
     }
 
-    /// 指针按下：优先命中选中图元的缩放手柄；其次命中已有图元进入选中+拖移；
-    /// 文字工具点击已有文字/气泡先选中，点击空白处才新建文本框。
+    /// 指针按下（无 Alt 修饰）。
     pub fn pointer_down_with_scale(&mut self, x: f64, y: f64, view_scale: f32) -> PointerFlow {
+        self.pointer_down_ex(x, y, view_scale, false)
+    }
+
+    /// 指针按下：
+    /// - 优先命中选中图元的缩放/尾尖/曲线手柄；
+    /// - 命中已有图元时：若按住 `Alt/Option` 则立即克隆副本（序号自增）并拖动副本；否则选中并拖移；
+    /// - `Select` 工具点击空白处只清空选中不创建新图元；`Eyedropper` 由画布处理取色；
+    /// - 文字工具点击已有文字/气泡先选中，点击空白处新建文本框。
+    pub fn pointer_down_ex(
+        &mut self,
+        x: f64,
+        y: f64,
+        view_scale: f32,
+        alt: bool,
+    ) -> PointerFlow {
         if !self.is_editable() {
+            return PointerFlow::Ignored;
+        }
+        if self.tool.kind() == ToolKind::Eyedropper {
             return PointerFlow::Ignored;
         }
         self.commit_style_draft();
         self.more_open = false;
         let (x, y) = self.clamp_point(x, y);
         let handle_tol = 10.0 / f64::from(view_scale.max(0.1));
-        if let (Some(index), Some(handle)) = (self.selected_index(), self.hit_handle(x, y, handle_tol)) {
+        if let (Some(index), Some(handle)) =
+            (self.selected_index(), self.hit_handle(x, y, handle_tol))
+        {
             self.drag = None;
             self.move_state = None;
             self.resize_state = Some(ResizeDraft {
@@ -1120,43 +1333,67 @@ impl AnnotationEditor {
             self.dirty = true;
             return PointerFlow::Drafting;
         }
+        let begin_move_or_alt_clone = |this: &mut Self, index: usize| -> PointerFlow {
+            if alt {
+                let mut copy = this.ops[index].clone();
+                if let Annotation::Number { value, .. } = &mut copy {
+                    let next = this.next_number;
+                    this.next_number = next_number(this.next_number);
+                    *value = next;
+                }
+                this.snapshot();
+                this.ops.push(copy.clone());
+                let new_idx = this.ops.len() - 1;
+                this.selected = Some(new_idx);
+                this.drag = None;
+                this.resize_state = None;
+                this.move_state = Some(MoveDraft {
+                    index: new_idx,
+                    before: copy,
+                    grab: (x, y),
+                    moved: false,
+                });
+                this.dirty = true;
+                return PointerFlow::Drafting;
+            }
+            this.selected = Some(index);
+            this.drag = None;
+            this.resize_state = None;
+            this.move_state = Some(MoveDraft {
+                index,
+                before: this.ops[index].clone(),
+                grab: (x, y),
+                moved: false,
+            });
+            this.dirty = true;
+            PointerFlow::Drafting
+        };
+
+        if self.tool.kind() == ToolKind::Select {
+            if let Some(index) = self.hit(x, y) {
+                return begin_move_or_alt_clone(self, index);
+            }
+            self.clear_selection();
+            return PointerFlow::Ignored;
+        }
         if self.tool.kind() == ToolKind::Text {
             if let Some(index) = self.hit(x, y) {
                 if matches!(
                     self.ops.get(index),
                     Some(Annotation::Text { .. } | Annotation::Bubble { .. })
                 ) {
-                    self.selected = Some(index);
-                    self.drag = None;
-                    self.resize_state = None;
-                    self.move_state = Some(MoveDraft {
-                        index,
-                        before: self.ops[index].clone(),
-                        grab: (x, y),
-                        moved: false,
-                    });
-                    self.dirty = true;
-                    return PointerFlow::Drafting;
+                    return begin_move_or_alt_clone(self, index);
                 }
             }
             self.begin_text(x, y);
             return PointerFlow::Text;
         }
         if let Some(index) = self.hit(x, y) {
-            self.selected = Some(index);
-            self.drag = None;
-            self.resize_state = None;
-            self.move_state = Some(MoveDraft {
-                index,
-                before: self.ops[index].clone(),
-                grab: (x, y),
-                moved: false,
-            });
-            self.dirty = true;
-            return PointerFlow::Drafting;
+            return begin_move_or_alt_clone(self, index);
         }
         self.selected = None;
         match self.tool.kind() {
+            ToolKind::Select | ToolKind::Eyedropper => PointerFlow::Ignored,
             ToolKind::Text => {
                 self.begin_text(x, y);
                 PointerFlow::Text
@@ -1320,7 +1557,14 @@ impl AnnotationEditor {
         let Some(op) = self.annotation_for(&drag) else {
             return false;
         };
-        self.push(op)
+        let is_bubble = matches!(op, Annotation::Bubble { .. });
+        let pushed = self.push(op);
+        if pushed && is_bubble {
+            // R1: 拖画新气泡松手后立即进入文本编辑态。
+            let idx = self.ops.len() - 1;
+            self.begin_text_target(idx);
+        }
+        pushed
     }
 
     pub fn cancel_draft(&mut self) {
@@ -1366,6 +1610,8 @@ impl AnnotationEditor {
                         to,
                         color: settings.color,
                         stroke_width: settings.stroke_width,
+                        bidirectional: settings.arrow_bidirectional,
+                        curve_offset: None,
                     }
                 } else {
                     Annotation::Line {
@@ -1373,6 +1619,7 @@ impl AnnotationEditor {
                         to,
                         color: settings.color,
                         stroke_width: settings.stroke_width,
+                        dashed: settings.shape_dashed,
                     }
                 }
             }
@@ -1384,6 +1631,7 @@ impl AnnotationEditor {
                 color: settings.color,
                 stroke_width: settings.stroke_width,
                 filled: settings.rect_filled,
+                dashed: settings.shape_dashed,
             },
             DragKind::Ellipse => Annotation::Ellipse {
                 x,
@@ -1393,6 +1641,7 @@ impl AnnotationEditor {
                 color: settings.color,
                 stroke_width: settings.stroke_width,
                 filled: settings.rect_filled,
+                dashed: settings.shape_dashed,
             },
             DragKind::Mosaic => Annotation::Mosaic {
                 x,
@@ -1435,8 +1684,17 @@ impl AnnotationEditor {
                     text: String::new(),
                     size: settings.text_size,
                     color: settings.color,
+                    tail: None,
                 }
             }
+            DragKind::Ruler => Annotation::Ruler {
+                x1: drag.start.0,
+                y1: drag.start.1,
+                x2: drag.current.0,
+                y2: drag.current.1,
+                color: settings.color,
+                scale_factor: settings.frame_scale,
+            },
             DragKind::Erase => Annotation::Erase {
                 x,
                 y,
@@ -1692,213 +1950,9 @@ impl AnnotationEditor {
     }
 }
 
-/// 平移一份图元（帧坐标），与 TS `translateOp` 同语义。
+/// 平移一份图元（帧坐标），与 `crate::annotate::translated` 保持完全一致。
 fn translate_op(op: &Annotation, dx: f64, dy: f64) -> Annotation {
-    let shift = |point: &Point| Point {
-        x: point.x + dx,
-        y: point.y + dy,
-    };
-    match op {
-        Annotation::Arrow {
-            from,
-            to,
-            color,
-            stroke_width,
-        } => Annotation::Arrow {
-            from: shift(from),
-            to: shift(to),
-            color: color.clone(),
-            stroke_width: *stroke_width,
-        },
-        Annotation::Line {
-            from,
-            to,
-            color,
-            stroke_width,
-        } => Annotation::Line {
-            from: shift(from),
-            to: shift(to),
-            color: color.clone(),
-            stroke_width: *stroke_width,
-        },
-        Annotation::Highlighter {
-            points,
-            color,
-            stroke_width,
-        } => Annotation::Highlighter {
-            points: points.iter().map(shift).collect(),
-            color: color.clone(),
-            stroke_width: *stroke_width,
-        },
-        Annotation::Pen {
-            points,
-            color,
-            stroke_width,
-        } => Annotation::Pen {
-            points: points.iter().map(shift).collect(),
-            color: color.clone(),
-            stroke_width: *stroke_width,
-        },
-        Annotation::Rect {
-            x,
-            y,
-            width,
-            height,
-            color,
-            stroke_width,
-            filled,
-        } => Annotation::Rect {
-            x: x + dx,
-            y: y + dy,
-            width: *width,
-            height: *height,
-            color: color.clone(),
-            stroke_width: *stroke_width,
-            filled: *filled,
-        },
-        Annotation::Ellipse {
-            x,
-            y,
-            width,
-            height,
-            color,
-            stroke_width,
-            filled,
-        } => Annotation::Ellipse {
-            x: x + dx,
-            y: y + dy,
-            width: *width,
-            height: *height,
-            color: color.clone(),
-            stroke_width: *stroke_width,
-            filled: *filled,
-        },
-        Annotation::Mosaic {
-            x,
-            y,
-            width,
-            height,
-            block,
-        } => Annotation::Mosaic {
-            x: x + dx,
-            y: y + dy,
-            width: *width,
-            height: *height,
-            block: *block,
-        },
-        Annotation::Blur {
-            x,
-            y,
-            width,
-            height,
-            sigma,
-        } => Annotation::Blur {
-            x: x + dx,
-            y: y + dy,
-            width: *width,
-            height: *height,
-            sigma: *sigma,
-        },
-        Annotation::Spotlight {
-            x,
-            y,
-            width,
-            height,
-            dim,
-        } => Annotation::Spotlight {
-            x: x + dx,
-            y: y + dy,
-            width: *width,
-            height: *height,
-            dim: *dim,
-        },
-        Annotation::Magnifier {
-            x,
-            y,
-            width,
-            height,
-            zoom,
-            color,
-        } => Annotation::Magnifier {
-            x: x + dx,
-            y: y + dy,
-            width: *width,
-            height: *height,
-            zoom: *zoom,
-            color: color.clone(),
-        },
-        Annotation::Text {
-            x,
-            y,
-            text,
-            size,
-            color,
-            background,
-        } => Annotation::Text {
-            x: x + dx,
-            y: y + dy,
-            text: text.clone(),
-            size: *size,
-            color: color.clone(),
-            background: *background,
-        },
-        Annotation::Number {
-            x,
-            y,
-            value,
-            size,
-            color,
-        } => Annotation::Number {
-            x: x + dx,
-            y: y + dy,
-            value: *value,
-            size: *size,
-            color: color.clone(),
-        },
-        Annotation::Bubble {
-            x,
-            y,
-            width,
-            height,
-            text,
-            size,
-            color,
-        } => Annotation::Bubble {
-            x: x + dx,
-            y: y + dy,
-            width: *width,
-            height: *height,
-            text: text.clone(),
-            size: *size,
-            color: color.clone(),
-        },
-        Annotation::Sticker {
-            x,
-            y,
-            width,
-            height,
-            sticker,
-        } => Annotation::Sticker {
-            x: x + dx,
-            y: y + dy,
-            width: *width,
-            height: *height,
-            sticker: sticker.clone(),
-        },
-        Annotation::Erase {
-            x,
-            y,
-            width,
-            height,
-            color,
-        } => Annotation::Erase {
-            x: x + dx,
-            y: y + dy,
-            width: *width,
-            height: *height,
-            color: color.clone(),
-        },
-    }
+    crate::annotate::translated(op, dx, dy)
 }
 
 fn next_number(current: u32) -> u32 {
@@ -1910,13 +1964,62 @@ fn next_number(current: u32) -> u32 {
     }
 }
 
-/// 返回图元可拖拽缩放手柄的帧坐标（四角或起止端点），供命中检测与绘制共用。
+/// 返回图元可拖拽缩放/控制手柄的帧坐标（四角 + 四边中点、起止端点、气泡尾尖与箭头弯曲控制点），
+/// 供命中检测与绘制共用。
 pub fn handle_points(op: &Annotation) -> Vec<(ResizeHandle, (f64, f64))> {
+    let box_handles = |x: f64, y: f64, width: f64, height: f64| {
+        let x0 = x.min(x + width);
+        let y0 = y.min(y + height);
+        let x1 = x.max(x + width);
+        let y1 = y.max(y + height);
+        let mx = (x0 + x1) * 0.5;
+        let my = (y0 + y1) * 0.5;
+        vec![
+            (ResizeHandle::Nw, (x0, y0)),
+            (ResizeHandle::N, (mx, y0)),
+            (ResizeHandle::Ne, (x1, y0)),
+            (ResizeHandle::E, (x1, my)),
+            (ResizeHandle::Se, (x1, y1)),
+            (ResizeHandle::S, (mx, y1)),
+            (ResizeHandle::Sw, (x0, y1)),
+            (ResizeHandle::W, (x0, my)),
+        ]
+    };
     match op {
-        Annotation::Arrow { from, to, .. } | Annotation::Line { from, to, .. } => vec![
+        Annotation::Arrow {
+            from,
+            to,
+            curve_offset,
+            ..
+        } => {
+            let mid = crate::annotate::arrow_curve_midpoint(*from, *to, *curve_offset);
+            vec![
+                (ResizeHandle::Start, (from.x, from.y)),
+                (ResizeHandle::End, (to.x, to.y)),
+                (ResizeHandle::CurveControl, (mid.x, mid.y)),
+            ]
+        }
+        Annotation::Line { from, to, .. } => vec![
             (ResizeHandle::Start, (from.x, from.y)),
             (ResizeHandle::End, (to.x, to.y)),
         ],
+        Annotation::Ruler { x1, y1, x2, y2, .. } => vec![
+            (ResizeHandle::Start, (*x1, *y1)),
+            (ResizeHandle::End, (*x2, *y2)),
+        ],
+        Annotation::Bubble {
+            x,
+            y,
+            width,
+            height,
+            tail,
+            ..
+        } => {
+            let mut handles = box_handles(*x, *y, *width, *height);
+            let geom = crate::annotate::bubble_geometry(*x, *y, *width, *height, *tail);
+            handles.push((ResizeHandle::Tail, geom.apex));
+            handles
+        }
         Annotation::Rect {
             x,
             y,
@@ -1959,13 +2062,6 @@ pub fn handle_points(op: &Annotation) -> Vec<(ResizeHandle, (f64, f64))> {
             height,
             ..
         }
-        | Annotation::Bubble {
-            x,
-            y,
-            width,
-            height,
-            ..
-        }
         | Annotation::Sticker {
             x,
             y,
@@ -1979,18 +2075,7 @@ pub fn handle_points(op: &Annotation) -> Vec<(ResizeHandle, (f64, f64))> {
             width,
             height,
             ..
-        } => {
-            let x0 = x.min(x + width);
-            let y0 = y.min(y + height);
-            let x1 = x.max(x + width);
-            let y1 = y.max(y + height);
-            vec![
-                (ResizeHandle::Nw, (x0, y0)),
-                (ResizeHandle::Ne, (x1, y0)),
-                (ResizeHandle::Se, (x1, y1)),
-                (ResizeHandle::Sw, (x0, y1)),
-            ]
-        }
+        } => box_handles(*x, *y, *width, *height),
         _ => Vec::new(),
     }
 }
@@ -2036,7 +2121,7 @@ fn constrain_drag_point(
 ) -> (f64, f64) {
     match kind {
         DragKind::Rect | DragKind::Ellipse => snap_square(start, target, frame),
-        DragKind::Arrow | DragKind::Line => snap_angle_45(start, target, frame),
+        DragKind::Arrow | DragKind::Line | DragKind::Ruler => snap_angle_45(start, target, frame),
         _ => target,
     }
 }
@@ -2055,20 +2140,42 @@ fn resize_box(
     let y0 = y.min(y + height);
     let x1 = x.max(x + width);
     let y1 = y.max(y + height);
+    let tx = target.0.clamp(0.0, frame.0.max(0.0));
+    let ty = target.1.clamp(0.0, frame.1.max(0.0));
+    match handle {
+        ResizeHandle::N => {
+            let ny0 = ty.min(y1 - min_h).max(0.0);
+            let nh = (y1 - ny0).max(min_h).min(frame.1.max(min_h));
+            return Some((x0, ny0, (x1 - x0).max(min_w), nh));
+        }
+        ResizeHandle::S => {
+            let ny1 = ty.max(y0 + min_h).min(frame.1.max(min_h));
+            let nh = (ny1 - y0).max(min_h);
+            return Some((x0, y0, (x1 - x0).max(min_w), nh));
+        }
+        ResizeHandle::W => {
+            let nx0 = tx.min(x1 - min_w).max(0.0);
+            let nw = (x1 - nx0).max(min_w).min(frame.0.max(min_w));
+            return Some((nx0, y0, nw, (y1 - y0).max(min_h)));
+        }
+        ResizeHandle::E => {
+            let nx1 = tx.max(x0 + min_w).min(frame.0.max(min_w));
+            let nw = (nx1 - x0).max(min_w);
+            return Some((x0, y0, nw, (y1 - y0).max(min_h)));
+        }
+        _ => {}
+    }
     let anchor = match handle {
         ResizeHandle::Nw => (x1, y1),
         ResizeHandle::Ne => (x0, y1),
         ResizeHandle::Se => (x0, y0),
         ResizeHandle::Sw => (x1, y0),
-        ResizeHandle::Start | ResizeHandle::End => return None,
+        _ => return None,
     };
     let (tx, ty) = if shift {
         snap_square(anchor, target, frame)
     } else {
-        (
-            target.0.clamp(0.0, frame.0.max(0.0)),
-            target.1.clamp(0.0, frame.1.max(0.0)),
-        )
+        (tx, ty)
     };
     let nx0 = anchor.0.min(tx);
     let ny0 = anchor.1.min(ty);
@@ -2097,38 +2204,67 @@ fn resize_op(
             to,
             color,
             stroke_width,
-        } => {
-            let (next_from, next_to) = match handle {
-                ResizeHandle::Start => {
-                    let pos = if shift {
-                        snap_angle_45((to.x, to.y), target, frame)
-                    } else {
-                        target
-                    };
-                    (Point { x: pos.0, y: pos.1 }, *to)
-                }
-                ResizeHandle::End => {
-                    let pos = if shift {
-                        snap_angle_45((from.x, from.y), target, frame)
-                    } else {
-                        target
-                    };
-                    (*from, Point { x: pos.0, y: pos.1 })
-                }
-                _ => return None,
-            };
-            Some(Annotation::Arrow {
-                from: next_from,
-                to: next_to,
-                color: color.clone(),
-                stroke_width: *stroke_width,
-            })
-        }
+            bidirectional,
+            curve_offset,
+        } => match handle {
+            ResizeHandle::Start => {
+                let pos = if shift {
+                    snap_angle_45((to.x, to.y), target, frame)
+                } else {
+                    target
+                };
+                Some(Annotation::Arrow {
+                    from: Point { x: pos.0, y: pos.1 },
+                    to: *to,
+                    color: color.clone(),
+                    stroke_width: *stroke_width,
+                    bidirectional: *bidirectional,
+                    curve_offset: *curve_offset,
+                })
+            }
+            ResizeHandle::End => {
+                let pos = if shift {
+                    snap_angle_45((from.x, from.y), target, frame)
+                } else {
+                    target
+                };
+                Some(Annotation::Arrow {
+                    from: *from,
+                    to: Point { x: pos.0, y: pos.1 },
+                    color: color.clone(),
+                    stroke_width: *stroke_width,
+                    bidirectional: *bidirectional,
+                    curve_offset: *curve_offset,
+                })
+            }
+            ResizeHandle::CurveControl => {
+                let mid_x = (from.x + to.x) * 0.5;
+                let mid_y = (from.y + to.y) * 0.5;
+                let dx = (target.0 - mid_x) * 2.0;
+                let dy = (target.1 - mid_y) * 2.0;
+                // 拖近直线中点时自动吸附拉直。
+                let next_offset = if dx.hypot(dy) < 6.0 {
+                    None
+                } else {
+                    Some((dx, dy))
+                };
+                Some(Annotation::Arrow {
+                    from: *from,
+                    to: *to,
+                    color: color.clone(),
+                    stroke_width: *stroke_width,
+                    bidirectional: *bidirectional,
+                    curve_offset: next_offset,
+                })
+            }
+            _ => None,
+        },
         Annotation::Line {
             from,
             to,
             color,
             stroke_width,
+            dashed,
         } => {
             let (next_from, next_to) = match handle {
                 ResizeHandle::Start => {
@@ -2154,8 +2290,49 @@ fn resize_op(
                 to: next_to,
                 color: color.clone(),
                 stroke_width: *stroke_width,
+                dashed: *dashed,
             })
         }
+        Annotation::Ruler {
+            x1,
+            y1,
+            x2,
+            y2,
+            color,
+            scale_factor,
+        } => match handle {
+            ResizeHandle::Start => {
+                let pos = if shift {
+                    snap_angle_45((*x2, *y2), target, frame)
+                } else {
+                    target
+                };
+                Some(Annotation::Ruler {
+                    x1: pos.0,
+                    y1: pos.1,
+                    x2: *x2,
+                    y2: *y2,
+                    color: color.clone(),
+                    scale_factor: *scale_factor,
+                })
+            }
+            ResizeHandle::End => {
+                let pos = if shift {
+                    snap_angle_45((*x1, *y1), target, frame)
+                } else {
+                    target
+                };
+                Some(Annotation::Ruler {
+                    x1: *x1,
+                    y1: *y1,
+                    x2: pos.0,
+                    y2: pos.1,
+                    color: color.clone(),
+                    scale_factor: *scale_factor,
+                })
+            }
+            _ => None,
+        },
         Annotation::Rect {
             x,
             y,
@@ -2164,8 +2341,10 @@ fn resize_op(
             color,
             stroke_width,
             filled,
+            dashed,
         } => {
-            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            let (nx, ny, nw, nh) =
+                resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
             Some(Annotation::Rect {
                 x: nx,
                 y: ny,
@@ -2174,6 +2353,7 @@ fn resize_op(
                 color: color.clone(),
                 stroke_width: *stroke_width,
                 filled: *filled,
+                dashed: *dashed,
             })
         }
         Annotation::Ellipse {
@@ -2184,8 +2364,10 @@ fn resize_op(
             color,
             stroke_width,
             filled,
+            dashed,
         } => {
-            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            let (nx, ny, nw, nh) =
+                resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
             Some(Annotation::Ellipse {
                 x: nx,
                 y: ny,
@@ -2194,6 +2376,7 @@ fn resize_op(
                 color: color.clone(),
                 stroke_width: *stroke_width,
                 filled: *filled,
+                dashed: *dashed,
             })
         }
         Annotation::Mosaic {
@@ -2203,7 +2386,8 @@ fn resize_op(
             height,
             block,
         } => {
-            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            let (nx, ny, nw, nh) =
+                resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
             Some(Annotation::Mosaic {
                 x: nx,
                 y: ny,
@@ -2219,7 +2403,8 @@ fn resize_op(
             height,
             sigma,
         } => {
-            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            let (nx, ny, nw, nh) =
+                resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
             Some(Annotation::Blur {
                 x: nx,
                 y: ny,
@@ -2235,7 +2420,8 @@ fn resize_op(
             height,
             dim,
         } => {
-            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            let (nx, ny, nw, nh) =
+                resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
             Some(Annotation::Spotlight {
                 x: nx,
                 y: ny,
@@ -2252,7 +2438,8 @@ fn resize_op(
             zoom,
             color,
         } => {
-            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (8.0, 8.0))?;
+            let (nx, ny, nw, nh) =
+                resize_box((*x, *y, *width, *height), handle, target, shift, frame, (8.0, 8.0))?;
             Some(Annotation::Magnifier {
                 x: nx,
                 y: ny,
@@ -2270,7 +2457,22 @@ fn resize_op(
             text,
             size,
             color,
+            tail,
         } => {
+            if handle == ResizeHandle::Tail {
+                let tx = target.0.clamp(0.0, frame.0.max(0.0));
+                let ty = target.1.clamp(0.0, frame.1.max(0.0));
+                return Some(Annotation::Bubble {
+                    x: *x,
+                    y: *y,
+                    width: *width,
+                    height: *height,
+                    text: text.clone(),
+                    size: *size,
+                    color: color.clone(),
+                    tail: Some((tx, ty)),
+                });
+            }
             let (nx, ny, nw, nh) = resize_box(
                 (*x, *y, *width, *height),
                 handle,
@@ -2287,6 +2489,7 @@ fn resize_op(
                 text: text.clone(),
                 size: *size,
                 color: color.clone(),
+                tail: *tail,
             })
         }
         Annotation::Sticker {
@@ -2296,7 +2499,8 @@ fn resize_op(
             height,
             sticker,
         } => {
-            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (12.0, 12.0))?;
+            let (nx, ny, nw, nh) =
+                resize_box((*x, *y, *width, *height), handle, target, shift, frame, (12.0, 12.0))?;
             Some(Annotation::Sticker {
                 x: nx,
                 y: ny,
@@ -2312,7 +2516,8 @@ fn resize_op(
             height,
             color,
         } => {
-            let (nx, ny, nw, nh) = resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
+            let (nx, ny, nw, nh) =
+                resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
             Some(Annotation::Erase {
                 x: nx,
                 y: ny,
@@ -2323,6 +2528,60 @@ fn resize_op(
         }
         _ => None,
     }
+}
+
+fn normalized_box(x: f64, y: f64, width: f64, height: f64) -> (f64, f64, f64, f64) {
+    let (nx, nw) = if width < 0.0 {
+        (x + width, -width)
+    } else {
+        (x, width)
+    };
+    let (ny, nh) = if height < 0.0 {
+        (y + height, -height)
+    } else {
+        (y, height)
+    };
+    (nx, ny, nw.max(1.0), nh.max(1.0))
+}
+
+fn point_rect_border_distance(p: (f64, f64), x: f64, y: f64, w: f64, h: f64) -> f64 {
+    let tl = Point { x, y };
+    let tr = Point { x: x + w, y };
+    let br = Point { x: x + w, y: y + h };
+    let bl = Point { x, y: y + h };
+    point_segment_distance(p, tl, tr)
+        .min(point_segment_distance(p, tr, br))
+        .min(point_segment_distance(p, br, bl))
+        .min(point_segment_distance(p, bl, tl))
+}
+
+fn point_ellipse_border_distance(p: (f64, f64), x: f64, y: f64, w: f64, h: f64) -> f64 {
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let rx = (w * 0.5).max(0.5);
+    let ry = (h * 0.5).max(0.5);
+    let nx = (p.0 - cx) / rx;
+    let ny = (p.1 - cy) / ry;
+    let r = nx.hypot(ny);
+    if r <= 1e-6 {
+        return rx.min(ry);
+    }
+    // 将射线投射到椭圆轮廓最近近似点，计算真实像素欧氏距离。
+    let ex = cx + (nx / r) * rx;
+    let ey = cy + (ny / r) * ry;
+    (p.0 - ex).hypot(p.1 - ey)
+}
+
+fn point_in_triangle(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
+    let cross = |u: (f64, f64), v: (f64, f64), q: (f64, f64)| {
+        (v.0 - u.0) * (q.1 - u.1) - (v.1 - u.1) * (q.0 - u.0)
+    };
+    let d1 = cross(a, b, p);
+    let d2 = cross(b, c, p);
+    let d3 = cross(c, a, p);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
 }
 
 fn point_segment_distance(p: (f64, f64), a: Point, b: Point) -> f64 {
@@ -2380,8 +2639,40 @@ pub fn bounds_of(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
         ))
     };
     match op {
-        Annotation::Arrow { from, to, .. } | Annotation::Line { from, to, .. } => {
-            polyline(&[*from, *to])
+        Annotation::Arrow {
+            from,
+            to,
+            curve_offset,
+            ..
+        } => {
+            let samples = crate::annotate::sample_arrow_points(*from, *to, *curve_offset, 16);
+            polyline(&samples)
+        }
+        Annotation::Line { from, to, .. } => polyline(&[*from, *to]),
+        Annotation::Ruler { x1, y1, x2, y2, .. } => polyline(&[
+            Point { x: *x1, y: *y1 },
+            Point { x: *x2, y: *y2 },
+        ]),
+        Annotation::Bubble {
+            x,
+            y,
+            width,
+            height,
+            tail,
+            ..
+        } => {
+            // R1: 归一化负宽高并纳入尾尖顶点，使气泡包围盒与实际渲染区域完全一致。
+            let geom = crate::annotate::bubble_geometry(*x, *y, *width, *height, *tail);
+            let min_x = geom.x.min(geom.apex.0);
+            let min_y = geom.y.min(geom.apex.1);
+            let max_x = (geom.x + geom.width).max(geom.apex.0);
+            let max_y = (geom.y + geom.height).max(geom.apex.1);
+            Some((
+                min_x,
+                min_y,
+                (max_x - min_x).max(1.0),
+                (max_y - min_y).max(1.0),
+            ))
         }
         Annotation::Rect {
             x,
@@ -2425,13 +2716,6 @@ pub fn bounds_of(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
             height,
             ..
         }
-        | Annotation::Bubble {
-            x,
-            y,
-            width,
-            height,
-            ..
-        }
         | Annotation::Erase {
             x,
             y,
@@ -2445,7 +2729,7 @@ pub fn bounds_of(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
             width,
             height,
             ..
-        } => Some((*x, *y, (*width).abs().max(1.0), (*height).abs().max(1.0))),
+        } => Some(normalized_box(*x, *y, *width, *height)),
         Annotation::Text {
             x, y, text, size, ..
         } => {
@@ -2480,7 +2764,8 @@ fn set_annotation_color(op: &mut Annotation, next_color: &str) -> bool {
         | Annotation::Text { color, .. }
         | Annotation::Number { color, .. }
         | Annotation::Bubble { color, .. }
-        | Annotation::Magnifier { color, .. } => {
+        | Annotation::Magnifier { color, .. }
+        | Annotation::Ruler { color, .. } => {
             if color.eq_ignore_ascii_case(next_color) {
                 false
             } else {
@@ -2610,12 +2895,23 @@ mod tests {
         editor.pointer_move(120.0, 80.0);
         assert!(editor.pointer_up());
         assert!(matches!(editor.ops[0], Annotation::Bubble { .. }));
-
-        assert!(editor.begin_text_target(0));
+        // R1: 拖画气泡松手后自动进入文本编辑态。
+        assert_eq!(
+            editor.text.as_ref().map(|draft| &draft.target),
+            Some(&TextTarget::Bubble(0))
+        );
         editor.text.as_mut().unwrap().text = "气泡".into();
         assert!(editor.commit_text());
         match &editor.ops[0] {
             Annotation::Bubble { text, .. } => assert_eq!(text, "气泡"),
+            other => panic!("expected bubble, got {other:?}"),
+        }
+        // 双击再次编辑气泡依然生效。
+        assert!(editor.begin_text_target(0));
+        editor.text.as_mut().unwrap().text = "改后气泡".into();
+        assert!(editor.commit_text());
+        match &editor.ops[0] {
+            Annotation::Bubble { text, .. } => assert_eq!(text, "改后气泡"),
             other => panic!("expected bubble, got {other:?}"),
         }
     }
@@ -2895,12 +3191,13 @@ mod tests {
             other => panic!("expected text, got {other:?}"),
         }
 
-        // 连续拖动聚光灯暗度滑块，松手时合并为单步撤销。
+        // 连续拖动聚光灯暗度滑块，松手时合并为单步撤销（点击外框边线选中聚光灯）。
         editor.select_tool(ToolId::Spotlight);
         editor.pointer_down(100.0, 100.0);
         editor.pointer_move(220.0, 200.0);
         assert!(editor.pointer_up());
-        assert!(editor.select_at(150.0, 150.0));
+        assert_eq!(editor.hit(160.0, 150.0), None, "聚光灯内部不应被命中劫持");
+        assert!(editor.select_at(100.0, 150.0));
         let original_dim = match &editor.ops[1] {
             Annotation::Spotlight { dim, .. } => *dim,
             other => panic!("expected spotlight, got {other:?}"),
@@ -2938,7 +3235,7 @@ mod tests {
         editor.pointer_down(20.0, 20.0);
         editor.pointer_move(80.0, 60.0);
         assert!(editor.pointer_up());
-        assert!(editor.select_at(40.0, 40.0));
+        assert!(editor.select_at(20.0, 40.0));
         // 拖拽右下角手柄到 (140, 120)。
         assert_eq!(editor.hit_handle(80.0, 60.0, 10.0), Some(ResizeHandle::Se));
         assert_eq!(editor.pointer_down(80.0, 60.0), PointerFlow::Drafting);
@@ -3114,5 +3411,173 @@ mod tests {
             Annotation::Rect { color, .. } => assert_eq!(color, &original),
             other => panic!("expected rect, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hollow_rect_ellipse_and_spotlight_allow_drawing_inside_without_hijacking() {
+        let mut editor = editor();
+        // 空心矩形 (20,20)-(220,180)
+        editor.select_tool(ToolId::Rect);
+        editor.pointer_down(20.0, 20.0);
+        editor.pointer_move(220.0, 180.0);
+        assert!(editor.pointer_up());
+        assert_eq!(editor.hit(120.0, 100.0), None);
+        assert_eq!(editor.hit(20.0, 100.0), Some(0));
+
+        // 在空心矩形内部起笔绘制箭头，不得误拖走矩形。
+        editor.select_tool(ToolId::Arrow);
+        assert_eq!(editor.pointer_down(80.0, 80.0), PointerFlow::Drafting);
+        editor.pointer_move(160.0, 120.0);
+        assert!(editor.pointer_up());
+        assert_eq!(editor.len(), 2);
+        assert!(matches!(editor.ops[1], Annotation::Arrow { .. }));
+
+        // 空心椭圆 (40,40)-(240,220) 内部同样可继续绘制。
+        let mut e2 = self::editor();
+        e2.select_tool(ToolId::Ellipse);
+        e2.pointer_down(40.0, 40.0);
+        e2.pointer_move(240.0, 220.0);
+        assert!(e2.pointer_up());
+        assert_eq!(e2.hit(140.0, 130.0), None);
+        assert_eq!(e2.hit(140.0, 40.0), Some(0));
+
+        // 聚光灯内部同样可直接起笔绘制新标注。
+        let mut e3 = self::editor();
+        e3.select_tool(ToolId::Spotlight);
+        e3.pointer_down(20.0, 20.0);
+        e3.pointer_move(260.0, 220.0);
+        assert!(e3.pointer_up());
+        assert_eq!(e3.hit(140.0, 120.0), None);
+        assert_eq!(e3.hit(20.0, 120.0), Some(0));
+        e3.select_tool(ToolId::Arrow);
+        e3.pointer_down(90.0, 90.0);
+        e3.pointer_move(180.0, 140.0);
+        assert!(e3.pointer_up());
+        assert_eq!(e3.len(), 2);
+    }
+
+    #[test]
+    fn bubble_bounds_normalizes_negative_size_and_includes_tail() {
+        let bubble = Annotation::Bubble {
+            x: 100.0,
+            y: 80.0,
+            width: -60.0,
+            height: -40.0,
+            text: String::new(),
+            size: 18.0,
+            color: crate::annotate::DEFAULT_COLOR.into(),
+            tail: Some((150.0, 130.0)),
+        };
+        let (bx, by, bw, bh) = bounds_of(&bubble).expect("bounds");
+        assert!((bx - 40.0).abs() < 0.01);
+        assert!((by - 40.0).abs() < 0.01);
+        assert!((bx + bw - 150.0).abs() < 0.01);
+        assert!((by + bh - 130.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn select_tool_alt_drag_duplicates_and_increments_number_and_edge_handles_resize_one_axis() {
+        let mut editor = editor();
+        // 放置序号 1
+        editor.select_tool(ToolId::Number);
+        assert_eq!(editor.pointer_down(60.0, 60.0), PointerFlow::Placed);
+        // 切换 Select 工具点击空白不创建新图元
+        editor.select_tool(ToolId::Select);
+        assert_eq!(editor.pointer_down(300.0, 200.0), PointerFlow::Ignored);
+        assert_eq!(editor.len(), 1);
+        // Alt+拖拽序号 1 克隆出序号 2 并移动位置
+        assert_eq!(
+            editor.pointer_down_ex(60.0, 60.0, 1.0, true),
+            PointerFlow::Drafting
+        );
+        editor.pointer_move(140.0, 90.0);
+        assert!(editor.pointer_up());
+        assert_eq!(editor.len(), 2);
+        match (&editor.ops[0], &editor.ops[1]) {
+            (
+                Annotation::Number { value: v1, x: x1, .. },
+                Annotation::Number { value: v2, x: x2, .. },
+            ) => {
+                assert_eq!((*v1, *v2), (1, 2));
+                assert!((*x1 - 60.0).abs() < 0.01 && (*x2 - 140.0).abs() < 0.01);
+            }
+            other => panic!("expected two numbers, got {other:?}"),
+        }
+
+        // 四边中点单向拉伸矩形（拖拽右边中点 E 只拉宽不改高）
+        editor.select_tool(ToolId::Rect);
+        editor.pointer_down(20.0, 20.0);
+        editor.pointer_move(80.0, 60.0);
+        assert!(editor.pointer_up());
+        let rect_idx = editor.len() - 1;
+        assert!(editor.select_at(20.0, 40.0));
+        assert_eq!(editor.selected_index(), Some(rect_idx));
+        assert_eq!(editor.hit_handle(80.0, 40.0, 8.0), Some(ResizeHandle::E));
+        assert_eq!(editor.pointer_down(80.0, 40.0), PointerFlow::Drafting);
+        editor.pointer_move(160.0, 90.0);
+        assert!(editor.pointer_up());
+        match &editor.ops[rect_idx] {
+            Annotation::Rect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                assert!((*x - 20.0).abs() < 0.01);
+                assert!((*y - 20.0).abs() < 0.01);
+                assert!((*width - 140.0).abs() < 0.01);
+                assert!((*height - 40.0).abs() < 0.01);
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn z_order_curve_handle_tail_handle_and_ruler_tool_work() {
+        let mut editor = editor();
+        editor.select_tool(ToolId::Arrow);
+        editor.arrow_bidirectional = true;
+        editor.pointer_down(20.0, 50.0);
+        editor.pointer_move(120.0, 50.0);
+        assert!(editor.pointer_up());
+        assert!(editor.select_at(70.0, 50.0));
+        // 拖拽弯曲控制手柄
+        assert_eq!(
+            editor.hit_handle(70.0, 50.0, 8.0),
+            Some(ResizeHandle::CurveControl)
+        );
+        assert_eq!(editor.pointer_down(70.0, 50.0), PointerFlow::Drafting);
+        editor.pointer_move(70.0, 20.0);
+        assert!(editor.pointer_up());
+        match &editor.ops[0] {
+            Annotation::Arrow {
+                bidirectional,
+                curve_offset,
+                ..
+            } => {
+                assert!(*bidirectional);
+                let (dx, dy) = curve_offset.expect("curved");
+                assert!(dx.abs() < 0.01 && (dy - -60.0).abs() < 0.01);
+            }
+            other => panic!("expected curved arrow, got {other:?}"),
+        }
+
+        // 标尺标注与 Z 序调整
+        editor.select_tool(ToolId::Ruler);
+        editor.pointer_down(10.0, 120.0);
+        editor.pointer_move(110.0, 120.0);
+        assert!(editor.pointer_up());
+        assert!(matches!(editor.ops[1], Annotation::Ruler { .. }));
+
+        // 将索引 0（箭头）置顶到索引 1
+        assert!(editor.select_at(70.0, 20.0));
+        assert_eq!(editor.selected_index(), Some(0));
+        assert!(editor.reorder_selected(ZOrderOp::BringToFront));
+        assert_eq!(editor.selected_index(), Some(1));
+        assert!(matches!(editor.ops[1], Annotation::Arrow { .. }));
+        assert!(editor.reorder_selected(ZOrderOp::SendToBack));
+        assert_eq!(editor.selected_index(), Some(0));
+        assert!(matches!(editor.ops[0], Annotation::Arrow { .. }));
     }
 }

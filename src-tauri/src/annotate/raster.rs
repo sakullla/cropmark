@@ -95,11 +95,24 @@ fn apply_one(
             color,
             stroke_width,
             filled,
+            dashed,
         } => {
             let (x0, y0, w, h) = normalized(*x, *y, *width, *height);
             let rgba_color = resolve_color(color);
             if *filled {
                 fill_rect(rgba, buf_w, buf_h, x0, y0, w, h, rgba_color);
+            } else if *dashed {
+                draw_dashed_rect(
+                    rgba,
+                    buf_w,
+                    buf_h,
+                    x0,
+                    y0,
+                    w,
+                    h,
+                    resolve_stroke(scale, *stroke_width),
+                    rgba_color,
+                );
             } else {
                 draw_rect(
                     rgba,
@@ -119,17 +132,19 @@ fn apply_one(
             to,
             color,
             stroke_width,
+            bidirectional,
+            curve_offset,
         } => {
             draw_arrow(
                 rgba,
                 buf_w,
                 buf_h,
-                from.x as f32,
-                from.y as f32,
-                to.x as f32,
-                to.y as f32,
+                *from,
+                *to,
                 resolve_stroke(scale, *stroke_width),
                 resolve_color(color),
+                *bidirectional,
+                *curve_offset,
             );
         }
         Annotation::Text {
@@ -180,11 +195,24 @@ fn apply_one(
             color,
             stroke_width,
             filled,
+            dashed,
         } => {
             let (x0, y0, w, h) = normalized(*x, *y, *width, *height);
             let rgba_color = resolve_color(color);
             if *filled {
                 fill_ellipse(rgba, buf_w, buf_h, x0, y0, w, h, rgba_color);
+            } else if *dashed {
+                draw_dashed_ellipse(
+                    rgba,
+                    buf_w,
+                    buf_h,
+                    x0,
+                    y0,
+                    w,
+                    h,
+                    resolve_stroke(scale, *stroke_width),
+                    rgba_color,
+                );
             } else {
                 draw_ellipse(
                     rgba,
@@ -204,18 +232,35 @@ fn apply_one(
             to,
             color,
             stroke_width,
+            dashed,
         } => {
-            draw_line(
-                rgba,
-                buf_w,
-                buf_h,
-                from.x as f32,
-                from.y as f32,
-                to.x as f32,
-                to.y as f32,
-                resolve_stroke(scale, *stroke_width),
-                resolve_color(color),
-            );
+            let thickness = resolve_stroke(scale, *stroke_width);
+            let rgba_color = resolve_color(color);
+            if *dashed {
+                draw_dashed_line(
+                    rgba,
+                    buf_w,
+                    buf_h,
+                    from.x as f32,
+                    from.y as f32,
+                    to.x as f32,
+                    to.y as f32,
+                    thickness,
+                    rgba_color,
+                );
+            } else {
+                draw_line(
+                    rgba,
+                    buf_w,
+                    buf_h,
+                    from.x as f32,
+                    from.y as f32,
+                    to.x as f32,
+                    to.y as f32,
+                    thickness,
+                    rgba_color,
+                );
+            }
         }
         Annotation::Number {
             x,
@@ -224,16 +269,16 @@ fn apply_one(
             size,
             color,
         } => {
-            draw_text(
+            draw_number_badge(
                 rgba,
                 buf_w,
                 buf_h,
                 *x as f32,
                 *y as f32,
-                &value.to_string(),
-                (*size as f32).max(10.0),
+                *value,
+                *size as f32,
+                scale,
                 resolve_color(color),
-                None,
             )?;
         }
         Annotation::Highlighter {
@@ -246,7 +291,7 @@ fn apply_one(
                 buf_w,
                 buf_h,
                 points,
-                resolve_stroke(scale, *stroke_width),
+                resolve_stroke(scale, *stroke_width) * 2.4,
                 resolve_color(color),
                 HIGHLIGHTER_ALPHA,
             );
@@ -337,17 +382,17 @@ fn apply_one(
             text,
             size,
             color,
+            tail,
         } => {
-            // 归一化负宽高,避免样式面板以外的数据(手写/损坏 JSON)触发越界路径。
-            let (x, y, w, h) = normalized(*x, *y, *width, *height);
             draw_bubble(
                 rgba,
                 buf_w,
                 buf_h,
-                x,
-                y,
-                w,
-                h,
+                *x,
+                *y,
+                *width,
+                *height,
+                *tail,
                 text,
                 (*size as f32).max(10.0),
                 resolve_color(color),
@@ -377,6 +422,27 @@ fn apply_one(
             if w > 0 && h > 0 {
                 erase_region(rgba, buf_w, buf_h, x, y, w, h, color.as_deref());
             }
+        }
+        Annotation::Ruler {
+            x1,
+            y1,
+            x2,
+            y2,
+            color,
+            scale_factor,
+        } => {
+            draw_ruler(
+                rgba,
+                buf_w,
+                buf_h,
+                *x1 as f32,
+                *y1 as f32,
+                *x2 as f32,
+                *y2 as f32,
+                *scale_factor,
+                scale,
+                resolve_color(color),
+            );
         }
     }
     Ok(())
@@ -619,54 +685,277 @@ fn blend_rgba(dst: &mut [u8], src: [u8; 4]) {
     dst[3] = 255;
 }
 
-/// 对话气泡:圆角矩形主体 + 左下指向尾 + 按框宽换行的文本。
+/// 序号步骤徽章：与 `ui::annotation::ui` 统一视觉（柔和投影 + 实心圆底 + 对比描边 + 居中数字），
+/// 保证导出与像素烘焙时完全所见即所得、坐标不漂移不变形。
+#[allow(clippy::too_many_arguments)]
+fn draw_number_badge(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    cx: f32,
+    cy: f32,
+    value: u32,
+    size: f32,
+    scale: f64,
+    fill: [u8; 4],
+) -> Result<(), CaptureError> {
+    let dpi = scale.max(1.0) as f32;
+    let radius = (size * 0.5).clamp(7.0, 64.0);
+    let fg = if fill[0] >= 245 && fill[1] >= 245 && fill[2] >= 245 {
+        [0x11, 0x18, 0x27, 255]
+    } else {
+        [255, 255, 255, 255]
+    };
+    // 1. 底部柔和投影
+    stamp_disk(
+        rgba,
+        width,
+        height,
+        cx,
+        cy + 1.5 * dpi,
+        radius + 0.5 * dpi,
+        [0, 0, 0, 64],
+    );
+    // 2. 实心圆底
+    stamp_disk(rgba, width, height, cx, cy, radius, fill);
+    // 3. 对比外描边圆环
+    let ring_thickness = (1.5 * dpi).clamp(1.2, 6.0);
+    let ring_color = [fg[0], fg[1], fg[2], 220];
+    stroke_circle(rgba, width, height, cx, cy, radius, ring_thickness, ring_color);
+    // 4. 居中数字（根据实际字形外框对齐圆心）
+    let label = value.to_string();
+    let font_size = (radius * 1.1).max(8.0);
+    draw_centered_text(rgba, width, height, cx, cy, &label, font_size, fg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_circle(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    thickness: f32,
+    color: [u8; 4],
+) {
+    let half = (thickness * 0.5).max(0.6);
+    let outer = radius + half;
+    let inner = (radius - half).max(0.0);
+    let min_x = (cx - outer - 1.0).floor().max(0.0) as i32;
+    let max_x = (cx + outer + 1.0)
+        .ceil()
+        .min(width.saturating_sub(1) as f32) as i32;
+    let min_y = (cy - outer - 1.0).floor().max(0.0) as i32;
+    let max_y = (cy + outer + 1.0)
+        .ceil()
+        .min(height.saturating_sub(1) as f32) as i32;
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let d = (px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy);
+            let outer_cov = (outer + 0.5 - d).clamp(0.0, 1.0);
+            let inner_cov = (d - (inner - 0.5)).clamp(0.0, 1.0);
+            let cover = outer_cov.min(inner_cov);
+            if cover > 0.0 {
+                blend_pixel(rgba, width, height, px, py, color, cover);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_centered_text(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    cx: f32,
+    cy: f32,
+    text: &str,
+    size: f32,
+    color: [u8; 4],
+) -> Result<(), CaptureError> {
+    let Some(primary) = ui_font() else {
+        return Err(CaptureError::api("error.capture.text_font_missing"));
+    };
+    let fallback = fallback_latin_font();
+    let prefer_latin = crate::ui::fonts::system_cjk_font().is_none();
+    let px_scale = PxScale::from(size);
+    let primary_scaled = primary.as_scaled(px_scale);
+    let fallback_scaled = fallback.as_ref().map(|font| font.as_scaled(px_scale));
+
+    // 先以 (0, 0) 为基准计算整段文字实际字形包围盒，确保垂直与水平都严格居中。
+    let mut caret_x = 0.0f32;
+    let baseline_y = primary_scaled.ascent();
+    let mut prev: Option<(bool, GlyphId)> = None;
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for ch in text.chars() {
+        let primary_id = primary.glyph_id(ch);
+        let (use_fb, active_font, active_scaled, glyph_id) =
+            if let (Some(fb), Some(fb_scaled)) = (fallback.as_ref(), fallback_scaled.as_ref()) {
+                let fb_id = fb.glyph_id(ch);
+                if (prefer_latin && ch.is_ascii() && fb_id.0 != 0)
+                    || (primary_id.0 == 0 && fb_id.0 != 0)
+                {
+                    (true, fb, fb_scaled, fb_id)
+                } else {
+                    (false, &primary, &primary_scaled, primary_id)
+                }
+            } else {
+                (false, &primary, &primary_scaled, primary_id)
+            };
+        if let Some((prev_fb, prev_id)) = prev {
+            if prev_fb == use_fb {
+                caret_x += active_scaled.kern(prev_id, glyph_id);
+            }
+        }
+        let glyph = glyph_id.with_scale_and_position(px_scale, ab_glyph::point(caret_x, baseline_y));
+        if let Some(outlined) = active_font.outline_glyph(glyph) {
+            let b = outlined.px_bounds();
+            min_x = min_x.min(b.min.x);
+            min_y = min_y.min(b.min.y);
+            max_x = max_x.max(b.max.x);
+            max_y = max_y.max(b.max.y);
+        }
+        caret_x += active_scaled.h_advance(glyph_id);
+        prev = Some((use_fb, glyph_id));
+    }
+    let (origin_x, origin_y) = if min_x <= max_x && min_y <= max_y {
+        (cx - (min_x + max_x) * 0.5, cy - (min_y + max_y) * 0.5)
+    } else {
+        let (tw, th) = measure_text_bounds(text, size);
+        (cx - tw * 0.5, cy - th * 0.5)
+    };
+    draw_text_with_fonts(
+        rgba,
+        width,
+        height,
+        origin_x,
+        origin_y,
+        text,
+        size,
+        color,
+        None,
+        &primary,
+        fallback.as_ref(),
+        prefer_latin,
+    );
+    Ok(())
+}
+
+/// 像素标尺标注：主测距线 + 两端垂直刻度线 + 居中高对比读数胶囊。
+#[allow(clippy::too_many_arguments)]
+fn draw_ruler(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    scale_factor: f64,
+    frame_scale: f64,
+    color: [u8; 4],
+) {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len = dx.hypot(dy);
+    if len < 1.0 {
+        return;
+    }
+    let dpi = frame_scale.max(1.0) as f32;
+    let thickness = (2.0 * dpi).clamp(1.5, 8.0);
+    let nx = -dy / len;
+    let ny = dx / len;
+    let tick = (6.0 * dpi).clamp(5.0, 20.0);
+    draw_line(rgba, width, height, x1, y1, x2, y2, thickness, color);
+    draw_line(
+        rgba,
+        width,
+        height,
+        x1 - nx * tick,
+        y1 - ny * tick,
+        x1 + nx * tick,
+        y1 + ny * tick,
+        thickness,
+        color,
+    );
+    draw_line(
+        rgba,
+        width,
+        height,
+        x2 - nx * tick,
+        y2 - ny * tick,
+        x2 + nx * tick,
+        y2 + ny * tick,
+        thickness,
+        color,
+    );
+    let label = super::format_ruler_label(f64::from(dx), f64::from(dy), scale_factor);
+    let font_size = (12.0 * dpi).clamp(11.0, 32.0);
+    let (tw, th) = measure_text_bounds(&label, font_size);
+    let pad_x = (6.0 * dpi).max(4.0);
+    let pad_y = (3.0 * dpi).max(2.0);
+    let pill_w = tw + pad_x * 2.0;
+    let pill_h = th + pad_y * 2.0;
+    let mid_x = (x1 + x2) * 0.5;
+    let mid_y = (y1 + y2) * 0.5;
+    let px = (mid_x - pill_w * 0.5).clamp(2.0, (width as f32 - pill_w - 2.0).max(2.0));
+    let py = (mid_y - pill_h * 0.5).clamp(2.0, (height as f32 - pill_h - 2.0).max(2.0));
+    let radius = (pill_h * 0.45).clamp(4.0, 14.0);
+    let text_color = if color[0] >= 240 && color[1] >= 240 && color[2] >= 240 {
+        [0x11, 0x18, 0x27, 255]
+    } else {
+        [255, 255, 255, 255]
+    };
+    fill_rounded_rect(rgba, width, height, px, py, pill_w, pill_h, radius, color);
+    let _ = draw_centered_text(
+        rgba,
+        width,
+        height,
+        px + pill_w * 0.5,
+        py + pill_h * 0.5,
+        &label,
+        font_size,
+        text_color,
+    );
+}
+
+/// 对话气泡:圆角矩形主体 + 可调指向尾（边线避开尾尖开口）+ 按框宽换行的文本。
 #[allow(clippy::too_many_arguments)]
 fn draw_bubble(
     rgba: &mut [u8],
     width: u32,
     height: u32,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    tail: Option<(f64, f64)>,
     text: &str,
     size: f32,
     color: [u8; 4],
     thickness: f32,
 ) -> Result<(), CaptureError> {
+    let geom = super::bubble_geometry(x, y, w, h, tail);
+    let (x, y, w, h) = (
+        geom.x as f32,
+        geom.y as f32,
+        geom.width as f32,
+        geom.height as f32,
+    );
     if w < 2.0 || h < 2.0 {
         return Ok(());
     }
-    let radius = (w.min(h) * 0.22).clamp(4.0, 18.0);
-    let tail = (h * 0.45).clamp(10.0, 40.0);
-    let base_left = (x + w * 0.14, y + h);
-    let base_right = (x + w * 0.42, y + h);
-    let apex = (x - tail * 0.35, y + h + tail);
+    let radius = geom.radius as f32;
+    let base_a = (geom.base_a.0 as f32, geom.base_a.1 as f32);
+    let base_b = (geom.base_b.0 as f32, geom.base_b.1 as f32);
+    let apex = (geom.apex.0 as f32, geom.apex.1 as f32);
     let white = [255, 255, 255, 255];
-    fill_triangle(rgba, width, height, apex, base_left, base_right, white);
+    fill_triangle(rgba, width, height, apex, base_a, base_b, white);
     fill_rounded_rect(rgba, width, height, x, y, w, h, radius, white);
-    draw_line(
-        rgba,
-        width,
-        height,
-        base_left.0,
-        base_left.1,
-        apex.0,
-        apex.1,
-        thickness,
-        color,
-    );
-    draw_line(
-        rgba,
-        width,
-        height,
-        apex.0,
-        apex.1,
-        base_right.0,
-        base_right.1,
-        thickness,
-        color,
-    );
     if !text.trim().is_empty() {
         let padding = (size * 0.6).max(8.0);
         let max_width = (w - padding * 2.0).max(8.0);
@@ -683,7 +972,27 @@ fn draw_bubble(
             Some((x, y, w, h)),
         )?;
     }
-    stroke_rounded_rect(rgba, width, height, x, y, w, h, radius, thickness, color);
+    stroke_rounded_rect_with_gap(
+        rgba,
+        width,
+        height,
+        x,
+        y,
+        w,
+        h,
+        radius,
+        thickness,
+        color,
+        geom.edge,
+        base_a,
+        base_b,
+    );
+    draw_line(
+        rgba, width, height, base_a.0, base_a.1, apex.0, apex.1, thickness, color,
+    );
+    draw_line(
+        rgba, width, height, apex.0, apex.1, base_b.0, base_b.1, thickness, color,
+    );
     Ok(())
 }
 
@@ -749,7 +1058,7 @@ fn fill_rounded_rect(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stroke_rounded_rect(
+fn stroke_rounded_rect_with_gap(
     rgba: &mut [u8],
     width: u32,
     height: u32,
@@ -760,53 +1069,164 @@ fn stroke_rounded_rect(
     radius: f32,
     thickness: f32,
     color: [u8; 4],
+    edge: super::BubbleEdge,
+    base_a: (f32, f32),
+    base_b: (f32, f32),
 ) {
     let radius = radius.min(w * 0.5).min(h * 0.5).max(0.0);
     let line_radius = (thickness * 0.5).max(0.8);
-    draw_line(
-        rgba,
-        width,
-        height,
-        x + radius,
-        y,
-        x + w - radius,
-        y,
-        thickness,
-        color,
-    );
-    draw_line(
-        rgba,
-        width,
-        height,
-        x + w,
-        y + radius,
-        x + w,
-        y + h - radius,
-        thickness,
-        color,
-    );
-    draw_line(
-        rgba,
-        width,
-        height,
-        x + w - radius,
-        y + h,
-        x + radius,
-        y + h,
-        thickness,
-        color,
-    );
-    draw_line(
-        rgba,
-        width,
-        height,
-        x,
-        y + h - radius,
-        x,
-        y + radius,
-        thickness,
-        color,
-    );
+    // 顶边
+    if edge == super::BubbleEdge::Top {
+        let ga = base_a.0.min(base_b.0).clamp(x + radius, x + w - radius);
+        let gb = base_a.0.max(base_b.0).clamp(ga, x + w - radius);
+        if ga > x + radius {
+            draw_line(rgba, width, height, x + radius, y, ga, y, thickness, color);
+        }
+        if x + w - radius > gb {
+            draw_line(
+                rgba,
+                width,
+                height,
+                gb,
+                y,
+                x + w - radius,
+                y,
+                thickness,
+                color,
+            );
+        }
+    } else {
+        draw_line(
+            rgba,
+            width,
+            height,
+            x + radius,
+            y,
+            x + w - radius,
+            y,
+            thickness,
+            color,
+        );
+    }
+    // 右边
+    if edge == super::BubbleEdge::Right {
+        let ga = base_a.1.min(base_b.1).clamp(y + radius, y + h - radius);
+        let gb = base_a.1.max(base_b.1).clamp(ga, y + h - radius);
+        if ga > y + radius {
+            draw_line(
+                rgba,
+                width,
+                height,
+                x + w,
+                y + radius,
+                x + w,
+                ga,
+                thickness,
+                color,
+            );
+        }
+        if y + h - radius > gb {
+            draw_line(
+                rgba,
+                width,
+                height,
+                x + w,
+                gb,
+                x + w,
+                y + h - radius,
+                thickness,
+                color,
+            );
+        }
+    } else {
+        draw_line(
+            rgba,
+            width,
+            height,
+            x + w,
+            y + radius,
+            x + w,
+            y + h - radius,
+            thickness,
+            color,
+        );
+    }
+    // 底边（避开尾尖开口）
+    if edge == super::BubbleEdge::Bottom {
+        let ga = base_a.0.min(base_b.0).clamp(x + radius, x + w - radius);
+        let gb = base_a.0.max(base_b.0).clamp(ga, x + w - radius);
+        if ga > x + radius {
+            draw_line(
+                rgba,
+                width,
+                height,
+                x + radius,
+                y + h,
+                ga,
+                y + h,
+                thickness,
+                color,
+            );
+        }
+        if x + w - radius > gb {
+            draw_line(
+                rgba,
+                width,
+                height,
+                gb,
+                y + h,
+                x + w - radius,
+                y + h,
+                thickness,
+                color,
+            );
+        }
+    } else {
+        draw_line(
+            rgba,
+            width,
+            height,
+            x + w - radius,
+            y + h,
+            x + radius,
+            y + h,
+            thickness,
+            color,
+        );
+    }
+    // 左边
+    if edge == super::BubbleEdge::Left {
+        let ga = base_a.1.min(base_b.1).clamp(y + radius, y + h - radius);
+        let gb = base_a.1.max(base_b.1).clamp(ga, y + h - radius);
+        if ga > y + radius {
+            draw_line(rgba, width, height, x, y + radius, x, ga, thickness, color);
+        }
+        if y + h - radius > gb {
+            draw_line(
+                rgba,
+                width,
+                height,
+                x,
+                gb,
+                x,
+                y + h - radius,
+                thickness,
+                color,
+            );
+        }
+    } else {
+        draw_line(
+            rgba,
+            width,
+            height,
+            x,
+            y + h - radius,
+            x,
+            y + radius,
+            thickness,
+            color,
+        );
+    }
     let steps = ((radius * std::f32::consts::FRAC_PI_2).ceil() as i32).clamp(6, 256);
     let corners = [
         (
@@ -958,14 +1378,15 @@ fn stamp_disk_mask(mask: &mut [u8], mw: u32, mh: u32, cx: f32, cy: f32, radius: 
 }
 
 fn stroke_width(scale: f64) -> f32 {
-    (3.0 * scale.max(1.0) as f32).clamp(2.0, 8.0)
+    (3.0 * scale.max(1.0) as f32).clamp(2.0, 24.0)
 }
 
-/// 线宽档位优先取标注自带值（乘 scale 后 clamp 2..8），None/非法值沿用既有推导。
-fn resolve_stroke(scale: f64, width: Option<f64>) -> f32 {
+/// 线宽档位优先取标注自带值（乘 scale 后 clamp 2..24，保证 3x HiDPI 下 2/3/5 三档严格可分），
+/// None/非法值沿用既有推导。
+pub(crate) fn resolve_stroke(scale: f64, width: Option<f64>) -> f32 {
     match width {
         Some(width) if width.is_finite() && width > 0.0 => {
-            (width as f32 * scale.max(1.0) as f32).clamp(2.0, 8.0)
+            (width as f32 * scale.max(1.0) as f32).clamp(2.0, 24.0)
         }
         _ => stroke_width(scale),
     }
@@ -1202,7 +1623,67 @@ fn draw_polyline(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_arrow(
+fn draw_dashed_rect(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    thickness: f32,
+    color: [u8; 4],
+) {
+    if w < 1.0 || h < 1.0 {
+        return;
+    }
+    draw_dashed_line(rgba, width, height, x, y, x + w, y, thickness, color);
+    draw_dashed_line(rgba, width, height, x + w, y, x + w, y + h, thickness, color);
+    draw_dashed_line(rgba, width, height, x + w, y + h, x, y + h, thickness, color);
+    draw_dashed_line(rgba, width, height, x, y + h, x, y, thickness, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dashed_ellipse(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    thickness: f32,
+    color: [u8; 4],
+) {
+    if w < 1.0 || h < 1.0 {
+        return;
+    }
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let rx = w * 0.5;
+    let ry = h * 0.5;
+    let radius = (thickness * 0.5).max(0.8);
+    let dash = (thickness * 3.2).max(6.0);
+    let gap = (thickness * 2.2).max(4.0);
+    let period = dash + gap;
+    let steps = (((rx + ry) * std::f32::consts::PI * 2.0).ceil() as i32).clamp(48, 8192);
+    let mut dist = 0.0f32;
+    let mut prev = (cx + rx, cy);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32 * std::f32::consts::TAU;
+        let cur = (cx + rx * t.cos(), cy + ry * t.sin());
+        if i > 0 {
+            dist += (cur.0 - prev.0).hypot(cur.1 - prev.1);
+        }
+        if (dist % period) <= dash {
+            stamp_disk(rgba, width, height, cur.0, cur.1, radius, color);
+        }
+        prev = cur;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dashed_line(
     rgba: &mut [u8],
     width: u32,
     height: u32,
@@ -1216,25 +1697,45 @@ fn draw_arrow(
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len = dx.hypot(dy);
-    if len < 2.0 {
+    if len < 0.5 {
         return;
     }
+    let dash = (thickness * 3.2).max(6.0);
+    let gap = (thickness * 2.2).max(4.0);
     let ux = dx / len;
     let uy = dy / len;
-    let head = (14.0 * (thickness / 3.0)).clamp(10.0, 28.0);
-    let back_x = x1 - ux * head;
-    let back_y = y1 - uy * head;
-    draw_line(
-        rgba,
-        width,
-        height,
-        x0,
-        y0,
-        back_x + ux * (thickness * 0.5),
-        back_y + uy * (thickness * 0.5),
-        thickness,
-        color,
-    );
+    let mut pos = 0.0f32;
+    while pos < len {
+        let end = (pos + dash).min(len);
+        draw_line(
+            rgba,
+            width,
+            height,
+            x0 + ux * pos,
+            y0 + uy * pos,
+            x0 + ux * end,
+            y0 + uy * end,
+            thickness,
+            color,
+        );
+        pos += dash + gap;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_arrow_head(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    tip_x: f32,
+    tip_y: f32,
+    ux: f32,
+    uy: f32,
+    head: f32,
+    color: [u8; 4],
+) {
+    let back_x = tip_x - ux * head;
+    let back_y = tip_y - uy * head;
     let px = -uy;
     let py = ux;
     let spread = head * 0.42;
@@ -1242,11 +1743,115 @@ fn draw_arrow(
         rgba,
         width,
         height,
-        (x1, y1),
+        (tip_x, tip_y),
         (back_x + px * spread, back_y + py * spread),
         (back_x - px * spread, back_y - py * spread),
         color,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_arrow(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    from: Point,
+    to: Point,
+    thickness: f32,
+    color: [u8; 4],
+    bidirectional: bool,
+    curve_offset: Option<(f64, f64)>,
+) {
+    let x0 = from.x as f32;
+    let y0 = from.y as f32;
+    let x1 = to.x as f32;
+    let y1 = to.y as f32;
+    let chord_len = (x1 - x0).hypot(y1 - y0);
+    if chord_len < 2.0 {
+        return;
+    }
+    let head = (14.0 * (thickness / 3.0)).clamp(10.0, 28.0);
+    if let Some(ctrl) = super::arrow_control_point(from, to, curve_offset) {
+        let samples = super::sample_arrow_points(from, to, curve_offset, 32);
+        let trim = (head - thickness * 0.5).max(0.0);
+        let trimmed = trim_polyline(&samples, if bidirectional { trim } else { 0.0 }, trim);
+        if trimmed.len() >= 2 {
+            draw_polyline(rgba, width, height, &trimmed, thickness, color);
+        }
+        let (ex, ey) = ((to.x - ctrl.x) as f32, (to.y - ctrl.y) as f32);
+        let elen = ex.hypot(ey).max(1e-4);
+        draw_arrow_head(rgba, width, height, x1, y1, ex / elen, ey / elen, head, color);
+        if bidirectional {
+            let (sx, sy) = ((from.x - ctrl.x) as f32, (from.y - ctrl.y) as f32);
+            let slen = sx.hypot(sy).max(1e-4);
+            draw_arrow_head(rgba, width, height, x0, y0, sx / slen, sy / slen, head, color);
+        }
+        return;
+    }
+    let ux = (x1 - x0) / chord_len;
+    let uy = (y1 - y0) / chord_len;
+    let trim = (head - thickness * 0.5).max(0.0);
+    let start_trim = if bidirectional { trim } else { 0.0 };
+    if chord_len > start_trim + trim {
+        draw_line(
+            rgba,
+            width,
+            height,
+            x0 + ux * start_trim,
+            y0 + uy * start_trim,
+            x1 - ux * trim,
+            y1 - uy * trim,
+            thickness,
+            color,
+        );
+    }
+    draw_arrow_head(rgba, width, height, x1, y1, ux, uy, head, color);
+    if bidirectional {
+        draw_arrow_head(rgba, width, height, x0, y0, -ux, -uy, head, color);
+    }
+}
+
+/// 沿折线两端裁剪指定弧长，用于弯曲箭头杆身与箭头三角无缝衔接。
+fn trim_polyline(points: &[Point], trim_start: f32, trim_end: f32) -> Vec<Point> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    let mut cumulative = Vec::with_capacity(points.len());
+    cumulative.push(0.0f64);
+    for pair in points.windows(2) {
+        let seg = (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y);
+        cumulative.push(cumulative.last().copied().unwrap_or(0.0) + seg);
+    }
+    let total = *cumulative.last().unwrap_or(&0.0);
+    let start_d = f64::from(trim_start).max(0.0);
+    let end_d = (total - f64::from(trim_end).max(0.0)).max(0.0);
+    if end_d <= start_d + 0.5 {
+        return Vec::new();
+    }
+    let sample_at = |target: f64| -> Point {
+        for i in 0..points.len() - 1 {
+            let d0 = cumulative[i];
+            let d1 = cumulative[i + 1];
+            if target <= d1 || i + 2 == points.len() {
+                let seg = (d1 - d0).max(1e-6);
+                let t = ((target - d0) / seg).clamp(0.0, 1.0);
+                return Point {
+                    x: points[i].x + (points[i + 1].x - points[i].x) * t,
+                    y: points[i].y + (points[i + 1].y - points[i].y) * t,
+                };
+            }
+        }
+        *points.last().unwrap()
+    };
+    let mut out = vec![sample_at(start_d)];
+    for (i, pt) in points.iter().enumerate() {
+        let d = cumulative[i];
+        if d > start_d && d < end_d {
+            out.push(*pt);
+        }
+    }
+    out.push(sample_at(end_d));
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1645,6 +2250,7 @@ mod tests {
             color: color.into(),
             stroke_width: None,
             filled: false,
+            dashed: false,
         }
     }
 
@@ -1679,6 +2285,8 @@ mod tests {
             to: crate::annotate::Point { x: 28.0, y: 4.0 },
             color: "#10b981".into(),
             stroke_width: None,
+            bidirectional: false,
+            curve_offset: None,
         };
         let rendered = rasterize(&frame, &[arrow]).unwrap();
         assert!(count_matching(&rendered, |px| px[1] > 150 && px[2] > 120) > 0);
@@ -1694,12 +2302,14 @@ mod tests {
 
     #[test]
     fn stroke_width_option_thickens_and_clamps() {
-        let frame = solid(40, 40, [0, 0, 0, 255], 1.0);
+        let frame = solid(80, 80, [0, 0, 0, 255], 1.0);
         let arrow_with = |width: Option<f64>| Annotation::Arrow {
-            from: crate::annotate::Point { x: 4.0, y: 20.0 },
-            to: crate::annotate::Point { x: 36.0, y: 20.0 },
+            from: crate::annotate::Point { x: 8.0, y: 40.0 },
+            to: crate::annotate::Point { x: 72.0, y: 40.0 },
             color: super::super::DEFAULT_COLOR.into(),
             stroke_width: width,
+            bidirectional: false,
+            curve_offset: None,
         };
         let thin = count_matching(&rasterize(&frame, &[arrow_with(None)]).unwrap(), |px| {
             px[0] > 180
@@ -1713,14 +2323,21 @@ mod tests {
             |px| px[0] > 180,
         );
         let clamped = count_matching(
-            &rasterize(&frame, &[arrow_with(Some(8.0))]).unwrap(),
+            &rasterize(&frame, &[arrow_with(Some(24.0))]).unwrap(),
             |px| px[0] > 180,
         );
         assert!(
             medium > thin,
             "width 5 should paint more pixels than default 3"
         );
-        assert_eq!(huge, clamped, "width 50 should clamp to 8");
+        assert_eq!(huge, clamped, "width 50 should clamp to 24");
+
+        // 3x HiDPI 下 2/3/5 三档必须严格区分（6 / 9 / 15），不再被 8px 上限截成相同宽度。
+        let s2 = resolve_stroke(3.0, Some(2.0));
+        let s3 = resolve_stroke(3.0, Some(3.0));
+        let s5 = resolve_stroke(3.0, Some(5.0));
+        assert!((s2 - 6.0).abs() < 1e-4 && (s3 - 9.0).abs() < 1e-4 && (s5 - 15.0).abs() < 1e-4);
+        assert!(s2 < s3 && s3 < s5);
     }
 
     #[test]
@@ -1731,6 +2348,8 @@ mod tests {
             to: crate::annotate::Point { x: 56.0, y: 32.0 },
             color: super::super::DEFAULT_COLOR.into(),
             stroke_width: Some(5.0),
+            bidirectional: false,
+            curve_offset: None,
         };
         let rendered = rasterize(&frame, std::slice::from_ref(&arrow)).unwrap();
         let wide = count_matching(&rendered, |px| px[0] > 180);
@@ -1739,7 +2358,7 @@ mod tests {
         let narrow = count_matching(&rendered_scale1, |px| px[0] > 180);
         assert!(
             wide > narrow,
-            "5.0 at scale 2 should render as clamped 8, thicker than 5 at scale 1"
+            "5.0 at scale 2 should render as 10px, thicker than 5 at scale 1"
         );
     }
 
@@ -1828,6 +2447,7 @@ mod tests {
             color: "#e11d48".into(),
             stroke_width: None,
             filled: false,
+            dashed: false,
         };
         let rendered = rasterize(&frame, &[op]).unwrap();
         let px = |x: u32, y: u32| {
@@ -1857,6 +2477,7 @@ mod tests {
             to: crate::annotate::Point { x: 36.0, y: 20.0 },
             color: "#2563eb".into(),
             stroke_width: Some(3.0),
+            dashed: false,
         };
         let rendered = rasterize(&frame, &[op]).unwrap();
         let px = |x: u32, y: u32| {
@@ -1908,6 +2529,13 @@ mod tests {
             "pen stroke should be fully opaque, got {}",
             opaque.rgba[i]
         );
+        // 荧光笔导出宽度为 2.4x，覆盖像素数必须明显大于同档位画笔。
+        let hi_pixels = count_matching(&rendered, |px| px[0] > 20);
+        let pen_pixels = count_matching(&opaque, |px| px[0] > 20);
+        assert!(
+            hi_pixels > pen_pixels * 2,
+            "highlighter (2.4x) must cover >2x pixels of pen: hi={hi_pixels} pen={pen_pixels}"
+        );
     }
 
     #[test]
@@ -1933,20 +2561,30 @@ mod tests {
     }
 
     #[test]
-    fn number_paints_value_when_font_exists() {
+    fn number_paints_circular_badge_with_stroke_and_centered_digit() {
         if ui_font().is_none() {
             return;
         }
-        let frame = solid(80, 40, [0, 0, 0, 255], 1.0);
+        let frame = solid(80, 80, [0, 0, 0, 255], 1.0);
         let op = Annotation::Number {
-            x: 6.0,
-            y: 4.0,
+            x: 40.0,
+            y: 40.0,
             value: 7,
-            size: 22.0,
+            size: 28.0,
             color: "#2563eb".into(),
         };
         let rendered = rasterize(&frame, &[op]).unwrap();
-        assert!(count_matching(&rendered, |px| px[2] > 180 && px[0] < 90) > 0);
+        // 圆形蓝色底盘 + 白色外描边 + 白色居中数字
+        assert!(
+            count_matching(&rendered, |px| px[2] > 180 && px[0] < 90) > 150,
+            "number badge should paint a solid colored circle"
+        );
+        assert!(
+            count_matching(&rendered, |px| px[0] > 200 && px[1] > 200 && px[2] > 200) > 20,
+            "number badge should paint contrasting white ring and centered digit"
+        );
+        // 远离徽章中心的角落保持纯黑
+        assert_eq!(pixel_at(&rendered, 4, 4), [0, 0, 0, 255]);
     }
 
     #[test]
@@ -2269,6 +2907,7 @@ mod tests {
             text: String::new(),
             size: 18.0,
             color: "#e11d48".into(),
+            tail: None,
         };
         let rendered = rasterize(&frame, &[op]).unwrap();
         let body = pixel_at(&rendered, 40, 24);
@@ -2280,6 +2919,12 @@ mod tests {
         assert!(
             count_matching(&rendered, |px| px[0] > 150 && px[1] < 100) > 0,
             "bubble border should use the annotation color"
+        );
+        // 尾尖开口处底边（x = 16 + 48*0.28 ≈ 29, y = 40）必须保持白色，不能被红色底边描边穿透。
+        let mouth = pixel_at(&rendered, 29, 40);
+        assert!(
+            mouth[0] > 220 && mouth[1] > 220 && mouth[2] > 220,
+            "bubble bottom stroke must leave tail mouth open, got {mouth:?}"
         );
         // 指向尾从主体下缘伸向左下(取三角内部且避开描边线的位置)。
         let tail = pixel_at(&rendered, 24, 42);
@@ -2303,6 +2948,7 @@ mod tests {
             text: text.to_string(),
             size: 18.0,
             color: "#2563eb".into(),
+            tail: None,
         };
         let baseline = rasterize(&frame, &[bubble("")]).unwrap();
         let rendered = rasterize(
@@ -2396,6 +3042,7 @@ mod tests {
             text: String::new(),
             size: 18.0,
             color: "#e11d48".into(),
+            tail: None,
         };
         let rendered = rasterize(&frame, &[op]).unwrap();
         // 归一化后区域为(20,30)-(50,50),主体中心应为白色。
@@ -2455,6 +3102,7 @@ mod tests {
                 text: String::new(),
                 size: 18.0,
                 color: "#e11d48".into(),
+                tail: None,
             },
             Annotation::Sticker {
                 x: 40.0,
@@ -2518,6 +3166,7 @@ mod tests {
             color: "#2563eb".into(),
             stroke_width: None,
             filled: true,
+            dashed: false,
         };
         let rendered_rect = rasterize(&frame, &[filled_rect]).unwrap();
         let center = pixel_at(&rendered_rect, 20, 20);
@@ -2532,6 +3181,7 @@ mod tests {
             color: "#e11d48".into(),
             stroke_width: None,
             filled: true,
+            dashed: false,
         };
         let rendered_ellipse = rasterize(&frame, &[filled_ellipse]).unwrap();
         let center = pixel_at(&rendered_ellipse, 20, 20);
@@ -2557,5 +3207,66 @@ mod tests {
             pad_pixel[0] > 200 && pad_pixel[1] > 200 && pad_pixel[2] > 200,
             "expected light pill behind dark text, got {pad_pixel:?}"
         );
+    }
+
+    #[test]
+    fn bidirectional_curved_arrow_dashed_shapes_and_ruler_rasterize() {
+        let frame = solid(120, 80, [0, 0, 0, 255], 1.0);
+        let straight = Annotation::Arrow {
+            from: Point { x: 10.0, y: 40.0 },
+            to: Point { x: 110.0, y: 40.0 },
+            color: "#e11d48".into(),
+            stroke_width: Some(3.0),
+            bidirectional: false,
+            curve_offset: None,
+        };
+        let curved_bi = Annotation::Arrow {
+            from: Point { x: 10.0, y: 40.0 },
+            to: Point { x: 110.0, y: 40.0 },
+            color: "#e11d48".into(),
+            stroke_width: Some(3.0),
+            bidirectional: true,
+            curve_offset: Some((0.0, -32.0)),
+        };
+        let r_straight = rasterize(&frame, &[straight]).unwrap();
+        let r_curved = rasterize(&frame, &[curved_bi]).unwrap();
+        // 弯曲箭头中点上移至 y ≈ 24，此处应被绘制而直线在此处为黑。
+        assert_eq!(pixel_at(&r_straight, 60, 24), [0, 0, 0, 255]);
+        assert!(pixel_at(&r_curved, 60, 24)[0] > 180);
+
+        let solid_rect = Annotation::Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 100.0,
+            height: 60.0,
+            color: "#2563eb".into(),
+            stroke_width: Some(2.0),
+            filled: false,
+            dashed: false,
+        };
+        let dashed_rect = Annotation::Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 100.0,
+            height: 60.0,
+            color: "#2563eb".into(),
+            stroke_width: Some(2.0),
+            filled: false,
+            dashed: true,
+        };
+        let solid_px = count_matching(&rasterize(&frame, &[solid_rect]).unwrap(), |p| p[2] > 180);
+        let dashed_px = count_matching(&rasterize(&frame, &[dashed_rect]).unwrap(), |p| p[2] > 180);
+        assert!(dashed_px > 20 && dashed_px < solid_px);
+
+        let ruler = Annotation::Ruler {
+            x1: 12.0,
+            y1: 40.0,
+            x2: 108.0,
+            y2: 40.0,
+            color: "#10b981".into(),
+            scale_factor: 2.0,
+        };
+        let r_ruler = rasterize(&frame, &[ruler]).unwrap();
+        assert!(count_matching(&r_ruler, |p| p[1] > 140) > 100);
     }
 }

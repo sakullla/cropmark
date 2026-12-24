@@ -1379,6 +1379,8 @@ pub struct Composer {
     previous_style_bounds: RefCell<Option<IntRect>>,
     /// 窗口模式上一帧的视觉包围盒（用于增量脏矩形擦除与跨模式切换零残影）。
     previous_window_bounds: RefCell<Option<IntRect>>,
+    /// 上一帧是否处于像素标尺或选定态独立取色模式（退出时触发整帧刷新消除残影）。
+    previous_probe_active: std::cell::Cell<bool>,
     /// 整帧工作区(Fullscreen):不铺暗幕、不挖洞、不画裁剪手柄/徽标,只在
     /// 原图上叠加即时标注与动作条(ADR-2 / Web 工作区 `fixed` 同构)。
     workspace_fixed: bool,
@@ -1675,8 +1677,36 @@ impl Composer {
             annotation_cache: RefCell::new(None),
             previous_style_bounds: RefCell::new(None),
             previous_window_bounds: RefCell::new(None),
+            previous_probe_active: std::cell::Cell::new(false),
             workspace_fixed: false,
         })
+    }
+
+    /// R3: 计算选区像素标尺当前读数（手动拉线优先，否则取光标四向高对比边缘自动间距）。
+    pub fn ruler_readout(
+        &self,
+        cursor: (i32, i32),
+        line: Option<((i32, i32), (i32, i32))>,
+        scale: f32,
+    ) -> Option<String> {
+        let sf = f64::from(scale.max(1.0));
+        if let Some((a, b)) = line {
+            let dx = f64::from(b.0 - a.0);
+            let dy = f64::from(b.1 - a.1);
+            if dx.hypot(dy) >= 1.0 {
+                return Some(crate::annotate::format_ruler_label(dx, dy, sf));
+            }
+        }
+        let edges = crate::annotate::measure_contrast_edges(
+            &self.original,
+            self.width,
+            self.height,
+            cursor.0,
+            cursor.1,
+        )?;
+        let w = crate::annotate::format_ruler_label(f64::from(edges.horizontal_px()), 0.0, sf);
+        let h = crate::annotate::format_ruler_label(0.0, f64::from(edges.vertical_px()), sf);
+        Some(format!("{w} × {h}"))
     }
 
     /// 离屏渲染使用指定的主题。
@@ -3025,6 +3055,18 @@ impl Composer {
     ) -> IntRect {
         let screen = (self.width as i32, self.height as i32);
         let shadow_pad = panel_shadow_pad(self.metrics.scale);
+        let probe_active = overlay.ruler_active || overlay.eyedropper_active;
+        let prev_probe = self.previous_probe_active.replace(probe_active);
+        if probe_active || prev_probe {
+            let full = IntRect {
+                x: 0,
+                y: 0,
+                width: screen.0,
+                height: screen.1,
+            };
+            self.compose_into_inner(scene, Some(overlay), out, None);
+            return full;
+        }
         let annotating = overlay.draft.is_some() || overlay.text.is_some();
         let prev_window = self.previous_window_bounds.replace(None);
         let mut dirty = self.dirty_rect(scene, Some(overlay), prev, screen, annotating);
@@ -3212,13 +3254,190 @@ impl Composer {
         if scene.menu_open {
             self.draw_menu(out, w, h, scene, overlay);
         }
-        if magnifier_visible(scene) && !self.workspace_fixed {
+        let force_magnifier =
+            overlay.is_some_and(|o| o.eyedropper_active) && scene.cursor_valid && scene.flags.magnifier;
+        if (magnifier_visible(scene) && !self.workspace_fixed) || force_magnifier {
             self.draw_magnifier(out, w, h, scene.cursor, scene.color_format);
+        }
+        if let Some(ov) = overlay {
+            if ov.ruler_active && scene.cursor_valid {
+                self.draw_pixel_ruler(out, scene, ov);
+            }
         }
         if !scene.more_open {
             if let Some((action, rect)) = self.hovered_icon(scene, overlay, w, h) {
                 self.draw_hover_tooltip(out, w, h, action, rect);
             }
+        }
+    }
+
+    /// R3: 在选区覆盖层绘制像素标尺（手动拉线或四向对比度边缘自动测距 + 物理/逻辑读数胶囊）。
+    fn draw_pixel_ruler(&self, out: &mut [u8], scene: &Scene, overlay: &AnnotationOverlay) {
+        let (w, h) = (self.width, self.height);
+        let sf = f64::from(self.scale.max(1.0));
+        let accent = self.palette.accent.to_array();
+        if let Some((a, b)) = overlay.ruler_line {
+            let dx = f64::from(b.0 - a.0);
+            let dy = f64::from(b.1 - a.1);
+            if dx.hypot(dy) >= 2.0 {
+                let hex = format!("#{:02x}{:02x}{:02x}", accent[0], accent[1], accent[2]);
+                let op = crate::annotate::Annotation::Ruler {
+                    x1: f64::from(a.0),
+                    y1: f64::from(a.1),
+                    x2: f64::from(b.0),
+                    y2: f64::from(b.1),
+                    color: hex,
+                    scale_factor: sf,
+                };
+                let _ = crate::annotate::raster::apply_annotation(out, w, h, sf, &op);
+                return;
+            }
+        }
+        let Some(edges) = crate::annotate::measure_contrast_edges(
+            &self.original,
+            w,
+            h,
+            scene.cursor.0,
+            scene.cursor.1,
+        ) else {
+            return;
+        };
+        let tick = (6.0 * self.scale.max(1.0)).round() as i32;
+        let thick = (2.0 * self.scale.max(1.0)).round().max(2.0) as i32;
+        let line_color = [accent[0], accent[1], accent[2], 255];
+        let pill_bg = [17, 24, 39, 230];
+        let pill_fg = [255, 255, 255, 255];
+        let font_size = (12.0 * self.scale.max(1.0)).clamp(11.0, 28.0);
+        let pad_x = (6.0 * self.scale.max(1.0)).round() as i32;
+        let pad_y = (3.0 * self.scale.max(1.0)).round() as i32;
+
+        // 水平标尺
+        if edges.horizontal_px() >= 2 {
+            fill_rect(
+                out,
+                w,
+                h,
+                IntRect {
+                    x: edges.left_x,
+                    y: edges.origin_y - thick / 2,
+                    width: edges.right_x - edges.left_x + 1,
+                    height: thick,
+                },
+                line_color,
+            );
+            for end_x in [edges.left_x, edges.right_x] {
+                fill_rect(
+                    out,
+                    w,
+                    h,
+                    IntRect {
+                        x: end_x - thick / 2,
+                        y: edges.origin_y - tick,
+                        width: thick,
+                        height: tick * 2 + 1,
+                    },
+                    line_color,
+                );
+            }
+            let label = crate::annotate::format_ruler_label(
+                f64::from(edges.horizontal_px()),
+                0.0,
+                sf,
+            );
+            let tw = text::measure_width(&label, font_size).unwrap_or(48.0).ceil() as i32;
+            let th = text::line_height(font_size).ceil() as i32;
+            let pill_w = tw + pad_x * 2;
+            let pill_h = th + pad_y * 2;
+            let px = ((edges.left_x + edges.right_x) / 2 - pill_w / 2)
+                .clamp(2, (w as i32 - pill_w - 2).max(2));
+            let py = (edges.origin_y - pill_h - tick - 2)
+                .clamp(2, (h as i32 - pill_h - 2).max(2));
+            fill_rect(
+                out,
+                w,
+                h,
+                IntRect {
+                    x: px,
+                    y: py,
+                    width: pill_w,
+                    height: pill_h,
+                },
+                pill_bg,
+            );
+            text::draw_text(
+                out,
+                w,
+                h,
+                (px + pad_x) as f32,
+                (py + pad_y) as f32,
+                &label,
+                font_size,
+                pill_fg,
+            );
+        }
+
+        // 垂直标尺
+        if edges.vertical_px() >= 2 {
+            fill_rect(
+                out,
+                w,
+                h,
+                IntRect {
+                    x: edges.origin_x - thick / 2,
+                    y: edges.top_y,
+                    width: thick,
+                    height: edges.bottom_y - edges.top_y + 1,
+                },
+                line_color,
+            );
+            for end_y in [edges.top_y, edges.bottom_y] {
+                fill_rect(
+                    out,
+                    w,
+                    h,
+                    IntRect {
+                        x: edges.origin_x - tick,
+                        y: end_y - thick / 2,
+                        width: tick * 2 + 1,
+                        height: thick,
+                    },
+                    line_color,
+                );
+            }
+            let label = crate::annotate::format_ruler_label(
+                0.0,
+                f64::from(edges.vertical_px()),
+                sf,
+            );
+            let tw = text::measure_width(&label, font_size).unwrap_or(48.0).ceil() as i32;
+            let th = text::line_height(font_size).ceil() as i32;
+            let pill_w = tw + pad_x * 2;
+            let pill_h = th + pad_y * 2;
+            let px = (edges.origin_x + tick + 4).clamp(2, (w as i32 - pill_w - 2).max(2));
+            let py = ((edges.top_y + edges.bottom_y) / 2 - pill_h / 2)
+                .clamp(2, (h as i32 - pill_h - 2).max(2));
+            fill_rect(
+                out,
+                w,
+                h,
+                IntRect {
+                    x: px,
+                    y: py,
+                    width: pill_w,
+                    height: pill_h,
+                },
+                pill_bg,
+            );
+            text::draw_text(
+                out,
+                w,
+                h,
+                (px + pad_x) as f32,
+                (py + pad_y) as f32,
+                &label,
+                font_size,
+                pill_fg,
+            );
         }
     }
 
@@ -6365,6 +6584,9 @@ mod tests {
             spotlight_dim: 0.55,
             sticker_id: "",
             erase_color: None,
+            ruler_active: false,
+            ruler_line: None,
+            eyedropper_active: false,
         }
     }
 
@@ -6391,6 +6613,7 @@ mod tests {
                 color: "#e11d48".into(),
                 stroke_width: Some(4.0),
                 filled: false,
+                dashed: false,
             }];
             let overlay = annotation_overlay(&annotations, None, None, 1);
             let mut output = frame.rgba.clone();
@@ -6501,6 +6724,7 @@ mod tests {
                 color: "#e11d48".into(),
                 stroke_width: None,
                 filled: false,
+                dashed: false,
             },
             Annotation::Ellipse {
                 x: 40.0,
@@ -6510,6 +6734,7 @@ mod tests {
                 color: "#2563eb".into(),
                 stroke_width: Some(3.0),
                 filled: false,
+                dashed: false,
             },
             Annotation::Mosaic {
                 x: 60.0,
@@ -6579,6 +6804,7 @@ mod tests {
             color: "#e11d48".into(),
             stroke_width: Some(4.0),
             filled: false,
+            dashed: false,
         }];
         let read = |bytes: &[u8], x: i32, y: i32| {
             let i = ((y as u32 * w + x as u32) * 4) as usize;
@@ -6679,6 +6905,7 @@ mod tests {
             color: "#e11d48".into(),
             stroke_width: None,
             filled: false,
+            dashed: false,
         };
         let with_draft = composer
             .compose_with_overlay(&scene, &annotation_overlay(&empty, Some(&draft), None, 0));
@@ -7994,6 +8221,7 @@ mod tests {
             color: "#e11d48".into(),
             stroke_width: Some(4.0),
             filled: false,
+            dashed: false,
         }];
         let overlay = annotation_overlay(&annotations, None, None, 1);
         let flags = no_magnifier_flags();

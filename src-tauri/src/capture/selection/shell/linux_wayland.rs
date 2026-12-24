@@ -615,6 +615,16 @@ impl WaylandShell {
             }
             SelectionAction::CopyColor => {
                 let cursor = self.engine.cursor();
+                if self.engine.ruler_active() {
+                    if let Some(readout) = self.composer.ruler_readout(
+                        cursor,
+                        self.engine.ruler_line(),
+                        self.engine.scale(),
+                    ) {
+                        (self.hooks.copy_color)(&readout, &readout);
+                    }
+                    return;
+                }
                 let pixel = self.composer.sample(cursor.0, cursor.1);
                 let formatted = composer::format_color(pixel, self.engine.color_format());
                 (self.hooks.copy_color)(&formatted, &formatted);
@@ -752,6 +762,10 @@ impl WaylandShell {
                     | LogicalKey::Mode(_)
                     | LogicalKey::CopyColor
                     | LogicalKey::CycleColorFormat
+                    | LogicalKey::ToggleRuler
+                    | LogicalKey::ToggleEyedropper
+                    | LogicalKey::HistoryPrev
+                    | LogicalKey::HistoryNext
                     | LogicalKey::Space
             )
         {

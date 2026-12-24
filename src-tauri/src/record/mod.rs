@@ -1769,6 +1769,7 @@ mod tests {
             color: "#e11d48".into(),
             stroke_width: Some(8.0),
             filled: false,
+            dashed: false,
         }]);
         // 等待标注后的帧写入。
         let before = session.status().frame_count;

@@ -91,10 +91,14 @@ use crate::capture::snap::{FrameSnap, SnapContext};
 
 // macOS Carbon 键码(HIToolbox/Events.h,kVK_*;与键盘布局无关的物理键位)。
 const KC_ANSI_C: u16 = 0x08;
+const KC_ANSI_D: u16 = 0x02;
 const KC_ANSI_F: u16 = 0x03;
+const KC_ANSI_U: u16 = 0x20;
 const KC_ANSI_V: u16 = 0x09;
 const KC_ANSI_Z: u16 = 0x06;
 const KC_ANSI_Y: u16 = 0x10;
+const KC_ANSI_COMMA: u16 = 0x2B;
+const KC_ANSI_PERIOD: u16 = 0x2F;
 const KC_DELETE: u16 = 0x33;
 const KC_TAB: u16 = 0x30;
 const KC_SPACE: u16 = 0x31;
@@ -2118,6 +2122,16 @@ fn quiet_action_for(action: SelectionAction) -> Option<QuietAction> {
 /// C 键取色:按引擎光标与当前激活色值格式（HEX/RGB/HSL）采样并触发反馈。
 fn copy_color_value(state: &mut ShellState) {
     let cursor = state.canvas.engine.cursor();
+    if state.canvas.engine.ruler_active() {
+        if let Some(readout) = state.canvas.composer.ruler_readout(
+            cursor,
+            state.canvas.engine.ruler_line(),
+            state.canvas.engine.scale(),
+        ) {
+            (state.hooks.copy_color)(&readout, &readout);
+        }
+        return;
+    }
     let pixel = state.canvas.composer.sample(cursor.0, cursor.1);
     let formatted = composer::format_color(pixel, state.canvas.engine.color_format());
     (state.hooks.copy_color)(&formatted, &formatted);
@@ -2170,7 +2184,11 @@ fn map_key_code(code: u16) -> Option<LogicalKey> {
         KC_RIGHT => Some(LogicalKey::ArrowRight),
         KC_DOWN => Some(LogicalKey::ArrowDown),
         KC_ANSI_C => Some(LogicalKey::CopyColor),
+        KC_ANSI_D => Some(LogicalKey::ToggleEyedropper),
         KC_ANSI_F => Some(LogicalKey::CycleColorFormat),
+        KC_ANSI_U => Some(LogicalKey::ToggleRuler),
+        KC_ANSI_COMMA => Some(LogicalKey::HistoryPrev),
+        KC_ANSI_PERIOD => Some(LogicalKey::HistoryNext),
         // 文本编辑的退格/删除(非编辑态下引擎忽略)。
         KC_DELETE | KC_FORWARD_DELETE => Some(LogicalKey::Delete),
         // R5 注册表:工具快捷键(A/R/E/H/M/T/N/S/G/K/X)进入标注模式并选工具;
@@ -2233,6 +2251,10 @@ fn handle_shortcut_key(view: &SelectionView, event: &NSEvent) {
                     | LogicalKey::Mode(_)
                     | LogicalKey::CopyColor
                     | LogicalKey::CycleColorFormat
+                    | LogicalKey::ToggleRuler
+                    | LogicalKey::ToggleEyedropper
+                    | LogicalKey::HistoryPrev
+                    | LogicalKey::HistoryNext
                     | LogicalKey::Space
             )
         {

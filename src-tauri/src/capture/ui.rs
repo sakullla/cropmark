@@ -601,6 +601,8 @@ mod tests {
             to: Point { x: 9.0, y: 8.0 },
             color: "#e11d48".into(),
             stroke_width: None,
+            bidirectional: false,
+            curve_offset: None,
         }];
         let payload = preview_payload(&frame, &png, PreviewCopyState::Copied, &annotations);
         let (_, json, png_bytes) = payload_parts(&payload.bytes);
@@ -923,6 +925,7 @@ mod tests {
             color: "#e11d48".into(),
             stroke_width: None,
             filled: false,
+            dashed: false,
         }];
         let json = serde_json::to_value(&payload).expect("payload serializes");
         assert_eq!(json["fixed"], serde_json::json!(true));

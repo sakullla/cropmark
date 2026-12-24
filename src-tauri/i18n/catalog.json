@@ -1835,6 +1835,14 @@
     "zh-CN": "标注",
     "en": "Annotation"
   },
+  "preview.tool.select_title": {
+    "zh-CN": "选择 (V)",
+    "en": "Select (V)"
+  },
+  "preview.tool.select": {
+    "zh-CN": "选择",
+    "en": "Select"
+  },
   "preview.tool.arrow_title": {
     "zh-CN": "箭头 (A)",
     "en": "Arrow (A)"
@@ -1958,6 +1966,86 @@
   "preview.tool.erase": {
     "zh-CN": "内容擦除",
     "en": "Erase content"
+  },
+  "preview.tool.eyedropper_title": {
+    "zh-CN": "取色器 (D)",
+    "en": "Eyedropper (D)"
+  },
+  "preview.tool.eyedropper": {
+    "zh-CN": "取色",
+    "en": "Eyedropper"
+  },
+  "preview.tool.ruler_title": {
+    "zh-CN": "像素标尺 (U)",
+    "en": "Pixel ruler (U)"
+  },
+  "preview.tool.ruler": {
+    "zh-CN": "标尺",
+    "en": "Ruler"
+  },
+  "preview.style.bidirectional": {
+    "zh-CN": "双向",
+    "en": "Bidirectional"
+  },
+  "preview.style.straighten": {
+    "zh-CN": "直线",
+    "en": "Straighten"
+  },
+  "preview.style.dashed": {
+    "zh-CN": "点线",
+    "en": "Dashed"
+  },
+  "preview.style.bring_to_front": {
+    "zh-CN": "最前",
+    "en": "Bring to front"
+  },
+  "preview.style.bring_forward": {
+    "zh-CN": "上移",
+    "en": "Bring forward"
+  },
+  "preview.style.send_backward": {
+    "zh-CN": "下移",
+    "en": "Send backward"
+  },
+  "preview.style.send_to_back": {
+    "zh-CN": "最后",
+    "en": "Send to back"
+  },
+  "preview.ruler.copy": {
+    "zh-CN": "复制尺寸",
+    "en": "Copy size"
+  },
+  "preview.note.select_hint": {
+    "zh-CN": "点击选中标注，拖动移动，按住 Alt 拖动复制",
+    "en": "Click to select, drag to move, Alt+drag to duplicate"
+  },
+  "preview.note.eyedropper_hint": {
+    "zh-CN": "点击复制色值，按 F 切换 HEX / RGB / HSL",
+    "en": "Click to copy color, press F to cycle HEX / RGB / HSL"
+  },
+  "preview.note.ruler_hint": {
+    "zh-CN": "悬停自动测距，拖动生成标尺标注，点击复制尺寸",
+    "en": "Hover to auto-measure, drag to place ruler, click to copy size"
+  },
+  "preview.note.color_copied": {
+    "zh-CN": "已复制色值",
+    "en": "Color copied"
+  },
+  "preview.note.ruler_copied": {
+    "zh-CN": "已复制尺寸",
+    "en": "Measurement copied"
+  },
+  "selection.action.ruler": {
+    "zh-CN": "标尺",
+    "en": "Ruler"
+  },
+  "selection.action.eyedropper": {
+    "zh-CN": "取色",
+    "en": "Color"
+  },
+  "selection.notice.ruler_copied": {
+    "zh-CN": "已复制尺寸",
+    "en": "Size copied"
   },
   "preview.tool.undo_title": {
     "zh-CN": "撤销 (Ctrl+Z)",
@@ -2284,8 +2372,8 @@
     "en": "Crop"
   },
   "preview.action.crop_title": {
-    "zh-CN": "裁剪 (V)：拖选要保留的区域，Enter 或确认按钮完成",
-    "en": "Crop (V): drag the area to keep, then Enter or the Crop button"
+    "zh-CN": "裁剪 (Shift+C)：拖选要保留的区域，Enter 或确认按钮完成",
+    "en": "Crop (Shift+C): drag the area to keep, then Enter or the Crop button"
   },
   "preview.crop.hint": {
     "zh-CN": "拖选要保留的区域 · Enter 或点「确认裁剪」提交 · Esc 取消",
