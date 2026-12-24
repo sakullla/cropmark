@@ -2235,7 +2235,7 @@ fn menu_button(
         PinCommand::QuickSave => (
             "down",
             Some(if cfg!(target_os = "macos") {
-                "⌘⇧S"
+                "⌘Shift+S"
             } else {
                 "Ctrl+Shift+S"
             }),

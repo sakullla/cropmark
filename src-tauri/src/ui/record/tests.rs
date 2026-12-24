@@ -608,17 +608,25 @@ fn recording_bar_toggles_click_highlight_and_keystrokes_mid_session() {
     let mut harness = make_harness(view);
     harness.run();
 
+    let clicks_supported = crate::record::input_overlay::clicks_supported();
+    let keys_supported = crate::record::input_overlay::keystrokes_supported();
     harness.get_by_label(&i18n::t("record.bar.clicks")).click();
     harness.get_by_label(&i18n::t("record.bar.keys")).click();
     harness.run();
-    assert!(harness
-        .state()
-        .1
-        .contains(&RecordCommand::SetHighlightClicks(true)));
-    assert!(harness
-        .state()
-        .1
-        .contains(&RecordCommand::SetShowKeystrokes(true)));
+    assert_eq!(
+        harness
+            .state()
+            .1
+            .contains(&RecordCommand::SetHighlightClicks(true)),
+        clicks_supported
+    );
+    assert_eq!(
+        harness
+            .state()
+            .1
+            .contains(&RecordCommand::SetShowKeystrokes(true)),
+        keys_supported
+    );
 }
 
 fn seeded_annotation() -> crate::annotate::Annotation {

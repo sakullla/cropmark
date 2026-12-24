@@ -371,7 +371,7 @@ fn platform_clipboard_file_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     while std::time::Instant::now() < deadline {
         if let Ok(Some(x11rb::protocol::Event::SelectionNotify(ev))) = conn.poll_for_event() {
-            if ev.property != AtomEnum::NONE.into() {
+            if ev.property != u32::from(AtomEnum::NONE) {
                 if let Ok(cookie) = conn.get_property(true, win, prop, AtomEnum::ANY, 0, 65536) {
                     if let Ok(reply) = cookie.reply() {
                         if let Ok(text) = std::str::from_utf8(&reply.value) {
