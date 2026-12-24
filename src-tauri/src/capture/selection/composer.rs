@@ -292,6 +292,191 @@ impl From<PhysicalRect> for IntRect {
     }
 }
 
+/// 将 `compose_into_dirty*` 返回的冻结帧坐标脏矩形精确映射到 Wayland 表面坐标：
+/// 表面像素 `(x, y)` 按 `fx = floor(x * fw / sw)`、`fy = floor(y * fh / sh)` 采样，
+/// 故所有采样到 `[fx0, fx1) × [fy0, fy1)` 的表面像素恰好构成
+/// `[ceil(fx0 * sw / fw), ceil(fx1 * sw / fw)) × [ceil(fy0 * sh / fh), ceil(fy1 * sh / fh))`。
+#[cfg(any(test, target_os = "linux"))]
+pub fn map_frame_dirty_to_surface(
+    frame_dirty: IntRect,
+    frame_size: (u32, u32),
+    surface_size: (u32, u32),
+) -> IntRect {
+    let (fw, fh) = frame_size;
+    let (sw, sh) = surface_size;
+    if fw == 0 || fh == 0 || sw == 0 || sh == 0 {
+        return IntRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    let clamped = frame_dirty.clamp_to((fw as i32, fh as i32));
+    if clamped.is_empty() {
+        return IntRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    if fw == sw && fh == sh {
+        return clamped;
+    }
+    let ceil_div = |num: u64, den: u64| -> u64 { num.saturating_add(den - 1) / den };
+    let sx0 = ceil_div(clamped.x as u64 * u64::from(sw), u64::from(fw)).min(u64::from(sw)) as i32;
+    let sx1 =
+        ceil_div(clamped.right() as u64 * u64::from(sw), u64::from(fw)).min(u64::from(sw)) as i32;
+    let sy0 = ceil_div(clamped.y as u64 * u64::from(sh), u64::from(fh)).min(u64::from(sh)) as i32;
+    let sy1 =
+        ceil_div(clamped.bottom() as u64 * u64::from(sh), u64::from(fh)).min(u64::from(sh)) as i32;
+    IntRect {
+        x: sx0,
+        y: sy0,
+        width: (sx1 - sx0).max(0),
+        height: (sy1 - sy0).max(0),
+    }
+}
+
+/// 推导本次 Wayland 呈现所需的表面坐标脏矩形：首帧或表面尺寸变化时强制全量刷新。
+#[cfg(any(test, target_os = "linux"))]
+pub fn plan_surface_dirty_rect(
+    frame_dirty: IntRect,
+    frame_size: (u32, u32),
+    surface_size: (u32, u32),
+    force_full: bool,
+) -> IntRect {
+    let (sw, sh) = surface_size;
+    if sw == 0 || sh == 0 {
+        return IntRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    if force_full {
+        return IntRect {
+            x: 0,
+            y: 0,
+            width: sw as i32,
+            height: sh as i32,
+        };
+    }
+    map_frame_dirty_to_surface(frame_dirty, frame_size, surface_size)
+}
+
+/// 仅将 `surface_dirty` 内的冻结帧 RGBA 像素按 Wayland `Argb8888`（小端 BGRA 字节序）
+/// 增量打包到持久化表面缓冲中，避免高分屏每帧全屏扫描。
+#[cfg(any(test, target_os = "linux"))]
+pub fn pack_rgba_to_argb8888_rect(
+    src_rgba: &[u8],
+    frame_size: (u32, u32),
+    dst_bgra: &mut [u8],
+    surface_size: (u32, u32),
+    surface_dirty: IntRect,
+) {
+    let (fw, fh) = frame_size;
+    let (sw, sh) = surface_size;
+    if fw == 0 || fh == 0 || sw == 0 || sh == 0 {
+        return;
+    }
+    let Some(src_expected) = (fw as usize)
+        .checked_mul(fh as usize)
+        .and_then(|p| p.checked_mul(4))
+    else {
+        return;
+    };
+    let Some(dst_expected) = (sw as usize)
+        .checked_mul(sh as usize)
+        .and_then(|p| p.checked_mul(4))
+    else {
+        return;
+    };
+    if src_rgba.len() < src_expected || dst_bgra.len() < dst_expected {
+        return;
+    }
+    let rect = surface_dirty.clamp_to((sw as i32, sh as i32));
+    if rect.is_empty() {
+        return;
+    }
+    let x0 = rect.x as usize;
+    let x1 = rect.right() as usize;
+    let y0 = rect.y as usize;
+    let y1 = rect.bottom() as usize;
+    let sw_usize = sw as usize;
+    let fw_usize = fw as usize;
+
+    if fw == sw && fh == sh {
+        for y in y0..y1 {
+            let row_start = (y * sw_usize + x0) * 4;
+            let row_end = (y * sw_usize + x1) * 4;
+            let src_row = &src_rgba[row_start..row_end];
+            let dst_row = &mut dst_bgra[row_start..row_end];
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+        }
+        return;
+    }
+
+    for y in y0..y1 {
+        let fy = ((y as u64) * u64::from(fh) / u64::from(sh)) as usize;
+        let src_row_off = fy * fw_usize;
+        let dst_row_off = y * sw_usize;
+        for x in x0..x1 {
+            let fx = ((x as u64) * u64::from(fw) / u64::from(sw)) as usize;
+            let src = (src_row_off + fx) * 4;
+            let dst = (dst_row_off + x) * 4;
+            dst_bgra[dst] = src_rgba[src + 2];
+            dst_bgra[dst + 1] = src_rgba[src + 1];
+            dst_bgra[dst + 2] = src_rgba[src];
+            dst_bgra[dst + 3] = src_rgba[src + 3];
+        }
+    }
+}
+
+/// 仅按脏矩形行块将持久化 BGRA 表面像素复制到可复用的 `wl_shm` 缓冲中。
+#[cfg(any(test, target_os = "linux"))]
+pub fn copy_surface_rect(
+    src_bgra: &[u8],
+    dst_bgra: &mut [u8],
+    surface_size: (u32, u32),
+    surface_dirty: IntRect,
+) {
+    let (sw, sh) = surface_size;
+    if sw == 0 || sh == 0 {
+        return;
+    }
+    let Some(expected) = (sw as usize)
+        .checked_mul(sh as usize)
+        .and_then(|p| p.checked_mul(4))
+    else {
+        return;
+    };
+    if src_bgra.len() < expected || dst_bgra.len() < expected {
+        return;
+    }
+    let rect = surface_dirty.clamp_to((sw as i32, sh as i32));
+    if rect.is_empty() {
+        return;
+    }
+    let x0 = rect.x as usize;
+    let x1 = rect.right() as usize;
+    let y0 = rect.y as usize;
+    let y1 = rect.bottom() as usize;
+    let sw_usize = sw as usize;
+    for y in y0..y1 {
+        let start = (y * sw_usize + x0) * 4;
+        let end = (y * sw_usize + x1) * 4;
+        dst_bgra[start..end].copy_from_slice(&src_bgra[start..end]);
+    }
+}
+
 pub fn action_label(action: SelectionAction) -> String {
     i18n::t(match action {
         SelectionAction::Copy => "selection.action.copy",
@@ -10238,5 +10423,326 @@ mod tests {
         {
             assert!(label.contains(&i18n::t("selection.snap.window")));
         }
+    }
+
+    #[test]
+    fn wayland_dirty_rect_mapping_matches_exact_sampled_pixels_across_scales() {
+        // 1:1 透传与越界钳制。
+        assert_eq!(
+            map_frame_dirty_to_surface(
+                IntRect {
+                    x: 12,
+                    y: 34,
+                    width: 56,
+                    height: 78,
+                },
+                (1920, 1080),
+                (1920, 1080)
+            ),
+            IntRect {
+                x: 12,
+                y: 34,
+                width: 56,
+                height: 78,
+            }
+        );
+        assert_eq!(
+            map_frame_dirty_to_surface(
+                IntRect {
+                    x: -10,
+                    y: -5,
+                    width: 20,
+                    height: 15,
+                },
+                (100, 80),
+                (100, 80)
+            ),
+            IntRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            }
+        );
+        // 空脏区或零尺寸返回空矩形。
+        assert!(map_frame_dirty_to_surface(
+            IntRect {
+                x: 5,
+                y: 5,
+                width: 0,
+                height: 10,
+            },
+            (100, 100),
+            (50, 50)
+        )
+        .is_empty());
+        assert!(map_frame_dirty_to_surface(
+            IntRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            (0, 100),
+            (50, 50)
+        )
+        .is_empty());
+
+        // 首帧/尺寸变化强制全量刷新。
+        assert_eq!(
+            plan_surface_dirty_rect(
+                IntRect {
+                    x: 4,
+                    y: 4,
+                    width: 2,
+                    height: 2,
+                },
+                (100, 80),
+                (50, 40),
+                true
+            ),
+            IntRect {
+                x: 0,
+                y: 0,
+                width: 50,
+                height: 40,
+            }
+        );
+
+        // 穷举降采样/升采样/非整数比例，验证映射出的表面矩形与实际采样到脏帧像素的集合完全一致。
+        for &(frame_size, surface_size) in &[
+            ((8u32, 6u32), (4u32, 3u32)),
+            ((7, 5), (4, 3)),
+            ((3, 4), (7, 9)),
+            ((5, 5), (5, 5)),
+        ] {
+            let (fw, fh) = frame_size;
+            let (sw, sh) = surface_size;
+            for fx0 in 0..fw as i32 {
+                for fx1 in (fx0 + 1)..=fw as i32 {
+                    for fy0 in 0..fh as i32 {
+                        for fy1 in (fy0 + 1)..=fh as i32 {
+                            let dirty = IntRect {
+                                x: fx0,
+                                y: fy0,
+                                width: fx1 - fx0,
+                                height: fy1 - fy0,
+                            };
+                            let mapped = map_frame_dirty_to_surface(dirty, frame_size, surface_size);
+                            for sy in 0..sh as i32 {
+                                let fy = (u64::from(sy as u32) * u64::from(fh) / u64::from(sh))
+                                    as i32;
+                                for sx in 0..sw as i32 {
+                                    let fx = (u64::from(sx as u32) * u64::from(fw) / u64::from(sw))
+                                        as i32;
+                                    let sampled_dirty = dirty.contains(fx, fy);
+                                    assert_eq!(
+                                        mapped.contains(sx, sy),
+                                        sampled_dirty,
+                                        "mismatch at surface ({sx},{sy}) -> frame ({fx},{fy}) for dirty {dirty:?} ({frame_size:?} -> {surface_size:?}), mapped={mapped:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wayland_incremental_repack_touches_only_dirty_rect_and_matches_full_repack() {
+        for &(frame_size, surface_size, frame_dirty) in &[
+            (
+                (16u32, 12u32),
+                (16u32, 12u32),
+                IntRect {
+                    x: 4,
+                    y: 3,
+                    width: 6,
+                    height: 5,
+                },
+            ),
+            (
+                (16u32, 12u32),
+                (10u32, 8u32),
+                IntRect {
+                    x: 3,
+                    y: 2,
+                    width: 7,
+                    height: 6,
+                },
+            ),
+            (
+                (8u32, 6u32),
+                (15u32, 11u32),
+                IntRect {
+                    x: 2,
+                    y: 1,
+                    width: 3,
+                    height: 3,
+                },
+            ),
+        ] {
+            let (fw, fh) = frame_size;
+            let (sw, sh) = surface_size;
+            let mut frame_rgba = vec![0u8; fw as usize * fh as usize * 4];
+            for y in 0..fh {
+                for x in 0..fw {
+                    let i = ((y * fw + x) * 4) as usize;
+                    frame_rgba[i] = (x * 13) as u8;
+                    frame_rgba[i + 1] = (y * 19) as u8;
+                    frame_rgba[i + 2] = ((x + y) * 7) as u8;
+                    frame_rgba[i + 3] = 255;
+                }
+            }
+
+            let full_surface = plan_surface_dirty_rect(frame_dirty, frame_size, surface_size, true);
+            let mut present_bgra = vec![0u8; sw as usize * sh as usize * 4];
+            pack_rgba_to_argb8888_rect(
+                &frame_rgba,
+                frame_size,
+                &mut present_bgra,
+                surface_size,
+                full_surface,
+            );
+            let mut shm_canvas = present_bgra.clone();
+
+            // 仅修改 frame_dirty 内的帧像素。
+            for y in frame_dirty.y..frame_dirty.bottom() {
+                for x in frame_dirty.x..frame_dirty.right() {
+                    let i = ((y as u32 * fw + x as u32) * 4) as usize;
+                    frame_rgba[i] = 220;
+                    frame_rgba[i + 1] = 110;
+                    frame_rgba[i + 2] = 45;
+                    frame_rgba[i + 3] = 250;
+                }
+            }
+
+            // 1) 哨兵测试：向脏矩形外写入哨兵字节，证明增量打包与局部复制绝不扫脏区外像素。
+            let surface_dirty =
+                plan_surface_dirty_rect(frame_dirty, frame_size, surface_size, false);
+            assert!(!surface_dirty.is_empty());
+            let mut sentinel_bgra = vec![0xAAu8; sw as usize * sh as usize * 4];
+            let mut sentinel_shm = vec![0x55u8; sw as usize * sh as usize * 4];
+            pack_rgba_to_argb8888_rect(
+                &frame_rgba,
+                frame_size,
+                &mut sentinel_bgra,
+                surface_size,
+                surface_dirty,
+            );
+            copy_surface_rect(&sentinel_bgra, &mut sentinel_shm, surface_size, surface_dirty);
+            for sy in 0..sh as i32 {
+                for sx in 0..sw as i32 {
+                    let idx = ((sy as u32 * sw + sx as u32) * 4) as usize;
+                    if !surface_dirty.contains(sx, sy) {
+                        assert_eq!(&sentinel_bgra[idx..idx + 4], &[0xAA; 4]);
+                        assert_eq!(&sentinel_shm[idx..idx + 4], &[0x55; 4]);
+                    } else {
+                        assert_eq!(&sentinel_shm[idx..idx + 4], &sentinel_bgra[idx..idx + 4]);
+                    }
+                }
+            }
+
+            // 2) 等价性测试：增量更新结果必须与整帧全量重打包逐字节一致。
+            pack_rgba_to_argb8888_rect(
+                &frame_rgba,
+                frame_size,
+                &mut present_bgra,
+                surface_size,
+                surface_dirty,
+            );
+            copy_surface_rect(&present_bgra, &mut shm_canvas, surface_size, surface_dirty);
+
+            let mut expected_full = vec![0u8; sw as usize * sh as usize * 4];
+            pack_rgba_to_argb8888_rect(
+                &frame_rgba,
+                frame_size,
+                &mut expected_full,
+                surface_size,
+                full_surface,
+            );
+            assert_eq!(present_bgra, expected_full);
+            assert_eq!(shm_canvas, expected_full);
+        }
+    }
+
+    #[test]
+    fn wayland_composer_dirty_rect_pipeline_matches_full_compose_and_avoids_full_damage() {
+        let frame = solid_frame(320, 240, [48, 92, 160, 255]);
+        let composer = Composer::new(&frame).unwrap();
+        let scene_a = Scene {
+            selection: None,
+            cursor: (60, 60),
+            cursor_valid: true,
+            flags: FeatureFlags::default(),
+            toolbar_visible: false,
+            menu_open: false,
+            menu_anchor: (0, 0),
+            more_open: false,
+            snap_highlight: None,
+            snap_kind: None,
+            menu_scroll: 0,
+            color_format: ColorFormat::Hex,
+        };
+        let scene_b = Scene {
+            cursor: (72, 68),
+            ..scene_a
+        };
+        let empty: Vec<Annotation> = Vec::new();
+        let overlay = annotation_overlay(&empty, None, None, 0);
+
+        let frame_size = composer.size();
+        let surface_size = (240, 180);
+        let mut scratch = vec![0u8; frame_size.0 as usize * frame_size.1 as usize * 4];
+        let mut present_bgra = vec![0u8; surface_size.0 as usize * surface_size.1 as usize * 4];
+
+        // 首帧全量呈现。
+        let first_dirty = composer.compose_into_dirty(&scene_a, &overlay, &mut scratch, None);
+        let first_surface =
+            plan_surface_dirty_rect(first_dirty, frame_size, surface_size, true);
+        pack_rgba_to_argb8888_rect(
+            &scratch,
+            frame_size,
+            &mut present_bgra,
+            surface_size,
+            first_surface,
+        );
+
+        // 光标微移：增量脏区必须严格小于全屏，且呈现结果与全量合成逐字节一致。
+        let second_dirty =
+            composer.compose_into_dirty(&scene_b, &overlay, &mut scratch, Some(&scene_a));
+        let second_surface =
+            plan_surface_dirty_rect(second_dirty, frame_size, surface_size, false);
+        assert!(!second_surface.is_empty());
+        assert!(
+            second_surface.width < surface_size.0 as i32
+                || second_surface.height < surface_size.1 as i32,
+            "cursor move should damage only a sub-rect, got {second_surface:?}"
+        );
+        pack_rgba_to_argb8888_rect(
+            &scratch,
+            frame_size,
+            &mut present_bgra,
+            surface_size,
+            second_surface,
+        );
+
+        let full_rgba = composer.compose_with_overlay(&scene_b, &overlay);
+        let mut expected_bgra = vec![0u8; surface_size.0 as usize * surface_size.1 as usize * 4];
+        pack_rgba_to_argb8888_rect(
+            &full_rgba,
+            frame_size,
+            &mut expected_bgra,
+            surface_size,
+            IntRect {
+                x: 0,
+                y: 0,
+                width: surface_size.0 as i32,
+                height: surface_size.1 as i32,
+            },
+        );
+        assert_eq!(present_bgra, expected_bgra);
     }
 }

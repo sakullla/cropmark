@@ -48,7 +48,10 @@ use smithay_client_toolkit::{
         },
         WaylandSurface,
     },
-    shm::{slot::SlotPool, Shm, ShmHandler},
+    shm::{
+        slot::{Buffer, SlotPool},
+        Shm, ShmHandler,
+    },
 };
 
 use crate::capture::buffer::Frame;
@@ -373,6 +376,10 @@ pub fn pick_workspace(
         composer,
         engine,
         scratch: vec![0; frame_w as usize * frame_h as usize * 4],
+        present_bgra: Vec::new(),
+        present_surface_size: (0, 0),
+        shm_buffer: None,
+        force_full_present: true,
         last_scene: None,
         frame_size: (frame_w, frame_h),
         surface_size: (frame_w, frame_h),
@@ -423,6 +430,10 @@ struct WaylandShell {
     composer: Composer,
     engine: SelectionEngine,
     scratch: Vec<u8>,
+    present_bgra: Vec<u8>,
+    present_surface_size: (u32, u32),
+    shm_buffer: Option<Buffer>,
+    force_full_present: bool,
     last_scene: Option<Scene>,
     frame_size: (u32, u32),
     surface_size: (u32, u32),
@@ -460,19 +471,23 @@ impl WaylandShell {
         if sw == 0 || sh == 0 {
             return;
         }
-        let stride = sw as i32 * 4;
-        let (buffer, canvas) = match self.pool.create_buffer(
-            sw as i32,
-            sh as i32,
-            stride,
-            wl_shm::Format::Argb8888,
-        ) {
-            Ok(buffer) => buffer,
-            Err(_) => return,
+        let Some(expected_bgra) = (sw as usize)
+            .checked_mul(sh as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return;
         };
+
+        if self.present_surface_size != (sw, sh) || self.present_bgra.len() != expected_bgra {
+            self.present_bgra.resize(expected_bgra, 0);
+            self.present_surface_size = (sw, sh);
+            self.shm_buffer = None;
+            self.force_full_present = true;
+        }
+
         let scene = self.engine.scene();
         let overlay = self.engine.annotation_overlay();
-        let _dirty = if let Some(window_overlay) = self.engine.window_overlay() {
+        let frame_dirty = if let Some(window_overlay) = self.engine.window_overlay() {
             self.composer.compose_into_dirty_window(
                 &scene,
                 &window_overlay,
@@ -488,26 +503,85 @@ impl WaylandShell {
             )
         };
         self.last_scene = Some(scene);
-        let (fw, fh) = self.frame_size;
-        for y in 0..sh {
-            let fy = (u64::from(y) * u64::from(fh) / u64::from(sh).max(1)) as u32;
-            for x in 0..sw {
-                let fx = (u64::from(x) * u64::from(fw) / u64::from(sw).max(1)) as u32;
-                let src = ((fy * fw + fx) * 4) as usize;
-                let dst = ((y * sw + x) * 4) as usize;
-                if src + 3 < self.scratch.len() && dst + 3 < canvas.len() {
-                    // RGBA → Argb8888 小端内存序(BGRA 字节)。
-                    canvas[dst] = self.scratch[src + 2];
-                    canvas[dst + 1] = self.scratch[src + 1];
-                    canvas[dst + 2] = self.scratch[src];
-                    canvas[dst + 3] = self.scratch[src + 3];
-                }
-            }
+
+        let surface_dirty = composer::plan_surface_dirty_rect(
+            frame_dirty,
+            self.frame_size,
+            (sw, sh),
+            self.force_full_present,
+        );
+        if surface_dirty.is_empty() {
+            return;
         }
-        self.layer
-            .wl_surface()
-            .damage_buffer(0, 0, sw as i32, sh as i32);
-        let _ = buffer.attach_to(self.layer.wl_surface());
+
+        composer::pack_rgba_to_argb8888_rect(
+            &self.scratch,
+            self.frame_size,
+            &mut self.present_bgra,
+            (sw, sh),
+            surface_dirty,
+        );
+
+        let stride = sw as i32 * 4;
+        // R9: 优先复用已由合成器释放的上一帧 wl_shm 缓冲（仅复制脏矩形像素）；
+        // 缓冲仍在被合成器占用时向 SlotPool 申请新缓冲并写入完整持久化 BGRA 帧。
+        let reused = if self.force_full_present {
+            false
+        } else if let Some(canvas) = self
+            .shm_buffer
+            .as_ref()
+            .and_then(|buffer| buffer.canvas(&mut self.pool))
+        {
+            composer::copy_surface_rect(&self.present_bgra, canvas, (sw, sh), surface_dirty);
+            true
+        } else {
+            false
+        };
+
+        if reused {
+            let Some(buffer) = self.shm_buffer.as_ref() else {
+                return;
+            };
+            if buffer.attach_to(self.layer.wl_surface()).is_err() {
+                self.shm_buffer = None;
+                self.force_full_present = true;
+                return;
+            }
+        } else {
+            let (buffer, canvas) = match self.pool.create_buffer(
+                sw as i32,
+                sh as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+            ) {
+                Ok(buffer) => buffer,
+                Err(_) => {
+                    self.shm_buffer = None;
+                    self.force_full_present = true;
+                    return;
+                }
+            };
+            if canvas.len() < expected_bgra {
+                self.shm_buffer = None;
+                self.force_full_present = true;
+                return;
+            }
+            canvas[..expected_bgra].copy_from_slice(&self.present_bgra);
+            if buffer.attach_to(self.layer.wl_surface()).is_err() {
+                self.shm_buffer = None;
+                self.force_full_present = true;
+                return;
+            }
+            self.shm_buffer = Some(buffer);
+        }
+
+        self.force_full_present = false;
+        self.layer.wl_surface().damage_buffer(
+            surface_dirty.x,
+            surface_dirty.y,
+            surface_dirty.width,
+            surface_dirty.height,
+        );
         self.layer.commit();
     }
 
@@ -886,8 +960,10 @@ impl LayerShellHandler for WaylandShell {
         _: u32,
     ) {
         let (width, height) = configure.new_size;
-        if width > 0 && height > 0 {
+        if width > 0 && height > 0 && self.surface_size != (width, height) {
             self.surface_size = (width, height);
+            self.force_full_present = true;
+            self.shm_buffer = None;
         }
         self.configured = true;
         self.present();

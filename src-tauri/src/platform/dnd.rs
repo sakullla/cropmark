@@ -327,6 +327,7 @@ mod windows {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::cell::RefCell;
     use std::path::PathBuf;
 
     use objc2::rc::Retained;
@@ -336,11 +337,18 @@ mod macos {
         NSApplication, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
         NSDraggingSource, NSPasteboardWriting, NSView, NSWorkspace,
     };
-    use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
+    use objc2_foundation::{
+        NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+    };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
 
     use super::DragOutOutcome;
+
+    thread_local! {
+        // AppKit 拖拽会话在 RunLoop 上异步运行，主线程槽位保活委托对象，避免函数返回后立即 Drop。
+        static DRAG_SOURCE: RefCell<Option<Retained<FileDragSource>>> = const { RefCell::new(None) };
+    }
 
     define_class!(
         #[unsafe(super(NSObject))]
@@ -363,8 +371,18 @@ mod macos {
     );
 
     impl FileDragSource {
-        fn new(mtm: MainThreadMarker) -> Retained<Self> {
-            unsafe { msg_send![Self::alloc(mtm), init] }
+        fn shared(mtm: MainThreadMarker) -> Retained<Self> {
+            if let Some(existing) = DRAG_SOURCE.with(|slot| slot.borrow().clone()) {
+                return existing;
+            }
+            let allocated = mtm.alloc::<Self>().set_ivars(());
+            // SAFETY: `FileDragSource` inherits directly from `NSObject` with unit ivars
+            // already initialized via `set_ivars(())`.
+            let created: Retained<Self> = unsafe { msg_send![super(allocated), init] };
+            DRAG_SOURCE.with(|slot| {
+                *slot.borrow_mut() = Some(created.clone());
+            });
+            created
         }
     }
 
@@ -403,14 +421,18 @@ mod macos {
                 NSPoint::new(location.x - 24.0, location.y - 24.0),
                 NSSize::new(48.0, 48.0),
             );
-            item.setDraggingFrame_contents(frame, Some(&icon));
+            // SAFETY: `icon` is a valid `NSImage` returned by `NSWorkspace::iconForFile:`,
+            // matching AppKit's documented `NSImage` / `CGImageRef` requirement for `contents`.
+            unsafe {
+                item.setDraggingFrame_contents(frame, Some(&icon));
+            }
             items.push(item);
         }
         if items.is_empty() {
             return Err(crate::i18n::t("error.capture.drag_out_failed"));
         }
         let array = NSArray::from_retained_slice(&items);
-        let source = FileDragSource::new(mtm);
+        let source = FileDragSource::shared(mtm);
         let source_proto = ProtocolObject::from_ref(&*source);
         let _session = view.beginDraggingSessionWithItems_event_source(&array, &event, source_proto);
         log::info!("dnd drag_out started macos count={}", items.len());
