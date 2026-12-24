@@ -369,14 +369,14 @@ fn fallback_control_bounds(
         } else {
             (region_y - height - MARGIN).max(0.0)
         };
-    (x, y, width, COMPACT_HEIGHT as f64)
+    (x, y, width, RECORDING_COMPACT_HEIGHT as f64)
 }
 
 pub const COMPACT_HEIGHT: f32 = 96.0;
 pub const RECORDING_COMPACT_HEIGHT: f32 = 140.0;
 pub const READY_COMPACT_HEIGHT: f32 = 160.0;
 pub const EXPANDED_MAX_HEIGHT: f32 = 560.0;
-const CONTROL_WIDTH: f32 = 420.0;
+pub const CONTROL_WIDTH: f32 = 420.0;
 /// 控制条放置时预留展开高度，避免展开后盖住录制区域。
 const CONTROL_PLACEMENT_HEIGHT: f64 = 248.0;
 

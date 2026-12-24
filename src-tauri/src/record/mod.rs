@@ -106,9 +106,9 @@ pub mod native_chrome {
     pub const TOOLBAR_GAP_LOGICAL: f64 = 4.0;
     /// 底部操作提示占用的高度（逻辑像素）。
     pub const HINT_HEIGHT_LOGICAL: f64 = 28.0;
-    /// 控制条宽高与边距（逻辑像素），与 `ui::record` 的控制窗一致。
+    /// 控制条宽高与边距（逻辑像素），与 `ui::record` 的录制紧凑控制窗一致。
     pub const CONTROL_WIDTH_LOGICAL: f64 = 420.0;
-    pub const CONTROL_HEIGHT_LOGICAL: f64 = 96.0;
+    pub const CONTROL_HEIGHT_LOGICAL: f64 = 140.0;
     /// 放置控制条时为展开态预留的高度；录制中展开也不进入捕获矩形。
     pub const CONTROL_PLACEMENT_HEIGHT_LOGICAL: f64 = 248.0;
     pub const CONTROL_MARGIN_LOGICAL: f64 = 8.0;

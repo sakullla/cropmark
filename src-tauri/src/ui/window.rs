@@ -193,7 +193,10 @@ impl WindowKey {
                 close_behavior: CloseBehavior::Destroy,
             },
             Self::RecordControl => WindowSpec {
-                initial_size: (420.0, 96.0),
+                initial_size: (
+                    crate::ui::record::CONTROL_WIDTH,
+                    crate::ui::record::RECORDING_COMPACT_HEIGHT,
+                ),
                 min_size: None,
                 resizable: false,
                 decorations: false,
@@ -394,6 +397,20 @@ mod tests {
         assert!(!WindowKey::History.spec().skip_taskbar);
         assert!(!WindowKey::Guide.spec().skip_taskbar);
         assert!(!WindowKey::Preview.spec().skip_taskbar);
+
+        let record = WindowKey::RecordControl.spec();
+        assert_eq!(
+            record.initial_size,
+            (
+                crate::ui::record::CONTROL_WIDTH,
+                crate::ui::record::RECORDING_COMPACT_HEIGHT,
+            )
+        );
+        assert_eq!(record.initial_size, (420.0, 140.0));
+        assert!(!record.resizable);
+        assert!(!record.decorations);
+        assert!(record.always_on_top);
+        assert!(record.skip_taskbar);
 
         let toast = WindowKey::Toast.spec();
         assert!(!toast.focus_on_create);

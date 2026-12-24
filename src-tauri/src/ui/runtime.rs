@@ -329,7 +329,7 @@ enum HistoryJob {
 
 /// 静默直接区域 OCR 后台识别结果（R6）。
 struct SilentOcrJob {
-    frame: crate::capture::buffer::Frame,
+    frame: Option<crate::capture::buffer::Frame>,
     result: Result<crate::ocr::OcrDocument, crate::ocr::OcrError>,
 }
 
@@ -1371,24 +1371,28 @@ impl NativeApp {
         self.silent_ocr_cancel = Some(Arc::clone(&cancel));
         let jobs = Arc::clone(&self.silent_ocr_jobs);
         let proxy = self.proxy.clone();
-        let spawned = std::thread::Builder::new()
-            .name("cropmark-silent-ocr".into())
-            .spawn(move || {
+        crate::host::spawn(async move {
+            let job = match crate::host::spawn_blocking(move || {
                 let result =
                     super::ocr::recognize_detached_with_progress(&frame, &mut |_| {}, &cancel);
-                if let Ok(mut guard) = jobs.lock() {
-                    guard.push(SilentOcrJob { frame, result });
+                SilentOcrJob {
+                    frame: Some(frame),
+                    result,
                 }
-                wake_event_loop(&proxy);
-            });
-        if spawned.is_err() {
-            self.silent_ocr_cancel = None;
-            crate::capture::ui::show_toast_with_tone(
-                &crate::capture::CaptureHost,
-                &i18n::t("error.capture.thread_failed"),
-                super::toast::ToastTone::Danger,
-            );
-        }
+            })
+            .await
+            {
+                Ok(job) => job,
+                Err(()) => SilentOcrJob {
+                    frame: None,
+                    result: Err(crate::ocr::OcrError::Failed),
+                },
+            };
+            if let Ok(mut guard) = jobs.lock() {
+                guard.push(job);
+            }
+            wake_event_loop(&proxy);
+        });
     }
 
     fn poll_silent_ocr_jobs(&mut self, event_loop: &ActiveEventLoop) {
@@ -1421,7 +1425,9 @@ impl NativeApp {
                     match crate::clipboard::copy_text(trimmed) {
                         Ok(()) => {
                             let excerpt = format_ocr_excerpt(trimmed, 48);
-                            self.last_silent_ocr = Some((job.frame, doc));
+                            if let Some(frame) = job.frame {
+                                self.last_silent_ocr = Some((frame, doc));
+                            }
                             self.show_toast_payload(
                                 event_loop,
                                 super::toast::ToastPayload::with_action(
@@ -1539,69 +1545,67 @@ impl NativeApp {
         let dir = context.paths.history_dir();
         let steps = Arc::clone(&self.history_ocr_steps);
         let proxy = self.proxy.clone();
-        let spawned = std::thread::Builder::new()
-            .name("cropmark-history-ocr-index".into())
-            .spawn(move || {
-                let kind = (|| -> HistoryOcrStepKind {
+        crate::host::spawn(async move {
+            let kind = match crate::host::spawn_blocking(move || {
+                if cancel.load(Ordering::Acquire) {
+                    return HistoryOcrStepKind::Stopped;
+                }
+                let Some(entry) = crate::history::next_unindexed_entry(&dir) else {
+                    return HistoryOcrStepKind::IdleComplete;
+                };
+                let Ok(frame) = crate::history::load_entry_frame(&dir, &entry.id) else {
                     if cancel.load(Ordering::Acquire) {
                         return HistoryOcrStepKind::Stopped;
                     }
-                    let Some(entry) = crate::history::next_unindexed_entry(&dir) else {
-                        return HistoryOcrStepKind::IdleComplete;
-                    };
-                    let Ok(frame) = crate::history::load_entry_frame(&dir, &entry.id) else {
+                    let _ = crate::history::set_entry_ocr_text(&dir, &entry.id, None);
+                    return HistoryOcrStepKind::IndexedOne;
+                };
+                match super::ocr::recognize_detached_with_progress(&frame, &mut |_| {}, &cancel) {
+                    Ok(doc) => {
+                        if cancel.load(Ordering::Acquire) {
+                            return HistoryOcrStepKind::Stopped;
+                        }
+                        let text = if crate::ocr::hit::panel_text_for(&doc.full_text).is_some() {
+                            doc.full_text
+                        } else {
+                            let all = crate::ocr::hit::all_indices(&doc.spans);
+                            crate::ocr::hit::join_spans(&doc.spans, &all)
+                        };
+                        let _ = crate::history::set_entry_ocr_text(
+                            &dir,
+                            &entry.id,
+                            Some(text.as_str()),
+                        );
+                        HistoryOcrStepKind::IndexedOne
+                    }
+                    Err(crate::ocr::OcrError::NoText) => {
                         if cancel.load(Ordering::Acquire) {
                             return HistoryOcrStepKind::Stopped;
                         }
                         let _ = crate::history::set_entry_ocr_text(&dir, &entry.id, None);
-                        return HistoryOcrStepKind::IndexedOne;
-                    };
-                    match super::ocr::recognize_detached_with_progress(&frame, &mut |_| {}, &cancel)
-                    {
-                        Ok(doc) => {
-                            if cancel.load(Ordering::Acquire) {
-                                return HistoryOcrStepKind::Stopped;
-                            }
-                            let text = if crate::ocr::hit::panel_text_for(&doc.full_text).is_some()
-                            {
-                                doc.full_text
-                            } else {
-                                let all = crate::ocr::hit::all_indices(&doc.spans);
-                                crate::ocr::hit::join_spans(&doc.spans, &all)
-                            };
-                            let _ = crate::history::set_entry_ocr_text(
-                                &dir,
-                                &entry.id,
-                                Some(text.as_str()),
-                            );
-                            HistoryOcrStepKind::IndexedOne
-                        }
-                        Err(crate::ocr::OcrError::NoText) => {
-                            if cancel.load(Ordering::Acquire) {
-                                return HistoryOcrStepKind::Stopped;
-                            }
-                            let _ = crate::history::set_entry_ocr_text(&dir, &entry.id, None);
-                            HistoryOcrStepKind::IndexedOne
-                        }
-                        Err(crate::ocr::OcrError::Cancelled)
-                        | Err(crate::ocr::OcrError::MissingModels) => HistoryOcrStepKind::Stopped,
-                        Err(_) => {
-                            if cancel.load(Ordering::Acquire) {
-                                return HistoryOcrStepKind::Stopped;
-                            }
-                            let _ = crate::history::set_entry_ocr_text(&dir, &entry.id, None);
-                            HistoryOcrStepKind::IndexedOne
-                        }
+                        HistoryOcrStepKind::IndexedOne
                     }
-                })();
-                if let Ok(mut guard) = steps.lock() {
-                    guard.push(HistoryOcrStep { generation, kind });
+                    Err(crate::ocr::OcrError::Cancelled)
+                    | Err(crate::ocr::OcrError::MissingModels) => HistoryOcrStepKind::Stopped,
+                    Err(_) => {
+                        if cancel.load(Ordering::Acquire) {
+                            return HistoryOcrStepKind::Stopped;
+                        }
+                        let _ = crate::history::set_entry_ocr_text(&dir, &entry.id, None);
+                        HistoryOcrStepKind::IndexedOne
+                    }
                 }
-                wake_event_loop(&proxy);
-            });
-        if spawned.is_err() {
-            self.history_ocr_indexer.on_spawn_failed(generation);
-        }
+            })
+            .await
+            {
+                Ok(kind) => kind,
+                Err(()) => HistoryOcrStepKind::Stopped,
+            };
+            if let Ok(mut guard) = steps.lock() {
+                guard.push(HistoryOcrStep { generation, kind });
+            }
+            wake_event_loop(&proxy);
+        });
     }
 
     fn update_history_pending_deadline(&mut self, pending: Option<&crate::history::PendingUndoPayload>) {
@@ -4641,10 +4645,9 @@ impl NativeApp {
         let annotated = !annotations.is_empty();
         let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
-        let spawned = std::thread::Builder::new()
-            .name("cropmark-preview-copy".into())
-            .spawn(move || {
-                let result = session::current_preview_frame_for_generation(
+        crate::host::spawn(async move {
+            let result = match crate::host::spawn_blocking(move || {
+                session::current_preview_frame_for_generation(
                     &crate::capture::CaptureHost,
                     generation,
                 )
@@ -4653,24 +4656,24 @@ impl NativeApp {
                 .and_then(|rendered| crate::export::compose_output(rendered, &export))
                 .and_then(|output| {
                     crate::clipboard::copy_frame(&output).map_err(|error| error.user_message())
-                });
-                Self::push_preview_job(
-                    &queue,
-                    &proxy,
-                    generation,
-                    PreviewJob::Copy {
-                        result,
-                        annotated,
-                        close_after,
-                    },
-                );
-            });
-        if spawned.is_err() {
-            if let Some(view) = self.preview_view() {
-                view.set_busy(false);
-            }
-            self.preview_error(i18n::t("error.capture.thread_failed"));
-        }
+                })
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(()) => Err(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_preview_job(
+                &queue,
+                &proxy,
+                generation,
+                PreviewJob::Copy {
+                    result,
+                    annotated,
+                    close_after,
+                },
+            );
+        });
     }
 
     fn start_preview_copy_file(&mut self) {
@@ -4880,32 +4883,31 @@ impl NativeApp {
         };
         let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
-        let spawned = std::thread::Builder::new()
-            .name("cropmark-preview-pin".into())
-            .spawn(move || {
-                let result = session::current_preview_frame_for_generation(
+        crate::host::spawn(async move {
+            let result = match crate::host::spawn_blocking(move || {
+                session::current_preview_frame_for_generation(
                     &crate::capture::CaptureHost,
                     generation,
                 )
                 .map_err(|error| error.user_message())
                 .and_then(|frame| crate::export::compose_pin_frame(frame, &annotations, &export))
-                .and_then(|rendered| crate::pin::native_open_pin(rendered, None, cursor, work));
-                Self::push_preview_job(
-                    &queue,
-                    &proxy,
-                    generation,
-                    PreviewJob::Pin {
-                        result,
-                        physical_scale,
-                    },
-                );
-            });
-        if spawned.is_err() {
-            if let Some(view) = self.preview_view() {
-                view.set_busy(false);
-            }
-            self.preview_error(i18n::t("error.capture.thread_failed"));
-        }
+                .and_then(|rendered| crate::pin::native_open_pin(rendered, None, cursor, work))
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(()) => Err(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_preview_job(
+                &queue,
+                &proxy,
+                generation,
+                PreviewJob::Pin {
+                    result,
+                    physical_scale,
+                },
+            );
+        });
     }
 
     fn start_preview_update_pin(&mut self) {
@@ -4918,31 +4920,31 @@ impl NativeApp {
         };
         let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
-        let spawned = std::thread::Builder::new()
-            .name("cropmark-preview-update-pin".into())
-            .spawn(move || {
-                let result = session::current_preview_frame_for_generation(
+        crate::host::spawn(async move {
+            let label_for_job = label.clone();
+            let result = match crate::host::spawn_blocking(move || {
+                session::current_preview_frame_for_generation(
                     &crate::capture::CaptureHost,
                     generation,
                 )
                 .map_err(|error| error.user_message())
                 .and_then(|frame| crate::export::compose_pin_frame(frame, &annotations, &export))
                 .and_then(|rendered| {
-                    crate::pin::native_replace_content(&label, rendered).map(|_| ())
-                });
-                Self::push_preview_job(
-                    &queue,
-                    &proxy,
-                    generation,
-                    PreviewJob::UpdatePin { label, result },
-                );
-            });
-        if spawned.is_err() {
-            if let Some(view) = self.preview_view() {
-                view.set_busy(false);
-            }
-            self.preview_error(i18n::t("error.capture.thread_failed"));
-        }
+                    crate::pin::native_replace_content(&label_for_job, rendered).map(|_| ())
+                })
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(()) => Err(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_preview_job(
+                &queue,
+                &proxy,
+                generation,
+                PreviewJob::UpdatePin { label, result },
+            );
+        });
     }
 
     fn start_preview_transform(&mut self, kind: PreviewTransformKind) {
@@ -4988,56 +4990,35 @@ impl NativeApp {
         };
         let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
-        let spawned = std::thread::Builder::new()
-            .name("cropmark-preview-transform".into())
-            .spawn(move || {
-                let result = match kind {
-                    PreviewTransformKind::RotateLeft => {
-                        pollster::block_on(session::rotate_preview(
-                            RotationDirection::Left,
-                            annotations,
-                        ))
-                    }
-                    PreviewTransformKind::RotateRight => {
-                        pollster::block_on(session::rotate_preview(
-                            RotationDirection::Right,
-                            annotations,
-                        ))
-                    }
-                    PreviewTransformKind::Crop { x, y, width, height } => {
-                        pollster::block_on(session::crop_preview(
-                            x,
-                            y,
-                            width,
-                            height,
-                            annotations,
-                        ))
-                    }
-                    PreviewTransformKind::Undo => {
-                        pollster::block_on(session::undo_preview_transform())
-                    }
-                    PreviewTransformKind::Redo => {
-                        pollster::block_on(session::redo_preview_transform())
-                    }
+        crate::host::spawn(async move {
+            let result = match kind {
+                PreviewTransformKind::RotateLeft => {
+                    session::rotate_preview(RotationDirection::Left, annotations).await
                 }
-                .map_err(|error| error.user_message());
-                Self::push_preview_job(
-                    &queue,
-                    &proxy,
-                    generation,
-                    PreviewJob::Transform {
-                        result,
-                        direction,
-                        note_key,
-                    },
-                );
-            });
-        if spawned.is_err() {
-            if let Some(view) = self.preview_view() {
-                view.set_busy(false);
+                PreviewTransformKind::RotateRight => {
+                    session::rotate_preview(RotationDirection::Right, annotations).await
+                }
+                PreviewTransformKind::Crop {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => session::crop_preview(x, y, width, height, annotations).await,
+                PreviewTransformKind::Undo => session::undo_preview_transform().await,
+                PreviewTransformKind::Redo => session::redo_preview_transform().await,
             }
-            self.preview_error(i18n::t("error.capture.thread_failed"));
-        }
+            .map_err(|error| error.user_message());
+            Self::push_preview_job(
+                &queue,
+                &proxy,
+                generation,
+                PreviewJob::Transform {
+                    result,
+                    direction,
+                    note_key,
+                },
+            );
+        });
     }
 
     fn cancel_preview_ocr_job(&mut self) {
@@ -5066,16 +5047,15 @@ impl NativeApp {
         self.ocr_cancel = Some(Arc::clone(&cancel));
         let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
-        let spawned = std::thread::Builder::new()
-            .name("cropmark-preview-ocr".into())
-            .spawn(move || {
-                let result = match session::current_preview_frame_for_generation(
+        crate::host::spawn(async move {
+            let stage_queue = queue.clone();
+            let stage_proxy = proxy.clone();
+            let result = match crate::host::spawn_blocking(move || {
+                match session::current_preview_frame_for_generation(
                     &crate::capture::CaptureHost,
                     generation,
                 ) {
                     Ok(frame) => {
-                        let stage_queue = queue.clone();
-                        let stage_proxy = proxy.clone();
                         let mut on_stage = |stage: crate::ocr::OcrStage| {
                             Self::push_preview_job(
                                 &stage_queue,
@@ -5087,23 +5067,20 @@ impl NativeApp {
                         super::ocr::recognize_with_progress(&frame, &mut on_stage, &cancel)
                     }
                     Err(_) => Err(crate::ocr::OcrError::NoPreview),
-                };
-                Self::push_preview_job(
-                    &queue,
-                    &proxy,
-                    generation,
-                    PreviewJob::Ocr { job_id, result },
-                );
-            });
-        if spawned.is_err() {
-            self.cancel_preview_ocr_job();
-            let message = i18n::t("error.capture.thread_failed");
-            if let Some(view) = self.preview_view() {
-                view.set_busy(false);
-                view.ocr.fail(message.clone());
-            }
-            self.preview_error(message);
-        }
+                }
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(()) => Err(crate::ocr::OcrError::Failed),
+            };
+            Self::push_preview_job(
+                &queue,
+                &proxy,
+                generation,
+                PreviewJob::Ocr { job_id, result },
+            );
+        });
     }
 
     fn start_preview_qr(&mut self) {
@@ -5120,25 +5097,22 @@ impl NativeApp {
         self.request_redraw(WindowKey::Preview);
         let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
-        let spawned = std::thread::Builder::new()
-            .name("cropmark-preview-qr".into())
-            .spawn(move || {
-                let result = session::current_preview_frame_for_generation(
+        crate::host::spawn(async move {
+            let result = match crate::host::spawn_blocking(move || {
+                session::current_preview_frame_for_generation(
                     &crate::capture::CaptureHost,
                     generation,
                 )
                 .map_err(|error| error.user_message())
-                .and_then(|frame| super::qr::recognize(&frame));
-                Self::push_preview_job(&queue, &proxy, generation, PreviewJob::Qr(result));
-            });
-        if spawned.is_err() {
-            let message = i18n::t("error.capture.thread_failed");
-            if let Some(view) = self.preview_view() {
-                view.set_busy(false);
-                view.qr.fail(message.clone());
-            }
-            self.preview_error(message);
-        }
+                .and_then(|frame| super::qr::recognize(&frame))
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(()) => Err(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_preview_job(&queue, &proxy, generation, PreviewJob::Qr(result));
+        });
     }
 
     /// 取回后台预览任务结果并落到视图。

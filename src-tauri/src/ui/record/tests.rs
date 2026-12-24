@@ -329,7 +329,7 @@ fn control_and_overlay_bounds_follow_monitor_origin() {
     assert_eq!((x, y, width, height), (547.0, 47.0, 206.0, 156.0));
     assert_eq!(overlay_capture_insets(), (3.0, 3.0, 3.0, 3.0));
     let (x, y, width, height) = control_bounds().expect("control bounds");
-    assert_eq!((width, height), (420.0, COMPACT_HEIGHT as f64));
+    assert_eq!((width, height), (420.0, RECORDING_COMPACT_HEIGHT as f64));
     assert!(x >= 500.0, "control must stay on the monitor: {x}");
     assert!(y >= 0.0 && y + 248.0 <= 540.0);
     clear_hud_context();
@@ -346,7 +346,7 @@ fn control_manual_drag_position_is_preserved_across_region_resize_and_expand() {
     set_control_manual_position((820.0, 40.0));
     assert_eq!(
         control_bounds(),
-        Some((820.0, 40.0, 420.0, COMPACT_HEIGHT as f64))
+        Some((820.0, 40.0, 420.0, RECORDING_COMPACT_HEIGHT as f64))
     );
     // 调整录制框后仍保留用户手动拖放的控制条偏移。
     let updated = update_hud_region(crate::record::RecordRegion::new(120, 140, 480, 320))
@@ -354,7 +354,7 @@ fn control_manual_drag_position_is_preserved_across_region_resize_and_expand() {
     assert_eq!(updated.capture, crate::record::RecordRegion::new(120, 140, 480, 320));
     assert_eq!(
         control_bounds(),
-        Some((820.0, 40.0, 420.0, COMPACT_HEIGHT as f64))
+        Some((820.0, 40.0, 420.0, RECORDING_COMPACT_HEIGHT as f64))
     );
     assert_eq!(
         control_bounds_for_height(260.0),
@@ -462,13 +462,13 @@ fn expanded_control_grows_upward_when_placed_above_the_region() {
     let region = crate::record::RecordRegion::new(200, 320, 600, 260);
     set_hud_context(region, monitor);
     let (x, y, width, height) = control_bounds().expect("control bounds");
-    assert_eq!(height, COMPACT_HEIGHT as f64);
+    assert_eq!(height, RECORDING_COMPACT_HEIGHT as f64);
     assert!(y + height <= 320.0, "control must stay above the region");
     let (grow_x, grow_y, grow_width, grow_height) =
-        control_bounds_for_height(132.0).expect("expanded bounds");
+        control_bounds_for_height(220.0).expect("expanded bounds");
     assert_eq!((grow_x, grow_width), (x, width));
-    assert_eq!(grow_height, 132.0);
-    assert_eq!(grow_y, y + height - 132.0);
+    assert_eq!(grow_height, 220.0);
+    assert_eq!(grow_y, y + height - 220.0);
     assert!(grow_y + grow_height <= 320.0);
     clear_hud_context();
 }
@@ -1615,4 +1615,52 @@ fn record_control_420px_bounds_have_no_horizontal_or_vertical_clipping_in_zh_and
     }
 
     let _ = std::fs::remove_file(&clip_path);
+}
+
+#[test]
+fn record_control_window_initial_size_fits_two_row_recording_bar_without_clipping() {
+    let (win_w, win_h) = crate::ui::window::WindowKey::RecordControl
+        .spec()
+        .initial_size;
+    assert_eq!((win_w, win_h), (CONTROL_WIDTH, RECORDING_COMPACT_HEIGHT));
+    let settings = RecordingSettings::default();
+    for lang in [crate::i18n::Language::ZhCn, crate::i18n::Language::En] {
+        let mut view = RecordView::new(settings);
+        view.set_test_language(lang);
+        view.sync(
+            Some(status(RecordingPhase::Recording)),
+            Vec::new(),
+            false,
+            settings,
+        );
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(win_w, win_h))
+            .with_context_setup(|context| context.set_fonts(fonts()))
+            .build_ui_state(
+                |ui, state: &mut TestState| match record_ui(ui, &mut state.0) {
+                    RecordOutcome::Commands(commands) => state.1.extend(commands),
+                    RecordOutcome::Close => state.1.push(RecordCommand::Close),
+                    RecordOutcome::None => {}
+                },
+                (view, Vec::new()),
+            );
+        harness.run();
+        for key in [
+            "record.bar.pause",
+            "record.bar.stop",
+            "record.bar.draw",
+            "record.bar.clicks",
+            "record.bar.keys",
+        ] {
+            let label = i18n::tr(lang, key);
+            let rect = harness.get_by_label(&label).rect();
+            assert!(
+                rect.left() >= 0.0
+                    && rect.right() <= win_w + 0.5
+                    && rect.top() >= 0.0
+                    && rect.bottom() <= win_h + 0.5,
+                "{lang:?} {label:?} clipped outside initial_size ({win_w}x{win_h}): {rect:?}"
+            );
+        }
+    }
 }

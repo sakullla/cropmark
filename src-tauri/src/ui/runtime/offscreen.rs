@@ -1004,6 +1004,33 @@ mod tests {
             Some((WindowKey::Pin(0), false))
         );
         assert_eq!(
+            resolve_render_key("record-control"),
+            Some((WindowKey::RecordControl, false))
+        );
+        assert_eq!(
+            WindowKey::RecordControl.spec().initial_size,
+            (
+                crate::ui::record::CONTROL_WIDTH,
+                crate::ui::record::RECORDING_COMPACT_HEIGHT,
+            )
+        );
+        {
+            let ctx = egui::Context::default();
+            let settings = StoredSettings::default();
+            if let WindowView::Record(record) =
+                sample(&ctx, WindowKey::RecordControl, &settings, "record-control")
+            {
+                assert!(
+                    record.desired_height() <= WindowKey::RecordControl.spec().initial_size.1,
+                    "record-control sample height {} must fit initial_size {:?}",
+                    record.desired_height(),
+                    WindowKey::RecordControl.spec().initial_size
+                );
+            } else {
+                panic!("record-control sample must produce WindowView::Record");
+            }
+        }
+        assert_eq!(
             resolve_render_key("record-preview"),
             Some((WindowKey::RecordControl, false))
         );

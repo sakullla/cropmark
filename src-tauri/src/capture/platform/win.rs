@@ -252,10 +252,8 @@ impl ReusableGdiCapture {
                     PlatformFailure::BufferUninitialized,
                 ));
             }
-            let prev = SelectObject(self.hdc_mem, next_bitmap.into());
-            if prev == self.bitmap.into() {
-                let _ = DeleteObject(self.bitmap.into());
-            } else if !self.bitmap.is_invalid() {
+            let _prev = SelectObject(self.hdc_mem, next_bitmap.into());
+            if !self.bitmap.is_invalid() {
                 let _ = DeleteObject(self.bitmap.into());
             }
             self.bitmap = next_bitmap;
