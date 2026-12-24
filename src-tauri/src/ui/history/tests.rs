@@ -1351,3 +1351,34 @@ fn detail_governance_and_batch_export_pin_emit_commands() {
     }));
     assert!(emitted.contains(&HistoryCommand::CleanupOrphans));
 }
+
+#[test]
+fn toolbar_ocr_index_menu_emits_rebuild_and_clear_commands() {
+    let now = now();
+    let a = entry("a", now, Some("region"), false, "alpha");
+    let mut harness = harness(payload(vec![a]));
+    harness.run();
+    harness.check_accessibility();
+
+    harness
+        .get_by_label(&i18n::t("history.ocr_index.menu"))
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("settings.history.rebuild_ocr"))
+        .click();
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("history.ocr_index.menu"))
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("settings.history.clear_ocr"))
+        .click();
+    harness.run();
+
+    let emitted = commands(harness.state());
+    assert!(emitted.contains(&HistoryCommand::RebuildOcrIndex));
+    assert!(emitted.contains(&HistoryCommand::ClearOcrIndex));
+}

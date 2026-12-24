@@ -1846,7 +1846,7 @@ fn toolbar(
             &[("count", &view.entries.len().to_string())],
         )
     };
-    let narrow = ui.available_width() < 560.0;
+    let narrow = ui.available_width() < 620.0;
     let draw_search = |ui: &mut Ui, view: &mut HistoryView| {
         let search = design::search(
             ui,
@@ -1911,6 +1911,33 @@ fn toolbar(
                 });
                 view.confirm_focus = true;
                 view.dirty = true;
+            }
+            let has_entries = !view.entries.is_empty();
+            let index_btn = ui
+                .add_enabled(has_entries, |ui: &mut Ui| {
+                    design::action(ui, "ocr", &i18n::t("history.ocr_index.menu"), false)
+                })
+                .on_hover_text(i18n::t("history.ocr_index.menu"));
+            if has_entries {
+                egui::Popup::menu(&index_btn)
+                    .id(Id::unique("cropmark-history-ocr-index-menu"))
+                    .show(|ui| {
+                        ui.set_min_width(160.0);
+                        if ui
+                            .button(i18n::t("settings.history.rebuild_ocr"))
+                            .clicked()
+                        {
+                            commands.push(HistoryCommand::RebuildOcrIndex);
+                            ui.close();
+                        }
+                        if ui
+                            .button(i18n::t("settings.history.clear_ocr"))
+                            .clicked()
+                        {
+                            commands.push(HistoryCommand::ClearOcrIndex);
+                            ui.close();
+                        }
+                    });
             }
             if view.tools_enabled && !narrow {
                 let search_w = ui.available_width().clamp(160.0, 300.0);

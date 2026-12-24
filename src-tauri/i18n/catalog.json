@@ -5295,6 +5295,10 @@
     "zh-CN": "收藏保留，不会被上限自动清理",
     "en": "Starred · protected from auto-eviction"
   },
+  "history.ocr_index.menu": {
+    "zh-CN": "文字索引",
+    "en": "Text index"
+  },
   "history.ocr_index_rebuild_started": {
     "zh-CN": "已开始在后台为 {count} 条历史重建本地文字索引。",
     "en": "Queued local text indexing for {count} history item(s)."

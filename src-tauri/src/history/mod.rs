@@ -361,11 +361,6 @@ fn finalize_pending_locked(dir: &Path) {
     let _ = fs::remove_file(dir.join(PENDING_TMP_FILE));
 }
 
-/// 返回当前待撤销批的过期时间（Unix 毫秒），供主事件循环统一调度清理而无需 8 秒睡眠线程（R9）。
-pub fn next_pending_deadline(dir: &Path) -> Option<u64> {
-    load_pending(dir).map(|pending| pending.deadline)
-}
-
 /// 若存在已过期的待撤销批，则终结并删除其对应文件（返回 `true`）。
 pub fn sweep_expired_pending(dir: &Path) -> bool {
     let Some(pending) = load_pending(dir) else {
@@ -451,14 +446,16 @@ fn next_entry_id(dir: &Path, now_millis: u64) -> String {
     }
 }
 
-/// 条目已按新→旧排列；超出上限时从最旧的非收藏条目开始淘汰，
-/// `favorite == true` 条目受保护豁免自动淘汰（R1/R8）。
+/// 条目已按新→旧排列；`favorite == true` 条目受保护不计入自动淘汰配额（R1/R8），
+/// 仅对非收藏条目按 `limit` 限制数量，超出时从最旧的非收藏条目开始淘汰。
+/// 即使收藏条目数量达到或超过 `limit`，新写入的普通截图仍保留至最多 `limit` 条。
 fn trim_entries(entries: &mut Vec<HistoryEntry>, limit: u32) -> Vec<HistoryEntry> {
     let limit = limit.max(1) as usize;
-    if entries.len() <= limit {
+    let non_favorite_count = entries.iter().filter(|entry| !entry.favorite).count();
+    if non_favorite_count <= limit {
         return Vec::new();
     }
-    let mut excess = entries.len() - limit;
+    let mut excess = non_favorite_count - limit;
     let mut kept = Vec::with_capacity(entries.len());
     let mut removed = Vec::new();
     for entry in entries.drain(..).rev() {
@@ -1726,8 +1723,11 @@ mod tests {
         );
         assert!(entries[2].favorite);
 
-        // R1/R8: 自动裁剪到 2 条时，豁免已收藏的最旧条目 `oldest`，淘汰最旧的非收藏条目 `middle`。
+        // R1/R8: 自动裁剪仅对非收藏条目计数上限，收藏条目 `oldest` 受保护不占配额。
+        // 2 条非收藏在 limit=2 下全部保留；裁剪到 limit=1 时淘汰最旧的非收藏条目 `middle`。
         prune_to_limit(&dir, 2).unwrap();
+        assert_eq!(load_index(&dir).0.len(), 3);
+        prune_to_limit(&dir, 1).unwrap();
         let (entries, _) = load_index(&dir);
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().any(|e| e.id == oldest.id && e.favorite));
@@ -1756,16 +1756,65 @@ mod tests {
         let dir = temp_dir("fav-evict-r1");
         let first = record(&dir, &solid(8, 8, [1, 1, 1, 255]), 5, 1_000).unwrap();
         set_favorite(&dir, &first.id, true).unwrap();
+        let mut last_id = String::new();
         for i in 1..=6_u64 {
-            record(&dir, &solid(8, 8, [i as u8, 2, 3, 255]), 5, 1_000 + i).unwrap();
+            last_id = record(&dir, &solid(8, 8, [i as u8, 2, 3, 255]), 5, 1_000 + i)
+                .unwrap()
+                .id;
         }
         let (entries, _) = load_index(&dir);
-        assert_eq!(entries.len(), 5);
+        // 1 条受保护收藏 + 5 条最新非收藏。
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.iter().filter(|e| !e.favorite).count(), 5);
         assert!(
             entries.iter().any(|e| e.id == first.id && e.favorite),
             "starred entry must survive eviction when recording past limit"
         );
+        assert!(entries.iter().any(|e| e.id == last_id));
         assert!(dir.join(&first.file_name).is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_when_favorites_reach_or_exceed_limit_still_retains_new_captures() {
+        let dir = temp_dir("fav-at-limit-r1");
+        let limit = 3;
+        let mut starred_ids = Vec::new();
+        for i in 0..4_u64 {
+            let e = record(&dir, &solid(8, 8, [i as u8, 10, 20, 255]), limit, 1_000 + i).unwrap();
+            set_favorite(&dir, &e.id, true).unwrap();
+            starred_ids.push(e.id);
+        }
+        // 已收藏 4 条（超过 limit=3），再连续写入 4 条新截图：
+        // 全部 4 条收藏仍完整保留，同时保留最新 3 条非收藏新截图（绝不把刚写入的截图当场淘汰）。
+        let mut fresh_ids = Vec::new();
+        for i in 0..4_u64 {
+            let e = record(&dir, &solid(8, 8, [99, i as u8, 20, 255]), limit, 2_000 + i).unwrap();
+            assert!(
+                dir.join(&e.file_name).is_file(),
+                "newly recorded capture must not be evicted immediately"
+            );
+            fresh_ids.push(e.id);
+        }
+        let (entries, _) = load_index(&dir);
+        assert_eq!(entries.len(), 7);
+        for fav_id in &starred_ids {
+            assert!(
+                entries.iter().any(|e| &e.id == fav_id && e.favorite),
+                "favorite {fav_id} must remain protected"
+            );
+        }
+        assert!(
+            !entries.iter().any(|e| e.id == fresh_ids[0]),
+            "oldest non-favorite beyond limit should be evicted"
+        );
+        for kept_fresh in &fresh_ids[1..] {
+            assert!(
+                entries.iter().any(|e| &e.id == kept_fresh && !e.favorite),
+                "recent capture {kept_fresh} must be retained"
+            );
+            assert!(dir.join(format!("{kept_fresh}.png")).is_file());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -317,6 +317,11 @@ enum HistoryJob {
         action: Option<super::toast::ToastAction>,
         reload: bool,
     },
+    /// 手动重建历史 OCR 索引的落盘重置已完成，可安全按代际调度后台步进。
+    OcrRebuildPrepared {
+        generation: u64,
+        result: Result<usize, String>,
+    },
 }
 
 /// 静默直接区域 OCR 后台识别结果（R6）。
@@ -325,11 +330,160 @@ struct SilentOcrJob {
     result: Result<crate::ocr::OcrDocument, crate::ocr::OcrError>,
 }
 
-/// 历史库空闲低优先级后台 OCR 索引单步结果（R6）。
-enum HistoryOcrStep {
+/// 历史库空闲低优先级后台 OCR 索引单步结果（R6，附带单调代际号防止旧线程回包污染新重建）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HistoryOcrStep {
+    generation: u64,
+    kind: HistoryOcrStepKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryOcrStepKind {
     IndexedOne,
     IdleComplete,
     Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryOcrStepAction {
+    Stale { reschedule_rebuild: bool },
+    IndexedOne,
+    IdleComplete { manual_rebuild_completed: bool },
+    Stopped,
+}
+
+/// 历史后台 OCR 索引调度状态机：用单调代际隔离旧取消线程与异步落盘重置。
+#[derive(Default)]
+struct HistoryOcrIndexerState {
+    generation: u64,
+    running_generation: Option<u64>,
+    cancel: Option<Arc<AtomicBool>>,
+    manual_rebuild: bool,
+    rebuild_resetting: bool,
+    next_at: Option<Instant>,
+}
+
+impl HistoryOcrIndexerState {
+    fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.next_at = None;
+        self.manual_rebuild = false;
+        self.rebuild_resetting = false;
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn begin_manual_rebuild(&mut self) -> u64 {
+        self.cancel();
+        self.manual_rebuild = true;
+        self.rebuild_resetting = true;
+        self.generation
+    }
+
+    fn on_rebuild_prepared(
+        &mut self,
+        generation: u64,
+        ok: bool,
+        now: Instant,
+        delay: Duration,
+    ) -> bool {
+        if generation != self.generation || !self.rebuild_resetting {
+            return false;
+        }
+        self.rebuild_resetting = false;
+        if !ok {
+            self.manual_rebuild = false;
+            return false;
+        }
+        self.schedule(true, now, delay);
+        true
+    }
+
+    fn schedule(&mut self, enabled: bool, now: Instant, delay: Duration) {
+        if !(enabled || self.manual_rebuild) {
+            return;
+        }
+        if self.rebuild_resetting || self.running_generation.is_some() {
+            return;
+        }
+        let target = now + delay;
+        self.next_at = Some(match self.next_at {
+            Some(existing) if existing <= target => existing,
+            _ => target,
+        });
+    }
+
+    fn try_start(
+        &mut self,
+        enabled: bool,
+        now: Instant,
+        busy: bool,
+    ) -> Option<(u64, Arc<AtomicBool>)> {
+        let due = self.next_at?;
+        if now < due {
+            return None;
+        }
+        self.next_at = None;
+        if !(enabled || self.manual_rebuild)
+            || self.rebuild_resetting
+            || self.running_generation.is_some()
+            || busy
+        {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(Arc::clone(&cancel));
+        self.running_generation = Some(self.generation);
+        Some((self.generation, cancel))
+    }
+
+    fn on_spawn_failed(&mut self, generation: u64) {
+        if self.running_generation == Some(generation) {
+            self.running_generation = None;
+            self.cancel = None;
+        }
+    }
+
+    fn on_step(
+        &mut self,
+        step: HistoryOcrStep,
+        enabled: bool,
+        now: Instant,
+    ) -> HistoryOcrStepAction {
+        if self.running_generation == Some(step.generation) {
+            self.running_generation = None;
+            if step.generation == self.generation {
+                self.cancel = None;
+            }
+        }
+        if step.generation != self.generation {
+            let reschedule =
+                self.running_generation.is_none() && self.manual_rebuild && !self.rebuild_resetting;
+            if reschedule {
+                self.schedule(enabled, now, Duration::from_millis(200));
+            }
+            return HistoryOcrStepAction::Stale {
+                reschedule_rebuild: reschedule,
+            };
+        }
+        match step.kind {
+            HistoryOcrStepKind::IndexedOne => {
+                self.schedule(enabled, now, Duration::from_millis(350));
+                HistoryOcrStepAction::IndexedOne
+            }
+            HistoryOcrStepKind::IdleComplete => {
+                let manual_rebuild_completed = std::mem::take(&mut self.manual_rebuild);
+                HistoryOcrStepAction::IdleComplete {
+                    manual_rebuild_completed,
+                }
+            }
+            HistoryOcrStepKind::Stopped => {
+                self.manual_rebuild = false;
+                HistoryOcrStepAction::Stopped
+            }
+        }
+    }
 }
 
 /// 配置导出/导入后台文件对话框结果（R8）。
@@ -789,10 +943,7 @@ struct NativeApp {
     silent_ocr_jobs: Arc<Mutex<Vec<SilentOcrJob>>>,
     last_silent_ocr: Option<(crate::capture::buffer::Frame, crate::ocr::OcrDocument)>,
     /// R6: 历史库空闲低优先级后台 OCR 索引器状态（遇截屏/录屏/前台 OCR 立即让路取消）。
-    history_ocr_cancel: Option<Arc<AtomicBool>>,
-    history_ocr_running: bool,
-    history_ocr_manual_rebuild: bool,
-    history_ocr_next_at: Option<Instant>,
+    history_ocr_indexer: HistoryOcrIndexerState,
     history_ocr_steps: Arc<Mutex<Vec<HistoryOcrStep>>>,
     /// R9: 历史待撤销删除的统一到期时刻（替代 8 秒睡眠线程）。
     history_pending_deadline: Option<Instant>,
@@ -902,10 +1053,7 @@ impl NativeApp {
             silent_ocr_cancel: None,
             silent_ocr_jobs: Arc::new(Mutex::new(Vec::new())),
             last_silent_ocr: None,
-            history_ocr_cancel: None,
-            history_ocr_running: false,
-            history_ocr_manual_rebuild: false,
-            history_ocr_next_at: None,
+            history_ocr_indexer: HistoryOcrIndexerState::default(),
             history_ocr_steps: Arc::new(Mutex::new(Vec::new())),
             history_pending_deadline: None,
             recent_captures: Vec::new(),
@@ -1193,26 +1341,16 @@ impl NativeApp {
 
     /// 遇到截屏、录屏或前台 OCR 时立即取消历史后台 OCR 索引，让出全部 CPU 与 ONNX 引擎锁（R6）。
     fn cancel_history_ocr_indexer(&mut self) {
-        self.history_ocr_next_at = None;
-        self.history_ocr_manual_rebuild = false;
-        if let Some(flag) = self.history_ocr_cancel.take() {
-            flag.store(true, Ordering::Release);
-        }
+        self.history_ocr_indexer.cancel();
     }
 
     /// 计划空闲后执行一条历史库离线 OCR 后台索引。
     fn schedule_history_ocr_idle(&mut self, delay: Duration) {
-        if !(self.settings.history.ocr_index_enabled || self.history_ocr_manual_rebuild) {
-            return;
-        }
-        if self.history_ocr_running {
-            return;
-        }
-        let target = Instant::now() + delay;
-        self.history_ocr_next_at = Some(match self.history_ocr_next_at {
-            Some(existing) if existing <= target => existing,
-            _ => target,
-        });
+        self.history_ocr_indexer.schedule(
+            self.settings.history.ocr_index_enabled,
+            Instant::now(),
+            delay,
+        );
     }
 
     /// 启动一条静默直接区域 OCR 后台任务（不打开预览窗，不污染 `ocr::runtime().last`）。
@@ -1341,21 +1479,25 @@ impl NativeApp {
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
+        let now = Instant::now();
         for step in steps {
-            self.history_ocr_running = false;
-            self.history_ocr_cancel = None;
-            match step {
-                HistoryOcrStep::IndexedOne => {
+            match self.history_ocr_indexer.on_step(
+                step,
+                self.settings.history.ocr_index_enabled,
+                now,
+            ) {
+                HistoryOcrStepAction::Stale { .. } => {}
+                HistoryOcrStepAction::IndexedOne => {
                     if let Some(view) = self.history_view_mut() {
                         view.request_reload();
                     }
                     self.refresh_history_summary_async();
-                    self.schedule_history_ocr_idle(Duration::from_millis(350));
                 }
-                HistoryOcrStep::IdleComplete => {
-                    let was_manual = std::mem::take(&mut self.history_ocr_manual_rebuild);
+                HistoryOcrStepAction::IdleComplete {
+                    manual_rebuild_completed,
+                } => {
                     self.refresh_history_summary_async();
-                    if was_manual {
+                    if manual_rebuild_completed {
                         self.show_toast_payload(
                             event_loop,
                             super::toast::ToastPayload::new(
@@ -1365,58 +1507,53 @@ impl NativeApp {
                         );
                     }
                 }
-                HistoryOcrStep::Stopped => {
-                    self.history_ocr_manual_rebuild = false;
-                }
+                HistoryOcrStepAction::Stopped => {}
             }
         }
     }
 
     fn maybe_start_history_ocr_step(&mut self, now: Instant) {
-        let Some(due) = self.history_ocr_next_at else {
-            return;
-        };
-        if now < due {
-            return;
-        }
-        self.history_ocr_next_at = None;
-        if !(self.settings.history.ocr_index_enabled || self.history_ocr_manual_rebuild) {
-            return;
-        }
-        if self.history_ocr_running
-            || self.record_active
+        let busy = self.record_active
             || self.ocr_cancel.is_some()
             || self.silent_ocr_cancel.is_some()
-            || crate::capture::native_overlay::shell_is_active()
-        {
+            || crate::capture::native_overlay::shell_is_active();
+        let Some((generation, cancel)) = self.history_ocr_indexer.try_start(
+            self.settings.history.ocr_index_enabled,
+            now,
+            busy,
+        ) else {
             return;
-        }
+        };
         let Some(context) = crate::context::get() else {
+            self.history_ocr_indexer.on_spawn_failed(generation);
             return;
         };
         let dir = context.paths.history_dir();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.history_ocr_cancel = Some(Arc::clone(&cancel));
-        self.history_ocr_running = true;
         let steps = Arc::clone(&self.history_ocr_steps);
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("cropmark-history-ocr-index".into())
             .spawn(move || {
-                let step = (|| -> HistoryOcrStep {
+                let kind = (|| -> HistoryOcrStepKind {
                     if cancel.load(Ordering::Acquire) {
-                        return HistoryOcrStep::Stopped;
+                        return HistoryOcrStepKind::Stopped;
                     }
                     let Some(entry) = crate::history::next_unindexed_entry(&dir) else {
-                        return HistoryOcrStep::IdleComplete;
+                        return HistoryOcrStepKind::IdleComplete;
                     };
                     let Ok(frame) = crate::history::load_entry_frame(&dir, &entry.id) else {
+                        if cancel.load(Ordering::Acquire) {
+                            return HistoryOcrStepKind::Stopped;
+                        }
                         let _ = crate::history::set_entry_ocr_text(&dir, &entry.id, None);
-                        return HistoryOcrStep::IndexedOne;
+                        return HistoryOcrStepKind::IndexedOne;
                     };
                     match super::ocr::recognize_detached_with_progress(&frame, &mut |_| {}, &cancel)
                     {
                         Ok(doc) => {
+                            if cancel.load(Ordering::Acquire) {
+                                return HistoryOcrStepKind::Stopped;
+                            }
                             let text = if crate::ocr::hit::panel_text_for(&doc.full_text).is_some()
                             {
                                 doc.full_text
@@ -1429,28 +1566,33 @@ impl NativeApp {
                                 &entry.id,
                                 Some(text.as_str()),
                             );
-                            HistoryOcrStep::IndexedOne
+                            HistoryOcrStepKind::IndexedOne
                         }
                         Err(crate::ocr::OcrError::NoText) => {
+                            if cancel.load(Ordering::Acquire) {
+                                return HistoryOcrStepKind::Stopped;
+                            }
                             let _ = crate::history::set_entry_ocr_text(&dir, &entry.id, None);
-                            HistoryOcrStep::IndexedOne
+                            HistoryOcrStepKind::IndexedOne
                         }
                         Err(crate::ocr::OcrError::Cancelled)
-                        | Err(crate::ocr::OcrError::MissingModels) => HistoryOcrStep::Stopped,
+                        | Err(crate::ocr::OcrError::MissingModels) => HistoryOcrStepKind::Stopped,
                         Err(_) => {
+                            if cancel.load(Ordering::Acquire) {
+                                return HistoryOcrStepKind::Stopped;
+                            }
                             let _ = crate::history::set_entry_ocr_text(&dir, &entry.id, None);
-                            HistoryOcrStep::IndexedOne
+                            HistoryOcrStepKind::IndexedOne
                         }
                     }
                 })();
                 if let Ok(mut guard) = steps.lock() {
-                    guard.push(step);
+                    guard.push(HistoryOcrStep { generation, kind });
                 }
                 wake_event_loop(&proxy);
             });
         if spawned.is_err() {
-            self.history_ocr_running = false;
-            self.history_ocr_cancel = None;
+            self.history_ocr_indexer.on_spawn_failed(generation);
         }
     }
 
@@ -2571,6 +2713,9 @@ impl NativeApp {
         if key == WindowKey::CaptureDelay {
             self.disarm_delay_escape();
         }
+        if key == WindowKey::Toast {
+            self.last_silent_ocr = None;
+        }
         let Some(renderer) = self.renderers.get(&key) else {
             return;
         };
@@ -2585,6 +2730,9 @@ impl NativeApp {
     fn destroy_window(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
         if key == WindowKey::CaptureDelay {
             self.disarm_delay_escape();
+        }
+        if key == WindowKey::Toast {
+            self.last_silent_ocr = None;
         }
         if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay) {
             self.disarm_record_escape();
@@ -3513,6 +3661,14 @@ impl NativeApp {
                     self.handle_quick_access_commands(event_loop, commands);
                 }
                 ViewRequest::ToastAction(action) => {
+                    let silent_ocr = if matches!(
+                        action,
+                        super::toast::ToastAction::OpenOcrInspector
+                    ) {
+                        self.last_silent_ocr.take()
+                    } else {
+                        None
+                    };
                     self.close_window(event_loop, WindowKey::Toast);
                     match action {
                         super::toast::ToastAction::RevealFile(path) => {
@@ -3528,7 +3684,7 @@ impl NativeApp {
                             }
                         }
                         super::toast::ToastAction::OpenOcrInspector => {
-                            if let Some((frame, doc)) = self.last_silent_ocr.take() {
+                            if let Some((frame, doc)) = silent_ocr {
                                 if let Err(error) = session::adopt_history_frame(
                                     &crate::capture::CaptureHost,
                                     frame,
@@ -6133,6 +6289,44 @@ impl NativeApp {
                     }
                     self.refresh_history_summary_async();
                 }
+                HistoryJob::OcrRebuildPrepared { generation, result } => match result {
+                    Ok(count) => {
+                        if self.history_ocr_indexer.on_rebuild_prepared(
+                            generation,
+                            true,
+                            Instant::now(),
+                            Duration::from_millis(200),
+                        ) {
+                            let message = i18n::tp(
+                                "history.ocr_index_rebuild_started",
+                                &[("count", &count.to_string())],
+                            );
+                            self.show_toast_payload(
+                                event_loop,
+                                super::toast::ToastPayload::new(
+                                    message.clone(),
+                                    super::toast::ToastTone::Info,
+                                ),
+                            );
+                            self.set_history_status_text(message);
+                            if let Some(view) = self.history_view_mut() {
+                                view.request_reload();
+                            }
+                            self.refresh_history_summary_async();
+                        }
+                    }
+                    Err(error) => {
+                        if self.history_ocr_indexer.on_rebuild_prepared(
+                            generation,
+                            false,
+                            Instant::now(),
+                            Duration::ZERO,
+                        ) || generation == self.history_ocr_indexer.generation
+                        {
+                            self.set_history_error(error);
+                        }
+                    }
+                },
                 HistoryJob::OpenPin {
                     result,
                     physical_scale,
@@ -6453,10 +6647,10 @@ impl NativeApp {
                     let total = ids.len();
                     let take_ids: Vec<String> = ids.into_iter().take(available).collect();
                     let capped = total > take_ids.len();
-                    let taken_count = take_ids.len();
                     crate::host::spawn(async move {
                         let outcome = crate::host::spawn_blocking(move || {
                             let mut pins = Vec::with_capacity(take_ids.len());
+                            let mut first_error: Option<String> = None;
                             for (idx, id) in take_ids.into_iter().enumerate() {
                                 let Ok((entry, png)) = crate::history::read_entry(&dir, &id) else {
                                     continue;
@@ -6465,14 +6659,18 @@ impl NativeApp {
                                 let shifted = cursor.map(|(x, y)| (x + offset, y + offset));
                                 match crate::pin::native_open_png(png, entry.scale, shifted, work) {
                                     Ok(pin) => pins.push(pin),
-                                    Err(err) => return Err(err),
+                                    Err(err) => {
+                                        first_error = Some(err);
+                                        break;
+                                    }
                                 }
                             }
-                            Ok::<Vec<crate::pin::NativePin>, String>(pins)
+                            (pins, first_error)
                         })
                         .await;
                         match outcome {
-                            Ok(Ok(pins)) => {
+                            Ok((pins, first_error)) => {
+                                let opened_count = pins.len();
                                 for pin in pins {
                                     Self::push_history_job(
                                         &jobs,
@@ -6483,7 +6681,9 @@ impl NativeApp {
                                         },
                                     );
                                 }
-                                if capped {
+                                if let Some(error) = first_error {
+                                    Self::push_history_job(&jobs, &proxy, HistoryJob::Error(error));
+                                } else if capped {
                                     Self::push_history_job(
                                         &jobs,
                                         &proxy,
@@ -6491,7 +6691,7 @@ impl NativeApp {
                                             message: i18n::tp(
                                                 "history.batch.pin_capped",
                                                 &[
-                                                    ("pinned", &taken_count.to_string()),
+                                                    ("pinned", &opened_count.to_string()),
                                                     ("total", &total.to_string()),
                                                     ("max", &crate::pin::PIN_MAX.to_string()),
                                                 ],
@@ -6502,9 +6702,6 @@ impl NativeApp {
                                         },
                                     );
                                 }
-                            }
-                            Ok(Err(error)) => {
-                                Self::push_history_job(&jobs, &proxy, HistoryJob::Error(error));
                             }
                             Err(()) => {
                                 Self::push_history_job(
@@ -6744,32 +6941,25 @@ impl NativeApp {
         let Some(context) = crate::context::get() else {
             return;
         };
-        self.cancel_history_ocr_indexer();
-        self.history_ocr_manual_rebuild = true;
+        let generation = self.history_ocr_indexer.begin_manual_rebuild();
         let dir = context.paths.history_dir();
         let jobs = self.history_jobs.clone();
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
-            let job = match crate::host::spawn_blocking(move || {
+            let result = match crate::host::spawn_blocking(move || {
                 crate::history::reset_ocr_index_for_rebuild(&dir)
             })
             .await
             {
-                Ok(Ok(count)) => HistoryJob::Toast {
-                    message: i18n::tp(
-                        "history.ocr_index_rebuild_started",
-                        &[("count", &count.to_string())],
-                    ),
-                    tone: super::toast::ToastTone::Info,
-                    action: None,
-                    reload: true,
-                },
-                Ok(Err(error)) => HistoryJob::Error(error),
-                Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                Ok(outcome) => outcome,
+                Err(()) => Err(i18n::t("error.capture.thread_failed")),
             };
-            Self::push_history_job(&jobs, &proxy, job);
+            Self::push_history_job(
+                &jobs,
+                &proxy,
+                HistoryJob::OcrRebuildPrepared { generation, result },
+            );
         });
-        self.schedule_history_ocr_idle(Duration::from_millis(400));
     }
 
     fn run_history_clear_ocr_index(&mut self) {
@@ -7072,6 +7262,7 @@ impl NativeApp {
                     self.pending_silent_direct_ocr = false;
                     if let Ok(frame) = session::current_preview_frame(&crate::capture::CaptureHost)
                     {
+                        session::close_preview(&crate::capture::CaptureHost);
                         self.start_silent_direct_ocr(frame);
                         return;
                     }
@@ -7092,6 +7283,7 @@ impl NativeApp {
                     self.pending_silent_direct_ocr = false;
                     if let Ok(frame) = session::current_preview_frame(&crate::capture::CaptureHost)
                     {
+                        session::close_preview(&crate::capture::CaptureHost);
                         self.start_silent_direct_ocr(frame);
                         return;
                     }
@@ -7609,7 +7801,14 @@ impl NativeApp {
         if payload.message.trim().is_empty() {
             return;
         }
+        if !matches!(
+            payload.action,
+            Some(super::toast::ToastAction::OpenOcrInspector)
+        ) {
+            self.last_silent_ocr = None;
+        }
         if let Err(error) = self.open_window(event_loop, WindowKey::Toast) {
+            self.last_silent_ocr = None;
             log::error!("open toast failed: {error}");
             return;
         }
@@ -8347,7 +8546,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         let next = [
             base_next,
             self.history_pending_deadline,
-            self.history_ocr_next_at,
+            self.history_ocr_indexer.next_at,
         ]
         .into_iter()
         .flatten()
@@ -10300,5 +10499,99 @@ mod tests {
         capture_hidden.insert(WindowKey::Pin(1));
         capture_hidden.insert(WindowKey::Pin(2));
         assert!(!effective_pins_hidden(false, keys, &hidden_pins, &capture_hidden));
+    }
+
+    #[test]
+    fn history_ocr_manual_rebuild_survives_stale_cancel_and_waits_for_disk_reset() {
+        let mut state = HistoryOcrIndexerState::default();
+        let t0 = Instant::now();
+
+        // 1. 正在运行的旧代际后台索引任务。
+        state.schedule(true, t0, Duration::ZERO);
+        let (old_gen, old_cancel) = state.try_start(true, t0, false).expect("start old step");
+        assert!(!old_cancel.load(Ordering::Acquire));
+
+        // 2. 运行中点击手动「补建文字索引」：旧取消标志置位、代际递增、进入等待落盘态。
+        let rebuild_gen = state.begin_manual_rebuild();
+        assert_ne!(rebuild_gen, old_gen);
+        assert!(old_cancel.load(Ordering::Acquire));
+        assert!(state.manual_rebuild);
+        assert!(state.rebuild_resetting);
+        // 落盘未完成前不允许提前调度或启动。
+        state.schedule(true, t0, Duration::ZERO);
+        assert!(state.next_at.is_none());
+
+        // 3. 场景 A：落盘先完成，此时旧线程尚未退出，不能并发启动，等待旧线程结束。
+        assert!(state.on_rebuild_prepared(rebuild_gen, true, t0, Duration::from_millis(200)));
+        assert!(!state.rebuild_resetting);
+        assert!(state.next_at.is_none(), "must wait for old worker exit");
+
+        // 4. 旧线程回报 Stopped：代际不匹配，不得清空 manual_rebuild，且自动补排新调度。
+        let action = state.on_step(
+            HistoryOcrStep {
+                generation: old_gen,
+                kind: HistoryOcrStepKind::Stopped,
+            },
+            false,
+            t0,
+        );
+        assert_eq!(
+            action,
+            HistoryOcrStepAction::Stale {
+                reschedule_rebuild: true
+            }
+        );
+        assert!(state.manual_rebuild);
+        assert!(state.next_at.is_some());
+
+        // 5. 新代际启动并正常完成 IdleComplete -> 返回 manual_rebuild_completed = true。
+        let t1 = t0 + Duration::from_millis(250);
+        let (active_gen, _) = state.try_start(false, t1, false).expect("start rebuild step");
+        assert_eq!(active_gen, rebuild_gen);
+        let done = state.on_step(
+            HistoryOcrStep {
+                generation: active_gen,
+                kind: HistoryOcrStepKind::IdleComplete,
+            },
+            false,
+            t1,
+        );
+        assert_eq!(
+            done,
+            HistoryOcrStepAction::IdleComplete {
+                manual_rebuild_completed: true
+            }
+        );
+        assert!(!state.manual_rebuild);
+
+        // 6. 场景 B：若旧线程先退出，之后落盘才完成，也不应提前启动且最终正常调度。
+        state.schedule(true, t1, Duration::ZERO);
+        let (gen_b_old, _) = state.try_start(true, t1, false).expect("start b old");
+        let gen_b_new = state.begin_manual_rebuild();
+        let stale_early = state.on_step(
+            HistoryOcrStep {
+                generation: gen_b_old,
+                kind: HistoryOcrStepKind::Stopped,
+            },
+            true,
+            t1,
+        );
+        assert_eq!(
+            stale_early,
+            HistoryOcrStepAction::Stale {
+                reschedule_rebuild: false
+            }
+        );
+        assert!(state.manual_rebuild);
+        assert!(state.next_at.is_none(), "still waiting for disk reset");
+        assert!(state.on_rebuild_prepared(gen_b_new, true, t1, Duration::from_millis(200)));
+        assert!(state.next_at.is_some());
+
+        // 7. 若中途被 cancel（例如截屏/清空索引），过期 OcrRebuildPrepared 被忽略。
+        let gen_c = state.begin_manual_rebuild();
+        state.cancel();
+        assert!(!state.on_rebuild_prepared(gen_c, true, t1, Duration::from_millis(200)));
+        assert!(!state.manual_rebuild);
+        assert!(state.next_at.is_none());
     }
 }

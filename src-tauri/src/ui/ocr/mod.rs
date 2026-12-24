@@ -643,20 +643,6 @@ impl OcrPanel {
         if ordered.is_empty() {
             return None;
         }
-        // 按行归组（与 `hit::join_spans` 一致的阅读顺序），优先匹配命中所在行。
-        let mut span_lines: Vec<Vec<usize>> = Vec::new();
-        for index in &ordered {
-            let span = &doc.spans[*index];
-            let same = span_lines.last().and_then(|line| line.last()).is_some_and(|&prev_idx| {
-                let prev = &doc.spans[prev_idx];
-                (prev.center().1 - span.center().1).abs() <= prev.height.min(span.height) * 0.5
-            });
-            if same {
-                span_lines.last_mut().unwrap().push(*index);
-            } else {
-                span_lines.push(vec![*index]);
-            }
-        }
         let full = self.full_text();
         let target_line_ordinal = full
             .chars()
