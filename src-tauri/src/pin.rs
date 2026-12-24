@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -8,16 +9,20 @@ use serde::Serialize;
 
 use crate::capture::buffer::{rotate_frame_cw, Frame};
 use crate::capture::error::CaptureError;
+use crate::clipboard::text_render::TextRenderStyle;
 use crate::i18n;
-use crate::pin_store::{self, PinRecord};
+use crate::pin_store::{self, PinRecord, PinSourceKind};
+use crate::settings::{
+    PinDoubleClickAction, PinPixelMode, PinSettings, PinTextSize, PinTextTheme,
+};
 
 /// 同时存在的贴图上限:标签 pin-1..pin-N 轮转复用空闲槽位。
-pub const PIN_MAX: usize = 8;
+pub const PIN_MAX: usize = 24;
 pub const PIN_LABEL_PREFIX: &str = "pin-";
 /// 缩略图折叠模式边长（逻辑像素）。
 pub const PIN_THUMBNAIL_SIZE: f64 = 64.0;
 /// 最近关闭贴图恢复栈上限（会话内保留，不落盘）。
-pub const CLOSED_PIN_CAP: usize = 8;
+pub const CLOSED_PIN_CAP: usize = 16;
 /// 缩放上下限:与前端滚轮步进一致,越界在 Rust 侧钳制。
 pub const MIN_ZOOM: f64 = 0.2;
 pub const MAX_ZOOM: f64 = 5.0;
@@ -67,20 +72,14 @@ pub(crate) fn aspect_locked_size(
 pub const MIN_OPACITY: f32 = pin_store::MIN_PIN_OPACITY;
 /// 几何/变换变更的合并写盘窗口。
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(400);
-/// 运行时显示器布局检查间隔。
-const MONITOR_WATCH_INTERVAL: Duration = Duration::from_millis(1500);
 /// 小于该值的位置变化视为回执噪声(窗口移动事件与自身移动互相触发)。
 const MOVE_EPSILON: f64 = 0.5;
 /// 每格滚轮的缩放倍率。
 const ZOOM_STEP: f64 = 1.1;
 
-/// 满员时 `open_pin` 与 Quiet Pin Toast 共用的说明。
+/// 满员时的说明。
 pub fn pin_full_message() -> String {
     i18n::t("pin.full")
-}
-
-fn pin_retry_message() -> String {
-    i18n::t("pin.retry")
 }
 
 /// 轮转游标:下一次分配从上一次分配槽位之后开始找空闲标签。
@@ -88,9 +87,9 @@ static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// 贴图与分组 id 的进程内递增序号(与毫秒时间戳组合,避免槽位复用撞名)。
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-/// 贴图源内容与增强状态(R2):源图常驻供复制/保存/旋转/翻转/透明度/再标注共用;
-/// 旋转、翻转、透明度、几何与分组由 Rust 持有并持久化,前端只做显示同步。
-/// R8:文本贴图的原始文本保留在 `text`,复制回剪贴板用原文而不是渲染像素。
+/// 贴图源内容与增强状态(R2/R5):源图常驻供复制/保存/旋转/翻转/再标注共用;
+/// 透明度仅作窗口/GPU 合成显示参数,绝不改写源图像素。
+/// R8/R5:文本贴图与色块贴图的原始文本保留在 `text`,复制回剪贴板用原文而不是渲染像素。
 #[derive(Debug, Clone)]
 struct PinEntry {
     id: String,
@@ -110,7 +109,14 @@ struct PinEntry {
     flip_v: bool,
     opacity: f32,
     group: Option<String>,
-    /// 文本贴图的完整原文;图片/色块贴图为 None。
+    /// 锁定态：锁定后禁止误拖动、误缩放、方向键微调与双击动作。
+    locked: bool,
+    /// 像素最近邻渲染覆盖：`None` 跟随设置（默认 >=200% 自动像素模式）。
+    pixel_grid: Option<bool>,
+    source_kind: PinSourceKind,
+    text_theme: PinTextTheme,
+    text_size: PinTextSize,
+    /// 文本/色块贴图的完整原文;图片贴图为 None。
     text: Option<String>,
     /// 穿透是会话内状态:不持久化,重启后一律恢复为可交互。
     click_through: bool,
@@ -148,6 +154,11 @@ impl PinEntry {
             flip_v: false,
             opacity: 1.0,
             group: None,
+            locked: false,
+            pixel_grid: None,
+            source_kind: PinSourceKind::Image,
+            text_theme: PinTextTheme::Light,
+            text_size: PinTextSize::Normal,
             text: None,
             click_through: false,
             collapsed: false,
@@ -182,6 +193,11 @@ impl PinEntry {
             flip_v: self.flip_v,
             opacity: self.opacity,
             group: self.group.clone(),
+            locked: self.locked,
+            pixel_grid: self.pixel_grid,
+            source_kind: self.source_kind,
+            text_theme: self.text_theme,
+            text_size: self.text_size,
         }
     }
 
@@ -202,6 +218,9 @@ impl PinEntry {
 struct ClosedPinSnapshot {
     frame: Frame,
     text: Option<String>,
+    source_kind: PinSourceKind,
+    text_theme: PinTextTheme,
+    text_size: PinTextSize,
     logical_width: f64,
     logical_height: f64,
     position: LogicalPoint,
@@ -211,6 +230,8 @@ struct ClosedPinSnapshot {
     flip_h: bool,
     flip_v: bool,
     opacity: f32,
+    locked: bool,
+    pixel_grid: Option<bool>,
 }
 
 impl ClosedPinSnapshot {
@@ -230,6 +251,9 @@ impl ClosedPinSnapshot {
         Self {
             frame: source_frame(entry),
             text: entry.text.clone(),
+            source_kind: entry.source_kind,
+            text_theme: entry.text_theme,
+            text_size: entry.text_size,
             logical_width: entry.logical_width,
             logical_height: entry.logical_height,
             position,
@@ -239,13 +263,16 @@ impl ClosedPinSnapshot {
             flip_h: entry.flip_h,
             flip_v: entry.flip_v,
             opacity: entry.opacity,
+            locked: entry.locked,
+            pixel_grid: entry.pixel_grid,
         }
     }
 }
 
+const EMPTY_PIN: Option<PinEntry> = None;
+
 /// 按槽位保存的源图与状态仓库。
-static STORE: Mutex<[Option<PinEntry>; PIN_MAX]> =
-    Mutex::new([None, None, None, None, None, None, None, None]);
+static STORE: Mutex<[Option<PinEntry>; PIN_MAX]> = Mutex::new([EMPTY_PIN; PIN_MAX]);
 
 /// 会话内最近关闭贴图栈（尾部为最新关闭，超上限从头部淘汰最旧）。
 static CLOSED_PINS: Mutex<VecDeque<ClosedPinSnapshot>> = Mutex::new(VecDeque::new());
@@ -384,21 +411,9 @@ fn flip_frame_vertical(frame: &Frame) -> Frame {
     out
 }
 
-/// 透明度:仅乘算 alpha 通道,颜色保持不变;1.0 直接返回副本。
-fn apply_opacity(frame: &Frame, opacity: f32) -> Frame {
-    let opacity = opacity.clamp(0.0, 1.0);
-    let mut out = frame.clone();
-    if opacity >= 1.0 {
-        return out;
-    }
-    for pixel in out.rgba.chunks_exact_mut(4) {
-        pixel[3] = ((pixel[3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;
-    }
-    out
-}
-
-/// 当前显示内容:源图依次应用旋转、水平/垂直翻转与透明度;
-/// 画面、复制、保存、再标注共用同一变换,保证三者一致。
+/// 当前显示内容:源图依次应用旋转、水平/垂直翻转;
+/// R5:透明度由原生窗口/GPU 透明表面合成,不再通过 CPU 改写源图像素 Alpha,
+/// 从而保证复制、保存与再标注始终读取完整不透明原图。
 fn transformed_frame(entry: &PinEntry) -> Frame {
     let mut frame = source_frame(entry);
     for _ in 0..quarter_turns(entry.rotation) {
@@ -410,7 +425,7 @@ fn transformed_frame(entry: &PinEntry) -> Frame {
     if entry.flip_v {
         frame = flip_frame_vertical(&frame);
     }
-    apply_opacity(&frame, entry.opacity)
+    frame
 }
 
 /// 源图(未应用任何变换);持久化与再标注回写使用。
@@ -423,9 +438,22 @@ fn source_frame(entry: &PinEntry) -> Frame {
     }
 }
 
-/// 再标注回写:渲染结果替换源像素,变换归零(渲染帧已含旋转/翻转/透明度),
-/// 逻辑基准尺寸改为渲染结果;窗口几何保持不变。
+/// 再标注回写(R5):渲染结果替换源像素，旋转/翻转归零（渲染帧已含当前朝向），
+/// 完整保留用户原有的 `opacity` 与显示缩放比例 `zoom`，并围绕原中心平滑调整几何。
 fn replace_source_content(entry: &mut PinEntry, rendered: Frame) {
+    let prev_zoom = entry.zoom().clamp(MIN_ZOOM, MAX_ZOOM);
+    let prev_center = if entry.collapsed {
+        let pos = entry.expanded_position.unwrap_or(entry.position);
+        let size = entry
+            .expanded_size
+            .unwrap_or((entry.window_width, entry.window_height));
+        (pos.0 + size.0 / 2.0, pos.1 + size.1 / 2.0)
+    } else {
+        (
+            entry.position.0 + entry.window_width / 2.0,
+            entry.position.1 + entry.window_height / 2.0,
+        )
+    };
     let scale = rendered.scale.max(f64::EPSILON);
     entry.logical_width = (rendered.width.max(1) as f64 / scale).max(f64::EPSILON);
     entry.logical_height = (rendered.height.max(1) as f64 / scale).max(f64::EPSILON);
@@ -436,11 +464,25 @@ fn replace_source_content(entry: &mut PinEntry, rendered: Frame) {
     entry.rotation = 0;
     entry.flip_h = false;
     entry.flip_v = false;
-    entry.opacity = 1.0;
+    // R5: 保留用户原有透明度与缩放比例，写回标注后成为图片贴图。
+    let next_w = (entry.logical_width * prev_zoom).max(1.0);
+    let next_h = (entry.logical_height * prev_zoom).max(1.0);
+    let next_pos = (prev_center.0 - next_w / 2.0, prev_center.1 - next_h / 2.0);
+    if entry.collapsed {
+        entry.expanded_size = Some((next_w, next_h));
+        entry.expanded_position = Some(next_pos);
+    } else {
+        entry.window_width = next_w;
+        entry.window_height = next_h;
+        entry.position = next_pos;
+    }
+    entry.source_kind = PinSourceKind::Image;
+    entry.text = None;
     entry.content_seq += 1;
 }
 
 /// 保存路径统一为 PNG 后缀:无扩展名追加,其它扩展名替换,避免内容与名称不符。
+#[cfg(test)]
 pub(crate) fn ensure_png_extension(path: PathBuf) -> PathBuf {
     let is_png = path
         .extension()
@@ -625,50 +667,37 @@ fn scaled_geometry(
     )
 }
 
-/// 启动时预建的空闲贴图窗数量。Windows 上 `WebviewWindowBuilder::build`
-/// 要拉起 WebView2,点选区「贴图」时现建会卡几百毫秒到数秒;池里有窗则只
-/// 换图+显示。占用以 STORE 为准,关闭只隐藏不销毁,下一次复用同一 webview。
-const PIN_PRECREATE: usize = 2;
-
-struct PreparedPin {
-    frame: Frame,
-    width: f64,
-    height: f64,
-}
-
-/// Quiet Pin 失败 Toast:保留 `pin_current` 的可读原因(含满 8 张说明);
-/// 空串才退回泛化重试文案。
-fn quiet_pin_toast(message: &str) -> String {
-    if message.is_empty() {
-        pin_retry_message()
-    } else {
-        message.to_string()
-    }
-}
-
 // ---------------------------------------------------------------------------
-// R8 剪贴板贴图:托盘入口与可选全局快捷键共用。
+// R8/R5 剪贴板贴图:托盘入口与可选全局快捷键共用。
 // ---------------------------------------------------------------------------
 
 struct ClipboardPinPrepare {
     frame: Frame,
-    /// 文本贴图的完整原文;图片/色块为 None。
+    /// 文本/色块贴图的完整原文;图片贴图为 None。
     text: Option<String>,
+    source_kind: PinSourceKind,
+    text_theme: PinTextTheme,
+    text_size: PinTextSize,
     truncated: bool,
+    downsampled: bool,
 }
 
-/// 剪贴板内容 → 贴图内容:图片直接贴;整段色值生成色块;
-/// 其余文本按目标显示器缩放排版为文本贴图。空/不支持格式返回提示文案。
-fn prepare_clipboard_pin(scale: f64) -> Result<ClipboardPinPrepare, String> {
+/// 剪贴板内容 → 贴图内容:图片与图片文件直接贴;整段色值生成色块并保留色值原文;
+/// 其余文本按目标显示器缩放与样式排版为文本贴图。空/不支持格式返回提示文案。
+fn prepare_clipboard_pin(
+    scale: f64,
+    text_style: TextRenderStyle,
+) -> Result<ClipboardPinPrepare, String> {
     use crate::clipboard::read::read_content;
-    prepare_clipboard_content(read_content()?, scale)
+    prepare_clipboard_content(read_content()?, scale, text_style)
 }
 
 /// 剪贴板内容分类后的纯排版步骤；读取剪贴板与建窗分离，便于单测覆盖
-/// 图片/色值/空内容分支。
+/// 图片/图片文件/色值/文本/空内容分支。
 fn prepare_clipboard_content(
     content: crate::clipboard::read::ClipboardContent,
     scale: f64,
+    text_style: TextRenderStyle,
 ) -> Result<ClipboardPinPrepare, String> {
     use crate::clipboard::read::ClipboardContent;
     use crate::clipboard::text_render;
@@ -677,21 +706,43 @@ fn prepare_clipboard_content(
         ClipboardContent::Image(frame) => Ok(ClipboardPinPrepare {
             frame,
             text: None,
+            source_kind: PinSourceKind::Image,
+            text_theme: text_style.theme,
+            text_size: text_style.size,
             truncated: false,
+            downsampled: false,
+        }),
+        ClipboardContent::ImageFile { frame, downsampled } => Ok(ClipboardPinPrepare {
+            frame,
+            text: None,
+            source_kind: PinSourceKind::Image,
+            text_theme: text_style.theme,
+            text_size: text_style.size,
+            truncated: false,
+            downsampled,
         }),
         ClipboardContent::Text(text) => {
             if let Some(color) = text_render::parse_color(&text) {
                 return Ok(ClipboardPinPrepare {
                     frame: text_render::render_color_block(color, scale),
-                    text: None,
+                    // R1/R5: 色块贴图保留原色值文本，复制时还原色值字符串而非 PNG。
+                    text: Some(text.trim().to_owned()),
+                    source_kind: PinSourceKind::Color,
+                    text_theme: text_style.theme,
+                    text_size: text_style.size,
                     truncated: false,
+                    downsampled: false,
                 });
             }
-            let rendered = text_render::render_text(&text, scale).map_err(fail)?;
+            let rendered = text_render::render_text_styled(&text, scale, text_style).map_err(fail)?;
             Ok(ClipboardPinPrepare {
                 frame: rendered.frame,
                 text: Some(rendered.text),
+                source_kind: PinSourceKind::Text,
+                text_theme: text_style.theme,
+                text_size: text_style.size,
                 truncated: rendered.truncated,
+                downsampled: false,
             })
         }
         ClipboardContent::Empty => Err(i18n::t("clipboard.hint.empty")),
@@ -700,20 +751,21 @@ fn prepare_clipboard_content(
 }
 
 /// native 宿主从剪贴板创建贴图的结果：窗口由运行时打开，`truncated` 用于
-/// 文本贴图超长时的提示。
+/// 文本贴图超长时的提示，`downsampled` 用于 >8K 本地图片降采样提示。
 pub(crate) struct NativeClipboardPin {
     pub pin: NativePin,
     pub truncated: bool,
+    pub downsampled: bool,
 }
 
-/// native 剪贴板贴图入口：与 legacy `pin_from_clipboard` 共用
-/// [`prepare_clipboard_content`] 的内容规则，只把窗口创建交给 native 运行时。
+/// native 剪贴板贴图入口：读取剪贴板图片/图片文件/色值/文本并创建贴图。
 pub(crate) fn native_pin_from_clipboard(
     scale: f64,
     cursor: Option<LogicalPoint>,
     work: Option<LogicalRect>,
+    text_style: TextRenderStyle,
 ) -> Result<NativeClipboardPin, String> {
-    let prepared = prepare_clipboard_pin(scale)?;
+    let prepared = prepare_clipboard_pin(scale, text_style)?;
     native_pin_from_prepared(prepared, cursor, work)
 }
 
@@ -722,10 +774,19 @@ fn native_pin_from_prepared(
     cursor: Option<LogicalPoint>,
     work: Option<LogicalRect>,
 ) -> Result<NativeClipboardPin, String> {
-    let pin = native_open_pin(prepared.frame, prepared.text, cursor, work)?;
+    let pin = native_open_pin_with_meta(
+        prepared.frame,
+        prepared.text,
+        prepared.source_kind,
+        prepared.text_theme,
+        prepared.text_size,
+        cursor,
+        work,
+    )?;
     Ok(NativeClipboardPin {
         pin,
         truncated: prepared.truncated,
+        downsampled: prepared.downsampled,
     })
 }
 
@@ -786,36 +847,29 @@ fn mark_persisted(written: &[(String, u64)]) {
 }
 
 // ---------------------------------------------------------------------------
-// 显示器布局变化:回到可见区域(ADR-6)。
+// 退出闸门与命令状态。
 // ---------------------------------------------------------------------------
 
-static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
-static MONITOR_SIGNATURE: Mutex<Option<String>> = Mutex::new(None);
 /// 退出闸门:置位后后台防抖写入停止,只允许退出路径的同步落盘。
 static EXITING: AtomicBool = AtomicBool::new(false);
-
-fn monitor_signature(areas: &[LogicalRect]) -> String {
-    areas
-        .iter()
-        .map(|area| format!("{:.0},{:.0},{:.0},{:.0}", area.0, area.1, area.2, area.3))
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
-fn has_live_pins() -> bool {
-    with_store(|slots| slots.iter().any(Option::is_some))
-}
 
 // ---------------------------------------------------------------------------
 // 命令:状态、变换、穿透、编组、几何。
 // ---------------------------------------------------------------------------
 
-/// R8:复制回剪贴板的内容种类(文本贴图复制原文,其余复制图像)。
+/// R8:复制回剪贴板的内容种类(文本/色块贴图复制原文,其余复制图像)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PinCopyKind {
     Text,
     Image,
+}
+
+/// 解析多组命名 `g1`..`g4` 对应的组编号（1..=4）。
+pub fn parse_group_number(group: Option<&str>) -> Option<u32> {
+    let raw = group?.strip_prefix('g')?;
+    let num: u32 = raw.parse().ok()?;
+    (1..=4).contains(&num).then_some(num)
 }
 
 /// 贴图增强状态(前端只做显示同步)。
@@ -830,8 +884,15 @@ pub struct PinState {
     /// 组内成员数大于 1 时才算编组(联动与整组关闭都以此为准)。
     pub grouped: bool,
     pub group_size: usize,
+    pub group: Option<String>,
+    pub group_number: Option<u32>,
     pub click_through: bool,
     pub collapsed: bool,
+    pub locked: bool,
+    pub pixel_grid: Option<bool>,
+    pub source_kind: PinSourceKind,
+    pub text_theme: PinTextTheme,
+    pub text_size: PinTextSize,
     pub copy_kind: PinCopyKind,
     pub logical_width: f64,
     pub logical_height: f64,
@@ -839,12 +900,16 @@ pub struct PinState {
     pub window_height: f64,
 }
 
-/// 入口可用性:贴图增强常开标记、重启恢复普通选项、平台能力与托盘退出路径。
+/// 入口可用性:贴图增强常开标记、重启恢复、双击/像素/文本偏好、平台能力与托盘退出路径。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PinOptions {
     pub enhance: bool,
     pub restore: bool,
+    pub double_click_action: PinDoubleClickAction,
+    pub pixel_mode: PinPixelMode,
+    pub text_theme: PinTextTheme,
+    pub text_size: PinTextSize,
     pub click_through_supported: bool,
     pub click_through_reason: Option<String>,
     pub tray_available: bool,
@@ -871,8 +936,15 @@ fn state_from(slots: &[Option<PinEntry>; PIN_MAX], label: &str, entry: &PinEntry
         opacity: entry.opacity,
         grouped: members > 1,
         group_size: members,
+        group: entry.group.clone(),
+        group_number: parse_group_number(entry.group.as_deref()),
         click_through: entry.click_through,
         collapsed: entry.collapsed,
+        locked: entry.locked,
+        pixel_grid: entry.pixel_grid,
+        source_kind: entry.source_kind,
+        text_theme: entry.text_theme,
+        text_size: entry.text_size,
         copy_kind: if entry.text.is_some() {
             PinCopyKind::Text
         } else {
@@ -883,25 +955,6 @@ fn state_from(slots: &[Option<PinEntry>; PIN_MAX], label: &str, entry: &PinEntry
         window_width: entry.window_width,
         window_height: entry.window_height,
     }
-}
-
-fn state_snapshot_for(label: &str) -> Option<PinState> {
-    with_store(|slots| {
-        let slot = slot_from_label(label)?;
-        let entry = slots[slot].as_ref()?;
-        Some(state_from(slots, label, entry))
-    })
-}
-
-fn state_for(label: &str) -> Result<PinState, String> {
-    state_snapshot_for(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
-}
-
-fn occupied_state_labels(slots: &[Option<PinEntry>; PIN_MAX]) -> Vec<String> {
-    (0..PIN_MAX)
-        .filter(|&slot| slots[slot].is_some())
-        .map(slot_label)
-        .collect()
 }
 
 /// 平台能力：Linux 仅在 X11 会话下可用（GTK 输入区在 Wayland 无对应语义）；
@@ -957,44 +1010,14 @@ fn group_targets(slots: &[Option<PinEntry>; PIN_MAX], slot: usize) -> Vec<usize>
     targets
 }
 
-/// 远离所有显示器且无重叠的位置视为陈旧回执(池窗口复用前停到 -32000
-/// 的移动事件可能晚于新贴图入库),忽略以免把新贴图拖出屏幕。
-fn position_is_stale(position: LogicalPoint, size: (f64, f64), areas: &[LogicalRect]) -> bool {
-    if areas.is_empty() {
-        return false;
-    }
-    const STALE_MARGIN: f64 = 600.0;
-    areas.iter().all(|area| {
-        overlap_area(position, size, *area) <= 0.0
-            && rect_distance(position, size, *area) > STALE_MARGIN
-    })
-}
-
-fn rect_distance(position: LogicalPoint, size: (f64, f64), area: LogicalRect) -> f64 {
-    let left = position.0;
-    let top = position.1;
-    let right = position.0 + size.0.max(1.0);
-    let bottom = position.1 + size.1.max(1.0);
-    let dx = (area.0 - right).max(left - (area.0 + area.2)).max(0.0);
-    let dy = (area.1 - bottom).max(top - (area.1 + area.3)).max(0.0);
-    (dx * dx + dy * dy).sqrt()
-}
-
 // ---------------------------------------------------------------------------
 // 命令:复制、保存、再标注、关闭。
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PinSaveResult {
-    pub saved: bool,
-    /// 已写入文件的完整路径;取消时为 None。
-    pub path: Option<String>,
-}
-
 /// 贴图保存写盘(ADR-6):目标已存在时按 ` (n)` 追加非覆盖(复用 unique_path,
 /// 不套文件名模板——模板只管保存对话框默认名);先写同目录临时文件再改名,
 /// 写入中断或改名失败不留目标路径半成品(对齐 export::write_export 模式)。
+#[cfg(test)]
 fn write_pin_png(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     let path = crate::filename_template::unique_path(path);
     let partial = pin_partial_path(&path);
@@ -1010,6 +1033,7 @@ fn write_pin_png(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+#[cfg(test)]
 fn pin_save_error(path: &Path, error: &std::io::Error) -> String {
     i18n::tp(
         "error.pin.save_to_path",
@@ -1020,6 +1044,7 @@ fn pin_save_error(path: &Path, error: &std::io::Error) -> String {
     )
 }
 
+#[cfg(test)]
 fn pin_partial_path(path: &Path) -> PathBuf {
     let name = path
         .file_name()
@@ -1114,6 +1139,31 @@ pub(crate) fn native_open_pin(
     cursor: Option<LogicalPoint>,
     work: Option<LogicalRect>,
 ) -> Result<NativePin, String> {
+    let source_kind = if text.is_some() {
+        PinSourceKind::Text
+    } else {
+        PinSourceKind::Image
+    };
+    native_open_pin_with_meta(
+        frame,
+        text,
+        source_kind,
+        PinTextTheme::Light,
+        PinTextSize::Normal,
+        cursor,
+        work,
+    )
+}
+
+pub(crate) fn native_open_pin_with_meta(
+    frame: Frame,
+    text: Option<String>,
+    source_kind: PinSourceKind,
+    text_theme: PinTextTheme,
+    text_size: PinTextSize,
+    cursor: Option<LogicalPoint>,
+    work: Option<LogicalRect>,
+) -> Result<NativePin, String> {
     let cursor_slot = NEXT_SLOT.load(Ordering::SeqCst);
     let slot = with_store(|slots| pick_slot(cursor_slot, |slot| slots[slot].is_some()))
         .ok_or_else(|| {
@@ -1133,6 +1183,9 @@ pub(crate) fn native_open_pin(
     let pin = with_store(|slots| {
         let mut entry = PinEntry::new(next_token('p'), frame, logical_w, logical_h, position);
         entry.text = text;
+        entry.source_kind = source_kind;
+        entry.text_theme = text_theme;
+        entry.text_size = text_size;
         slots[slot] = Some(entry);
         native_from(slots, slot)
     })
@@ -1241,6 +1294,16 @@ pub(crate) fn native_restore_pins(areas: &[LogicalRect]) -> Vec<NativePin> {
             rotated_logical_size(frame.width, frame.height, record.scale, record.rotation);
         let size = sanitize_window_size(record.width, record.height, logical);
         let position = clamp_pin_position((record.x, record.y), size, areas);
+        let source_kind = match (record.source_kind, text.as_deref()) {
+            (PinSourceKind::Image, Some(raw)) => {
+                if crate::clipboard::text_render::parse_color(raw).is_some() {
+                    PinSourceKind::Color
+                } else {
+                    PinSourceKind::Text
+                }
+            }
+            (kind, _) => kind,
+        };
         let restored = with_store(|slots| {
             let mut entry = PinEntry::new(record.id.clone(), frame, logical.0, logical.1, position);
             entry.window_width = size.0;
@@ -1250,6 +1313,11 @@ pub(crate) fn native_restore_pins(areas: &[LogicalRect]) -> Vec<NativePin> {
             entry.flip_v = record.flip_v;
             entry.opacity = record.opacity;
             entry.group = record.group.clone();
+            entry.locked = record.locked;
+            entry.pixel_grid = record.pixel_grid;
+            entry.source_kind = source_kind;
+            entry.text_theme = record.text_theme;
+            entry.text_size = record.text_size;
             entry.text = text;
             // 内容直接来自磁盘，无需再写一次 PNG。
             entry.persisted_seq = entry.content_seq;
@@ -1309,6 +1377,11 @@ pub(crate) fn native_restore_last_closed_pin(areas: &[LogicalRect]) -> Result<Na
         entry.flip_h = snapshot.flip_h;
         entry.flip_v = snapshot.flip_v;
         entry.opacity = snapshot.opacity;
+        entry.locked = snapshot.locked;
+        entry.pixel_grid = snapshot.pixel_grid;
+        entry.source_kind = snapshot.source_kind;
+        entry.text_theme = snapshot.text_theme;
+        entry.text_size = snapshot.text_size;
         entry.text = snapshot.text;
         slots[slot] = Some(entry);
         native_from(slots, slot)
@@ -1321,8 +1394,17 @@ pub(crate) fn native_restore_last_closed_pin(areas: &[LogicalRect]) -> Result<Na
 
 /// 顺时针旋转 90°：窗口尺寸换向、以中心为不动点；缩略图折叠态同步换向展开态尺寸并保持 64×64。
 pub(crate) fn native_rotate_pin(label: &str) -> Result<NativePin, String> {
+    native_rotate_pin_step(label, 90)
+}
+
+/// 逆时针旋转 90°（Shift+R）：窗口尺寸换向、以中心为不动点。
+pub(crate) fn native_rotate_pin_ccw(label: &str) -> Result<NativePin, String> {
+    native_rotate_pin_step(label, 270)
+}
+
+fn native_rotate_pin_step(label: &str, delta_deg: u32) -> Result<NativePin, String> {
     with_entry(label, |entry| {
-        entry.rotation = (entry.rotation + 90) % 360;
+        entry.rotation = (entry.rotation + delta_deg) % 360;
         std::mem::swap(&mut entry.logical_width, &mut entry.logical_height);
         if entry.collapsed {
             if let Some(size) = entry.expanded_size {
@@ -1341,6 +1423,174 @@ pub(crate) fn native_rotate_pin(label: &str) -> Result<NativePin, String> {
     })?;
     schedule_native_persist();
     native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+/// 切换贴图锁定状态（锁定后禁止误拖动、误缩放、方向键微调与双击动作）。
+pub(crate) fn native_toggle_lock(label: &str) -> Result<NativePin, String> {
+    with_entry(label, |entry| entry.locked = !entry.locked)?;
+    schedule_native_persist();
+    native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+/// 切换单张贴图的像素最近邻渲染覆盖状态。
+pub(crate) fn native_toggle_pixel_grid(
+    label: &str,
+    currently_nearest: bool,
+) -> Result<NativePin, String> {
+    with_entry(label, |entry| {
+        entry.pixel_grid = Some(!currently_nearest);
+    })?;
+    schedule_native_persist();
+    native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+/// 切换文本贴图的深浅主题或字号档位并重排版像素，保持原中心、缩放比例与透明度。
+pub(crate) fn native_set_text_style(
+    label: &str,
+    theme: PinTextTheme,
+    size: PinTextSize,
+) -> Result<NativePin, String> {
+    let (raw_text, scale) = with_entry(label, |entry| {
+        if entry.source_kind != PinSourceKind::Text {
+            return Err(i18n::t("error.pin.failed"));
+        }
+        let Some(text) = entry.text.clone() else {
+            return Err(i18n::t("error.pin.failed"));
+        };
+        Ok((text, entry.scale))
+    })??;
+    let rendered = crate::clipboard::text_render::render_text_styled(
+        &raw_text,
+        scale,
+        TextRenderStyle { theme, size },
+    )
+    .map_err(fail)?;
+    with_entry(label, |entry| {
+        let prev_zoom = entry.zoom().clamp(MIN_ZOOM, MAX_ZOOM);
+        let prev_center = if entry.collapsed {
+            let pos = entry.expanded_position.unwrap_or(entry.position);
+            let sz = entry
+                .expanded_size
+                .unwrap_or((entry.window_width, entry.window_height));
+            (pos.0 + sz.0 / 2.0, pos.1 + sz.1 / 2.0)
+        } else {
+            (
+                entry.position.0 + entry.window_width / 2.0,
+                entry.position.1 + entry.window_height / 2.0,
+            )
+        };
+        let eff_scale = rendered.frame.scale.max(f64::EPSILON);
+        let mut lw = (rendered.frame.width.max(1) as f64 / eff_scale).max(f64::EPSILON);
+        let mut lh = (rendered.frame.height.max(1) as f64 / eff_scale).max(f64::EPSILON);
+        if quarter_turns(entry.rotation) % 2 == 1 {
+            std::mem::swap(&mut lw, &mut lh);
+        }
+        entry.logical_width = lw;
+        entry.logical_height = lh;
+        entry.rgba = rendered.frame.rgba;
+        entry.width = rendered.frame.width;
+        entry.height = rendered.frame.height;
+        entry.scale = rendered.frame.scale;
+        entry.text_theme = theme;
+        entry.text_size = size;
+        let next_w = (lw * prev_zoom).max(1.0);
+        let next_h = (lh * prev_zoom).max(1.0);
+        let next_pos = (prev_center.0 - next_w / 2.0, prev_center.1 - next_h / 2.0);
+        if entry.collapsed {
+            entry.expanded_size = Some((next_w, next_h));
+            entry.expanded_position = Some(next_pos);
+        } else {
+            entry.window_width = next_w;
+            entry.window_height = next_h;
+            entry.position = next_pos;
+        }
+        entry.content_seq += 1;
+    })?;
+    schedule_native_persist();
+    native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+/// 将指定贴图加入多组编号 `1..=4`（再次选择同组则移出），支持多组并行独立联动。
+pub(crate) fn native_join_group(label: &str, group_num: u32) -> Result<NativePin, String> {
+    if !(1..=4).contains(&group_num) {
+        return Err(i18n::t("error.pin.group"));
+    }
+    let token = format!("g{group_num}");
+    with_entry(label, |entry| {
+        if entry.group.as_deref() == Some(token.as_str()) {
+            entry.group = None;
+        } else {
+            entry.group = Some(token);
+        }
+    })?;
+    schedule_native_persist();
+    native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
+}
+
+/// 返回指定贴图所在有效编组（成员数 >= 2）的全部成员 label；未成组返回空列表。
+pub(crate) fn native_group_members(label: &str) -> Vec<String> {
+    with_store(|slots| {
+        let Some(slot) = slot_from_label(label) else {
+            return Vec::new();
+        };
+        let Some(entry) = slots[slot].as_ref() else {
+            return Vec::new();
+        };
+        if group_size(slots, &entry.group) <= 1 {
+            return Vec::new();
+        }
+        let group = entry.group.clone();
+        slots
+            .iter()
+            .enumerate()
+            .filter(|(_, member)| member.as_ref().is_some_and(|m| m.group == group))
+            .map(|(index, _)| slot_label(index))
+            .collect()
+    })
+}
+
+/// 键盘方向键微调贴图位置（1px / Shift+10px）；锁定贴图不可微调，编组时跳过锁定成员。
+pub(crate) fn native_nudge_pin(label: &str, dx: f64, dy: f64) -> Vec<NativePin> {
+    if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+        return Vec::new();
+    }
+    let targets = with_store(|slots| {
+        let Some(slot) = slot_from_label(label) else {
+            return Vec::new();
+        };
+        let Some(entry) = slots[slot].as_ref() else {
+            return Vec::new();
+        };
+        if entry.locked {
+            return Vec::new();
+        }
+        group_targets(slots, slot)
+    });
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let moved = with_store(|slots| {
+        let mut updated = Vec::new();
+        for &slot in &targets {
+            let Some(entry) = slots[slot].as_mut() else {
+                continue;
+            };
+            if entry.locked {
+                continue;
+            }
+            entry.position.0 += dx;
+            entry.position.1 += dy;
+            updated.push(slot);
+        }
+        updated
+            .into_iter()
+            .filter_map(|slot| native_from(slots, slot))
+            .collect::<Vec<_>>()
+    });
+    if !moved.is_empty() {
+        schedule_native_persist();
+    }
+    moved
 }
 
 /// 切换 64×64 缩略图折叠态与无损还原（恢复折叠前的尺寸与位置）。
@@ -1433,7 +1683,7 @@ pub(crate) fn native_ungroup_pin(label: &str) -> Result<NativePin, String> {
     native_pin(label).ok_or_else(|| i18n::t("error.pin.source_gone"))
 }
 
-/// 窗口移动回执：以自身为增量起点，编组时同步移动其它成员。返回所有被
+/// 窗口移动回执：以自身为增量起点，编组时同步移动其它未锁定成员。返回所有被
 /// 移动的贴图（含自身），宿主据此更新其它窗口位置。
 pub(crate) fn native_move_pin(label: &str, position: LogicalPoint) -> Vec<NativePin> {
     if !position.0.is_finite() || !position.1.is_finite() {
@@ -1442,6 +1692,9 @@ pub(crate) fn native_move_pin(label: &str, position: LogicalPoint) -> Vec<Native
     let plan = with_store(|slots| {
         let slot = slot_from_label(label)?;
         let entry = slots[slot].as_ref()?;
+        if entry.locked {
+            return None;
+        }
         Some((
             position.0 - entry.position.0,
             position.1 - entry.position.1,
@@ -1455,16 +1708,21 @@ pub(crate) fn native_move_pin(label: &str, position: LogicalPoint) -> Vec<Native
         return Vec::new();
     }
     let moved = with_store(|slots| {
+        let mut updated = Vec::new();
         for &slot in &targets {
             let Some(entry) = slots[slot].as_mut() else {
                 continue;
             };
+            if entry.locked {
+                continue;
+            }
             entry.position.0 += dx;
             entry.position.1 += dy;
+            updated.push(slot);
         }
-        targets
-            .iter()
-            .filter_map(|&slot| native_from(slots, slot))
+        updated
+            .into_iter()
+            .filter_map(|slot| native_from(slots, slot))
             .collect::<Vec<_>>()
     });
     if !moved.is_empty() {
@@ -1474,14 +1732,14 @@ pub(crate) fn native_move_pin(label: &str, position: LogicalPoint) -> Vec<Native
 }
 
 /// 用户拖动窗口边缘/右下角手柄改变尺寸：严格锁定原始宽高比，钳制到缩放范围；
-/// 缩略图折叠态不接受自由拉伸，保持 64×64。
+/// 缩略图折叠态与锁定态不接受自由拉伸。
 pub(crate) fn native_resize_pin(label: &str, size: (f64, f64)) -> Option<NativePin> {
     if !size.0.is_finite() || !size.1.is_finite() {
         return None;
     }
     let (req_w, req_h) = (size.0.max(1.0), size.1.max(1.0));
     let changed = with_entry(label, |entry| {
-        if entry.collapsed {
+        if entry.collapsed || entry.locked {
             return false;
         }
         if (entry.window_width - req_w).abs() < MOVE_EPSILON
@@ -1521,8 +1779,9 @@ pub(crate) fn native_zoom_pin(
     zoom_in: bool,
     anchor: Option<LogicalPoint>,
 ) -> Result<Vec<NativePin>, String> {
-    let (collapsed, current) = with_entry(label, |entry| (entry.collapsed, entry.zoom()))?;
-    if collapsed {
+    let (collapsed, locked, current) =
+        with_entry(label, |entry| (entry.collapsed, entry.locked, entry.zoom()))?;
+    if collapsed || locked {
         return Ok(Vec::new());
     }
     let target = if zoom_in {
@@ -1620,7 +1879,7 @@ fn native_scale_pin_at(
             let Some(entry) = slots[slot].as_mut() else {
                 continue;
             };
-            if entry.collapsed {
+            if entry.collapsed || entry.locked {
                 continue;
             }
             let (position, size) = scaled_geometry(
@@ -1702,7 +1961,7 @@ pub(crate) fn native_replace_content(label: &str, rendered: Frame) -> Result<Nat
 }
 
 /// 贴图入口能力：增强常开；穿透能力按平台与托盘退出路径判定。
-pub(crate) fn native_options(restore: bool, tray_available: bool) -> PinOptions {
+pub(crate) fn native_options(settings: &PinSettings, tray_available: bool) -> PinOptions {
     let supported = click_through_supported();
     let reason = if !supported {
         Some(i18n::t("pin.click_through.unsupported"))
@@ -1714,16 +1973,15 @@ pub(crate) fn native_options(restore: bool, tray_available: bool) -> PinOptions 
     PinOptions {
         // R9：贴图增强去门控常开，增强动作入口固定可用。
         enhance: true,
-        restore,
+        restore: settings.restore,
+        double_click_action: settings.double_click_action,
+        pixel_mode: settings.pixel_mode,
+        text_theme: settings.text_theme,
+        text_size: settings.text_size,
         click_through_supported: supported,
         click_through_reason: reason,
         tray_available,
     }
-}
-
-/// 保存写盘：沿用按 ` (n)` 追加不覆盖 + 临时文件改名的原子语义。
-pub(crate) fn native_write_png(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
-    write_pin_png(path, bytes)
 }
 
 /// 退出清理：先同步落盘（防抖窗口内的变化不丢），再清空内存。退出不删除
@@ -1880,12 +2138,12 @@ mod tests {
     }
 
     #[test]
-    fn labels_round_trip_for_slots_1_to_8() {
+    fn labels_round_trip_for_slots_1_to_pin_max() {
         for slot in 0..PIN_MAX {
             assert_eq!(slot_from_label(&slot_label(slot)), Some(slot));
         }
         assert_eq!(slot_from_label("pin-0"), None);
-        assert_eq!(slot_from_label("pin-9"), None);
+        assert_eq!(slot_from_label(&format!("pin-{}", PIN_MAX + 1)), None);
         assert_eq!(slot_from_label("pin-x"), None);
         assert_eq!(slot_from_label("preview"), None);
         assert_eq!(slot_from_label("pin-"), None);
@@ -1902,8 +2160,8 @@ mod tests {
 
     #[test]
     fn pick_slot_reuses_freed_labels_round_robin() {
-        // 游标 3,槽 3..=7 被占用:轮转到 0。
-        assert_eq!(pick_slot(3, |slot| (3..8).contains(&slot)), Some(0));
+        // 游标 3,槽 3..PIN_MAX 被占用:轮转到 0。
+        assert_eq!(pick_slot(3, |slot| (3..PIN_MAX).contains(&slot)), Some(0));
         // 游标 0,只有 0 号占用:顺延到 1。
         assert_eq!(pick_slot(0, |slot| slot == 0), Some(1));
     }
@@ -1911,7 +2169,8 @@ mod tests {
     #[test]
     fn pick_slot_treats_cleared_store_as_idle_even_if_window_kept() {
         // 关闭贴图只清 STORE、窗口仍在:下一张必须能拿到同一槽。
-        let mut store = [true, false, false, false, false, false, false, false];
+        let mut store = [false; PIN_MAX];
+        store[0] = true;
         assert_eq!(pick_slot(0, |slot| store[slot]), Some(1));
         store[1] = true;
         store[0] = false;
@@ -2026,20 +2285,9 @@ mod tests {
     }
 
     #[test]
-    fn quiet_pin_toast_surfaces_eight_slot_notice() {
+    fn pin_full_message_reports_current_cap() {
         let full = pin_full_message();
-        assert_eq!(quiet_pin_toast(&full), full);
-        assert!(full.contains('8'));
-    }
-
-    #[test]
-    fn quiet_pin_toast_keeps_other_readable_errors() {
-        assert_eq!(
-            quiet_pin_toast("无法创建贴图窗口：timeout"),
-            "无法创建贴图窗口：timeout"
-        );
-        assert_eq!(quiet_pin_toast("贴图线程失败。"), "贴图线程失败。");
-        assert_eq!(quiet_pin_toast(""), pin_retry_message());
+        assert!(full.contains(&PIN_MAX.to_string()), "got: {full}");
     }
 
     #[test]
@@ -2105,25 +2353,8 @@ mod tests {
     }
 
     #[test]
-    fn opacity_scales_alpha_without_touching_color() {
-        let frame = frame(2, 1, vec![10, 20, 30, 200, 1, 2, 3, 255]);
-        let half = apply_opacity(&frame, 0.5);
-        assert_eq!(&half.rgba[0..3], &[10, 20, 30]);
-        assert_eq!(half.rgba[3], 100);
-        // 255 * 0.5 = 127.5 → 128。
-        assert_eq!(half.rgba[7], 128);
-        assert_eq!(apply_opacity(&frame, 1.0).rgba, frame.rgba);
-        let none = apply_opacity(&frame, 0.0);
-        assert_eq!(none.rgba[3], 0);
-        assert_eq!(none.rgba[7], 0);
-        // 越界值按 0..=1 钳制。
-        assert_eq!(apply_opacity(&frame, -1.0).rgba[3], 0);
-        assert_eq!(apply_opacity(&frame, 2.0).rgba, frame.rgba);
-    }
-
-    #[test]
-    fn transformed_frame_applies_rotation_flip_then_opacity() {
-        let mut source = entry(frame(2, 1, vec![255, 0, 0, 200, 0, 0, 255, 200]));
+    fn transformed_frame_applies_rotation_and_flip_without_mutating_alpha_for_opacity() {
+        let mut source = entry(frame(2, 1, vec![255, 0, 0, 200, 0, 0, 255, 255]));
         source.scale = 1.5;
         source.logical_width = 40.0;
         source.logical_height = 20.0;
@@ -2131,12 +2362,11 @@ mod tests {
         source.flip_h = true;
         source.opacity = 0.5;
         let frame = transformed_frame(&source);
-        // 旋转后 1x2:上红下蓝;再水平翻转仍是单列,颜色顺序不变。
+        // R5: 透明度仅由窗口/GPU 透明合成，transformed_frame 严禁 CPU 改写源像素 Alpha。
         assert_eq!((frame.width, frame.height), (1, 2));
         assert_eq!(frame.scale, 1.5);
-        assert_eq!(&frame.rgba[0..3], &[255, 0, 0]);
-        assert_eq!(frame.rgba[3], 100);
-        assert_eq!(frame.rgba[7], 100);
+        assert_eq!(&frame.rgba[0..4], &[255, 0, 0, 200]);
+        assert_eq!(&frame.rgba[4..8], &[0, 0, 255, 255]);
         // 非法角度按整除归零,不越界 panic。
         let mut plain = source.clone();
         plain.rotation = 45;
@@ -2156,25 +2386,31 @@ mod tests {
     }
 
     #[test]
-    fn replace_source_content_resets_transform_and_logical_size() {
+    fn replace_source_content_preserves_opacity_and_zoom_while_resetting_orientation() {
         let mut source = entry(frame(2, 1, vec![0; 8]));
+        source.logical_width = 40.0;
+        source.logical_height = 20.0;
+        source.window_width = 80.0;
+        source.window_height = 40.0; // 2.0x zoom
         source.rotation = 90;
         source.flip_h = true;
-        source.opacity = 0.25;
+        source.opacity = 0.4;
         let rendered = Frame {
-            width: 1,
-            height: 2,
-            rgba: vec![1; 8],
+            width: 100,
+            height: 200,
+            rgba: vec![1; 100 * 200 * 4],
             scale: 2.0,
         };
         replace_source_content(&mut source, rendered);
-        assert_eq!((source.width, source.height), (1, 2));
+        assert_eq!((source.width, source.height), (100, 200));
         assert_eq!(source.rotation, 0);
         assert!(!source.flip_h && !source.flip_v);
-        assert_eq!(source.opacity, 1.0);
-        // 逻辑基准尺寸 = 渲染物理尺寸 / scale。
-        assert!((source.logical_width - 0.5).abs() < 1e-9);
-        assert!((source.logical_height - 1.0).abs() < 1e-9);
+        // R5: 完整保留原有透明度与 2.0x 缩放比例。
+        assert!((source.opacity - 0.4).abs() < 1e-6);
+        assert!((source.logical_width - 50.0).abs() < 1e-9);
+        assert!((source.logical_height - 100.0).abs() < 1e-9);
+        assert!((source.window_width - 100.0).abs() < 1e-6);
+        assert!((source.window_height - 200.0).abs() < 1e-6);
         // 内容变化必须触发 PNG 重写。
         assert_ne!(source.persisted_seq, source.content_seq);
     }
@@ -2353,35 +2589,6 @@ mod tests {
     }
 
     #[test]
-    fn display_change_signature_tracks_layout() {
-        let first = [(0.0, 0.0, 1920.0, 1080.0)];
-        let second = [(0.0, 0.0, 1920.0, 1080.0), (1920.0, 0.0, 1280.0, 720.0)];
-        assert_eq!(monitor_signature(&first), monitor_signature(&first));
-        assert_ne!(monitor_signature(&first), monitor_signature(&second));
-    }
-
-    #[test]
-    fn stale_park_echoes_are_not_treated_as_real_moves() {
-        let areas = [(0.0, 0.0, 1920.0, 1080.0)];
-        // 停窗位置(-32000)是池窗口复用前的陈旧回执。
-        assert!(position_is_stale(
-            (-32000.0, -32000.0),
-            (400.0, 300.0),
-            &areas
-        ));
-        // 可见区内/接近屏幕边缘(用户主动拖出)不算陈旧。
-        assert!(!position_is_stale((100.0, 100.0), (400.0, 300.0), &areas));
-        assert!(!position_is_stale((1700.0, 900.0), (400.0, 300.0), &areas));
-        assert!(!position_is_stale((2300.0, 100.0), (400.0, 300.0), &areas));
-        // 无显示器信息时不判陈旧。
-        assert!(!position_is_stale(
-            (-32000.0, -32000.0),
-            (400.0, 300.0),
-            &[]
-        ));
-    }
-
-    #[test]
     fn rotated_logical_size_follows_rotation_orientation() {
         assert_eq!(rotated_logical_size(800, 600, 2.0, 0), (400.0, 300.0));
         assert_eq!(rotated_logical_size(800, 600, 2.0, 90), (300.0, 400.0));
@@ -2494,24 +2701,7 @@ mod tests {
         );
         assert!(close_target_labels(&slots, "pin-1").is_empty());
         assert!(close_target_labels(&slots, "preview").is_empty());
-        assert!(close_target_labels(&slots, "pin-9").is_empty());
-    }
-
-    #[test]
-    fn state_events_address_each_occupied_slot_only() {
-        let slots = slots_with(vec![
-            (0, entry(frame(1, 1, vec![0; 4]))),
-            (2, entry(frame(1, 1, vec![1; 4]))),
-            (5, entry(frame(1, 1, vec![2; 4]))),
-        ]);
-        assert_eq!(
-            occupied_state_labels(&slots),
-            vec![
-                "pin-1".to_string(),
-                "pin-3".to_string(),
-                "pin-6".to_string()
-            ]
-        );
+        assert!(close_target_labels(&slots, &format!("pin-{}", PIN_MAX + 1)).is_empty());
     }
 
     #[test]
@@ -2781,21 +2971,21 @@ mod tests {
         assert!(!has_closed_pins());
         assert!(native_restore_last_closed_pin(&areas).is_err());
 
-        // 关闭超过上限（10 张）：只保留最近 8 张。
-        for i in 0..10u8 {
+        // 关闭超过上限（20 张）：只保留最近 CLOSED_PIN_CAP(16) 张。
+        for i in 0..20u8 {
             let p = open_native(i);
-            let _ = native_set_opacity(p.label(), (0.2 + f32::from(i) * 0.05).min(1.0));
+            let _ = native_set_opacity(p.label(), (0.1 + f32::from(i) * 0.04).min(1.0));
             let _ = native_close_pin(p.label());
         }
         assert_eq!(closed_pin_count(), CLOSED_PIN_CAP);
         assert!(has_closed_pins());
 
-        // 栈顶是最晚关闭的第 9 张（opacity ≈ 0.65）。
+        // 栈顶是最晚关闭的第 19 张（opacity ≈ 0.86）。
         let restored = native_restore_last_closed_pin(&areas).unwrap();
-        assert!((restored.state.opacity - 0.65).abs() < 0.01);
+        assert!((restored.state.opacity - 0.86).abs() < 0.01);
         assert_eq!(closed_pin_count(), CLOSED_PIN_CAP - 1);
 
-        // 占满全部 8 槽后尝试恢复：应返回满员错误且不得弹出栈顶。
+        // 占满全部 PIN_MAX(24) 槽后尝试恢复：应返回满员错误且不得弹出栈顶。
         while native_pin_count() < PIN_MAX {
             let _ = open_native(99);
         }
@@ -2807,28 +2997,46 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_pin_content_maps_images_colors_and_rejects_empty() {
+    fn clipboard_pin_content_maps_images_files_colors_and_rejects_empty() {
         use crate::clipboard::read::ClipboardContent;
 
+        let style = TextRenderStyle::default();
         let image = Frame {
             width: 4,
             height: 3,
             rgba: vec![10; 4 * 3 * 4],
             scale: 1.0,
         };
-        let prepared = prepare_clipboard_content(ClipboardContent::Image(image), 1.0).unwrap();
+        let prepared = prepare_clipboard_content(ClipboardContent::Image(image.clone()), 1.0, style).unwrap();
         assert_eq!((prepared.frame.width, prepared.frame.height), (4, 3));
         assert!(prepared.text.is_none());
+        assert_eq!(prepared.source_kind, PinSourceKind::Image);
         assert!(!prepared.truncated);
+        assert!(!prepared.downsampled);
 
-        // 整段色值走色块渲染，不产生文本贴图文案。
-        let color = prepare_clipboard_content(ClipboardContent::Text("#ff0000".into()), 1.0)
-            .expect("color text should render a block");
-        assert!(color.frame.width > 0 && color.frame.height > 0);
-        assert!(color.text.is_none());
+        let file_prepared = prepare_clipboard_content(
+            ClipboardContent::ImageFile {
+                frame: image,
+                downsampled: true,
+            },
+            1.0,
+            style,
+        )
+        .unwrap();
+        assert!(file_prepared.downsampled);
+        assert_eq!(file_prepared.source_kind, PinSourceKind::Image);
 
-        assert!(prepare_clipboard_content(ClipboardContent::Empty, 1.0).is_err());
-        assert!(prepare_clipboard_content(ClipboardContent::Unsupported, 1.0).is_err());
+        // R1/R5: HEX/RGB/HSL 色值均走色块渲染，且保留原色值文本供复制还原。
+        for raw in ["#ff0000", "rgb(18, 52, 86)", "hsl(210, 65%, 20%)"] {
+            let color = prepare_clipboard_content(ClipboardContent::Text(raw.into()), 1.0, style)
+                .expect("color text should render a block");
+            assert!(color.frame.width > 0 && color.frame.height > 0);
+            assert_eq!(color.source_kind, PinSourceKind::Color);
+            assert_eq!(color.text.as_deref(), Some(raw));
+        }
+
+        assert!(prepare_clipboard_content(ClipboardContent::Empty, 1.0, style).is_err());
+        assert!(prepare_clipboard_content(ClipboardContent::Unsupported, 1.0, style).is_err());
     }
 
     #[test]
@@ -2842,7 +3050,9 @@ mod tests {
             rgba: vec![42; 6 * 4 * 4],
             scale: 1.0,
         };
-        let prepared = prepare_clipboard_content(ClipboardContent::Image(image), 1.0).unwrap();
+        let prepared =
+            prepare_clipboard_content(ClipboardContent::Image(image), 1.0, TextRenderStyle::default())
+                .unwrap();
         let result = native_pin_from_prepared(
             prepared,
             Some((500.0, 400.0)),
@@ -2853,6 +3063,49 @@ mod tests {
         assert_eq!(result.pin.state.copy_kind, PinCopyKind::Image);
         assert!((result.pin.state.window_width - 6.0).abs() < 1e-6);
         assert_eq!(native_pin_count(), 1);
+        close_all_for_test();
+    }
+
+    #[test]
+    fn lock_nudge_ccw_rotate_and_selective_multi_group_work() {
+        let _guard = native_test_guard();
+        let p1 = open_native(1);
+        let p2 = open_native(2);
+        let p3 = open_native(3);
+        let p4 = open_native(4);
+
+        // 逆时针旋转 90° -> 270°。
+        let ccw = native_rotate_pin_ccw(p1.label()).unwrap();
+        assert_eq!(ccw.state.rotation, 270);
+
+        // 多组选择性编组：p1/p2 进 G1，p3/p4 进 G2，互不干扰。
+        native_join_group(p1.label(), 1).unwrap();
+        let p2_g1 = native_join_group(p2.label(), 1).unwrap();
+        assert!(p2_g1.state.grouped);
+        assert_eq!(p2_g1.state.group_number, Some(1));
+        assert_eq!(p2_g1.state.group_size, 2);
+
+        native_join_group(p3.label(), 2).unwrap();
+        let p4_g2 = native_join_group(p4.label(), 2).unwrap();
+        assert!(p4_g2.state.grouped);
+        assert_eq!(p4_g2.state.group_number, Some(2));
+        assert_eq!(native_group_members(p1.label()).len(), 2);
+        assert_eq!(native_group_members(p3.label()).len(), 2);
+
+        // 方向键微调 G1 只移动 G1，不移动 G2。
+        let p3_before = native_pin(p3.label()).unwrap().position;
+        let nudged = native_nudge_pin(p1.label(), 10.0, -5.0);
+        assert_eq!(nudged.len(), 2);
+        assert_eq!(native_pin(p3.label()).unwrap().position, p3_before);
+
+        // 锁定 p1 后禁止微调、拖拽移动、拉伸与缩放。
+        let locked = native_toggle_lock(p1.label()).unwrap();
+        assert!(locked.state.locked);
+        assert!(native_nudge_pin(p1.label(), 1.0, 0.0).is_empty());
+        assert!(native_move_pin(p1.label(), (0.0, 0.0)).is_empty());
+        assert!(native_resize_pin(p1.label(), (20.0, 10.0)).is_none());
+        assert!(native_zoom_pin(p1.label(), true, None).unwrap().is_empty());
+
         close_all_for_test();
     }
 

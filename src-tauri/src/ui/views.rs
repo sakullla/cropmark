@@ -16,7 +16,7 @@ use super::delay::{self, DelayOutcome, DelayView};
 use super::error::{ErrorOutcome, ErrorView};
 use super::guide::{self, GuideOutcome, GuideView};
 use super::history::{self, HistoryCommand, HistoryOutcome, HistoryView};
-use super::hub::{self, HubOutcome, HubTab, HubView};
+use super::hub::{self, HubOutcome, HubPinAction, HubTab, HubView};
 use super::icons::{Icon, IconCache};
 use super::pin::{self as pin_view, PinCommand, PinMenuOutcome, PinMenuView, PinOutcome, PinView};
 use super::preview::{self as preview_view, PreviewCommand, PreviewOutcome, PreviewView};
@@ -35,6 +35,7 @@ pub enum ViewRequest {
     Capture(crate::hotkeys::CaptureMode),
     DirectOcr,
     ClipboardPin,
+    HubPinAction(HubPinAction),
     FinishOnboarding,
     Quit,
     ApplyAppearance { mode: ThemeMode, accent: Accent },
@@ -238,12 +239,12 @@ impl WindowView {
             WindowKey::CaptureDelay => Self::Delay(DelayView::new()),
             WindowKey::CaptureError => Self::Error(ErrorView::new()),
             WindowKey::PinMenu => Self::PinMenu(PinMenuView::empty(crate::pin::native_options(
-                settings.pin.restore,
+                &settings.pin,
                 crate::context::tray_available(),
             ))),
             WindowKey::Pin(slot) => Self::Pin(PinView::placeholder(
                 WindowKey::Pin(slot).label().into_owned(),
-                crate::pin::native_options(settings.pin.restore, crate::context::tray_available()),
+                crate::pin::native_options(&settings.pin, crate::context::tray_available()),
             )),
             WindowKey::Preview => Self::Preview(PreviewView::new(settings)),
             WindowKey::Scroll => Self::Scroll(ScrollView::new()),
@@ -270,11 +271,11 @@ impl WindowView {
             Self::History(view) => view.sync(settings),
             Self::Guide(view) => view.sync(settings),
             Self::Pin(view) => view.set_options(crate::pin::native_options(
-                settings.pin.restore,
+                &settings.pin,
                 crate::context::tray_available(),
             )),
             Self::PinMenu(view) => view.set_options(crate::pin::native_options(
-                settings.pin.restore,
+                &settings.pin,
                 crate::context::tray_available(),
             )),
             Self::Preview(view) => view.sync(settings),
@@ -416,6 +417,7 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
             HubOutcome::Capture(mode) => Some(ViewRequest::Capture(mode)),
             HubOutcome::DirectOcr => Some(ViewRequest::DirectOcr),
             HubOutcome::ClipboardPin => Some(ViewRequest::ClipboardPin),
+            HubOutcome::PinAction(action) => Some(ViewRequest::HubPinAction(action)),
             HubOutcome::Settings(commands) => Some(ViewRequest::Settings(commands)),
             HubOutcome::History(commands) => Some(ViewRequest::History(commands)),
             HubOutcome::FinishOnboarding => Some(ViewRequest::FinishOnboarding),

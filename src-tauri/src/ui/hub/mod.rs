@@ -65,12 +65,41 @@ impl HubTab {
     }
 }
 
+/// 主中心「活跃贴图」管理面板展示的单张贴图摘要（R5）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubPinSummary {
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+    pub opacity_percent: u32,
+    pub zoom_percent: u32,
+    pub click_through: bool,
+    pub collapsed: bool,
+    pub locked: bool,
+    pub hidden: bool,
+    pub group_number: Option<u32>,
+    pub grouped: bool,
+}
+
+/// 主中心「活跃贴图」面板发给运行时的管理动作（R5）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubPinAction {
+    Focus(String),
+    ToggleVisibility(String),
+    ExitClickThrough(String),
+    ExitAllClickThrough,
+    ToggleAllVisibility,
+    RestoreLastClosed,
+    Close(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum HubOutcome {
     None,
     Capture(crate::hotkeys::CaptureMode),
     DirectOcr,
     ClipboardPin,
+    PinAction(HubPinAction),
     Settings(Vec<SettingsCommand>),
     History(Vec<HistoryCommand>),
     /// 用户在引导页点击完成按钮：持久化 `onboarding_done = true`。
@@ -87,6 +116,9 @@ pub struct HubView {
     history: Option<HistoryView>,
     settings_snapshot: StoredSettings,
     history_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub active_pins: Vec<HubPinSummary>,
+    pub has_closed_pins: bool,
+    pub pins_panel_open: bool,
     pub tray_available: bool,
     guide_shown: bool,
     had_keyboard_focus: bool,
@@ -111,6 +143,9 @@ impl HubView {
             history,
             settings_snapshot: settings,
             history_waker: None,
+            active_pins: Vec::new(),
+            has_closed_pins: false,
+            pins_panel_open: false,
             tray_available,
             guide_shown: initial_tab == HubTab::Guide,
             had_keyboard_focus: false,
@@ -136,10 +171,27 @@ impl HubView {
             history: Some(history),
             settings_snapshot: settings,
             history_waker: None,
+            active_pins: Vec::new(),
+            has_closed_pins: false,
+            pins_panel_open: false,
             tray_available,
             guide_shown: initial_tab == HubTab::Guide,
             had_keyboard_focus: false,
             dirty: true,
+        }
+    }
+
+    /// 同步当前活跃贴图与可恢复状态。
+    pub fn sync_pins(&mut self, pins: Vec<HubPinSummary>, has_closed_pins: bool) {
+        if self.active_pins != pins || self.has_closed_pins != has_closed_pins {
+            if pins.iter().any(|p| p.click_through || p.hidden) {
+                self.pins_panel_open = true;
+            } else if pins.is_empty() {
+                self.pins_panel_open = false;
+            }
+            self.active_pins = pins;
+            self.has_closed_pins = has_closed_pins;
+            self.dirty = true;
         }
     }
 
@@ -295,34 +347,42 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
     };
     egui::CentralPanel::default()
         .frame(Frame::new().fill(palette.bg).inner_margin(margin))
-        .show(root, |ui| match view.active_tab {
-            HubTab::History => {
-                let history = view.ensure_history_mut();
-                match history::history_content_ui(ui, history, true) {
-                    HistoryOutcome::None => {}
-                    HistoryOutcome::Commands(commands) => {
-                        outcome = HubOutcome::History(commands);
+        .show(root, |ui| {
+            if !view.active_pins.is_empty() || view.has_closed_pins {
+                if let Some(action) = active_pins_panel_ui(ui, view) {
+                    launch = HubOutcome::PinAction(action);
+                }
+                ui.add_space(10.0);
+            }
+            match view.active_tab {
+                HubTab::History => {
+                    let history = view.ensure_history_mut();
+                    match history::history_content_ui(ui, history, true) {
+                        HistoryOutcome::None => {}
+                        HistoryOutcome::Commands(commands) => {
+                            outcome = HubOutcome::History(commands);
+                        }
+                        HistoryOutcome::Close => {
+                            outcome = HubOutcome::Close;
+                        }
                     }
-                    HistoryOutcome::Close => {
+                }
+                HubTab::Settings => match settings::settings_content_ui(ui, &mut view.settings, true) {
+                    SettingsOutcome::None => {}
+                    SettingsOutcome::Commands(commands) => {
+                        outcome = HubOutcome::Settings(commands);
+                    }
+                    SettingsOutcome::Close => {
                         outcome = HubOutcome::Close;
                     }
-                }
+                },
+                HubTab::Guide => match guide::guide_content_ui(ui, &mut view.guide, true) {
+                    GuideOutcome::None => {}
+                    GuideOutcome::Close => {
+                        outcome = HubOutcome::FinishOnboarding;
+                    }
+                },
             }
-            HubTab::Settings => match settings::settings_content_ui(ui, &mut view.settings, true) {
-                SettingsOutcome::None => {}
-                SettingsOutcome::Commands(commands) => {
-                    outcome = HubOutcome::Settings(commands);
-                }
-                SettingsOutcome::Close => {
-                    outcome = HubOutcome::Close;
-                }
-            },
-            HubTab::Guide => match guide::guide_content_ui(ui, &mut view.guide, true) {
-                GuideOutcome::None => {}
-                GuideOutcome::Close => {
-                    outcome = HubOutcome::FinishOnboarding;
-                }
-            },
         });
 
     let wants_keyboard_after = root.ctx().egui_wants_keyboard_input();
@@ -341,6 +401,222 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
     }
 
     outcome
+}
+
+/// 轻量「活跃贴图」管理条与可展开列表（R5）：一览穿透/隐藏/缩略图/锁定状态，
+/// 支持一键聚焦、退出穿透、切换显隐、关闭与恢复最近关闭贴图。
+fn active_pins_panel_ui(ui: &mut Ui, view: &mut HubView) -> Option<HubPinAction> {
+    let palette = Palette::from_ui(ui);
+    let mut action: Option<HubPinAction> = None;
+    let count = view.active_pins.len();
+    let has_ct = view.active_pins.iter().any(|p| p.click_through);
+    let all_hidden = count > 0 && view.active_pins.iter().all(|p| p.hidden);
+
+    Frame::new()
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0, palette.line))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                design::paint(ui, "pin", icon_rect.center(), Vec2::splat(15.0), palette.accent);
+                ui.label(
+                    RichText::new(i18n::tp(
+                        "hub.pins.title",
+                        &[
+                            ("count", &count.to_string()),
+                            ("max", &crate::pin::PIN_MAX.to_string()),
+                        ],
+                    ))
+                    .size(13.0)
+                    .strong()
+                    .color(palette.ink),
+                );
+
+                if has_ct {
+                    let btn = egui::Button::new(
+                        RichText::new(i18n::t("hub.pins.exit_all_click_through"))
+                            .size(12.0)
+                            .color(palette.warning),
+                    )
+                    .fill(palette.warning_soft)
+                    .stroke(Stroke::new(1.0, palette.warning.gamma_multiply(0.4)))
+                    .corner_radius(8)
+                    .min_size(Vec2::new(0.0, 24.0));
+                    if ui.add(btn).clicked() {
+                        action = Some(HubPinAction::ExitAllClickThrough);
+                    }
+                }
+                if count > 0 {
+                    let vis_label = i18n::t(if all_hidden {
+                        "hub.pins.show_all"
+                    } else {
+                        "hub.pins.hide_all"
+                    });
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(vis_label).size(12.0).color(palette.ink))
+                                .fill(palette.card)
+                                .stroke(Stroke::new(1.0, palette.line))
+                                .corner_radius(8)
+                                .min_size(Vec2::new(0.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(HubPinAction::ToggleAllVisibility);
+                    }
+                }
+                if view.has_closed_pins
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(i18n::t("hub.pins.restore_closed"))
+                                    .size(12.0)
+                                    .color(palette.accent),
+                            )
+                            .fill(palette.accent_soft)
+                            .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.35)))
+                            .corner_radius(8)
+                            .min_size(Vec2::new(0.0, 24.0)),
+                        )
+                        .clicked()
+                {
+                    action = Some(HubPinAction::RestoreLastClosed);
+                }
+                if count > 0 {
+                    let toggle_label = i18n::t(if view.pins_panel_open {
+                        "hub.pins.collapse_list"
+                    } else {
+                        "hub.pins.expand_list"
+                    });
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(toggle_label).size(12.0).color(palette.muted),
+                            )
+                            .fill(palette.card)
+                            .stroke(Stroke::new(1.0, palette.line))
+                            .corner_radius(8)
+                            .min_size(Vec2::new(0.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        view.pins_panel_open = !view.pins_panel_open;
+                        view.dirty = true;
+                    }
+                }
+            });
+
+            if view.pins_panel_open && count > 0 {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("hub-active-pins-scroll")
+                    .max_height(156.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for pin in &view.active_pins {
+                            ui.push_id(&pin.label, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                                    let slot_tag = pin
+                                        .label
+                                        .strip_prefix(crate::pin::PIN_LABEL_PREFIX)
+                                        .map(|n| format!("#{n}"))
+                                        .unwrap_or_else(|| pin.label.clone());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{slot_tag}  {}×{}  {}%  {}%",
+                                            pin.width,
+                                            pin.height,
+                                            pin.zoom_percent,
+                                            pin.opacity_percent
+                                        ))
+                                        .font(egui::FontId::monospace(11.5))
+                                        .color(palette.ink),
+                                    );
+                                    if pin.click_through {
+                                        design::status_badge(
+                                            ui,
+                                            &i18n::t("pin.badge.click_through"),
+                                            BadgeTone::Warning,
+                                        );
+                                    }
+                                    if pin.hidden {
+                                        design::status_badge(
+                                            ui,
+                                            &i18n::t("hub.pins.badge_hidden"),
+                                            BadgeTone::Neutral,
+                                        );
+                                    }
+                                    if pin.collapsed {
+                                        design::status_badge(
+                                            ui,
+                                            &i18n::t("hub.pins.badge_collapsed"),
+                                            BadgeTone::Neutral,
+                                        );
+                                    }
+                                    if pin.locked {
+                                        design::status_badge(
+                                            ui,
+                                            &i18n::t("pin.badge.locked"),
+                                            BadgeTone::Neutral,
+                                        );
+                                    }
+                                    if pin.grouped {
+                                        let g_text = match pin.group_number {
+                                            Some(n) => format!("G{n}"),
+                                            None => i18n::t("pin.badge.grouped"),
+                                        };
+                                        design::status_badge(ui, &g_text, BadgeTone::Accent);
+                                    }
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .small_button(i18n::t("pin.toolbar.close"))
+                                            .clicked()
+                                        {
+                                            action = Some(HubPinAction::Close(pin.label.clone()));
+                                        }
+                                        let vis_text = i18n::t(if pin.hidden {
+                                            "hub.pins.show"
+                                        } else {
+                                            "hub.pins.hide"
+                                        });
+                                        if ui.small_button(vis_text).clicked() {
+                                            action = Some(HubPinAction::ToggleVisibility(
+                                                pin.label.clone(),
+                                            ));
+                                        }
+                                        if pin.click_through
+                                            && ui
+                                                .small_button(i18n::t(
+                                                    "hub.pins.exit_click_through",
+                                                ))
+                                                .clicked()
+                                        {
+                                            action = Some(HubPinAction::ExitClickThrough(
+                                                pin.label.clone(),
+                                            ));
+                                        }
+                                        if ui
+                                            .small_button(i18n::t("hub.pins.focus"))
+                                            .clicked()
+                                        {
+                                            action = Some(HubPinAction::Focus(pin.label.clone()));
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+            }
+        });
+    action
 }
 
 fn sidebar_navigation(
@@ -1124,5 +1400,59 @@ mod tests {
             crate::hotkeys::CaptureMode::Recording
         )));
         harness.check_accessibility();
+    }
+
+    #[test]
+    fn active_pins_panel_supports_focus_exit_click_through_visibility_and_restore() {
+        let mut hub = test_hub(HubTab::History, true);
+        hub.sync_pins(
+            vec![HubPinSummary {
+                label: "pin-1".into(),
+                width: 400,
+                height: 300,
+                opacity_percent: 50,
+                zoom_percent: 120,
+                click_through: true,
+                collapsed: false,
+                locked: true,
+                hidden: false,
+                group_number: Some(1),
+                grouped: true,
+            }],
+            true,
+        );
+        let mut harness = build_harness(hub, [1080.0, 700.0]);
+        harness.run();
+        harness.check_accessibility();
+
+        harness.get_by_label(&i18n::t("hub.pins.focus")).click();
+        harness.run();
+        assert!(harness
+            .state()
+            .1
+            .contains(&HubOutcome::PinAction(HubPinAction::Focus("pin-1".into()))));
+
+        harness
+            .get_by_label(&i18n::t("hub.pins.exit_click_through"))
+            .click();
+        harness.run();
+        assert!(harness.state().1.contains(&HubOutcome::PinAction(
+            HubPinAction::ExitClickThrough("pin-1".into())
+        )));
+
+        harness.get_by_label(&i18n::t("hub.pins.hide")).click();
+        harness.run();
+        assert!(harness.state().1.contains(&HubOutcome::PinAction(
+            HubPinAction::ToggleVisibility("pin-1".into())
+        )));
+
+        harness
+            .get_by_label(&i18n::t("hub.pins.restore_closed"))
+            .click();
+        harness.run();
+        assert!(harness
+            .state()
+            .1
+            .contains(&HubOutcome::PinAction(HubPinAction::RestoreLastClosed)));
     }
 }

@@ -261,12 +261,56 @@ impl ExportSettings {
     }
 }
 
-/// 贴图设置(R9 普通选项):重启后是否恢复上次会话仍存在的贴图。
-/// 默认关闭,与精简前的同名开关一致;关闭时保留存储但不恢复。
+/// 贴图双击默认行为（R5）：默认关闭（向后兼容），可选折叠缩略图/复制/标注。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinDoubleClickAction {
+    #[default]
+    Close,
+    ToggleThumbnail,
+    Copy,
+    Annotate,
+}
+
+/// 贴图缩放像素渲染策略（R5）：默认 >=200% 自动切换最近邻清晰像素，也可强制平滑或像素模式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinPixelMode {
+    #[default]
+    Auto,
+    Smooth,
+    Nearest,
+}
+
+/// 文本贴图卡片主题（R5）：浅色 / 深色。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PinTextTheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+/// 文本贴图默认字号档位（R5）：紧凑 / 标准 / 大号。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PinTextSize {
+    Compact,
+    #[default]
+    Normal,
+    Large,
+}
+
+/// 贴图设置(R5/R9):重启恢复、双击自定义行为、像素缩放策略与文本卡片主题/字号。
+/// 所有新增字段均带 `#[serde(default)]`，覆盖升级旧配置保持 100% 向后兼容。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PinSettings {
     pub restore: bool,
+    pub double_click_action: PinDoubleClickAction,
+    pub pixel_mode: PinPixelMode,
+    pub text_theme: PinTextTheme,
+    pub text_size: PinTextSize,
 }
 
 /// 更新检查普通选项:启动时是否静默比对 GitHub 最新发布。默认开启;
@@ -942,7 +986,13 @@ mod tests {
                 apply_beautify: true,
                 use_filename_template: true,
             },
-            pin: PinSettings { restore: true },
+            pin: PinSettings {
+                restore: true,
+                double_click_action: PinDoubleClickAction::ToggleThumbnail,
+                pixel_mode: PinPixelMode::Nearest,
+                text_theme: PinTextTheme::Dark,
+                text_size: PinTextSize::Large,
+            },
             update: UpdateSettings {
                 check_on_startup: false,
             },

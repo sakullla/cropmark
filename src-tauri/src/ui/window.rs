@@ -217,7 +217,7 @@ impl WindowKey {
                 min_size: None,
                 resizable: false,
                 decorations: false,
-                transparent: false,
+                transparent: true,
                 always_on_top: true,
                 skip_taskbar: true,
                 focus_on_create: false,
@@ -229,7 +229,7 @@ impl WindowKey {
                 min_size: None,
                 resizable: false,
                 decorations: false,
-                transparent: false,
+                transparent: true,
                 always_on_top: true,
                 skip_taskbar: true,
                 focus_on_create: false,
@@ -241,7 +241,7 @@ impl WindowKey {
                 min_size: None,
                 resizable: false,
                 decorations: false,
-                transparent: false,
+                transparent: true,
                 always_on_top: true,
                 skip_taskbar: true,
                 focus_on_create: true,
@@ -253,7 +253,7 @@ impl WindowKey {
                 min_size: None,
                 resizable: false,
                 decorations: false,
-                transparent: false,
+                transparent: true,
                 always_on_top: true,
                 skip_taskbar: true,
                 focus_on_create: true,
@@ -270,7 +270,7 @@ impl WindowKey {
                 // 显示尺寸（缩放比例随之变化）；内容本身仍按窗口拉伸。
                 resizable: true,
                 decorations: false,
-                transparent: false,
+                transparent: true,
                 always_on_top: true,
                 skip_taskbar: true,
                 focus_on_create: true,
@@ -381,11 +381,16 @@ mod tests {
         assert!(!toast.focus_on_create);
         assert!(toast.always_on_top);
         assert!(!toast.decorations);
+        assert!(toast.transparent);
+        assert!(WindowKey::CaptureDelay.spec().transparent);
+        assert!(WindowKey::CaptureError.spec().transparent);
+        assert!(WindowKey::PinMenu.spec().transparent);
 
         let pin = WindowKey::Pin(1).spec();
         assert_eq!(pin.close_behavior, CloseBehavior::Hide);
         assert!(pin.visible_on_all_workspaces);
         assert!(pin.skip_taskbar);
+        assert!(pin.transparent);
         // 最小尺寸随 1x 逻辑尺寸动态计算，固定 80×60 会破坏小图 1:1。
         assert_eq!(pin.min_size, None);
         assert_eq!(

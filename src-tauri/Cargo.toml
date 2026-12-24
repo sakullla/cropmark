@@ -132,6 +132,7 @@ objc2-app-kit = { version = "0.3.2", features = [
   "NSMenu",
   "NSMenuItem",
   "NSPanel",
+  "NSPasteboard",
   "NSResponder",
   "NSRunningApplication",
   "NSScreen",
@@ -163,6 +164,7 @@ objc2-foundation = { version = "0.3.2", features = [
   "NSObjCRuntime",
   "NSRunLoop",
   "NSString",
+  "NSURL",
 ] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

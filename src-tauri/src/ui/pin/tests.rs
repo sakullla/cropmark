@@ -18,8 +18,15 @@ fn state() -> PinState {
         opacity: 1.0,
         grouped: false,
         group_size: 0,
+        group: None,
+        group_number: None,
         click_through: false,
         collapsed: false,
+        locked: false,
+        pixel_grid: None,
+        source_kind: PinSourceKind::Image,
+        text_theme: PinTextTheme::Light,
+        text_size: PinTextSize::Normal,
         copy_kind: PinCopyKind::Image,
         logical_width: 200.0,
         logical_height: 120.0,
@@ -32,6 +39,10 @@ fn options() -> PinOptions {
     PinOptions {
         enhance: true,
         restore: true,
+        double_click_action: PinDoubleClickAction::Close,
+        pixel_mode: PinPixelMode::Auto,
+        text_theme: PinTextTheme::Light,
+        text_size: PinTextSize::Normal,
         click_through_supported: true,
         click_through_reason: None,
         tray_available: true,
@@ -881,4 +892,138 @@ fn collapsed_thumbnail_hides_toolbar_and_ignores_wheel_zoom() {
             .any(|cmd| matches!(cmd, PinCommand::Zoom { .. })),
         "collapsed thumbnail should not emit zoom on wheel"
     );
+}
+
+#[test]
+fn locked_pin_blocks_double_click_wheel_zoom_and_arrow_nudge_but_allows_unlock() {
+    let mut pin = state();
+    pin.locked = true;
+    let mut harness = harness(pin, options());
+    harness.run();
+
+    let pos = Pos2::new(160.0, 110.0);
+    harness.hover_at(pos);
+    harness.run_steps(6);
+    assert!(harness.query_by_label(&i18n::t("pin.badge.locked")).is_some());
+
+    for _ in 0..2 {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        harness.step();
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        harness.step();
+    }
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(0.0, 120.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    });
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run_steps(4);
+    assert!(
+        !commands(&harness).contains(&PinCommand::Close),
+        "locked pin must not close on double click"
+    );
+    assert!(
+        !commands(&harness)
+            .iter()
+            .any(|c| matches!(c, PinCommand::Zoom { .. } | PinCommand::Nudge { .. })),
+        "locked pin must not zoom or nudge: {:?}",
+        commands(&harness)
+    );
+
+    // 快捷键 L 仍可解锁。
+    harness.key_press(egui::Key::L);
+    harness.run();
+    assert!(commands(&harness).contains(&PinCommand::ToggleLock));
+}
+
+#[test]
+fn arrow_keys_nudge_1px_and_shift_arrow_nudges_10px_and_shift_r_rotates_ccw() {
+    let mut harness = harness(state(), options());
+    harness.run();
+
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run();
+    assert_eq!(
+        commands(&harness).last(),
+        Some(&PinCommand::Nudge { dx: 1.0, dy: 0.0 })
+    );
+
+    harness.key_press_modifiers(Modifiers::SHIFT, egui::Key::ArrowUp);
+    harness.run();
+    assert_eq!(
+        commands(&harness).last(),
+        Some(&PinCommand::Nudge { dx: 0.0, dy: -10.0 })
+    );
+
+    harness.key_press_modifiers(Modifiers::SHIFT, egui::Key::R);
+    harness.run();
+    assert_eq!(commands(&harness).last(), Some(&PinCommand::RotateCcw));
+}
+
+#[test]
+fn custom_double_click_action_emits_configured_command() {
+    let mut opts = options();
+    opts.double_click_action = PinDoubleClickAction::Copy;
+    let mut harness = harness(state(), opts);
+    harness.run();
+    let pos = Pos2::new(160.0, 110.0);
+    harness.hover_at(pos);
+    harness.run();
+    for _ in 0..2 {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        harness.step();
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        harness.step();
+    }
+    harness.run();
+    assert!(
+        commands(&harness).contains(&PinCommand::Copy),
+        "double click should emit Copy when configured: {:?}",
+        commands(&harness)
+    );
+    assert!(!commands(&harness).contains(&PinCommand::Close));
+}
+
+#[test]
+fn auto_pixel_mode_switches_to_nearest_at_or_above_200_percent() {
+    let mut pin = state();
+    pin.logical_width = 100.0;
+    pin.logical_height = 60.0;
+    pin.window_width = 100.0;
+    pin.window_height = 60.0;
+    let view = PinView::new(pin.clone(), options());
+    assert!(!view.effective_nearest());
+
+    pin.window_width = 200.0;
+    pin.window_height = 120.0;
+    let zoomed = PinView::new(pin.clone(), options());
+    assert!(zoomed.effective_nearest());
+
+    // 手动覆盖为 false 强制平滑。
+    pin.pixel_grid = Some(false);
+    let manual = PinView::new(pin, options());
+    assert!(!manual.effective_nearest());
 }

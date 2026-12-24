@@ -1020,8 +1020,8 @@
     "en": "Off by default for new installations. When on, the system starts the tray at login."
   },
   "pin.full": {
-    "zh-CN": "贴图最多同时 8 张，请先关闭部分贴图。",
-    "en": "Up to 8 pins at a time. Close some pins first."
+    "zh-CN": "贴图最多同时 24 张，请先关闭部分贴图。",
+    "en": "Up to 24 pins at a time. Close some pins first."
   },
   "pin.retry": {
     "zh-CN": "贴图失败，请重试。",
@@ -4514,5 +4514,189 @@
   "tray.tooltip_recording": {
     "zh-CN": "Cropmark — 正在录屏",
     "en": "Cropmark — Recording"
+  },
+  "clipboard.hint.downsampled": {
+    "zh-CN": "图片超出 {side}px 上限，已按比例缩小。",
+    "en": "Image exceeded {side}px and was proportionally scaled down."
+  },
+  "pin.badge.locked": {
+    "zh-CN": "已锁定",
+    "en": "Locked"
+  },
+  "pin.menu.rotate_ccw": {
+    "zh-CN": "向左旋转 90°",
+    "en": "Rotate 90° CCW"
+  },
+  "pin.menu.pixel_grid_on": {
+    "zh-CN": "开启像素模式",
+    "en": "Enable pixel mode"
+  },
+  "pin.menu.pixel_grid_off": {
+    "zh-CN": "关闭像素模式",
+    "en": "Disable pixel mode"
+  },
+  "pin.menu.text_style": {
+    "zh-CN": "文本样式",
+    "en": "Text card style"
+  },
+  "pin.text_theme.light": {
+    "zh-CN": "浅色背景",
+    "en": "Light card"
+  },
+  "pin.text_theme.dark": {
+    "zh-CN": "深色背景",
+    "en": "Dark card"
+  },
+  "pin.text_size.compact": {
+    "zh-CN": "小号",
+    "en": "Compact"
+  },
+  "pin.text_size.normal": {
+    "zh-CN": "标准",
+    "en": "Normal"
+  },
+  "pin.text_size.large": {
+    "zh-CN": "大号",
+    "en": "Large"
+  },
+  "pin.menu.lock": {
+    "zh-CN": "锁定贴图",
+    "en": "Lock pin"
+  },
+  "pin.menu.unlock": {
+    "zh-CN": "解锁贴图",
+    "en": "Unlock pin"
+  },
+  "pin.menu.hide_group": {
+    "zh-CN": "隐藏本组",
+    "en": "Hide group"
+  },
+  "pin.menu.join_group": {
+    "zh-CN": "加入或移出第 {group} 组",
+    "en": "Join or leave group {group}"
+  },
+  "pin.note.locked": {
+    "zh-CN": "贴图已锁定。",
+    "en": "Pin locked."
+  },
+  "pin.note.unlocked": {
+    "zh-CN": "贴图已解锁。",
+    "en": "Pin unlocked."
+  },
+  "pin.note.joined_group": {
+    "zh-CN": "已加入第 {group} 组。",
+    "en": "Joined group {group}."
+  },
+  "hub.pins.title": {
+    "zh-CN": "当前贴图（{count}/{max}）",
+    "en": "Active pins ({count}/{max})"
+  },
+  "hub.pins.exit_all_click_through": {
+    "zh-CN": "退出全部穿透",
+    "en": "Exit all click-through"
+  },
+  "hub.pins.show_all": {
+    "zh-CN": "显示全部",
+    "en": "Show all"
+  },
+  "hub.pins.hide_all": {
+    "zh-CN": "隐藏全部",
+    "en": "Hide all"
+  },
+  "hub.pins.restore_closed": {
+    "zh-CN": "恢复最近关闭",
+    "en": "Restore closed"
+  },
+  "hub.pins.expand_list": {
+    "zh-CN": "展开列表",
+    "en": "Expand"
+  },
+  "hub.pins.collapse_list": {
+    "zh-CN": "收起列表",
+    "en": "Collapse"
+  },
+  "hub.pins.badge_hidden": {
+    "zh-CN": "已隐藏",
+    "en": "Hidden"
+  },
+  "hub.pins.badge_collapsed": {
+    "zh-CN": "缩略图",
+    "en": "Thumbnail"
+  },
+  "hub.pins.focus": {
+    "zh-CN": "定位",
+    "en": "Focus"
+  },
+  "hub.pins.exit_click_through": {
+    "zh-CN": "退出穿透",
+    "en": "Exit pass-through"
+  },
+  "hub.pins.hide": {
+    "zh-CN": "隐藏",
+    "en": "Hide"
+  },
+  "hub.pins.show": {
+    "zh-CN": "显示",
+    "en": "Show"
+  },
+  "settings.pin.double_click_label": {
+    "zh-CN": "双击贴图动作",
+    "en": "Pin double-click action"
+  },
+  "settings.pin.double_click_hint": {
+    "zh-CN": "设置双击未锁定贴图时的操作。",
+    "en": "Choose what double-clicking an unlocked pin does."
+  },
+  "settings.pin.double_click.close": {
+    "zh-CN": "关闭",
+    "en": "Close"
+  },
+  "settings.pin.double_click.thumbnail": {
+    "zh-CN": "收起为缩略图",
+    "en": "Toggle thumbnail"
+  },
+  "settings.pin.double_click.copy": {
+    "zh-CN": "复制",
+    "en": "Copy"
+  },
+  "settings.pin.double_click.annotate": {
+    "zh-CN": "标注",
+    "en": "Annotate"
+  },
+  "settings.pin.pixel_mode_label": {
+    "zh-CN": "贴图缩放显示",
+    "en": "Pin scaling mode"
+  },
+  "settings.pin.pixel_mode_hint": {
+    "zh-CN": "自动模式在放大到 200% 及以上时切换为清晰像素。",
+    "en": "Auto switches to crisp nearest-neighbor pixels at 200% zoom or higher."
+  },
+  "settings.pin.pixel_mode.auto": {
+    "zh-CN": "自动 (>=200%)",
+    "en": "Auto (>=200%)"
+  },
+  "settings.pin.pixel_mode.smooth": {
+    "zh-CN": "标准",
+    "en": "Smooth"
+  },
+  "settings.pin.pixel_mode.nearest": {
+    "zh-CN": "清晰像素",
+    "en": "Pixel crisp"
+  },
+  "settings.pin.text_theme_label": {
+    "zh-CN": "文本贴图主题",
+    "en": "Text pin theme"
+  },
+  "settings.pin.text_theme_hint": {
+    "zh-CN": "通过剪贴板创建文本贴图时的默认配色。",
+    "en": "Default card theme for clipboard text pins."
+  },
+  "settings.pin.text_size_label": {
+    "zh-CN": "文本贴图字号",
+    "en": "Text pin font size"
+  },
+  "settings.pin.text_size_hint": {
+    "zh-CN": "通过剪贴板创建文本贴图时的默认文字大小。",
+    "en": "Default font size for clipboard text pins."
   }
 }

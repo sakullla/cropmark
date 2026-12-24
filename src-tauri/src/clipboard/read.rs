@@ -1,17 +1,31 @@
-//! R8 剪贴板读取(ADR-9):图片优先,其次纯文本;空/不支持格式由调用方提示。
+//! R8/R5 剪贴板读取(ADR-9):图片优先,其次本地图片文件列表,再其次纯文本;空/不支持格式由调用方提示。
 //!
 //! - arboard 直接给出 RGBA 图片数据(Windows 上读注册的 PNG 格式与 CF_DIBV5);
-//! - Windows 额外回退传统 CF_DIB:部分旧应用只放这一种 DIB,arboard 不读取;
-//! - Linux Wayland 会话读取失败时给出明确文案(data-control 不可用需退回 X11)。
+//! - Windows 额外回退传统 CF_DIB 与 `CF_HDROP` (`FileList`) 本地图片文件列表;
+//! - macOS 支持 `NSPasteboard` `NSURL` 图片文件列表;
+//! - Linux 支持 X11 `text/uri-list` 与 `file://` URI 列表;
+//! - 超 8K 本地图片按比例安全降采样,防止单张超大原图撑爆内存。
+
+use std::path::{Path, PathBuf};
 
 use arboard::Clipboard;
 
 use crate::capture::buffer::{accept_buffer, Frame, RawBuffer};
 use crate::i18n;
 
+/// 本地图片文件贴图的单边分辨率安全上限（8K），超出时等比降采样。
+pub const MAX_IMAGE_FILE_SIDE: u32 = 8192;
+/// 本地图片文件读取字节上限（128 MiB），防止恶意/损坏巨型文件耗尽内存。
+const MAX_IMAGE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
     Image(Frame),
+    /// 从剪贴板文件列表/URI 解码得到的本地图片；`downsampled` 表示超出 8K 已安全降采样。
+    ImageFile {
+        frame: Frame,
+        downsampled: bool,
+    },
     Text(String),
     /// 剪贴板有内容,但既不是可解码图片也不是非空文本。
     Unsupported,
@@ -25,6 +39,22 @@ impl PartialEq for ClipboardContent {
         match (self, other) {
             (Self::Image(left), Self::Image(right)) => {
                 left.width == right.width
+                    && left.height == right.height
+                    && left.rgba == right.rgba
+                    && left.scale == right.scale
+            }
+            (
+                Self::ImageFile {
+                    frame: left,
+                    downsampled: ld,
+                },
+                Self::ImageFile {
+                    frame: right,
+                    downsampled: rd,
+                },
+            ) => {
+                ld == rd
+                    && left.width == right.width
                     && left.height == right.height
                     && left.rgba == right.rgba
                     && left.scale == right.scale
@@ -57,10 +87,307 @@ pub fn read_content() -> Result<ClipboardContent, String> {
     let mut clipboard = Clipboard::new().map_err(|_| unavailable_message())?;
     let image = clipboard.get_image().ok().and_then(image_to_frame);
     let text = clipboard.get_text().ok();
-    // 先释放 arboard 的剪贴板句柄,Windows 兜底再以同一把锁读取 CF_DIB。
+    // 先释放 arboard 的剪贴板句柄,Windows 兜底再以同一把锁读取 CF_DIB / CF_HDROP。
     drop(clipboard);
     let image = image.or_else(platform_fallback_image);
-    Ok(classify(image, text))
+    if let Some(frame) = image.filter(is_valid_frame) {
+        return Ok(ClipboardContent::Image(frame));
+    }
+    if let Some((frame, downsampled)) = read_platform_image_file(text.as_deref()) {
+        return Ok(ClipboardContent::ImageFile { frame, downsampled });
+    }
+    Ok(classify(None, text))
+}
+
+/// 判断扩展名是否为支持解码的常见静态图片格式。
+pub fn is_supported_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp"
+            )
+        })
+}
+
+/// 读取并解码本地图片文件；超出 [`MAX_IMAGE_FILE_SIDE`] 时等比降采样并返回 `downsampled = true`。
+pub fn load_image_file(path: &Path) -> Result<(Frame, bool), String> {
+    if !is_supported_image_path(path) {
+        return Err(i18n::t("clipboard.hint.unsupported"));
+    }
+    let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_FILE_BYTES {
+        return Err(i18n::t("clipboard.hint.unsupported"));
+    }
+    let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+    decode_image_file_bytes(&bytes, path)
+}
+
+pub(crate) fn decode_image_file_bytes(bytes: &[u8], path: &Path) -> Result<(Frame, bool), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (width, height, rgba) = if ext == "webp" {
+        let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+            .map_err(|err| err.to_string())?;
+        let (width, height) = decoder.dimensions();
+        let has_alpha = decoder.has_alpha();
+        let buf_size = decoder.output_buffer_size().ok_or_else(|| "webp size overflow".to_owned())?;
+        let mut raw = vec![0u8; buf_size];
+        decoder.read_image(&mut raw).map_err(|err| err.to_string())?;
+        let rgba = if has_alpha {
+            raw
+        } else {
+            let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            for chunk in raw.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        };
+        (width, height, rgba)
+    } else {
+        let decoded = image::load_from_memory(bytes)
+            .map_err(|err| err.to_string())?
+            .to_rgba8();
+        let (width, height) = decoded.dimensions();
+        (width, height, decoded.into_raw())
+    };
+    downsample_if_needed(width, height, rgba, MAX_IMAGE_FILE_SIDE)
+}
+
+/// 若宽高任一边超出 `max_side`，按比例安全降采样。
+pub(crate) fn downsample_if_needed(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    max_side: u32,
+) -> Result<(Frame, bool), String> {
+    if width == 0 || height == 0 || max_side == 0 {
+        return Err(i18n::t("clipboard.hint.unsupported"));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| i18n::t("clipboard.hint.unsupported"))?;
+    if rgba.len() != expected {
+        return Err(i18n::t("clipboard.hint.unsupported"));
+    }
+    let max_dim = width.max(height);
+    if max_dim <= max_side {
+        let frame = accept_buffer(RawBuffer::ready(width, height, rgba))
+            .map_err(|err| err.user_message())?;
+        return Ok((frame, false));
+    }
+    let ratio = f64::from(max_side) / f64::from(max_dim);
+    let target_w = ((f64::from(width) * ratio).round() as u32).clamp(1, max_side);
+    let target_h = ((f64::from(height) * ratio).round() as u32).clamp(1, max_side);
+    let img = image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| i18n::t("clipboard.hint.unsupported"))?;
+    let resized = image::imageops::resize(
+        &img,
+        target_w,
+        target_h,
+        image::imageops::FilterType::Triangle,
+    );
+    let frame = accept_buffer(RawBuffer::ready(target_w, target_h, resized.into_raw()))
+        .map_err(|err| err.user_message())?;
+    Ok((frame, true))
+}
+
+/// 从 `text/uri-list` 或换行分隔的 `file://` URI 文本中解析本地文件路径列表。
+pub(crate) fn parse_file_uri_paths(text: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("file://") {
+            if let Some(path) = decode_file_uri_body(rest) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+fn decode_file_uri_body(rest: &str) -> Option<PathBuf> {
+    let path_part = if let Some(after_localhost) = rest.strip_prefix("localhost/") {
+        format!("/{after_localhost}")
+    } else if rest.starts_with('/') {
+        rest.to_owned()
+    } else {
+        return None;
+    };
+    let decoded = percent_decode(&path_part)?;
+    // Windows 形式 `file:///C:/foo/bar.png` 去掉前导 `/`
+    #[cfg(windows)]
+    let normalized = {
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+            &decoded[1..]
+        } else {
+            decoded.as_str()
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = decoded.as_str();
+    Some(PathBuf::from(normalized))
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)? as u8;
+            let lo = (bytes[i + 2] as char).to_digit(16)? as u8;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn read_platform_image_file(clipboard_text: Option<&str>) -> Option<(Frame, bool)> {
+    let mut paths = platform_clipboard_file_paths();
+    if paths.is_empty() {
+        if let Some(text) = clipboard_text {
+            paths = parse_file_uri_paths(text);
+        }
+    }
+    for path in paths {
+        if is_supported_image_path(&path) {
+            if let Ok(loaded) = load_image_file(&path) {
+                return Some(loaded);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn platform_clipboard_file_paths() -> Vec<PathBuf> {
+    use clipboard_win::{formats, get_clipboard};
+    let Ok(list) = get_clipboard::<Vec<String>, _>(formats::FileList) else {
+        return Vec::new();
+    };
+    list.into_iter().map(PathBuf::from).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn platform_clipboard_file_paths() -> Vec<PathBuf> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
+    use objc2_foundation::NSURL;
+
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let Some(items) = pasteboard.pasteboardItems() else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for item in items.iter() {
+        // SAFETY: `NSPasteboardTypeFileURL` 是 AppKit 导出的全局常量 NSString。
+        let file_url_type = unsafe { NSPasteboardTypeFileURL };
+        let Some(url_str) = item.stringForType(file_url_type) else {
+            continue;
+        };
+        let Some(url) = NSURL::URLWithString(&url_str) else {
+            continue;
+        };
+        if let Some(path) = url.path() {
+            paths.push(PathBuf::from(path.to_string()));
+        }
+    }
+    paths
+}
+
+#[cfg(target_os = "linux")]
+fn platform_clipboard_file_paths() -> Vec<PathBuf> {
+    // X11 下尝试读取 CLIPBOARD 的 text/uri-list；Wayland 或无 DISPLAY 时回退文本 URI 解析。
+    if std::env::var_os("DISPLAY").is_none() {
+        return Vec::new();
+    }
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt as XprotoExt};
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return Vec::new();
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return Vec::new();
+    };
+    let intern = |name: &[u8]| -> Option<u32> {
+        conn.intern_atom(false, name)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|r| r.atom)
+            .filter(|a| *a != 0)
+    };
+    let (Some(clipboard), Some(uri_list), Some(prop)) = (
+        intern(b"CLIPBOARD"),
+        intern(b"text/uri-list"),
+        intern(b"CROPMARK_URI_LIST"),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(win) = conn.generate_id() else {
+        return Vec::new();
+    };
+    if conn
+        .create_window(
+            0,
+            win,
+            screen.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            xproto::WindowClass::INPUT_ONLY,
+            0,
+            &xproto::CreateWindowAux::new(),
+        )
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let _ = conn.convert_selection(win, clipboard, uri_list, prop, x11rb::CURRENT_TIME);
+    let _ = conn.flush();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+    let mut paths = Vec::new();
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(x11rb::protocol::Event::SelectionNotify(ev))) = conn.poll_for_event() {
+            if ev.property != AtomEnum::NONE.into() {
+                if let Ok(cookie) = conn.get_property(true, win, prop, AtomEnum::ANY, 0, 65536) {
+                    if let Ok(reply) = cookie.reply() {
+                        if let Ok(text) = std::str::from_utf8(&reply.value) {
+                            paths = parse_file_uri_paths(text);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    paths
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn platform_clipboard_file_paths() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 fn image_to_frame(image: arboard::ImageData<'_>) -> Option<Frame> {
@@ -365,6 +692,49 @@ mod tests {
         // 5bit 蓝通道全满映射到 255,半值映射到中间值。
         assert_eq!(mask_channel(0x1F, 0x1F), 255);
         assert_eq!(mask_channel(0x10, 0x1F), 132);
+    }
+
+    #[test]
+    fn downsample_if_needed_preserves_small_and_caps_oversized_proportionally() {
+        let small = vec![100u8; 40 * 20 * 4];
+        let (frame, downsampled) = downsample_if_needed(40, 20, small, 64).unwrap();
+        assert!(!downsampled);
+        assert_eq!((frame.width, frame.height), (40, 20));
+
+        let large = vec![200u8; 200 * 100 * 4];
+        let (frame, downsampled) = downsample_if_needed(200, 100, large, 100).unwrap();
+        assert!(downsampled);
+        assert_eq!((frame.width, frame.height), (100, 50));
+    }
+
+    #[test]
+    fn load_image_file_decodes_png_and_rejects_non_image() {
+        let dir = std::env::temp_dir().join(format!("cropmark-clip-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = frame(3, 2, vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]);
+        let png_path = dir.join("sample.png");
+        let png = crate::capture::buffer::encode_png(&src).unwrap();
+        std::fs::write(&png_path, png).unwrap();
+
+        let (loaded, downsampled) = load_image_file(&png_path).unwrap();
+        assert!(!downsampled);
+        assert_eq!((loaded.width, loaded.height), (3, 2));
+        assert_eq!(loaded.rgba, src.rgba);
+
+        let txt_path = dir.join("notes.txt");
+        std::fs::write(&txt_path, b"hello").unwrap();
+        assert!(load_image_file(&txt_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_file_uri_paths_decodes_percent_encoding_and_ignores_comments() {
+        let paths = parse_file_uri_paths("# comment\nfile:///tmp/my%20shot.png\nhttps://example.com/a.png\n");
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].to_string_lossy().ends_with("my shot.png"));
     }
 
     /// 真机 Win32 剪贴板往返:覆盖 PNG/CF_DIBV5、纯文本与只放 CF_DIB 的

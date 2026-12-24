@@ -1,10 +1,11 @@
-//! 所有窗口共用的离屏绘制路径。交互时仅在 GPU 内合成与呈现，
-//! 只有显式导出 UI 样图时才读取像素，无需窗口、托盘或用户数据。
+//! 离线 UI 视觉回归绘制路径（`--render-ui`）。
+//! 交互式窗口直接渲染到交换链表面；本模块仅在显式导出 UI 样图时分配离屏纹理并回读像素，
+//! 无需窗口、托盘或用户数据。
 use super::{views, GpuShared, NativeError, Theme, WindowKey, WindowView};
 use crate::settings::StoredSettings;
 use wgpu::{TextureFormat, TextureUsages};
 
-pub(super) struct Offscreen {
+struct Offscreen {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     renderer: egui_wgpu::Renderer,
@@ -30,7 +31,7 @@ fn texture(gpu: &GpuShared, width: u32, height: u32, format: TextureFormat) -> w
 }
 
 impl Offscreen {
-    pub(super) fn new(gpu: &GpuShared, width: u32, height: u32, srgb: bool) -> Self {
+    fn new(gpu: &GpuShared, width: u32, height: u32, srgb: bool) -> Self {
         let format = if srgb {
             TextureFormat::Rgba8UnormSrgb
         } else {
@@ -44,18 +45,12 @@ impl Offscreen {
         }
     }
 
-    pub(super) fn resize(&mut self, gpu: &GpuShared, width: u32, height: u32) {
-        self.texture = texture(gpu, width, height, self.texture.format());
-        self.view = self.texture.create_view(&Default::default());
-    }
-
-    pub(super) fn draw(
+    fn draw(
         &mut self,
         gpu: &GpuShared,
         ctx: &egui::Context,
         mut output: egui::FullOutput,
         background: egui::Color32,
-        present: Option<(&wgpu::util::TextureBlitter, &wgpu::TextureView)>,
     ) {
         let clipped = ctx.tessellate(output.shapes, output.pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor {
@@ -107,9 +102,6 @@ impl Offscreen {
             });
             self.renderer
                 .render(&mut pass.forget_lifetime(), &clipped, &screen);
-        }
-        if let Some((blitter, target)) = present {
-            blitter.copy(&gpu.device, &mut encoder, &self.view, target);
         }
         gpu.queue
             .submit(user_command_buffers.into_iter().chain([encoder.finish()]));
@@ -893,8 +885,7 @@ pub fn render_ui(args: &[String]) -> Result<(), NativeError> {
         WindowView::Hub(hub) => hub.settings.section = section,
         _ => {}
     }
-    let instance = wgpu::Instance::new(GpuShared::instance_descriptor());
-    let gpu = GpuShared::new(instance, None)?;
+    let gpu = GpuShared::new_headless()?;
     if pw.max(ph) as usize > gpu.max_texture_side {
         return Err(NativeError("超过设备纹理上限".into()));
     }
@@ -917,7 +908,12 @@ pub fn render_ui(args: &[String]) -> Result<(), NativeError> {
         let output = ctx.run_ui(input, |root| {
             let _ = views::window_ui(root, key, &mut view);
         });
-        target.draw(&gpu, &ctx, output, theme.palette(false).bg, None);
+        let clear = if key.spec().transparent {
+            egui::Color32::TRANSPARENT
+        } else {
+            theme.palette(false).bg
+        };
+        target.draw(&gpu, &ctx, output, clear);
     }
     write_png(path, pw, ph, &target.pixels(&gpu)?)
 }

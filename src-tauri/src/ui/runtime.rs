@@ -6,9 +6,8 @@
 
 mod offscreen;
 pub use offscreen::render_ui;
-use offscreen::Offscreen;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use egui::ViewportId;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId, WindowLevel};
@@ -125,12 +124,22 @@ enum WindowDisposal {
     Destroy,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ResolvedPinTarget {
+    cursor: Option<(f64, f64)>,
+    work: Option<(f64, f64, f64, f64)>,
+    scale: f64,
+    physical_scale: Option<f64>,
+}
+
 /// 新建窗口的首次几何（逻辑像素）：位置 + 尺寸。贴图窗口按内容尺寸创建，
-/// 不走默认居中。
+/// 不走默认居中。Windows/X11 下携带 `physical_scale` 以按目标屏物理像素精确创建，
+/// 彻底消除异构 DPI 坐标扭曲。
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PinPlacement {
     position: (f64, f64),
     size: (f64, f64),
+    physical_scale: Option<f64>,
 }
 
 /// 预览几何变换的种类（来自视图命令）。
@@ -236,11 +245,16 @@ fn preview_job_matches_view(
 struct PinSaveOutcome {
     name: String,
     path: std::path::PathBuf,
+    format: crate::settings::ExportFormat,
     last_dir: Option<String>,
 }
 
-/// 贴图后台异步任务结果（保存文件对话框 + 编码写盘不在 UI 线程阻塞）。
+/// 贴图后台异步任务结果（复制/保存编码与磁盘/剪贴板 IO 不阻塞 UI 线程）。
 enum PinJob {
+    Copy {
+        label: String,
+        result: Result<String, String>,
+    },
     Save {
         label: String,
         result: Result<Option<PinSaveOutcome>, String>,
@@ -641,6 +655,8 @@ struct NativeApp {
     capture_hidden_pins: HashSet<WindowKey>,
     /// R4: 用户主动「隐藏全部贴图」状态，与截屏前自动隐藏严格隔离。
     pins_user_hidden: bool,
+    /// R5: 被用户单独隐藏或按组隐藏的贴图集合（供主中心贴图管理与组显隐联动追踪）。
+    hidden_pins: BTreeSet<WindowKey>,
     /// R4: 当前独立小贴图右键菜单关联的目标贴图 label 与焦点状态。
     pin_menu_target: Option<String>,
     pin_menu_focused: bool,
@@ -734,6 +750,7 @@ impl NativeApp {
             pin_placements: HashMap::new(),
             capture_hidden_pins: HashSet::new(),
             pins_user_hidden: false,
+            hidden_pins: BTreeSet::new(),
             pin_menu_target: None,
             pin_menu_focused: false,
             pin_jobs: Arc::new(Mutex::new(Vec::new())),
@@ -1198,7 +1215,6 @@ impl NativeApp {
         ));
         let mut attributes = Window::default_attributes()
             .with_title(key.title())
-            .with_inner_size(LogicalSize::new(initial_size.0, initial_size.1))
             .with_resizable(spec.resizable)
             .with_decorations(spec.decorations)
             .with_transparent(spec.transparent)
@@ -1210,10 +1226,26 @@ impl NativeApp {
                 WindowLevel::Normal
             });
         if let Some(placement) = placement {
-            attributes = attributes.with_position(LogicalPosition::new(
-                placement.position.0,
-                placement.position.1,
-            ));
+            if let Some(scale) = placement.physical_scale {
+                let ((px, py), (pw, ph)) = window_effects::logical_to_physical_rect(
+                    placement.position,
+                    placement.size,
+                    scale,
+                );
+                attributes = attributes
+                    .with_position(PhysicalPosition::new(px, py))
+                    .with_inner_size(PhysicalSize::new(pw, ph));
+            } else {
+                attributes = attributes
+                    .with_position(LogicalPosition::new(
+                        placement.position.0,
+                        placement.position.1,
+                    ))
+                    .with_inner_size(LogicalSize::new(placement.size.0, placement.size.1));
+            }
+        } else {
+            attributes =
+                attributes.with_inner_size(LogicalSize::new(initial_size.0, initial_size.1));
         }
         if let Some((width, height)) = spec.min_size {
             attributes = attributes.with_min_inner_size(LogicalSize::new(width, height));
@@ -1224,7 +1256,7 @@ impl NativeApp {
                 let (width, height) = crate::pin::pin_min_size_for_state(&pin.state);
                 attributes = attributes
                     .with_min_inner_size(LogicalSize::new(width, height))
-                    .with_resizable(!pin.state.collapsed);
+                    .with_resizable(!pin.state.collapsed && !pin.state.locked);
             }
         }
         #[cfg(windows)]
@@ -1294,6 +1326,7 @@ impl NativeApp {
             });
             self.seed_settings_feedback();
             self.seed_settings_update_state();
+            self.sync_hub_pins();
         } else {
             self.views
                 .entry(key)
@@ -1316,9 +1349,11 @@ impl NativeApp {
         if matches!(key, WindowKey::Pin(_)) {
             window_effects::apply_pin_effects(&window);
             self.seed_pin_view(key);
-        }
-        if key == WindowKey::PinMenu {
+            self.sync_pin_window_opacity(key.label().as_ref());
+        } else if key == WindowKey::PinMenu {
             window_effects::apply_pin_effects(&window);
+        } else if spec.transparent {
+            window_effects::apply_transparent_window(&window);
         }
         if key == WindowKey::Preview {
             self.seed_preview_view(key);
@@ -1400,8 +1435,13 @@ impl NativeApp {
         let count = crate::pin::native_pin_count();
         let has_closed = crate::pin::has_closed_pins();
         let options =
-            crate::pin::native_options(self.settings.pin.restore, crate::context::tray_available());
+            crate::pin::native_options(&self.settings.pin, crate::context::tray_available());
+        let surface_alpha = self
+            .renderers
+            .get(&key)
+            .is_none_or(WindowRenderer::supports_surface_alpha);
         if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
+            view.set_surface_alpha(surface_alpha);
             view.set_state(pin.state);
             view.set_options(options);
             view.set_pin_count(count);
@@ -1413,7 +1453,64 @@ impl NativeApp {
         self.request_redraw(key);
     }
 
-    /// 只同步状态（编组/穿透/缩放/缩略图），不重拉像素。
+    /// 当交换链不支持透明表面时回退窗口级透明度，避免双层叠乘透明度。
+    fn sync_pin_window_opacity(&mut self, label: &str) {
+        let Some(key) = WindowKey::from_label(label) else {
+            return;
+        };
+        let Some(pin) = crate::pin::native_pin(label) else {
+            return;
+        };
+        let Some(renderer) = self.renderers.get(&key) else {
+            return;
+        };
+        let surface_alpha = renderer.supports_surface_alpha();
+        if !surface_alpha {
+            let _ = window_effects::set_window_opacity(renderer.window(), pin.state.opacity);
+        }
+        if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
+            view.set_surface_alpha(surface_alpha);
+        }
+    }
+
+    /// 同步主中心「活跃贴图」管理面板摘要。
+    fn sync_hub_pins(&mut self) {
+        let pins = crate::pin::native_pins();
+        let summaries: Vec<super::hub::HubPinSummary> = pins
+            .into_iter()
+            .map(|pin| {
+                let key = WindowKey::from_label(pin.label());
+                let hidden = key.is_some_and(|k| self.hidden_pins.contains(&k))
+                    || (self.pins_user_hidden && key.is_some_and(|k| !self.capture_hidden_pins.contains(&k)));
+                let zoom_percent = (pin.state.window_width
+                    / pin.state.logical_width.max(f64::EPSILON)
+                    * 100.0)
+                    .round()
+                    .clamp(1.0, 999.0) as u32;
+                let opacity_percent = (pin.state.opacity * 100.0).round().clamp(1.0, 100.0) as u32;
+                super::hub::HubPinSummary {
+                    label: pin.state.label,
+                    width: pin.state.logical_width.round().max(1.0) as u32,
+                    height: pin.state.logical_height.round().max(1.0) as u32,
+                    opacity_percent,
+                    zoom_percent,
+                    click_through: pin.state.click_through,
+                    collapsed: pin.state.collapsed,
+                    locked: pin.state.locked,
+                    hidden,
+                    group_number: pin.state.group_number,
+                    grouped: pin.state.grouped,
+                }
+            })
+            .collect();
+        let has_closed = crate::pin::has_closed_pins();
+        if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub) {
+            hub.sync_pins(summaries, has_closed);
+            self.request_redraw(WindowKey::Hub);
+        }
+    }
+
+    /// 只同步状态（编组/穿透/缩放/缩略图/锁定/透明度），不重拉像素。
     fn refresh_pin_view(&mut self, label: &str) {
         let Some(key) = WindowKey::from_label(label) else {
             return;
@@ -1429,9 +1526,10 @@ impl NativeApp {
             view.set_has_closed_pins(has_closed);
         }
         self.request_redraw(key);
+        self.sync_hub_pins();
     }
 
-    /// 状态与画面一起刷新（旋转/翻转/透明度/再标注回写）。
+    /// 状态与画面一起刷新（旋转/翻转/文本样式/再标注回写）。
     fn refresh_pin_frame(&mut self, label: &str) {
         let Some(key) = WindowKey::from_label(label) else {
             return;
@@ -1451,6 +1549,7 @@ impl NativeApp {
             }
         }
         self.request_redraw(key);
+        self.sync_hub_pins();
     }
 
     fn refresh_all_pin_views(&mut self) {
@@ -1461,9 +1560,10 @@ impl NativeApp {
         for label in labels {
             self.refresh_pin_view(&label);
         }
+        self.sync_hub_pins();
     }
 
-    /// 把核心几何应用到窗口：位置 + 逻辑尺寸。缩放/旋转/缩略图/编组联动共用。
+    /// 把核心几何应用到窗口：位置 + 逻辑尺寸。缩放/旋转/缩略图/锁定/编组联动共用。
     fn apply_pin_geometry(&self, pin: &crate::pin::NativePin) {
         let Some(key) = WindowKey::from_label(pin.label()) else {
             return;
@@ -1472,14 +1572,28 @@ impl NativeApp {
             return;
         };
         let window = renderer.window();
-        window.set_resizable(!pin.state.collapsed);
-        window.set_outer_position(LogicalPosition::new(pin.position.0, pin.position.1));
+        window.set_resizable(!pin.state.collapsed && !pin.state.locked);
         let (min_width, min_height) = crate::pin::pin_min_size_for_state(&pin.state);
         window.set_min_inner_size(Some(LogicalSize::new(min_width, min_height)));
-        let _ = window.request_inner_size(LogicalSize::new(
-            pin.state.window_width,
-            pin.state.window_height,
-        ));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let scale = window.scale_factor().max(f64::EPSILON);
+            let ((px, py), (pw, ph)) = window_effects::logical_to_physical_rect(
+                pin.position,
+                (pin.state.window_width, pin.state.window_height),
+                scale,
+            );
+            window.set_outer_position(PhysicalPosition::new(px, py));
+            let _ = window.request_inner_size(PhysicalSize::new(pw, ph));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            window.set_outer_position(LogicalPosition::new(pin.position.0, pin.position.1));
+            let _ = window.request_inner_size(LogicalSize::new(
+                pin.state.window_width,
+                pin.state.window_height,
+            ));
+        }
         window.request_redraw();
     }
 
@@ -1490,20 +1604,32 @@ impl NativeApp {
         event_loop: &ActiveEventLoop,
         pin: crate::pin::NativePin,
     ) -> Result<(), NativeError> {
+        self.open_pin_window_with_scale(event_loop, pin, None)
+    }
+
+    fn open_pin_window_with_scale(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        pin: crate::pin::NativePin,
+        physical_scale: Option<f64>,
+    ) -> Result<(), NativeError> {
         let slot = u32::try_from(pin.slot + 1)
             .map_err(|_| NativeError(format!("贴图槽位非法: {}", pin.slot)))?;
         let key = WindowKey::Pin(slot);
         debug_assert_eq!(key.label().as_ref(), pin.label());
+        self.hidden_pins.remove(&key);
         self.pin_placements.insert(
             key,
             PinPlacement {
                 position: pin.position,
                 size: (pin.state.window_width, pin.state.window_height),
+                physical_scale,
             },
         );
         let result = if self.renderers.contains_key(&key) {
             self.apply_pin_geometry(&pin);
             self.seed_pin_view(key);
+            self.sync_pin_window_opacity(pin.label());
             self.reveal_window(event_loop, key);
             Ok(())
         } else {
@@ -1624,14 +1750,43 @@ impl NativeApp {
         }
     }
 
-    /// native 剪贴板贴图：读取剪贴板、按光标显示器排版，然后走统一的贴图
-    /// 建窗路径。空内容/不支持格式只提示，不建窗。
-    fn pin_from_clipboard(&mut self, event_loop: &ActiveEventLoop) {
+    /// 实时查询系统光标位置与目标显示器工作区/缩放（R1 异构 DPI 与全局热键贴图定位修复）。
+    fn resolve_pin_cursor_target(&self, event_loop: &ActiveEventLoop) -> ResolvedPinTarget {
+        if let Some(target) = window_effects::query_cursor_monitor_target(event_loop) {
+            return ResolvedPinTarget {
+                cursor: Some(target.cursor_logical),
+                work: Some(target.work_logical),
+                scale: target.scale,
+                physical_scale: target.physical_space.then_some(target.scale),
+            };
+        }
         let scale = self.pin_scale(event_loop);
         let work = self.pin_work_area(event_loop);
-        match crate::pin::native_pin_from_clipboard(scale, self.last_cursor, work) {
+        ResolvedPinTarget {
+            cursor: self.last_cursor,
+            work,
+            scale,
+            physical_scale: None,
+        }
+    }
+
+    /// native 剪贴板贴图：实时读取 OS 指针与目标屏缩放，读取剪贴板图片/图片文件/色值/文本并建窗。
+    fn pin_from_clipboard(&mut self, event_loop: &ActiveEventLoop) {
+        let target = self.resolve_pin_cursor_target(event_loop);
+        let text_style = crate::clipboard::text_render::TextRenderStyle {
+            theme: self.settings.pin.text_theme,
+            size: self.settings.pin.text_size,
+        };
+        match crate::pin::native_pin_from_clipboard(
+            target.scale,
+            target.cursor,
+            target.work,
+            text_style,
+        ) {
             Ok(result) => {
-                if let Err(error) = self.open_pin_window(event_loop, result.pin) {
+                if let Err(error) =
+                    self.open_pin_window_with_scale(event_loop, result.pin, target.physical_scale)
+                {
                     log::error!("clipboard pin window failed: {error}");
                     self.show_pin_toast(
                         i18n::tp("error.pin.window_create", &[("error", &error.to_string())]),
@@ -1647,13 +1802,24 @@ impl NativeApp {
                             &crate::clipboard::text_render::MAX_LINES.to_string(),
                         )],
                     );
+                } else if result.downsampled {
+                    self.show_pin_toast(
+                        i18n::tp(
+                            "clipboard.hint.downsampled",
+                            &[(
+                                "side",
+                                &crate::clipboard::read::MAX_IMAGE_FILE_SIDE.to_string(),
+                            )],
+                        ),
+                        super::toast::ToastTone::Info,
+                    );
                 }
             }
             Err(message) => self.show_pin_toast(message, super::toast::ToastTone::Warning),
         }
     }
 
-    /// 静默抓取后的贴图：读取会话保留帧（含 TTL 校验）后建窗；失败只提示。
+    /// 静默抓取后的贴图：读取会话保留帧（含 TTL 校验）后按实时光标位置建窗；失败只提示。
     fn pin_retained(&mut self, event_loop: &ActiveEventLoop) {
         let frame = match crate::capture::session::current_preview_frame(&crate::capture::CaptureHost)
         {
@@ -1663,10 +1829,12 @@ impl NativeApp {
                 return;
             }
         };
-        let work = self.pin_work_area(event_loop);
-        match crate::pin::native_open_pin(frame, None, self.last_cursor, work) {
+        let target = self.resolve_pin_cursor_target(event_loop);
+        match crate::pin::native_open_pin(frame, None, target.cursor, target.work) {
             Ok(pin) => {
-                if let Err(error) = self.open_pin_window(event_loop, pin) {
+                if let Err(error) =
+                    self.open_pin_window_with_scale(event_loop, pin, target.physical_scale)
+                {
                     log::error!("retained pin window failed: {error}");
                     self.show_pin_toast(
                         i18n::tp("error.pin.window_create", &[("error", &error.to_string())]),
@@ -1713,6 +1881,7 @@ impl NativeApp {
                 if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub) {
                     hub.request_history_reload_if_active();
                 }
+                self.sync_hub_pins();
             }
             if key == WindowKey::History {
                 if let Some(view) = self
@@ -1862,6 +2031,7 @@ impl NativeApp {
         self.repaint_deadlines.remove(&key);
         self.pin_placements.remove(&key);
         self.capture_hidden_pins.remove(&key);
+        self.hidden_pins.remove(&key);
         if disposal_finishes_onboarding(WindowDisposal::Destroy, key) || finish_hub_onboarding {
             self.finish_onboarding();
         }
@@ -2693,6 +2863,9 @@ impl NativeApp {
                 ViewRequest::ClipboardPin => {
                     self.handle_menu_command(event_loop, MenuCommand::ClipboardPin);
                 }
+                ViewRequest::HubPinAction(action) => {
+                    self.handle_hub_pin_action(event_loop, action);
+                }
                 ViewRequest::FinishOnboarding => {
                     let first_time = !self.settings.onboarding_done;
                     self.finish_onboarding();
@@ -2957,6 +3130,76 @@ impl NativeApp {
         }
     }
 
+    fn handle_hub_pin_action(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        action: super::hub::HubPinAction,
+    ) {
+        use super::hub::HubPinAction;
+        match action {
+            HubPinAction::Focus(label) => {
+                if let Some(key) = WindowKey::from_label(&label) {
+                    self.set_pin_window_hidden(key, false);
+                    if let Some(renderer) = self.renderers.get(&key) {
+                        renderer.window().set_window_level(WindowLevel::AlwaysOnTop);
+                        renderer.window().focus_window();
+                        renderer.window().request_redraw();
+                    }
+                    self.sync_hub_pins();
+                }
+            }
+            HubPinAction::ToggleVisibility(label) => {
+                if let Some(key) = WindowKey::from_label(&label) {
+                    let currently_hidden =
+                        self.hidden_pins.contains(&key) || self.pins_user_hidden;
+                    self.set_pin_window_hidden(key, !currently_hidden);
+                    self.sync_hub_pins();
+                }
+            }
+            HubPinAction::ExitClickThrough(label) => {
+                self.apply_pin_click_through(&label, false);
+                self.sync_hub_pins();
+            }
+            HubPinAction::ExitAllClickThrough => {
+                self.handle_menu_command(event_loop, MenuCommand::ExitClickThrough);
+                self.sync_hub_pins();
+            }
+            HubPinAction::ToggleAllVisibility => {
+                self.toggle_all_pins_visibility(event_loop);
+                self.sync_hub_pins();
+            }
+            HubPinAction::RestoreLastClosed => {
+                self.restore_last_closed_pin(event_loop);
+                self.sync_hub_pins();
+            }
+            HubPinAction::Close(label) => {
+                if let Some(key) = WindowKey::from_label(&label) {
+                    self.close_pin_window(event_loop, key);
+                }
+            }
+        }
+    }
+
+    fn set_pin_window_hidden(&mut self, key: WindowKey, hidden: bool) {
+        if let Some(renderer) = self.renderers.get(&key) {
+            if hidden {
+                self.hidden_pins.insert(key);
+                renderer.window().set_visible(false);
+                crate::host::set_native_window_visible(key, false);
+                self.manager.hidden(key);
+                self.repaint_deadlines.remove(&key);
+            } else {
+                self.hidden_pins.remove(&key);
+                self.pins_user_hidden = false;
+                renderer.window().set_window_level(WindowLevel::AlwaysOnTop);
+                renderer.window().set_visible(true);
+                crate::host::set_native_window_visible(key, true);
+                self.manager.created(key);
+                renderer.window().request_redraw();
+            }
+        }
+    }
+
     fn handle_pin_command(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -2965,20 +3208,7 @@ impl NativeApp {
     ) -> bool {
         match command {
             PinCommand::Copy => {
-                let result = if let Some(text) = crate::pin::native_text(label) {
-                    crate::clipboard::copy_text(&text)
-                        .map(|()| i18n::t("pin.note.copied_text"))
-                        .map_err(|error| error.user_message())
-                } else {
-                    crate::pin::native_frame(label).and_then(|frame| {
-                        let png = crate::capture::buffer::encode_png(&frame)
-                            .map_err(|error| error.user_message())?;
-                        crate::clipboard::copy_frame_with_png(&frame, &png)
-                            .map_err(|error| error.user_message())?;
-                        Ok(i18n::t("pin.note.copied"))
-                    })
-                };
-                self.finish_pin_note(label, result);
+                self.start_pin_copy(label);
             }
             PinCommand::Save => {
                 self.start_pin_save(label);
@@ -3030,6 +3260,13 @@ impl NativeApp {
                 }
                 Err(error) => self.pin_note(label, error, true),
             },
+            PinCommand::RotateCcw => match crate::pin::native_rotate_pin_ccw(label) {
+                Ok(pin) => {
+                    self.apply_pin_geometry(&pin);
+                    self.refresh_pin_frame(label);
+                }
+                Err(error) => self.pin_note(label, error, true),
+            },
             PinCommand::FlipHorizontal | PinCommand::FlipVertical => {
                 let horizontal = matches!(command, PinCommand::FlipHorizontal);
                 match crate::pin::native_flip_pin(label, horizontal) {
@@ -3039,11 +3276,46 @@ impl NativeApp {
             }
             PinCommand::SetOpacity(opacity) => match crate::pin::native_set_opacity(label, opacity)
             {
-                Ok(_) => self.refresh_pin_frame(label),
+                Ok(_) => {
+                    self.refresh_pin_view(label);
+                    self.sync_pin_window_opacity(label);
+                }
                 Err(error) => self.pin_note(label, error, true),
             },
             PinCommand::SetClickThrough(enabled) => {
                 self.apply_pin_click_through(label, enabled);
+            }
+            PinCommand::ToggleLock => match crate::pin::native_toggle_lock(label) {
+                Ok(pin) => {
+                    let locked = pin.state.locked;
+                    self.apply_pin_geometry(&pin);
+                    self.refresh_pin_view(label);
+                    self.pin_note(
+                        label,
+                        i18n::t(if locked {
+                            "pin.note.locked"
+                        } else {
+                            "pin.note.unlocked"
+                        }),
+                        false,
+                    );
+                }
+                Err(error) => self.pin_note(label, error, true),
+            },
+            PinCommand::TogglePixelGrid => {
+                let current_nearest = WindowKey::from_label(label)
+                    .and_then(|key| self.views.get_mut(&key).and_then(WindowView::pin))
+                    .is_some_and(|view| view.effective_nearest());
+                match crate::pin::native_toggle_pixel_grid(label, current_nearest) {
+                    Ok(_) => self.refresh_pin_view(label),
+                    Err(error) => self.pin_note(label, error, true),
+                }
+            }
+            PinCommand::Nudge { dx, dy } => {
+                let moved = crate::pin::native_nudge_pin(label, f64::from(dx), f64::from(dy));
+                if !moved.is_empty() {
+                    self.apply_pin_geometry_set(moved);
+                }
             }
             PinCommand::GroupAll => match crate::pin::native_group_all_pins() {
                 Ok(count) => {
@@ -3053,6 +3325,33 @@ impl NativeApp {
                 }
                 Err(error) => self.pin_note(label, error, true),
             },
+            PinCommand::JoinGroup(num) => match crate::pin::native_join_group(label, num) {
+                Ok(pin) => {
+                    self.refresh_all_pin_views();
+                    let text = if pin.state.group_number == Some(num) {
+                        i18n::tp("pin.note.joined_group", &[("group", &num.to_string())])
+                    } else {
+                        i18n::t("pin.note.ungrouped")
+                    };
+                    self.pin_note(label, text, false);
+                }
+                Err(error) => self.pin_note(label, error, true),
+            },
+            PinCommand::ToggleGroupVisibility => {
+                let members = crate::pin::native_group_members(label);
+                if !members.is_empty() {
+                    let any_visible = members.iter().any(|m| {
+                        WindowKey::from_label(m)
+                            .is_some_and(|k| !self.hidden_pins.contains(&k))
+                    });
+                    for member in members {
+                        if let Some(member_key) = WindowKey::from_label(&member) {
+                            self.set_pin_window_hidden(member_key, any_visible);
+                        }
+                    }
+                    self.sync_hub_pins();
+                }
+            }
             PinCommand::Ungroup => match crate::pin::native_ungroup_pin(label) {
                 Ok(_) => {
                     self.refresh_all_pin_views();
@@ -3060,6 +3359,28 @@ impl NativeApp {
                 }
                 Err(error) => self.pin_note(label, error, true),
             },
+            PinCommand::SetTextTheme(theme) => {
+                if let Some(pin) = crate::pin::native_pin(label) {
+                    match crate::pin::native_set_text_style(label, theme, pin.state.text_size) {
+                        Ok(updated) => {
+                            self.apply_pin_geometry(&updated);
+                            self.refresh_pin_frame(label);
+                        }
+                        Err(error) => self.pin_note(label, error, true),
+                    }
+                }
+            }
+            PinCommand::SetTextSize(size) => {
+                if let Some(pin) = crate::pin::native_pin(label) {
+                    match crate::pin::native_set_text_style(label, pin.state.text_theme, size) {
+                        Ok(updated) => {
+                            self.apply_pin_geometry(&updated);
+                            self.refresh_pin_frame(label);
+                        }
+                        Err(error) => self.pin_note(label, error, true),
+                    }
+                }
+            }
             PinCommand::Annotate => self.begin_pin_edit(label),
             PinCommand::ResetZoom => match crate::pin::native_reset_zoom(label) {
                 Ok(pins) => self.apply_pin_geometry_set(pins),
@@ -3375,8 +3696,9 @@ impl NativeApp {
     }
 
     fn start_preview_pin(&mut self, event_loop: &ActiveEventLoop) {
-        let work = self.pin_work_area(event_loop);
-        let cursor = self.last_cursor;
+        let target = self.resolve_pin_cursor_target(event_loop);
+        let cursor = target.cursor;
+        let work = target.work;
         let Some((generation, annotations, _)) = self.begin_preview_export_job() else {
             return;
         };
@@ -3826,10 +4148,12 @@ impl NativeApp {
                     }
                     match result {
                         Ok(()) => {
-                            if let Ok(pins) = crate::pin::native_reset_zoom(&label) {
-                                self.apply_pin_geometry_set(pins);
+                            // R5: 写回标注后完整保留用户原有的透明度与缩放比例，不再重置 1:1 缩放。
+                            if let Some(pin) = crate::pin::native_pin(&label) {
+                                self.apply_pin_geometry(&pin);
                             }
                             self.refresh_pin_frame(&label);
+                            self.sync_pin_window_opacity(&label);
                             self.close_window(event_loop, WindowKey::Preview);
                             redraw_preview = false;
                         }
@@ -4069,8 +4393,57 @@ impl NativeApp {
         wake_event_loop(proxy);
     }
 
-    /// 贴图异步保存（R4）：使用 `rfd::AsyncFileDialog` + `spawn_blocking` 编码写盘，
-    /// 保存弹窗期间完全不阻塞其他贴图、预览与主中心交互，完成后发射带 `RevealFile` 的 Toast。
+    /// 贴图后台线程异步复制（R5）：PNG 编码与剪贴板写入不再阻塞 UI 主线程。
+    fn start_pin_copy(&mut self, label: &str) {
+        let label_owned = label.to_owned();
+        let text = crate::pin::native_text(label);
+        let frame = if text.is_none() {
+            match crate::pin::native_frame(label) {
+                Ok(frame) => Some(frame),
+                Err(error) => {
+                    self.pin_note(label, error, true);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let queue = self.pin_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let result = match crate::host::spawn_blocking(move || {
+                if let Some(text) = text {
+                    crate::clipboard::copy_text(&text)
+                        .map(|()| i18n::t("pin.note.copied_text"))
+                        .map_err(|error| error.user_message())
+                } else if let Some(frame) = frame {
+                    let png = crate::capture::buffer::encode_png(&frame)
+                        .map_err(|error| error.user_message())?;
+                    crate::clipboard::copy_frame_with_png(&frame, &png)
+                        .map_err(|error| error.user_message())?;
+                    Ok(i18n::t("pin.note.copied"))
+                } else {
+                    Err(i18n::t("error.pin.source_gone"))
+                }
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(()) => Err(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_pin_job(
+                &queue,
+                &proxy,
+                PinJob::Copy {
+                    label: label_owned,
+                    result,
+                },
+            );
+        });
+    }
+
+    /// 贴图异步保存（R4/R5）：遵循全局导出设置（默认目录、格式、质量与文件名模板），
+    /// 使用 `rfd::AsyncFileDialog` + `spawn_blocking` 编码写盘，不阻塞 UI 交互。
     fn start_pin_save(&mut self, label: &str) {
         let frame = match crate::pin::native_frame(label) {
             Ok(frame) => frame,
@@ -4080,27 +4453,42 @@ impl NativeApp {
             }
         };
         let label_owned = label.to_owned();
-        let export_dir = self
-            .settings
-            .export
-            .existing_directory()
-            .map(std::path::Path::to_path_buf);
+        let export = self.settings.export.clone();
         let queue = self.pin_jobs.clone();
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
+            let fallback = export.last_format;
+            let default_name = if export.use_filename_template {
+                crate::export::suggested_file_name(
+                    &export,
+                    None,
+                    crate::export::FileNaming::Preview,
+                    fallback.extension(),
+                )
+            } else {
+                format!(
+                    "Cropmark_pin_{}.{}",
+                    crate::filename_template::local_stamp(),
+                    fallback.extension()
+                )
+            };
             let mut dialog = rfd::AsyncFileDialog::new()
-                .add_filter(i18n::t("dialog.png_filter"), &["png"])
-                .set_file_name(crate::export::default_pin_file_name())
+                .add_filter(
+                    i18n::t("dialog.images_filter"),
+                    &["png", "jpg", "jpeg", "webp"],
+                )
+                .set_file_name(default_name)
                 .set_title(i18n::t("dialog.save_pin_title"));
-            if let Some(directory) = export_dir {
+            if let Some(directory) = export.existing_directory() {
                 dialog = dialog.set_directory(directory);
             }
             let result = if let Some(file) = dialog.save_file().await {
-                let target = crate::pin::ensure_png_extension(file.path().to_path_buf());
+                let target = file.path().to_path_buf();
+                let quality = export.quality.value();
                 match crate::host::spawn_blocking(move || {
-                    let bytes = crate::capture::buffer::encode_png(&frame)
-                        .map_err(|error| error.user_message())?;
-                    let written = crate::pin::native_write_png(&target, &bytes)?;
+                    let (resolved, format) = crate::export::resolve_target(target, fallback);
+                    let written = crate::filename_template::unique_path(&resolved);
+                    crate::export::write_export(&written, &frame, format, quality)?;
                     let name = written
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
@@ -4111,6 +4499,7 @@ impl NativeApp {
                     Ok(Some(PinSaveOutcome {
                         name,
                         path: written,
+                        format,
                         last_dir,
                     }))
                 })
@@ -4133,7 +4522,7 @@ impl NativeApp {
         });
     }
 
-    /// 取回贴图异步保存结果：更新导出目录记忆、发射带 `RevealFile` 的 Toast 与贴图内提示。
+    /// 取回贴图异步复制与保存结果：更新导出记忆、发射带 `RevealFile` 的 Toast 与贴图内提示。
     fn poll_pin_jobs(&mut self) {
         let jobs = self
             .pin_jobs
@@ -4142,15 +4531,29 @@ impl NativeApp {
             .unwrap_or_default();
         for job in jobs {
             match job {
+                PinJob::Copy { label, result } => {
+                    self.finish_pin_note(&label, result);
+                }
                 PinJob::Save { label, result } => match result {
                     Ok(Some(PinSaveOutcome {
                         name,
                         path,
+                        format,
                         last_dir,
                     })) => {
+                        let mut next = self.settings.clone();
+                        let mut changed = false;
                         if let Some(dir) = last_dir {
-                            let mut next = self.settings.clone();
-                            next.export.last_dir = Some(dir);
+                            if next.export.last_dir.as_deref() != Some(dir.as_str()) {
+                                next.export.last_dir = Some(dir);
+                                changed = true;
+                            }
+                        }
+                        if next.export.last_format != format {
+                            next.export.last_format = format;
+                            changed = true;
+                        }
+                        if changed {
                             self.apply_settings(next, true);
                         }
                         crate::capture::ui::show_saved_toast(
@@ -4213,6 +4616,7 @@ impl NativeApp {
             PinPlacement {
                 position,
                 size: menu_size,
+                physical_scale: None,
             },
         );
         self.pin_menu_target = Some(label.to_owned());
@@ -4233,7 +4637,7 @@ impl NativeApp {
             return;
         }
         let options =
-            crate::pin::native_options(self.settings.pin.restore, crate::context::tray_available());
+            crate::pin::native_options(&self.settings.pin, crate::context::tray_available());
         let count = crate::pin::native_pin_count();
         let has_closed = crate::pin::has_closed_pins();
         if let Some(menu) = self
@@ -4300,11 +4704,13 @@ impl NativeApp {
         for key in targets {
             if let Some(renderer) = self.renderers.get(&key) {
                 if next_hidden {
+                    self.hidden_pins.insert(key);
                     renderer.window().set_visible(false);
                     crate::host::set_native_window_visible(key, false);
                     self.manager.hidden(key);
                     self.repaint_deadlines.remove(&key);
                 } else {
+                    self.hidden_pins.remove(&key);
                     renderer.window().set_window_level(WindowLevel::AlwaysOnTop);
                     renderer.window().set_visible(true);
                     crate::host::set_native_window_visible(key, true);
@@ -4313,6 +4719,7 @@ impl NativeApp {
                 }
             }
         }
+        self.sync_hub_pins();
         self.show_pin_toast(
             i18n::t(if next_hidden {
                 "pin.note.all_hidden"
@@ -4572,8 +4979,9 @@ impl NativeApp {
             return;
         };
         let dir = context.paths.history_dir();
-        let cursor = self.last_cursor;
-        let work = self.pin_work_area(event_loop);
+        let target = self.resolve_pin_cursor_target(event_loop);
+        let cursor = target.cursor;
+        let work = target.work;
         let export_settings = self.settings.export.clone();
         for command in commands {
             let dir = dir.clone();
@@ -5703,6 +6111,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 self.repaint_deadlines.remove(&key);
                 self.pin_placements.remove(&key);
         self.capture_hidden_pins.remove(&key);
+        self.hidden_pins.remove(&key);
                 if disposal_finishes_onboarding(WindowDisposal::Destroy, key)
                     || finish_hub_onboarding
                 {
@@ -5902,40 +6311,207 @@ struct GpuShared {
     max_texture_side: usize,
 }
 
+/// Windows 图形后端三级安全回退策略（R9）：
+/// DX12 硬件 → DX12 WARP 软件回退 (`force_fallback_adapter: true`) → GL 回退；
+/// 绝不启用 Vulkan 以免在部分 Intel 核显驱动的 `igvk64.dll` 内崩溃。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GpuAttempt {
+    label: &'static str,
+    backends: wgpu::Backends,
+    force_fallback_adapter: bool,
+}
+
+fn gpu_fallback_plan(is_windows: bool) -> Vec<GpuAttempt> {
+    if is_windows {
+        vec![
+            GpuAttempt {
+                label: "dx12-hardware",
+                backends: wgpu::Backends::DX12,
+                force_fallback_adapter: false,
+            },
+            GpuAttempt {
+                label: "dx12-warp",
+                backends: wgpu::Backends::DX12,
+                force_fallback_adapter: true,
+            },
+            GpuAttempt {
+                label: "gl-fallback",
+                backends: wgpu::Backends::GL,
+                force_fallback_adapter: false,
+            },
+        ]
+    } else {
+        vec![
+            GpuAttempt {
+                label: "default-hardware",
+                backends: wgpu::Backends::all(),
+                force_fallback_adapter: false,
+            },
+            GpuAttempt {
+                label: "default-fallback",
+                backends: wgpu::Backends::all(),
+                force_fallback_adapter: true,
+            },
+        ]
+    }
+}
+
+/// 透明窗口 CompositeAlphaMode 择优顺序（R1/R5）：
+/// `PreMultiplied` → `PostMultiplied` → `Auto`。
+fn pick_alpha_mode(
+    transparent: bool,
+    supported: &[wgpu::CompositeAlphaMode],
+) -> wgpu::CompositeAlphaMode {
+    if !transparent {
+        return wgpu::CompositeAlphaMode::Auto;
+    }
+    if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+        wgpu::CompositeAlphaMode::PreMultiplied
+    } else if supported.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+        wgpu::CompositeAlphaMode::PostMultiplied
+    } else {
+        wgpu::CompositeAlphaMode::Auto
+    }
+}
+
 impl GpuShared {
+    #[cfg(test)]
     fn instance_descriptor() -> wgpu::InstanceDescriptor {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         if cfg!(target_os = "windows") {
-            // wgpu 创建实例时就会初始化 Vulkan。部分 Intel 驱动在选择适配器前
-            // 就可能在 igvk64.dll 中崩溃，因此 Windows 只初始化 DX12。
+            // Windows 优先 DX12，绝不默认触发 Vulkan（避免部分 Intel 驱动 igvk64.dll 崩溃）。
             descriptor.backends = wgpu::Backends::DX12;
         }
         descriptor
     }
 
-    fn new(
-        instance: wgpu::Instance,
-        surface: Option<&wgpu::Surface<'static>>,
-    ) -> Result<Self, NativeError> {
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: surface,
-            ..Default::default()
-        }))
-        .map_err(|error| NativeError(format!("没有可用的 GPU adapter: {error}")))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = backends;
+        wgpu::Instance::new(descriptor)
+    }
+
+    fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), NativeError> {
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
-        .map_err(|error| NativeError(format!("创建 wgpu 设备失败: {error}")))?;
-        let max_texture_side = device.limits().max_texture_dimension_2d as usize;
-        Ok(Self {
-            instance,
-            adapter,
-            device,
-            queue,
-            max_texture_side,
-        })
+        .map_err(|error| NativeError(format!("创建 wgpu 设备失败: {error}")))
+    }
+
+    /// 离屏渲染（`--render-ui`）无窗口初始化，沿用与交互窗口相同的三级回退链。
+    fn new_headless() -> Result<Self, NativeError> {
+        let plan = gpu_fallback_plan(cfg!(target_os = "windows"));
+        let mut last_error = String::new();
+        let mut cached: Option<(wgpu::Backends, wgpu::Instance)> = None;
+        for step in plan {
+            let instance = match cached.take() {
+                Some((backends, existing)) if backends == step.backends => existing,
+                _ => Self::instance_for(step.backends),
+            };
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: step.force_fallback_adapter,
+                ..Default::default()
+            })) {
+                Ok(adapter) => match Self::request_device(&adapter) {
+                    Ok((device, queue)) => {
+                        let info = adapter.get_info();
+                        log::info!(
+                            "wgpu headless ready tier={} backend={:?} device={:?}",
+                            step.label,
+                            info.backend,
+                            info.device_type
+                        );
+                        let max_texture_side = device.limits().max_texture_dimension_2d as usize;
+                        return Ok(Self {
+                            instance,
+                            adapter,
+                            device,
+                            queue,
+                            max_texture_side,
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!("wgpu headless tier={} device failed: {err}", step.label);
+                        last_error = err.0;
+                    }
+                },
+                Err(err) => {
+                    log::warn!("wgpu headless tier={} adapter failed: {err}", step.label);
+                    last_error = format!("没有可用的 GPU adapter: {err}");
+                }
+            }
+            cached = Some((step.backends, instance));
+        }
+        Err(NativeError(last_error))
+    }
+
+    /// 交互窗口首次初始化：在 Windows 按 DX12 硬件 → DX12 WARP → GL 回退，并同步创建兼容 Surface。
+    fn new_for_window(window: &Arc<Window>) -> Result<(Self, wgpu::Surface<'static>), NativeError> {
+        let plan = gpu_fallback_plan(cfg!(target_os = "windows"));
+        let mut last_error = String::new();
+        let mut cached: Option<(wgpu::Backends, wgpu::Instance, wgpu::Surface<'static>)> = None;
+        for step in plan {
+            let (instance, surface) = match cached.take() {
+                Some((backends, existing_instance, existing_surface))
+                    if backends == step.backends =>
+                {
+                    (existing_instance, existing_surface)
+                }
+                _ => {
+                    let inst = Self::instance_for(step.backends);
+                    match create_surface(&inst, window) {
+                        Ok(surf) => (inst, surf),
+                        Err(err) => {
+                            log::warn!("wgpu tier={} surface failed: {err}", step.label);
+                            last_error = err.0;
+                            continue;
+                        }
+                    }
+                }
+            };
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: step.force_fallback_adapter,
+                ..Default::default()
+            })) {
+                Ok(adapter) => match Self::request_device(&adapter) {
+                    Ok((device, queue)) => {
+                        let info = adapter.get_info();
+                        log::info!(
+                            "wgpu ready tier={} backend={:?} device={:?}",
+                            step.label,
+                            info.backend,
+                            info.device_type
+                        );
+                        let max_texture_side = device.limits().max_texture_dimension_2d as usize;
+                        return Ok((
+                            Self {
+                                instance,
+                                adapter,
+                                device,
+                                queue,
+                                max_texture_side,
+                            },
+                            surface,
+                        ));
+                    }
+                    Err(err) => {
+                        log::warn!("wgpu tier={} device failed: {err}", step.label);
+                        last_error = err.0;
+                    }
+                },
+                Err(err) => {
+                    log::warn!("wgpu tier={} adapter failed: {err}", step.label);
+                    last_error = format!("没有可用的 GPU adapter: {err}");
+                }
+            }
+            cached = Some((step.backends, instance, surface));
+        }
+        Err(NativeError(last_error))
     }
 }
 
@@ -5945,10 +6521,10 @@ struct WindowRenderer {
     input: egui_winit::State,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    offscreen: Offscreen,
-    blitter: wgpu::util::TextureBlitter,
-    /// 透明窗口（录制边框）清屏为透明；其余窗口仍用主题背景，避免读屏/截图
-    /// 在普通窗口上看到桌面。
+    /// R9: 交互窗口直出 swapchain，移除每窗整窗离屏纹理与全屏 blit 拷贝。
+    renderer: egui_wgpu::Renderer,
+    /// 透明窗口（贴图/贴图菜单/Toast/倒计时/错误窗/录制边框）清屏为透明；
+    /// 其余窗口仍用主题背景，避免普通窗口透出桌面。
     transparent: bool,
 }
 
@@ -5995,9 +6571,7 @@ impl WindowRenderer {
         init: &RenderInit<'_>,
         transparent: bool,
     ) -> Result<(Self, GpuShared), NativeError> {
-        let instance = wgpu::Instance::new(GpuShared::instance_descriptor());
-        let surface = create_surface(&instance, &window)?;
-        let gpu = GpuShared::new(instance, Some(&surface))?;
+        let (gpu, surface) = GpuShared::new_for_window(&window)?;
         let renderer = Self::build(&gpu, surface, window, init, transparent)?;
         Ok((renderer, gpu))
     }
@@ -6032,16 +6606,7 @@ impl WindowRenderer {
         }
         config.present_mode = wgpu::PresentMode::Fifo;
         config.desired_maximum_frame_latency = 2;
-        config.alpha_mode = if transparent {
-            let supported = capabilities.alpha_modes;
-            if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
-                wgpu::CompositeAlphaMode::PreMultiplied
-            } else {
-                wgpu::CompositeAlphaMode::Auto
-            }
-        } else {
-            wgpu::CompositeAlphaMode::Auto
-        };
+        config.alpha_mode = pick_alpha_mode(transparent, &capabilities.alpha_modes);
         surface.configure(&gpu.device, &config);
 
         let context = egui::Context::default();
@@ -6064,8 +6629,7 @@ impl WindowRenderer {
             Box::new(move || wake_event_loop(&ime_proxy)),
         );
 
-        let offscreen = Offscreen::new(gpu, config.width, config.height, config.format.is_srgb());
-        let blitter = wgpu::util::TextureBlitter::new(&gpu.device, config.format);
+        let renderer = egui_wgpu::Renderer::new(&gpu.device, config.format, Default::default());
 
         Ok(Self {
             window,
@@ -6073,10 +6637,17 @@ impl WindowRenderer {
             input,
             surface,
             config,
-            offscreen,
-            blitter,
+            renderer,
             transparent,
         })
+    }
+
+    fn supports_surface_alpha(&self) -> bool {
+        self.transparent
+            && matches!(
+                self.config.alpha_mode,
+                wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied
+            )
     }
 
     fn window(&self) -> &Arc<Window> {
@@ -6130,10 +6701,42 @@ impl WindowRenderer {
         if self.config.width == size.width && self.config.height == size.height {
             return;
         }
-        self.offscreen.resize(gpu, size.width, size.height);
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&gpu.device, &self.config);
+    }
+
+    fn apply_texture_updates(&mut self, gpu: &GpuShared, delta: &mut egui::TexturesDelta) {
+        for (id, deltas) in delta.set.drain() {
+            for image_delta in deltas {
+                self.renderer
+                    .update_texture(&gpu.device, &gpu.queue, id, &image_delta);
+            }
+        }
+    }
+
+    fn free_textures(&mut self, delta: &mut egui::TexturesDelta) {
+        for id in delta.free.drain() {
+            self.renderer.free_texture(&id);
+        }
+    }
+
+    fn clear_color(&self, background: egui::Color32) -> wgpu::Color {
+        if self.transparent {
+            return wgpu::Color::TRANSPARENT;
+        }
+        let clear = if self.config.format.is_srgb() {
+            egui::Rgba::from(background)
+        } else {
+            let [r, g, b, a] = background.to_array().map(|n| f32::from(n) / 255.0);
+            egui::Rgba::from_rgba_premultiplied(r, g, b, a)
+        };
+        wgpu::Color {
+            r: clear.r() as f64,
+            g: clear.g() as f64,
+            b: clear.b() as f64,
+            a: clear.a() as f64,
+        }
     }
 
     fn render(
@@ -6174,19 +6777,14 @@ impl WindowRenderer {
             .handle_platform_output(&self.window, std::mem::take(platform_output));
         crate::platform::macos_ime::set_ime_allowed(&self.window, self.input.allow_ime());
 
-        let clear = if self.transparent {
-            egui::Color32::TRANSPARENT
-        } else {
-            theme.palette(system_dark).bg
-        };
-        // 先合成完整帧。窗口暂时不可呈现时，纹理上传和回收仍然完成。
+        // 无论表面当前是否可呈现，纹理上传与回收都必须完成，避免 egui 纹理状态堆积。
+        self.apply_texture_updates(gpu, &mut full_output.textures_delta);
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&gpu.device, &self.config);
-                self.offscreen
-                    .draw(gpu, &self.context, full_output, clear, None);
+                self.free_textures(&mut full_output.textures_delta);
                 return RenderOutcome {
                     request,
                     repaint_delay: Some(Duration::ZERO),
@@ -6195,25 +6793,58 @@ impl WindowRenderer {
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
             | wgpu::CurrentSurfaceTexture::Validation => {
-                self.offscreen
-                    .draw(gpu, &self.context, full_output, clear, None);
+                self.free_textures(&mut full_output.textures_delta);
                 return RenderOutcome {
                     request,
                     repaint_delay,
                 };
             }
         };
+
+        let clear = self.clear_color(theme.palette(system_dark).bg);
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.offscreen.draw(
-            gpu,
-            &self.context,
-            full_output,
-            clear,
-            Some((&self.blitter, &view)),
-        );
+        let clipped = self
+            .context
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cropmark-ui-direct"),
+            });
+        let user_command_buffers =
+            self.renderer
+                .update_buffers(&gpu.device, &gpu.queue, &mut encoder, &clipped, &screen);
+        {
+            let attachment = Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            });
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cropmark-ui-direct"),
+                color_attachments: &[attachment],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.renderer
+                .render(&mut pass.forget_lifetime(), &clipped, &screen);
+        }
+        gpu.queue
+            .submit(user_command_buffers.into_iter().chain([encoder.finish()]));
         gpu.queue.present(frame);
+        self.free_textures(&mut full_output.textures_delta);
 
         RenderOutcome {
             request,
@@ -7487,5 +8118,32 @@ mod tests {
         assert!(!record_active);
         assert!(!state.recording_active);
         assert!(!reconcile_tray_recording_state(&mut record_active, &mut state, false));
+    }
+
+    #[test]
+    fn windows_gpu_fallback_plan_uses_dx12_warp_gl_and_never_vulkan() {
+        let win = gpu_fallback_plan(true);
+        assert_eq!(win.len(), 3);
+        assert_eq!(win[0].backends, wgpu::Backends::DX12);
+        assert!(!win[0].force_fallback_adapter);
+        assert_eq!(win[1].backends, wgpu::Backends::DX12);
+        assert!(win[1].force_fallback_adapter);
+        assert_eq!(win[2].backends, wgpu::Backends::GL);
+        assert!(win.iter().all(|step| !step.backends.contains(wgpu::Backends::VULKAN)));
+    }
+
+    #[test]
+    fn pick_alpha_mode_prefers_premultiplied_then_postmultiplied_then_auto() {
+        use wgpu::CompositeAlphaMode::*;
+        assert_eq!(
+            pick_alpha_mode(true, &[Opaque, PostMultiplied, PreMultiplied]),
+            PreMultiplied
+        );
+        assert_eq!(
+            pick_alpha_mode(true, &[Opaque, PostMultiplied]),
+            PostMultiplied
+        );
+        assert_eq!(pick_alpha_mode(true, &[Opaque]), Auto);
+        assert_eq!(pick_alpha_mode(false, &[PreMultiplied, PostMultiplied]), Auto);
     }
 }

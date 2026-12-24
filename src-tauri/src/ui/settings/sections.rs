@@ -12,8 +12,9 @@ use crate::hotkeys::Hotkeys;
 use crate::i18n;
 use crate::record::RecordFormat;
 use crate::settings::{
-    sanitize_language, ExportFormat, ExportQuality, PinSettings, RegionTools,
-    TrayLeftClickAction, MAX_DELAY_SECONDS, MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT,
+    sanitize_language, ExportFormat, ExportQuality, PinDoubleClickAction, PinPixelMode,
+    PinSettings, PinTextSize, PinTextTheme, RegionTools, TrayLeftClickAction, MAX_DELAY_SECONDS,
+    MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT,
 };
 use crate::ui::annotation::registry;
 use crate::ui::design::{self, BadgeTone};
@@ -212,6 +213,22 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
                 "settings.update.startup_hint",
             ),
             ("settings.pin.restore_label", "settings.pin.restore_hint"),
+            (
+                "settings.pin.double_click_label",
+                "settings.pin.double_click_hint",
+            ),
+            (
+                "settings.pin.pixel_mode_label",
+                "settings.pin.pixel_mode_hint",
+            ),
+            (
+                "settings.pin.text_theme_label",
+                "settings.pin.text_theme_hint",
+            ),
+            (
+                "settings.pin.text_size_label",
+                "settings.pin.text_size_hint",
+            ),
             (
                 "settings.tray_left_click.label",
                 "settings.tray_left_click.hint",
@@ -1998,6 +2015,26 @@ impl SettingsView {
         );
         let show_pin_restore =
             filter.row("settings.pin.restore_label", "settings.pin.restore_hint");
+        let show_pin_double_click = filter.row(
+            "settings.pin.double_click_label",
+            "settings.pin.double_click_hint",
+        );
+        let show_pin_pixel_mode = filter.row(
+            "settings.pin.pixel_mode_label",
+            "settings.pin.pixel_mode_hint",
+        );
+        let show_pin_text_theme = filter.row(
+            "settings.pin.text_theme_label",
+            "settings.pin.text_theme_hint",
+        );
+        let show_pin_text_size = filter.row(
+            "settings.pin.text_size_label",
+            "settings.pin.text_size_hint",
+        );
+        let show_pin_extra = show_pin_double_click
+            || show_pin_pixel_mode
+            || show_pin_text_theme
+            || show_pin_text_size;
         let show_tray_left_click = filter.row_with(&[
             "settings.tray_left_click.label",
             "settings.tray_left_click.hint",
@@ -2142,6 +2179,168 @@ impl SettingsView {
                     }
                     if action != self.settings.tray_left_click {
                         self.settings.tray_left_click = action;
+                        self.mark_dirty();
+                    }
+                }
+            });
+            ui.add_space(12.0);
+        }
+
+        if show_pin_extra {
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new(i18n::t("hub.quick.pin_clipboard"))
+                        .size(16.0)
+                        .strong()
+                        .variation("wght", 625.0)
+                        .color(palette.ink),
+                );
+                let mut drew = false;
+
+                if show_pin_double_click {
+                    drew = true;
+                    let mut action = self.settings.pin.double_click_action;
+                    let options = [
+                        (
+                            PinDoubleClickAction::Close,
+                            i18n::t("settings.pin.double_click.close"),
+                        ),
+                        (
+                            PinDoubleClickAction::ToggleThumbnail,
+                            i18n::t("settings.pin.double_click.thumbnail"),
+                        ),
+                        (
+                            PinDoubleClickAction::Copy,
+                            i18n::t("settings.pin.double_click.copy"),
+                        ),
+                        (
+                            PinDoubleClickAction::Annotate,
+                            i18n::t("settings.pin.double_click.annotate"),
+                        ),
+                    ];
+                    labeled_row(
+                        ui,
+                        "general-pin-double-click",
+                        "settings.pin.double_click_label",
+                        "settings.pin.double_click_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "general-pin-double-click-group",
+                                &mut action,
+                                &options,
+                                true,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if action != self.settings.pin.double_click_action {
+                        self.settings.pin.double_click_action = action;
+                        self.mark_dirty();
+                    }
+                }
+
+                if show_pin_pixel_mode {
+                    if drew {
+                        ui.separator();
+                    }
+                    drew = true;
+                    let mut mode = self.settings.pin.pixel_mode;
+                    let options = [
+                        (PinPixelMode::Auto, i18n::t("settings.pin.pixel_mode.auto")),
+                        (
+                            PinPixelMode::Smooth,
+                            i18n::t("settings.pin.pixel_mode.smooth"),
+                        ),
+                        (
+                            PinPixelMode::Nearest,
+                            i18n::t("settings.pin.pixel_mode.nearest"),
+                        ),
+                    ];
+                    labeled_row(
+                        ui,
+                        "general-pin-pixel-mode",
+                        "settings.pin.pixel_mode_label",
+                        "settings.pin.pixel_mode_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "general-pin-pixel-mode-group",
+                                &mut mode,
+                                &options,
+                                true,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if mode != self.settings.pin.pixel_mode {
+                        self.settings.pin.pixel_mode = mode;
+                        self.mark_dirty();
+                    }
+                }
+
+                if show_pin_text_theme {
+                    if drew {
+                        ui.separator();
+                    }
+                    drew = true;
+                    let mut theme = self.settings.pin.text_theme;
+                    let options = [
+                        (PinTextTheme::Light, i18n::t("pin.text_theme.light")),
+                        (PinTextTheme::Dark, i18n::t("pin.text_theme.dark")),
+                    ];
+                    labeled_row(
+                        ui,
+                        "general-pin-text-theme",
+                        "settings.pin.text_theme_label",
+                        "settings.pin.text_theme_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "general-pin-text-theme-group",
+                                &mut theme,
+                                &options,
+                                true,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if theme != self.settings.pin.text_theme {
+                        self.settings.pin.text_theme = theme;
+                        self.mark_dirty();
+                    }
+                }
+
+                if show_pin_text_size {
+                    if drew {
+                        ui.separator();
+                    }
+                    let mut size = self.settings.pin.text_size;
+                    let options = [
+                        (PinTextSize::Compact, i18n::t("pin.text_size.compact")),
+                        (PinTextSize::Normal, i18n::t("pin.text_size.normal")),
+                        (PinTextSize::Large, i18n::t("pin.text_size.large")),
+                    ];
+                    labeled_row(
+                        ui,
+                        "general-pin-text-size",
+                        "settings.pin.text_size_label",
+                        "settings.pin.text_size_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "general-pin-text-size-group",
+                                &mut size,
+                                &options,
+                                true,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if size != self.settings.pin.text_size {
+                        self.settings.pin.text_size = size;
                         self.mark_dirty();
                     }
                 }

@@ -11,6 +11,7 @@ use ab_glyph::{Font, PxScale, ScaleFont};
 
 use crate::capture::buffer::{encode_png, Frame};
 use crate::capture::error::CaptureError;
+use crate::settings::{PinTextSize, PinTextTheme};
 
 /// 逻辑像素下的字号与行距;渲染时按目标显示器缩放因子放大保持清晰。
 pub const FONT_SIZE: f32 = 20.0;
@@ -27,8 +28,34 @@ pub const MIN_WIDTH: f32 = 160.0;
 pub const COLOR_BLOCK_WIDTH: f32 = 240.0;
 pub const COLOR_BLOCK_HEIGHT: f32 = 160.0;
 
-const BACKGROUND: [u8; 4] = [255, 255, 255, 255];
-const TEXT_COLOR: [u8; 4] = [31, 35, 40, 255];
+const LIGHT_BACKGROUND: [u8; 4] = [255, 255, 255, 255];
+const LIGHT_TEXT_COLOR: [u8; 4] = [31, 35, 40, 255];
+const DARK_BACKGROUND: [u8; 4] = [28, 32, 38, 255];
+const DARK_TEXT_COLOR: [u8; 4] = [236, 240, 246, 255];
+
+/// 文本贴图卡片渲染样式（R5：深浅主题 + 紧凑/标准/大号字号）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextRenderStyle {
+    pub theme: PinTextTheme,
+    pub size: PinTextSize,
+}
+
+impl TextRenderStyle {
+    pub fn font_size(self) -> f32 {
+        match self.size {
+            PinTextSize::Compact => 15.0,
+            PinTextSize::Normal => FONT_SIZE,
+            PinTextSize::Large => 26.0,
+        }
+    }
+
+    pub fn colors(self) -> ([u8; 4], [u8; 4]) {
+        match self.theme {
+            PinTextTheme::Light => (LIGHT_BACKGROUND, LIGHT_TEXT_COLOR),
+            PinTextTheme::Dark => (DARK_BACKGROUND, DARK_TEXT_COLOR),
+        }
+    }
+}
 /// PNG iTXt 关键词(1–79 个 Latin-1 字符)。
 const TEXT_KEYWORD: &str = "cropmark-text";
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -41,10 +68,31 @@ pub struct RenderedText {
     pub truncated: bool,
 }
 
-/// 整段文本匹配 `#RGB` / `#RRGGBB`(大小写不敏感)时返回 RGB;
-/// 混入其它字符、长度不符或非法十六进制返回 None。
+/// 整段文本匹配 `#RGB` / `#RRGGBB` / `rgb(...)` / `rgba(...)` / `hsl(...)` / `hsla(...)`
+/// (大小写不敏感)时返回 RGB;混入其它字符、范围越界或格式非法返回 None。
 pub fn parse_color(text: &str) -> Option<[u8; 3]> {
-    let hex = text.trim().strip_prefix('#')?.as_bytes();
+    let trimmed = text.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        return parse_hex_rgb(hex);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(inner) = strip_func(&lower, "rgb") {
+        return parse_rgb_args(inner, false);
+    }
+    if let Some(inner) = strip_func(&lower, "rgba") {
+        return parse_rgb_args(inner, true);
+    }
+    if let Some(inner) = strip_func(&lower, "hsl") {
+        return parse_hsl_args(inner, false);
+    }
+    if let Some(inner) = strip_func(&lower, "hsla") {
+        return parse_hsl_args(inner, true);
+    }
+    None
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    let hex = hex.as_bytes();
     match hex.len() {
         3 => {
             let mut out = [0u8; 3];
@@ -62,6 +110,154 @@ pub fn parse_color(text: &str) -> Option<[u8; 3]> {
         }
         _ => None,
     }
+}
+
+fn strip_func<'a>(lower: &'a str, name: &str) -> Option<&'a str> {
+    let rest = lower.strip_prefix(name)?;
+    let rest = rest.strip_prefix('(')?.strip_suffix(')')?;
+    Some(rest.trim())
+}
+
+/// 拆分 CSS 颜色参数：支持逗号分隔 `a, b, c` 或空格分隔 `a b c`（以及可选 `/ alpha`）。
+fn split_color_args(inner: &str) -> Option<(Vec<&str>, Option<&str>)> {
+    if inner.is_empty() {
+        return None;
+    }
+    if inner.contains(',') {
+        if inner.contains('/') {
+            return None;
+        }
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        return Some((parts, None));
+    }
+    let (main, alpha) = match inner.split_once('/') {
+        Some((left, right)) => {
+            let a = right.trim();
+            if a.is_empty() || a.contains('/') {
+                return None;
+            }
+            (left.trim(), Some(a))
+        }
+        None => (inner, None),
+    };
+    let parts: Vec<&str> = main.split_whitespace().collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some((parts, alpha))
+}
+
+fn parse_alpha_arg(token: &str) -> Option<f32> {
+    if let Some(pct) = token.strip_suffix('%') {
+        let value: f32 = pct.trim().parse().ok()?;
+        if value.is_finite() && (0.0..=100.0).contains(&value) {
+            return Some(value / 100.0);
+        }
+        return None;
+    }
+    let value: f32 = token.parse().ok()?;
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn parse_rgb_channel(token: &str) -> Option<u8> {
+    if let Some(pct) = token.strip_suffix('%') {
+        let value: f32 = pct.trim().parse().ok()?;
+        if value.is_finite() && (0.0..=100.0).contains(&value) {
+            return Some((value * 2.55).round().clamp(0.0, 255.0) as u8);
+        }
+        return None;
+    }
+    let value: f32 = token.parse().ok()?;
+    if value.is_finite() && (0.0..=255.0).contains(&value) {
+        Some(value.round() as u8)
+    } else {
+        None
+    }
+}
+
+fn parse_rgb_args(inner: &str, allow_fourth_comma: bool) -> Option<[u8; 3]> {
+    let (parts, slash_alpha) = split_color_args(inner)?;
+    if let Some(alpha) = slash_alpha {
+        parse_alpha_arg(alpha)?;
+    }
+    let channels = match parts.len() {
+        3 => &parts[..3],
+        4 if (allow_fourth_comma || inner.contains(',')) && slash_alpha.is_none() => {
+            parse_alpha_arg(parts[3])?;
+            &parts[..3]
+        }
+        _ => return None,
+    };
+    Some([
+        parse_rgb_channel(channels[0])?,
+        parse_rgb_channel(channels[1])?,
+        parse_rgb_channel(channels[2])?,
+    ])
+}
+
+fn parse_percent_unit(token: &str) -> Option<f32> {
+    let pct = token.strip_suffix('%')?;
+    let value: f32 = pct.trim().parse().ok()?;
+    if value.is_finite() && (0.0..=100.0).contains(&value) {
+        Some(value / 100.0)
+    } else {
+        None
+    }
+}
+
+fn parse_hue_degrees(token: &str) -> Option<f32> {
+    let raw = token.strip_suffix("deg").unwrap_or(token).trim();
+    let value: f32 = raw.parse().ok()?;
+    if value.is_finite() && (-360.0..=360.0).contains(&value) {
+        Some(value.rem_euclid(360.0))
+    } else {
+        None
+    }
+}
+
+fn parse_hsl_args(inner: &str, allow_fourth_comma: bool) -> Option<[u8; 3]> {
+    let (parts, slash_alpha) = split_color_args(inner)?;
+    if let Some(alpha) = slash_alpha {
+        parse_alpha_arg(alpha)?;
+    }
+    let channels = match parts.len() {
+        3 => &parts[..3],
+        4 if (allow_fourth_comma || inner.contains(',')) && slash_alpha.is_none() => {
+            parse_alpha_arg(parts[3])?;
+            &parts[..3]
+        }
+        _ => return None,
+    };
+    let h = parse_hue_degrees(channels[0])?;
+    let s = parse_percent_unit(channels[1])?;
+    let l = parse_percent_unit(channels[2])?;
+    Some(hsl_to_rgb(h, s, l))
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r1, g1, b1) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -110,14 +306,24 @@ fn stroke_border(rgba: &mut [u8], width: u32, height: u32, thickness: u32, color
     }
 }
 
-/// 文本贴图:白底深色文字,按宽度换行、按行数上限截断。
+/// 文本贴图:默认浅色标准字号,按宽度换行、按行数上限截断。
 /// 无可用系统字体时返回现有字体缺失错误,由调用方提示。
 pub fn render_text(text: &str, scale: f64) -> Result<RenderedText, CaptureError> {
+    render_text_styled(text, scale, TextRenderStyle::default())
+}
+
+/// 带深浅主题与字号档位的文本贴图渲染（R5）。
+pub fn render_text_styled(
+    text: &str,
+    scale: f64,
+    style: TextRenderStyle,
+) -> Result<RenderedText, CaptureError> {
     let Some(font) = crate::annotate::raster::ui_font() else {
         return Err(CaptureError::api("error.capture.text_font_missing"));
     };
+    let (background, text_color) = style.colors();
     let scale = scale.max(0.1) as f32;
-    let size = (FONT_SIZE * scale).max(1.0);
+    let size = (style.font_size() * scale).max(1.0);
     let px_scale = PxScale::from(size.round());
     let scaled = font.as_scaled(px_scale);
     let advance = |ch: char| scaled.h_advance(font.glyph_id(ch));
@@ -152,7 +358,7 @@ pub fn render_text(text: &str, scale: f64) -> Result<RenderedText, CaptureError>
     let height = (line_height * lines.len() as f32 + padding * 2.0).ceil() as u32;
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
     for pixel in rgba.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&BACKGROUND);
+        pixel.copy_from_slice(&background);
     }
 
     let baseline = scaled.ascent();
@@ -172,7 +378,7 @@ pub fn render_text(text: &str, scale: f64) -> Result<RenderedText, CaptureError>
                 outlined.draw(|px, py, cover| {
                     let gx = bounds.min.x as i32 + px as i32;
                     let gy = bounds.min.y as i32 + py as i32;
-                    draw_text_pixel(&mut rgba, width, height, gx, gy, TEXT_COLOR, cover);
+                    draw_text_pixel(&mut rgba, width, height, gx, gy, text_color, cover);
                 });
             }
             caret_x += scaled.h_advance(glyph_id);
@@ -407,17 +613,60 @@ mod tests {
     }
 
     #[test]
-    fn color_matches_full_hex_text_only() {
+    fn color_matches_hex_rgb_and_hsl_only() {
         assert_eq!(parse_color("#f00"), Some([255, 0, 0]));
         assert_eq!(parse_color(" #0F0 "), Some([0, 255, 0]));
         assert_eq!(parse_color("#00ff00"), Some([0, 255, 0]));
         assert_eq!(parse_color("#2563EB"), Some([0x25, 0x63, 0xEB]));
+        assert_eq!(parse_color("rgb(18, 52, 86)"), Some([18, 52, 86]));
+        assert_eq!(parse_color("RGB( 255, 0, 128 )"), Some([255, 0, 128]));
+        assert_eq!(parse_color("rgb(18 52 86)"), Some([18, 52, 86]));
+        assert_eq!(parse_color("rgba(18, 52, 86, 0.5)"), Some([18, 52, 86]));
+        assert_eq!(parse_color("rgb(100%, 0%, 50%)"), Some([255, 0, 128]));
+        assert_eq!(parse_color("hsl(0, 100%, 50%)"), Some([255, 0, 0]));
+        assert_eq!(parse_color("hsl(120, 100%, 50%)"), Some([0, 255, 0]));
+        assert_eq!(parse_color("hsl(240deg, 100%, 50%)"), Some([0, 0, 255]));
+        assert_eq!(parse_color("hsl(180, 50%, 40%)"), Some([51, 153, 153]));
+        assert_eq!(parse_color("hsl(210, 65%, 20%)"), Some([18, 51, 84]));
+        assert_eq!(parse_color("hsla(210, 65%, 20%, 0.8)"), Some([18, 51, 84]));
         assert_eq!(parse_color("#12345"), None);
         assert_eq!(parse_color("#1234567"), None);
         assert_eq!(parse_color("color: #fff"), None);
         assert_eq!(parse_color("fff"), None);
         assert_eq!(parse_color("#ggg"), None);
+        assert_eq!(parse_color("rgb(256, 0, 0)"), None);
+        assert_eq!(parse_color("rgb(-1, 0, 0)"), None);
+        assert_eq!(parse_color("hsl(210, 120%, 20%)"), None);
+        assert_eq!(parse_color("hsl(210, 65, 20%)"), None);
         assert_eq!(parse_color(""), None);
+    }
+
+    #[test]
+    fn render_text_styled_applies_dark_theme_and_font_size_variants() {
+        if crate::annotate::raster::ui_font().is_none() {
+            return;
+        }
+        let compact = render_text_styled(
+            "Hello",
+            1.0,
+            TextRenderStyle {
+                theme: PinTextTheme::Light,
+                size: PinTextSize::Compact,
+            },
+        )
+        .unwrap();
+        let dark_large = render_text_styled(
+            "Hello",
+            1.0,
+            TextRenderStyle {
+                theme: PinTextTheme::Dark,
+                size: PinTextSize::Large,
+            },
+        )
+        .unwrap();
+        assert_eq!(&compact.frame.rgba[0..4], &LIGHT_BACKGROUND);
+        assert_eq!(&dark_large.frame.rgba[0..4], &DARK_BACKGROUND);
+        assert!(dark_large.frame.height > compact.frame.height);
     }
 
     #[test]

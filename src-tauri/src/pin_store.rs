@@ -16,6 +16,17 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::capture::buffer::{decode_png, Frame};
+use crate::settings::{PinTextSize, PinTextTheme};
+
+/// 贴图来源类型（R5）：图片 / 文本卡片 / 色块（色块复制还原原色值文本）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PinSourceKind {
+    #[default]
+    Image,
+    Text,
+    Color,
+}
 
 pub const PIN_DIR_NAME: &str = "pins";
 pub const INDEX_FILE_NAME: &str = "index.json";
@@ -48,6 +59,16 @@ pub struct PinRecord {
     pub opacity: f32,
     #[serde(default)]
     pub group: Option<String>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_grid: Option<bool>,
+    #[serde(default)]
+    pub source_kind: PinSourceKind,
+    #[serde(default)]
+    pub text_theme: PinTextTheme,
+    #[serde(default)]
+    pub text_size: PinTextSize,
 }
 
 fn default_scale() -> f64 {
@@ -271,6 +292,11 @@ mod tests {
             flip_v: false,
             opacity: 0.5,
             group: Some("g1".into()),
+            locked: false,
+            pixel_grid: None,
+            source_kind: PinSourceKind::Image,
+            text_theme: PinTextTheme::Light,
+            text_size: PinTextSize::Normal,
         }
     }
 
