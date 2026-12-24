@@ -4,5 +4,6 @@
 //! 且会影响用户能否操作窗口的效果（点击穿透、跳过任务栏、所有空间可见）。
 //! 覆盖层选区壳有自己的平台实现，不经过本模块。
 
+pub mod dnd;
 pub mod macos_ime;
 pub mod window_effects;

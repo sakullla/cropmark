@@ -430,6 +430,92 @@ pub async fn run_quiet_action(action: crate::capture::session::QuietAction) {
         }
         crate::capture::session::QuietAction::Pin => pin_retained(),
         crate::capture::session::QuietAction::Save => save_quiet_frame().await,
+        crate::capture::session::QuietAction::QuickSave => quick_save_quiet_frame().await,
+    }
+}
+
+/// 若用户开启了「截后角落快捷浮窗」，推送当前成品到角落浮窗队列（不抢焦点）。
+pub fn push_quick_access(
+    frame: Frame,
+    mode: Option<CaptureMode>,
+    saved_path: Option<std::path::PathBuf>,
+) {
+    let enabled = crate::context::get()
+        .map(|context| context.settings().quick_access.enabled)
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    dispatch_ui(UiCommand::PushQuickAccess(
+        crate::ui::quick_access::QuickAccessItem {
+            frame,
+            mode,
+            saved_path,
+        },
+    ));
+}
+
+/// 截后自动保存（当 `export.auto_save` 开启时在后台静默按模板落盘）。
+pub fn auto_save_capture(frame: Frame, mode: Option<CaptureMode>) {
+    let Some(context) = crate::context::get() else {
+        return;
+    };
+    let export = context.settings().export;
+    if !export.auto_save {
+        return;
+    }
+    spawn(async move {
+        let result =
+            spawn_blocking(move || crate::export::quick_save_frame(frame, &export, mode, true))
+                .await;
+        match result {
+            Ok(Ok(outcome)) => {
+                log::info!("auto_save wrote path={}", outcome.path.display());
+            }
+            Ok(Err(message)) => {
+                log::warn!("auto_save failed: {message}");
+                crate::capture::ui::show_toast_with_tone(
+                    &crate::capture::CaptureHost,
+                    &message,
+                    crate::ui::toast::ToastTone::Danger,
+                );
+            }
+            Err(()) => {
+                log::warn!("auto_save failed kind=thread");
+            }
+        }
+    });
+}
+
+/// 一键快存静默保留帧：按默认目录/格式/模板自动避重名静默落盘，弹出带「打开目录」动作的 Toast。
+async fn quick_save_quiet_frame() {
+    let app = &crate::capture::CaptureHost;
+    let frame = match crate::capture::session::current_preview_frame(app) {
+        Ok(frame) => frame,
+        Err(_) => {
+            crate::capture::ui::show_toast_key(app, "toast.capture_expired");
+            return;
+        }
+    };
+    let mode = crate::capture::session::current_capture_mode(app);
+    let export = crate::context::get()
+        .map(|context| context.settings().export)
+        .unwrap_or_default();
+    let qa_frame = frame.clone();
+    let result =
+        spawn_blocking(move || crate::export::quick_save_frame(frame, &export, mode, true)).await;
+    match result {
+        Ok(Ok(outcome)) => {
+            crate::capture::session::mark_preview_file_written(app);
+            crate::capture::ui::show_saved_toast(app, &outcome.name, outcome.path.clone());
+            push_quick_access(qa_frame, mode, Some(outcome.path));
+        }
+        Ok(Err(message)) => crate::capture::ui::show_toast_with_tone(
+            app,
+            &message,
+            crate::ui::toast::ToastTone::Danger,
+        ),
+        Err(()) => crate::capture::ui::show_toast_key(app, "error.capture.export"),
     }
 }
 
@@ -468,6 +554,8 @@ async fn save_quiet_frame() {
     };
     let target = file.path().to_path_buf();
     let quality = export.quality;
+    let mode = crate::capture::session::current_capture_mode(app);
+    let qa_frame = frame.clone();
     let result = spawn_blocking(move || save_quiet_frame_to_path(frame, &export, target)).await;
     match result {
         Ok(Ok((path, format))) => {
@@ -477,7 +565,8 @@ async fn save_quiet_frame() {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| crate::export::default_capture_file_name(format.extension()));
-            crate::capture::ui::show_saved_toast(app, &name, path);
+            crate::capture::ui::show_saved_toast(app, &name, path.clone());
+            push_quick_access(qa_frame, mode, Some(path));
         }
         Ok(Err(message)) => crate::capture::ui::show_toast_with_tone(
             app,
@@ -488,7 +577,8 @@ async fn save_quiet_frame() {
     }
 }
 
-/// 保存动作的可测试核心：美化/编码/解析格式/唯一化路径/原子写盘。
+/// 保存动作的可测试核心：美化/编码/解析格式/原子写盘。
+/// 系统「另存为」对话框返回的路径已由用户明确确认，尊重同名覆盖语义不再强制改名。
 pub(crate) fn save_quiet_frame_to_path(
     frame: crate::capture::buffer::Frame,
     export: &crate::settings::ExportSettings,
@@ -496,7 +586,6 @@ pub(crate) fn save_quiet_frame_to_path(
 ) -> Result<(std::path::PathBuf, crate::settings::ExportFormat), String> {
     let output = crate::export::compose_output(frame, export)?;
     let (path, format) = crate::export::resolve_target(target, export.last_format);
-    let path = crate::filename_template::unique_path(&path);
     crate::export::write_export(&path, &output, format, export.quality.value())?;
     Ok((path, format))
 }
@@ -652,8 +741,12 @@ mod tests {
         let (no_ext, no_ext_format) =
             save_quiet_frame_to_path(solid_frame(4, 4), &export, dir.join("chosen")).unwrap();
         assert_eq!(no_ext_format, ExportFormat::Png);
-        assert_eq!(no_ext.extension().and_then(|ext| ext.to_str()), Some("png"));
+        assert_eq!(no_ext, dir.join("chosen.png"));
         assert!(no_ext.exists());
+        assert!(
+            !dir.join("chosen (1).png").exists(),
+            "save-as overwrite must update the chosen file instead of appending (1)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

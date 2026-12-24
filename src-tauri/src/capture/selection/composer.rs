@@ -2260,6 +2260,7 @@ impl Composer {
                     Some(
                         WindowBarButton::Copy
                             | WindowBarButton::Save
+                            | WindowBarButton::QuickSave
                             | WindowBarButton::Pin
                             | WindowBarButton::Preview
                     ),
@@ -2325,6 +2326,7 @@ impl Composer {
             let icon = match button {
                 WindowBarButton::Copy => IconName::Copy,
                 WindowBarButton::Save => IconName::Save,
+                WindowBarButton::QuickSave => IconName::Down,
                 WindowBarButton::Pin => IconName::Pin,
                 WindowBarButton::Preview => IconName::Edit,
                 WindowBarButton::Ocr => IconName::Ocr,
@@ -5444,6 +5446,12 @@ fn window_bar_tooltip(button: WindowBarButton, shadow_enabled: bool) -> String {
         WindowBarButton::Save => {
             format!("{} · {MOD_LABEL}+S", i18n::t("selection.action.save"))
         }
+        WindowBarButton::QuickSave => {
+            format!(
+                "{} · {MOD_LABEL}+Shift+S",
+                i18n::t("selection.action.quick_save")
+            )
+        }
         WindowBarButton::Pin => format!("{} · P", i18n::t("selection.action.pin")),
         WindowBarButton::Preview => format!("{} · Enter", i18n::t("selection.window.preview")),
         WindowBarButton::Ocr => i18n::t("selection.action.ocr"),
@@ -5611,6 +5619,7 @@ pub fn window_action_bar(
     }
     if flags.toolbar_save {
         kinds.push(WindowBarButton::Save);
+        kinds.push(WindowBarButton::QuickSave);
     }
     if flags.toolbar_pin && flags.pin_entry {
         kinds.push(WindowBarButton::Pin);

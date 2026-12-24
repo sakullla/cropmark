@@ -66,7 +66,10 @@ pub(crate) fn needs_external_menu(screen: Rect) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PinCommand {
     Copy,
+    CopyFile,
+    DragOut,
     Save,
+    QuickSave,
     Ocr,
     ToggleColorPicker,
     CopyColor(String),
@@ -175,6 +178,9 @@ pub struct PinView {
     toolbar_focused: bool,
     /// 右下角缩放手柄持续拖拽态：跨帧窗口尺寸变化导致手柄矩形位移时保持不中断。
     resizing_handle: bool,
+    /// 原生文件拖出手柄拖拽起点与本轮已触发标记（R2）。
+    drag_out_origin: Option<Pos2>,
+    drag_out_triggered: bool,
     wheel: f32,
     wheel_at: Option<Instant>,
     dirty: bool,
@@ -204,6 +210,8 @@ impl PinView {
             toolbar_visible: false,
             toolbar_focused: false,
             resizing_handle: false,
+            drag_out_origin: None,
+            drag_out_triggered: false,
             wheel: 0.0,
             wheel_at: None,
             dirty: true,
@@ -691,7 +699,9 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
     if root.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::C)) {
         commands.push(PinCommand::Copy);
     }
-    if root.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S)) {
+    if root.input_mut(|input| input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
+        commands.push(PinCommand::QuickSave);
+    } else if root.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S)) {
         commands.push(PinCommand::Save);
     }
     if !view.state.collapsed && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::C)) {
@@ -1478,6 +1488,58 @@ fn toolbar_ui(
                             commands.push(PinCommand::Save);
                         }
 
+                        if max_width >= 304.0 {
+                            let drag_label = i18n::t("pin.toolbar.drag_out");
+                            let drag_tip = i18n::t("pin.toolbar.drag_out_title");
+                            let (rect, drag_resp) = ui.allocate_exact_size(
+                                Vec2::splat(26.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            drag_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::accesskit::Role::Button,
+                                    true,
+                                    drag_label.clone(),
+                                )
+                            });
+                            let fg = if drag_resp.hovered() || drag_resp.dragged() {
+                                palette.accent
+                            } else {
+                                palette.muted
+                            };
+                            if drag_resp.hovered() || drag_resp.dragged() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    egui::CornerRadius::same(7),
+                                    palette.panel,
+                                );
+                            }
+                            design::paint(ui, "export", rect.center(), Vec2::splat(14.5), fg);
+                            if drag_resp.drag_started() {
+                                view.drag_out_origin = ui.input(|i| i.pointer.interact_pos());
+                                view.drag_out_triggered = false;
+                            }
+                            if drag_resp.dragged() && !view.drag_out_triggered {
+                                if let (Some(origin), Some(curr)) = (
+                                    view.drag_out_origin,
+                                    ui.input(|i| i.pointer.interact_pos()),
+                                ) {
+                                    if origin.distance(curr) >= 6.0 {
+                                        view.drag_out_triggered = true;
+                                        commands.push(PinCommand::DragOut);
+                                    }
+                                }
+                            }
+                            if !ui.input(|i| i.pointer.primary_down()) {
+                                view.drag_out_origin = None;
+                                view.drag_out_triggered = false;
+                            }
+                            let drag_resp = drag_resp
+                                .on_hover_text(drag_tip)
+                                .on_hover_cursor(egui::CursorIcon::Grab);
+                            track(&drag_resp);
+                        }
+
                         let ocr = design::icon_button_with_tip(
                             ui,
                             "ocr",
@@ -1659,19 +1721,21 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
         .show(ui.ctx(), |ui| {
             design::floating_island(ui).inner_margin(6).show(ui, |ui| {
                 ui.set_width(width);
-                ui.spacing_mut().item_spacing.y = 2.0;
+                let compact_cols = columns && screen.height() < 420.0;
+                let col_row_h = if compact_cols { 20.0 } else { 23.0 };
+                ui.spacing_mut().item_spacing.y = if compact_cols { 1.0 } else { 2.0 };
                 egui::ScrollArea::vertical()
                     .max_height((screen.height() - EDGE_MARGIN * 2.0 - 14.0).max(40.0))
                     .show(ui, |ui| {
                         if columns {
                             ui.columns(2, |cols| {
-                                output_actions(&mut cols[0], &menu_ctx, commands, 23.0);
+                                output_actions(&mut cols[0], &menu_ctx, commands, col_row_h);
                                 cols[0].separator();
-                                transform_actions(&mut cols[0], &menu_ctx, commands, 23.0);
+                                transform_actions(&mut cols[0], &menu_ctx, commands, col_row_h);
                                 if menu_ctx.state.source_kind == PinSourceKind::Text {
                                     text_style_choices_ui(&mut cols[0], &menu_ctx, commands);
                                 }
-                                window_actions(&mut cols[1], &menu_ctx, commands, 23.0);
+                                window_actions(&mut cols[1], &menu_ctx, commands, col_row_h);
                                 opacity_choices_ui(
                                     &mut cols[1],
                                     &menu_ctx,
@@ -1742,11 +1806,29 @@ fn output_actions(
     );
     menu_button(
         ui,
+        &i18n::t("pin.menu.copy_file"),
+        true,
+        None,
+        row_height,
+        PinCommand::CopyFile,
+        commands,
+    );
+    menu_button(
+        ui,
         &i18n::t("pin.menu.save"),
         true,
         None,
         row_height,
         PinCommand::Save,
+        commands,
+    );
+    menu_button(
+        ui,
+        &i18n::t("pin.menu.quick_save"),
+        true,
+        None,
+        row_height,
+        PinCommand::QuickSave,
         commands,
     );
     menu_button(
@@ -2141,12 +2223,21 @@ fn menu_button(
                 "Ctrl+C"
             }),
         ),
+        PinCommand::CopyFile => ("folder", None),
         PinCommand::Save => (
             "save",
             Some(if cfg!(target_os = "macos") {
                 "⌘S"
             } else {
                 "Ctrl+S"
+            }),
+        ),
+        PinCommand::QuickSave => (
+            "down",
+            Some(if cfg!(target_os = "macos") {
+                "⌘⇧S"
+            } else {
+                "Ctrl+Shift+S"
             }),
         ),
         PinCommand::Ocr => ("ocr", None),

@@ -166,6 +166,26 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
                 "settings.export.quality_hint",
             ),
             (
+                "settings.export.auto_save_label",
+                "settings.export.auto_save_hint",
+            ),
+            (
+                "settings.export.auto_copy_label",
+                "settings.export.auto_copy_hint",
+            ),
+            (
+                "settings.quick_access.enabled_label",
+                "settings.quick_access.enabled_hint",
+            ),
+            (
+                "settings.quick_access.corner_label",
+                "settings.quick_access.corner_hint",
+            ),
+            (
+                "settings.quick_access.duration_label",
+                "settings.quick_access.duration_hint",
+            ),
+            (
                 "settings.export.apply_label",
                 "settings.export.beautify_hint",
             ),
@@ -1854,10 +1874,193 @@ impl SettingsView {
                     }
                 }
             });
+            ui.add_space(12.0);
+        }
+
+        let mut quick_access = self.settings.quick_access;
+        let show_auto_save = filter.row(
+            "settings.export.auto_save_label",
+            "settings.export.auto_save_hint",
+        );
+        let show_auto_copy = filter.row(
+            "settings.export.auto_copy_label",
+            "settings.export.auto_copy_hint",
+        );
+        let show_qa_enabled = filter.row(
+            "settings.quick_access.enabled_label",
+            "settings.quick_access.enabled_hint",
+        );
+        let show_qa_corner = filter.row(
+            "settings.quick_access.corner_label",
+            "settings.quick_access.corner_hint",
+        );
+        let show_qa_duration = filter.row(
+            "settings.quick_access.duration_label",
+            "settings.quick_access.duration_hint",
+        );
+        if show_auto_save
+            || show_auto_copy
+            || show_qa_enabled
+            || show_qa_corner
+            || show_qa_duration
+        {
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new(i18n::t("settings.export.workflow_title"))
+                        .size(16.0)
+                        .strong()
+                        .variation("wght", 625.0)
+                        .color(palette.ink),
+                );
+                let mut drew = false;
+
+                if show_auto_save {
+                    drew = true;
+                    let mut value = export.auto_save;
+                    let response = labeled_row(
+                        ui,
+                        "export-auto-save",
+                        "settings.export.auto_save_label",
+                        "settings.export.auto_save_hint",
+                        |ui, label| {
+                            let name = i18n::t("settings.export.auto_save_label");
+                            ui.add(design::toggle_labeled(&mut value, &name))
+                                .labelled_by(label)
+                        },
+                    );
+                    if response.changed() {
+                        export.auto_save = value;
+                    }
+                }
+
+                if show_auto_copy {
+                    if drew {
+                        ui.separator();
+                    }
+                    drew = true;
+                    let mut value = export.auto_copy;
+                    let response = labeled_row(
+                        ui,
+                        "export-auto-copy",
+                        "settings.export.auto_copy_label",
+                        "settings.export.auto_copy_hint",
+                        |ui, label| {
+                            let name = i18n::t("settings.export.auto_copy_label");
+                            ui.add(design::toggle_labeled(&mut value, &name))
+                                .labelled_by(label)
+                        },
+                    );
+                    if response.changed() {
+                        export.auto_copy = value;
+                    }
+                }
+
+                if show_qa_enabled {
+                    if drew {
+                        ui.separator();
+                    }
+                    drew = true;
+                    let mut value = quick_access.enabled;
+                    let response = labeled_row(
+                        ui,
+                        "quick-access-enabled",
+                        "settings.quick_access.enabled_label",
+                        "settings.quick_access.enabled_hint",
+                        |ui, label| {
+                            let name = i18n::t("settings.quick_access.enabled_label");
+                            ui.add(design::toggle_labeled(&mut value, &name))
+                                .labelled_by(label)
+                        },
+                    );
+                    if response.changed() {
+                        quick_access.enabled = value;
+                    }
+                }
+
+                let qa_on = quick_access.enabled;
+                if show_qa_corner {
+                    if drew {
+                        ui.separator();
+                    }
+                    drew = true;
+                    let mut corner = quick_access.corner;
+                    let options = [
+                        (
+                            crate::settings::QuickAccessCorner::TopLeft,
+                            i18n::t("settings.quick_access.corner.top_left"),
+                        ),
+                        (
+                            crate::settings::QuickAccessCorner::TopRight,
+                            i18n::t("settings.quick_access.corner.top_right"),
+                        ),
+                        (
+                            crate::settings::QuickAccessCorner::BottomLeft,
+                            i18n::t("settings.quick_access.corner.bottom_left"),
+                        ),
+                        (
+                            crate::settings::QuickAccessCorner::BottomRight,
+                            i18n::t("settings.quick_access.corner.bottom_right"),
+                        ),
+                    ];
+                    labeled_row(
+                        ui,
+                        "quick-access-corner",
+                        "settings.quick_access.corner_label",
+                        "settings.quick_access.corner_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "quick-access-corner-group",
+                                &mut corner,
+                                &options,
+                                qa_on,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if corner != quick_access.corner {
+                        quick_access.corner = corner;
+                    }
+                }
+
+                if show_qa_duration {
+                    if drew {
+                        ui.separator();
+                    }
+                    let mut secs = quick_access.duration_secs;
+                    let response = labeled_row(
+                        ui,
+                        "quick-access-duration",
+                        "settings.quick_access.duration_label",
+                        "settings.quick_access.duration_hint",
+                        |ui, label| {
+                            ui.add_enabled(
+                                qa_on,
+                                Slider::new(
+                                    &mut secs,
+                                    crate::settings::MIN_QUICK_ACCESS_SECONDS
+                                        ..=crate::settings::MAX_QUICK_ACCESS_SECONDS,
+                                )
+                                .suffix(" s"),
+                            )
+                            .labelled_by(label)
+                        },
+                    );
+                    if response.changed() {
+                        quick_access.duration_secs = secs;
+                    }
+                }
+            });
         }
 
         if export != self.settings.export {
             self.settings.export = export.sanitized();
+            self.mark_dirty();
+        }
+        if quick_access != self.settings.quick_access {
+            self.settings.quick_access = quick_access.sanitized();
             self.mark_dirty();
         }
     }

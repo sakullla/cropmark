@@ -13,6 +13,7 @@ mod context;
 mod dock;
 mod events;
 mod export;
+mod export_temp;
 mod filename_template;
 mod front;
 mod history;

@@ -92,6 +92,7 @@ semver = "1"
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4"
 winreg = "0.55"
+windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
   "Win32_Foundation",
   "Win32_Globalization",
@@ -101,9 +102,13 @@ windows = { version = "0.62.2", features = [
   # R7:snap-windows 的 UIA 客户端需要 CoInitializeEx/CoCreateInstance;
   # 其它依赖已间接启用,这里显式声明避免传递性 feature 被上游改动后失联。
   "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
   "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
   "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
   "Win32_System_Threading",
   "Win32_UI_HiDpi",
   "Win32_UI_Input_Ime",
@@ -111,6 +116,7 @@ windows = { version = "0.62.2", features = [
   # R7:元素级吸附的控件级命中(UIA;
   # snap-windows 任务使用 WindowFromPoint + UI Automation)。
   "Win32_UI_Accessibility",
+  "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -125,6 +131,9 @@ objc2-app-kit = { version = "0.3.2", features = [
   "NSBezierPath",
   "NSColor",
   "NSCursor",
+  "NSDragging",
+  "NSDraggingItem",
+  "NSDraggingSession",
   "NSEvent",
   "NSGraphics",
   "NSGraphicsContext",

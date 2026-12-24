@@ -303,6 +303,8 @@ pub enum FinishDisposition {
 pub enum QuietAction {
     Copy,
     Save,
+    #[serde(alias = "quick_save")]
+    QuickSave,
     Pin,
 }
 
@@ -701,9 +703,11 @@ fn begin_capture(
                 "capture start id={generation} mode={mode:?} delay_ms={delay_ms} target={}",
                 fullscreen_target_kind(&target)
             );
-            // A lingering toast must not leak into the next capture (hide-before-capture);
-            // 仅隐藏——toast 窗是预创建复用的 webview,关闭会破坏复用。
+            // A lingering toast or QuickAccess overlay must not leak into the next capture
+            // (hide-before-capture); 仅隐藏/关闭它们并清理上一轮选区快存标记。
+            super::selection::clear_pending_quick_save();
             ui::hide_window(app, ui::TOAST);
+            ui::hide_window(app, ui::QUICK_ACCESS);
             // 上一轮延时窗的取消不得跨会话误取消本次抓取。
             let _ = crate::ui::delay::take_cancel();
             set_last_error(app, None);
@@ -834,6 +838,10 @@ fn hide_product_surfaces(app: &CaptureHost, generation: u64) -> Result<(), Captu
     platform::dismiss_tray_popup();
     let pins_were_visible = host::any_pin_visible();
     host::lower_pins();
+    let quick_access_was_visible = ui::is_visible(app, ui::QUICK_ACCESS);
+    if quick_access_was_visible {
+        ui::hide_window(app, ui::QUICK_ACCESS);
+    }
     for label in ui::session_window_labels() {
         if label != ui::DELAY && ui::is_visible(app, label) {
             ui::hide_window(app, label);
@@ -860,11 +868,12 @@ fn hide_product_surfaces(app: &CaptureHost, generation: u64) -> Result<(), Captu
         .filter(|surface| surface.was_visible && surface.label != "tray-popup")
         .map(|surface| surface.label.as_str())
         .collect();
-    if !visible_labels.is_empty() || pins_were_visible {
+    if !visible_labels.is_empty() || pins_were_visible || quick_access_was_visible {
         let hidden = wait_until_hidden(
             || {
                 (!visible_labels.is_empty() && ui::any_visible(app, &visible_labels))
                     || (pins_were_visible && host::any_pin_visible())
+                    || (quick_access_was_visible && ui::is_visible(app, ui::QUICK_ACCESS))
             },
             Duration::from_millis(160),
         );
@@ -1207,7 +1216,7 @@ async fn capture_region_native_with(
         Ok(WorkspaceOutcome::Window(request)) => {
             quiet_result = matches!(
                 request.exit,
-                WindowExit::Copy | WindowExit::Save | WindowExit::Pin
+                WindowExit::Copy | WindowExit::Save | WindowExit::QuickSave | WindowExit::Pin
             );
             confirm_window_with(app, request, Some(generation)).await
         }
@@ -1265,8 +1274,15 @@ async fn capture_region_native_with(
             RegionOutcome::Qr(rect, annotations) => {
                 commit_region_to_workspace(app, rect, annotations, false, true, generation).await
             }
-            // 复制/保存/贴图在选区上直接完成,不打开工作区。
+            // 复制/保存/快存/贴图在选区上直接完成,不打开工作区。
             RegionOutcome::Quiet(rect, action, annotations) => {
+                let action = if action == QuietAction::Save
+                    && super::selection::take_pending_quick_save()
+                {
+                    QuietAction::QuickSave
+                } else {
+                    action
+                };
                 quiet_result = true;
                 finish_region_with(
                     app,
@@ -2983,6 +2999,7 @@ fn plan_window_exit(exit: super::native_overlay::WindowExit) -> WindowExitPlan {
         },
         WindowExit::Copy => WindowExitPlan::Quiet(QuietAction::Copy),
         WindowExit::Save => WindowExitPlan::Quiet(QuietAction::Save),
+        WindowExit::QuickSave => WindowExitPlan::Quiet(QuietAction::QuickSave),
         WindowExit::Pin => WindowExitPlan::Quiet(QuietAction::Pin),
     }
 }
@@ -3141,14 +3158,17 @@ where
         WindowExitPlan::Quiet(action) => {
             let handle = *app;
             let auto_copy = quiet_action_copies_clipboard(action);
+            let skip_auto_save = matches!(action, QuietAction::Save | QuietAction::QuickSave);
+            let qa_frame = frame.clone();
             let finish = host::spawn_blocking(move || {
-                finish_with_ttl_on(
+                finish_with_ttl_opts(
                     &handle,
                     frame,
                     Vec::new(),
                     FinishDisposition::Quiet,
                     DEFAULT_FRAME_TTL,
                     auto_copy,
+                    skip_auto_save,
                     None,
                     expected,
                 )
@@ -3169,13 +3189,14 @@ where
                 QuietAction::Copy => {
                     if finish.clipboard_written {
                         ui::show_toast_key(app, "toast.copied");
+                        host::push_quick_access(qa_frame, Some(CaptureMode::Window), None);
                     } else {
                         ui::show_toast_key(app, "toast.copy_failed");
                     }
                 }
                 other => {
                     host::run_quiet_action(other).await;
-                    if other == QuietAction::Save {
+                    if matches!(other, QuietAction::Save | QuietAction::QuickSave) {
                         restore_product_surfaces(app);
                     }
                 }
@@ -3347,16 +3368,18 @@ pub async fn finish_region_with(
 ) -> Result<(), CaptureError> {
     let handle = app.clone();
     let auto_copy = quiet_action_copies_clipboard(action);
+    let skip_auto_save = matches!(action, QuietAction::Save | QuietAction::QuickSave);
     let finish = host::spawn_blocking(move || {
         if !quiet_finish_allowed(&handle) {
             return Err(CaptureError::api("error.capture.region_missing"));
         }
-        finish_region_quiet(
+        finish_region_quiet_opts(
             &handle,
             selection,
             annotations,
             DEFAULT_FRAME_TTL,
             auto_copy,
+            skip_auto_save,
             expected,
         )
     })
@@ -3366,15 +3389,18 @@ pub async fn finish_region_with(
         QuietAction::Copy => {
             if finish.clipboard_written {
                 ui::show_toast_key(app, "toast.copied");
+                if let Ok(frame) = current_preview_frame(app) {
+                    host::push_quick_access(frame, current_capture_mode(app), None);
+                }
             } else {
                 ui::show_toast_key(app, "toast.copy_failed");
             }
         }
-        // 保存/贴图沿用命令层的统一动作分发(保存对话框、贴图、toast)。
-        // 显式保存没有打开预览，对话框关闭后把抓取前隐藏的产品窗恢复回来。
+        // 保存/快存/贴图沿用命令层的统一动作分发(保存对话框、一键快存、贴图、toast)。
+        // 显式保存没有打开预览，完成后把抓取前隐藏的产品窗恢复回来。
         other => {
             host::run_quiet_action(other).await;
-            if other == QuietAction::Save {
+            if matches!(other, QuietAction::Save | QuietAction::QuickSave) {
                 restore_product_surfaces(app);
             }
         }
@@ -3382,10 +3408,10 @@ pub async fn finish_region_with(
     Ok(())
 }
 
-/// 显式「保存」只写用户选择的文件，不再把截图偷偷写入剪贴板；复制/贴图
+/// 显式「保存 / 快速保存」只写目标文件，不再把截图偷偷写入剪贴板；复制/贴图
 /// 仍沿用静默完成即复制的既有语义。
 fn quiet_action_copies_clipboard(action: QuietAction) -> bool {
-    !matches!(action, QuietAction::Save)
+    !matches!(action, QuietAction::Save | QuietAction::QuickSave)
 }
 
 /// 恢复抓取前隐藏、抓取后没有预览接替的产品窗（设置/历史/帮助/托盘弹窗）。
@@ -3415,6 +3441,18 @@ pub fn finish_region_quiet(
     auto_copy: bool,
     expected: Option<u64>,
 ) -> Result<FinishSummary, CaptureError> {
+    finish_region_quiet_opts(app, selection, annotations, ttl, auto_copy, false, expected)
+}
+
+fn finish_region_quiet_opts(
+    app: &CaptureHost,
+    selection: RegionSelection,
+    annotations: Vec<Annotation>,
+    ttl: Duration,
+    auto_copy: bool,
+    skip_auto_save: bool,
+    expected: Option<u64>,
+) -> Result<FinishSummary, CaptureError> {
     let (frame, annotations) = with_session(app, |session| {
         let session = session.as_ref().ok_or_else(CaptureError::cancelled)?;
         if session.cancelled || generation_mismatch(session, expected) {
@@ -3427,16 +3465,18 @@ pub fn finish_region_quiet(
         crop_selection_with_annotations(freeze, &selection, &annotations)
     })?;
     ui::hide_window(app, ui::OVERLAY);
-    // 复制/贴图属于显式动作，不受 autoCopy 设置影响；显式「保存」由
-    // `quiet_action_copies_clipboard` 传 false，只写用户选择的文件。
-    // 即时标注在 `finish_with_ttl` 内先合并进像素再执行动作。
-    let summary = finish_with_ttl(
+    // 复制/贴图属于显式动作，不受 autoCopy 设置影响；显式「保存/快存」由
+    // `quiet_action_copies_clipboard` 传 false，只写目标文件。
+    // 即时标注在 `finish_with_ttl_opts` 内先合并进像素再执行动作。
+    let summary = finish_with_ttl_opts(
         app,
         frame,
         annotations,
         FinishDisposition::Quiet,
         ttl,
         auto_copy,
+        skip_auto_save,
+        None,
         expected,
     )?;
     // R6:静默完成同属成功完成的区域截图,同样刷新"上次区域"。
@@ -3601,8 +3641,29 @@ fn deliver_fixed_frame(
     if recognition_surface(pending_ocr, pending_qr) == WorkspaceRoute::Preview {
         return open_workspace_preview_on(app, frame, annotations, monitor, expected);
     }
+    let quick_access_enabled = crate::context::get()
+        .map(|ctx| ctx.settings().quick_access.enabled)
+        .unwrap_or(false);
+    // 开启截后角落快捷浮窗时，全屏直出走静默完成并在角落弹出不抢焦点的缩略图浮窗；
+    // 点击卡片即可随时进入预览标注。
+    if quick_access_enabled && mode == CaptureMode::Fullscreen {
+        let auto_copy = super::export_settings().auto_copy;
+        let qa_frame = frame.clone();
+        finish_with_ttl_opts(
+            app,
+            frame,
+            annotations,
+            FinishDisposition::Quiet,
+            DEFAULT_FRAME_TTL,
+            auto_copy,
+            false,
+            None,
+            expected,
+        )?;
+        host::push_quick_access(qa_frame, Some(mode), None);
+        return Ok(());
+    }
     // 纯 native 宿主没有 Web 覆盖层窗口：工作区动作直接进入原生预览，并携带目标显示器锚点。
-    let _ = mode;
     open_workspace_preview_on(app, frame, annotations, monitor, expected)
 }
 
@@ -3622,12 +3683,19 @@ fn open_workspace_preview_on(
     monitor: Option<MonitorGeom>,
     expected: Option<u64>,
 ) -> Result<(), CaptureError> {
-    match finish_with_ttl_on(
+    let recognize_mode = with_session(app, |session| {
+        session.as_ref().is_some_and(|current| {
+            current.pending_ocr || current.pending_qr || current.direct_ocr
+        })
+    });
+    let auto_copy = !recognize_mode && super::export_settings().auto_copy;
+    match finish_with_ttl_opts(
         app,
         frame,
         annotations,
         FinishDisposition::Preview,
         DEFAULT_FRAME_TTL,
+        auto_copy,
         false,
         monitor,
         expected,
@@ -3790,6 +3858,31 @@ fn finish_with_ttl_on(
     preview_monitor: Option<MonitorGeom>,
     expected: Option<u64>,
 ) -> Result<FinishSummary, CaptureError> {
+    finish_with_ttl_opts(
+        app,
+        frame,
+        annotations,
+        disposition,
+        frame_ttl,
+        auto_copy,
+        false,
+        preview_monitor,
+        expected,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_with_ttl_opts(
+    app: &CaptureHost,
+    frame: Frame,
+    annotations: Vec<Annotation>,
+    disposition: FinishDisposition,
+    frame_ttl: Duration,
+    auto_copy: bool,
+    skip_auto_save: bool,
+    preview_monitor: Option<MonitorGeom>,
+    expected: Option<u64>,
+) -> Result<FinishSummary, CaptureError> {
     let started = Instant::now();
     if is_cancelled(app) || finish_generation_stale(app, expected) {
         return Err(CaptureError::cancelled());
@@ -3875,6 +3968,9 @@ fn finish_with_ttl_on(
         let _ = ui::open_error(app, error);
     }
     let (width, height) = (frame.width, frame.height);
+    if !skip_auto_save && super::export_settings().auto_save {
+        host::auto_save_capture(frame.clone(), Some(mode));
+    }
     host::record_capture(frame, Some(mode), png);
     host::restore_pins();
     if take_cursor_unavailable(app) {
@@ -6511,6 +6607,57 @@ mod tests {
             .expect("history QR frame should be adopted");
         assert!(!take_pending_preview_ocr(&CaptureHost));
         assert!(take_pending_preview_qr(&CaptureHost));
+        with_session_mut(&CaptureHost, |slot| *slot = None);
+    }
+
+    #[test]
+    fn quick_save_quiet_action_does_not_copy_clipboard_and_maps_from_window_exit() {
+        assert!(!quiet_action_copies_clipboard(QuietAction::QuickSave));
+        assert_eq!(
+            plan_window_exit(super::super::native_overlay::WindowExit::QuickSave),
+            WindowExitPlan::Quiet(QuietAction::QuickSave)
+        );
+        assert_eq!(
+            serde_json::from_str::<QuietAction>("\"quicksave\"").unwrap(),
+            QuietAction::QuickSave
+        );
+        assert_eq!(
+            serde_json::from_str::<QuietAction>("\"quick_save\"").unwrap(),
+            QuietAction::QuickSave
+        );
+    }
+
+    #[test]
+    fn hide_product_surfaces_hides_visible_quick_access_overlay() {
+        let _guard = GLOBAL_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        with_session_mut(&CaptureHost, |slot| *slot = None);
+        let generation = match begin_capture(&CaptureHost, CaptureMode::Region, 0, FullscreenTarget::Pointer) {
+            BeginStep::Begun(gen) => gen,
+            other => panic!("expected begun session, got {other:?}"),
+        };
+        crate::host::set_native_window_visible(crate::ui::window::WindowKey::QuickAccess, true);
+        let (_, commands) = crate::host::record_dispatched_commands_on_current_thread(|| {
+            // Clear visibility immediately after hide is dispatched? hide_product_surfaces waits
+            // up to 160ms if QuickAccess stays marked visible in NATIVE_VISIBLE; spawn a quick
+            // flipper to simulate the UI thread hiding the window.
+            let flipper = std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(10));
+                crate::host::set_native_window_visible(
+                    crate::ui::window::WindowKey::QuickAccess,
+                    false,
+                );
+            });
+            let result = hide_product_surfaces(&CaptureHost, generation);
+            let _ = flipper.join();
+            result.expect("hide_product_surfaces succeeds once QuickAccess hides");
+        });
+        assert!(
+            commands.iter().any(|cmd| cmd == "Hide(QuickAccess)"),
+            "expected Hide(QuickAccess) in {commands:?}"
+        );
+        assert!(!ui::is_visible(&CaptureHost, ui::QUICK_ACCESS));
         with_session_mut(&CaptureHost, |slot| *slot = None);
     }
 }

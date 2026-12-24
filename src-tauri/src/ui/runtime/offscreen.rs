@@ -715,6 +715,16 @@ fn sample(
                         std::time::Instant::now() - std::time::Duration::from_millis(200),
                     );
                 }
+                WindowView::QuickAccess(qa) => {
+                    qa.push(
+                        crate::ui::quick_access::QuickAccessItem {
+                            frame: sample_frame(),
+                            mode: Some(crate::hotkeys::CaptureMode::Region),
+                            saved_path: None,
+                        },
+                        std::time::Instant::now(),
+                    );
+                }
                 WindowView::Delay(delay) => delay.begin(
                     5000,
                     std::time::Instant::now() - std::time::Duration::from_secs(2),
@@ -859,6 +869,7 @@ pub fn render_ui(args: &[String]) -> Result<(), NativeError> {
     }
     let min = match key {
         WindowKey::Toast => (320, 62),
+        WindowKey::QuickAccess => (308, 168),
         WindowKey::CaptureDelay => (280, 88),
         _ => (320, 96),
     };

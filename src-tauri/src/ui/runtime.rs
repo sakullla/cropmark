@@ -219,6 +219,8 @@ enum PreviewJob {
         annotated: bool,
         close_after: bool,
     },
+    CopyFile(Result<(), String>),
+    QuickSave(Result<crate::export::QuickSaveOutcome, String>),
     Save(Result<Option<PreviewSaveOutcome>, String>),
     Pin {
         result: Result<crate::pin::NativePin, String>,
@@ -858,9 +860,10 @@ impl NativeApp {
         super::ocr::runtime().unload_engine();
         let released_cjk = super::fonts::release_system_cjk();
         let trimmed_icons = super::icons::trim_idle_masks();
-        if had_gpu || had_fonts || released_cjk || trimmed_icons > 0 {
+        let removed_temp = crate::export_temp::cleanup_expired();
+        if had_gpu || had_fonts || released_cjk || trimmed_icons > 0 || removed_temp > 0 {
             log::info!(
-                "idle resources released gpu={had_gpu} fonts={had_fonts} system_cjk={released_cjk} trimmed_icons={trimmed_icons}"
+                "idle resources released gpu={had_gpu} fonts={had_fonts} system_cjk={released_cjk} trimmed_icons={trimmed_icons} export_temp={removed_temp}"
             );
         }
     }
@@ -1468,9 +1471,14 @@ impl NativeApp {
             self.record_overlay_hittest = hittest;
             let _ = window.set_cursor_hittest(hittest);
         }
+        if key == WindowKey::QuickAccess {
+            window_effects::set_content_protected(&window, true);
+        }
         self.manager.created(key);
         if key == WindowKey::Toast {
             place_toast_bottom_right(&window, event_loop);
+        } else if key == WindowKey::QuickAccess {
+            place_quick_access_corner(&window, event_loop, self.settings.quick_access.corner);
         } else if key == WindowKey::Preview {
             if let Some(target_monitor) = self.pending_preview_monitor.take() {
                 center_on_target_monitor(&window, &target_monitor);
@@ -1480,7 +1488,10 @@ impl NativeApp {
         } else if placement.is_none()
             && !matches!(
                 key,
-                WindowKey::Pin(_) | WindowKey::PinMenu | WindowKey::RecordOverlay
+                WindowKey::Pin(_)
+                    | WindowKey::PinMenu
+                    | WindowKey::RecordOverlay
+                    | WindowKey::QuickAccess
             )
             && !(key == WindowKey::Scroll && crate::ui::scroll::placement().is_some())
             && !(key == WindowKey::RecordControl && crate::ui::record::control_bounds().is_some())
@@ -2804,9 +2815,7 @@ impl NativeApp {
                 Some(file) => {
                     let chosen = file.path().to_path_buf();
                     let outcome = crate::host::spawn_blocking(move || {
-                        let target = crate::filename_template::unique_path(
-                            &crate::record::resolve_recording_target(chosen, output.format),
-                        );
+                        let target = crate::record::resolve_recording_target(chosen, output.format);
                         match crate::record::move_output_atomic(&output, &target) {
                             Ok(()) => {
                                 let name = target
@@ -2965,6 +2974,9 @@ impl NativeApp {
             views::window_ui(root, key, view)
         });
         let toast_size = view.toast().and_then(|toast| toast.take_size_request());
+        let qa_size = view
+            .quick_access()
+            .and_then(|qa| qa.take_size_request());
         let record_size = view.record().and_then(|record| record.take_size_request());
         let pin_menu_size = view.pin_menu().and_then(|menu| menu.take_size_request());
 
@@ -3054,6 +3066,9 @@ impl NativeApp {
                     }
                     _ => {}
                 },
+                ViewRequest::QuickAccess(commands) => {
+                    self.handle_quick_access_commands(event_loop, commands);
+                }
                 ViewRequest::ToastAction(action) => {
                     self.close_window(event_loop, WindowKey::Toast);
                     match action {
@@ -3097,6 +3112,16 @@ impl NativeApp {
                 let _ = renderer
                     .window()
                     .request_inner_size(LogicalSize::new(f64::from(size.x), f64::from(size.y)));
+            }
+        }
+        if let Some(size) = qa_size {
+            if key == WindowKey::QuickAccess {
+                if let Some(renderer) = self.renderers.get(&WindowKey::QuickAccess) {
+                    let _ = renderer
+                        .window()
+                        .request_inner_size(LogicalSize::new(f64::from(size.x), f64::from(size.y)));
+                }
+                self.place_quick_access(event_loop);
             }
         }
         if let Some(size) = pin_menu_size {
@@ -3343,8 +3368,17 @@ impl NativeApp {
             PinCommand::Copy => {
                 self.start_pin_copy(label);
             }
+            PinCommand::CopyFile => {
+                self.start_pin_copy_file(label);
+            }
+            PinCommand::DragOut => {
+                self.start_pin_drag_out(event_loop, label);
+            }
             PinCommand::Save => {
                 self.start_pin_save(label);
+            }
+            PinCommand::QuickSave => {
+                self.start_pin_quick_save(label);
             }
             PinCommand::Ocr => {
                 self.begin_pin_ocr(label);
@@ -3747,6 +3781,122 @@ impl NativeApp {
         }
     }
 
+    fn start_preview_copy_file(&mut self) {
+        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
+            return;
+        };
+        let mode = session::current_capture_mode(&crate::capture::CaptureHost);
+        let queue = self.preview_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let result = match crate::host::spawn_blocking(move || {
+                let frame = session::current_preview_frame_for_generation(
+                    &crate::capture::CaptureHost,
+                    generation,
+                )
+                .map_err(|error| error.user_message())?;
+                let rendered = crate::export::annotated_frame(frame, &annotations)?;
+                let path = crate::export_temp::materialize_frame(&rendered, &export, mode, true)?;
+                crate::clipboard::copy_file(&path).map_err(|error| error.user_message())
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(()) => Err(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_preview_job(&queue, &proxy, generation, PreviewJob::CopyFile(result));
+        });
+    }
+
+    fn start_preview_quick_save(&mut self) {
+        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
+            return;
+        };
+        let frame = match session::current_preview_frame_for_generation(
+            &crate::capture::CaptureHost,
+            generation,
+        ) {
+            Ok(frame) => frame,
+            Err(error) => {
+                if let Some(view) = self.preview_view() {
+                    view.set_busy(false);
+                }
+                self.preview_error(error.user_message());
+                return;
+            }
+        };
+        let mode = session::current_capture_mode(&crate::capture::CaptureHost);
+        let queue = self.preview_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let result = match crate::host::spawn_blocking(move || {
+                let rendered = crate::export::annotated_frame(frame, &annotations)?;
+                let outcome = crate::export::quick_save_frame(rendered, &export, mode, true)?;
+                session::mark_preview_file_written_for_generation(
+                    &crate::capture::CaptureHost,
+                    generation,
+                );
+                Ok(outcome)
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(()) => Err(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_preview_job(&queue, &proxy, generation, PreviewJob::QuickSave(result));
+        });
+    }
+
+    fn start_preview_drag_out(&mut self, event_loop: &ActiveEventLoop) {
+        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
+            return;
+        };
+        let mode = session::current_capture_mode(&crate::capture::CaptureHost);
+        let materialized = session::current_preview_frame_for_generation(
+            &crate::capture::CaptureHost,
+            generation,
+        )
+        .map_err(|error| error.user_message())
+        .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
+        .and_then(|rendered| crate::export_temp::materialize_frame(&rendered, &export, mode, true));
+        if let Some(view) = self.preview_view() {
+            view.set_busy(false);
+        }
+        match materialized {
+            Ok(path) => self.run_native_drag_out(event_loop, WindowKey::Preview, path),
+            Err(error) => self.preview_error(error),
+        }
+    }
+
+    fn run_native_drag_out(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        source_key: WindowKey,
+        path: std::path::PathBuf,
+    ) {
+        let Some(renderer) = self.renderers.get(&source_key) else {
+            return;
+        };
+        match crate::platform::dnd::start_file_drag(renderer.window(), &[path]) {
+            Ok(crate::platform::dnd::DragOutOutcome::Completed { .. }) => {}
+            Ok(crate::platform::dnd::DragOutOutcome::Unsupported) => {
+                self.show_toast_payload(
+                    event_loop,
+                    super::toast::ToastPayload::new(
+                        i18n::t("toast.drag_out_unsupported"),
+                        super::toast::ToastTone::Warning,
+                    ),
+                );
+            }
+            Err(error) => {
+                self.show_toast_payload(
+                    event_loop,
+                    super::toast::ToastPayload::new(error, super::toast::ToastTone::Danger),
+                );
+            }
+        }
+    }
+
     fn start_preview_save(&mut self) {
         let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
             return;
@@ -3794,7 +3944,6 @@ impl NativeApp {
                     let rendered = crate::export::annotated_frame(frame, &annotations)?;
                     let output = crate::export::compose_output(rendered, &export)?;
                     let (path, format) = crate::export::resolve_target(target, fallback);
-                    let path = crate::filename_template::unique_path(&path);
                     write_preview_export(&path, &output, format, export.quality.value())?;
                     session::mark_preview_file_written_for_generation(
                         &crate::capture::CaptureHost,
@@ -4122,8 +4271,8 @@ impl NativeApp {
                 entry.generation,
             );
             if !matches_current {
-                if let PreviewJob::Save(result) = entry.job {
-                    match result {
+                match entry.job {
+                    PreviewJob::Save(result) => match result {
                         Ok(Some(PreviewSaveOutcome {
                             name,
                             path,
@@ -4150,7 +4299,35 @@ impl NativeApp {
                                 super::toast::ToastTone::Danger,
                             );
                         }
+                    },
+                    PreviewJob::QuickSave(Ok(outcome)) => {
+                        crate::capture::ui::show_saved_toast(
+                            &crate::capture::CaptureHost,
+                            &outcome.name,
+                            outcome.path,
+                        );
                     }
+                    PreviewJob::QuickSave(Err(message)) => {
+                        crate::capture::ui::show_toast_with_tone(
+                            &crate::capture::CaptureHost,
+                            &message,
+                            super::toast::ToastTone::Danger,
+                        );
+                    }
+                    PreviewJob::CopyFile(Ok(())) => {
+                        crate::capture::ui::show_toast_key(
+                            &crate::capture::CaptureHost,
+                            "toast.copied_file",
+                        );
+                    }
+                    PreviewJob::CopyFile(Err(message)) => {
+                        crate::capture::ui::show_toast_with_tone(
+                            &crate::capture::CaptureHost,
+                            &message,
+                            super::toast::ToastTone::Danger,
+                        );
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -4243,6 +4420,47 @@ impl NativeApp {
                             }
                         }
                         Err(message) => self.preview_error(message),
+                    }
+                }
+                PreviewJob::CopyFile(result) => {
+                    if let Some(view) = self.preview_view() {
+                        view.set_busy(false);
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.preview_note("preview.note.copied_file");
+                            crate::capture::ui::show_toast_key(
+                                &crate::capture::CaptureHost,
+                                "toast.copied_file",
+                            );
+                        }
+                        Err(message) => self.preview_error(message),
+                    }
+                }
+                PreviewJob::QuickSave(result) => {
+                    if let Some(view) = self.preview_view() {
+                        view.set_busy(false);
+                    }
+                    match result {
+                        Ok(outcome) => {
+                            self.preview_note_params(
+                                "preview.note.saved",
+                                &[("name", &outcome.name)],
+                            );
+                            crate::capture::ui::show_saved_toast(
+                                &crate::capture::CaptureHost,
+                                &outcome.name,
+                                outcome.path,
+                            );
+                        }
+                        Err(message) => {
+                            self.preview_error(message.clone());
+                            crate::capture::ui::show_toast_with_tone(
+                                &crate::capture::CaptureHost,
+                                &message,
+                                super::toast::ToastTone::Danger,
+                            );
+                        }
                     }
                 }
                 PreviewJob::Save(result) => {
@@ -4349,8 +4567,20 @@ impl NativeApp {
                 self.start_preview_copy(true);
                 false
             }
+            PreviewCommand::CopyFile => {
+                self.start_preview_copy_file();
+                false
+            }
+            PreviewCommand::DragOut => {
+                self.start_preview_drag_out(event_loop);
+                false
+            }
             PreviewCommand::Save => {
                 self.start_preview_save();
+                false
+            }
+            PreviewCommand::QuickSave => {
+                self.start_preview_quick_save();
                 false
             }
             PreviewCommand::Pin => {
@@ -4592,6 +4822,99 @@ impl NativeApp {
         });
     }
 
+    fn start_pin_copy_file(&mut self, label: &str) {
+        let frame = match crate::pin::native_frame(label) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.pin_note(label, error, true);
+                return;
+            }
+        };
+        let label_owned = label.to_owned();
+        let export = self.settings.export.clone();
+        let queue = self.pin_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let result = match crate::host::spawn_blocking(move || {
+                let path = crate::export_temp::materialize_frame(&frame, &export, None, false)?;
+                crate::clipboard::copy_file(&path).map_err(|error| error.user_message())?;
+                Ok(i18n::t("toast.copied_file"))
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(()) => Err(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_pin_job(
+                &queue,
+                &proxy,
+                PinJob::Copy {
+                    label: label_owned,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn start_pin_quick_save(&mut self, label: &str) {
+        let frame = match crate::pin::native_frame(label) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.pin_note(label, error, true);
+                return;
+            }
+        };
+        let label_owned = label.to_owned();
+        let export = self.settings.export.clone();
+        let queue = self.pin_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let result = match crate::host::spawn_blocking(move || {
+                let outcome = crate::export::quick_save_frame(frame, &export, None, false)?;
+                let last_dir = outcome
+                    .path
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned());
+                Ok(Some(PinSaveOutcome {
+                    name: outcome.name,
+                    path: outcome.path,
+                    format: outcome.format,
+                    last_dir,
+                }))
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(()) => Err(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_pin_job(
+                &queue,
+                &proxy,
+                PinJob::Save {
+                    label: label_owned,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn start_pin_drag_out(&mut self, event_loop: &ActiveEventLoop, label: &str) {
+        let Some(source_key) = WindowKey::from_label(label) else {
+            return;
+        };
+        let frame = match crate::pin::native_frame(label) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.pin_note(label, error, true);
+                return;
+            }
+        };
+        match crate::export_temp::materialize_frame(&frame, &self.settings.export, None, false) {
+            Ok(path) => self.run_native_drag_out(event_loop, source_key, path),
+            Err(error) => self.pin_note(label, error, true),
+        }
+    }
+
     /// 贴图异步保存（R4/R5）：遵循全局导出设置（默认目录、格式、质量与文件名模板），
     /// 使用 `rfd::AsyncFileDialog` + `spawn_blocking` 编码写盘，不阻塞 UI 交互。
     fn start_pin_save(&mut self, label: &str) {
@@ -4637,18 +4960,17 @@ impl NativeApp {
                 let quality = export.quality.value();
                 match crate::host::spawn_blocking(move || {
                     let (resolved, format) = crate::export::resolve_target(target, fallback);
-                    let written = crate::filename_template::unique_path(&resolved);
-                    crate::export::write_export(&written, &frame, format, quality)?;
-                    let name = written
+                    crate::export::write_export(&resolved, &frame, format, quality)?;
+                    let name = resolved
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| i18n::t("pin.save_default_name"));
-                    let last_dir = written
+                    let last_dir = resolved
                         .parent()
                         .map(|parent| parent.to_string_lossy().into_owned());
                     Ok(Some(PinSaveOutcome {
                         name,
-                        path: written,
+                        path: resolved,
                         format,
                         last_dir,
                     }))
@@ -5205,6 +5527,85 @@ impl NativeApp {
                         Self::push_history_job(&jobs, &proxy, job);
                     });
                 }
+                HistoryCommand::CopyFile { id } => {
+                    let export = export_settings.clone();
+                    let entry_mode = self.history_view_mode(&id);
+                    crate::host::spawn(async move {
+                        let job = match crate::host::spawn_blocking(move || {
+                            let frame = crate::history::load_entry_frame(&dir, &id)?;
+                            let path = crate::export_temp::materialize_frame(
+                                &frame,
+                                &export,
+                                entry_mode,
+                                true,
+                            )?;
+                            crate::clipboard::copy_file(&path)
+                                .map_err(|error| error.user_message())
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => HistoryJob::StatusKey("toast.copied_file"),
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
+                }
+                HistoryCommand::DragOut { id } => {
+                    let entry_mode = self.history_view_mode(&id);
+                    let source_key = if self.renderers.contains_key(&WindowKey::Hub) {
+                        WindowKey::Hub
+                    } else {
+                        WindowKey::History
+                    };
+                    match crate::history::load_entry_frame(&dir, &id).and_then(|frame| {
+                        crate::export_temp::materialize_frame(
+                            &frame,
+                            &export_settings,
+                            entry_mode,
+                            true,
+                        )
+                    }) {
+                        Ok(path) => self.run_native_drag_out(event_loop, source_key, path),
+                        Err(error) => {
+                            self.show_toast_payload(
+                                event_loop,
+                                super::toast::ToastPayload::new(
+                                    error,
+                                    super::toast::ToastTone::Danger,
+                                ),
+                            );
+                        }
+                    }
+                }
+                HistoryCommand::QuickSave { id } => {
+                    let export = export_settings.clone();
+                    let entry_mode = self.history_view_mode(&id);
+                    crate::host::spawn(async move {
+                        let job = match crate::host::spawn_blocking(move || {
+                            let frame = crate::history::load_entry_frame(&dir, &id)?;
+                            let outcome = crate::export::quick_save_frame(
+                                frame,
+                                &export,
+                                entry_mode,
+                                true,
+                            )?;
+                            crate::capture::ui::show_saved_toast(
+                                &crate::capture::CaptureHost,
+                                &outcome.name,
+                                outcome.path,
+                            );
+                            Ok::<HistoryJob, String>(HistoryJob::StatusKey("toast.quick_saved"))
+                        })
+                        .await
+                        {
+                            Ok(Ok(job)) => job,
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
+                }
                 HistoryCommand::Save { id } => {
                     let export = export_settings.clone();
                     let entry_mode = self.history_view_mode(&id);
@@ -5235,7 +5636,6 @@ impl NativeApp {
                             let frame = crate::history::load_entry_frame(&dir, &id)?;
                             let output = crate::export::compose_output(frame, &export)?;
                             let (path, format) = crate::export::resolve_target(target, fallback);
-                            let path = crate::filename_template::unique_path(&path);
                             crate::export::write_export(&path, &output, format, quality.value())?;
                             let name = path
                                 .file_name()
@@ -5670,6 +6070,7 @@ impl NativeApp {
             }
             UiCommand::Event(event) => self.handle_app_event(event_loop, event),
             UiCommand::ShowToast(payload) => self.show_toast_payload(event_loop, payload),
+            UiCommand::PushQuickAccess(item) => self.push_quick_access(event_loop, item),
             UiCommand::PinRetained => self.pin_retained(event_loop),
             UiCommand::PinLevel { key, on_top } => {
                 let level = if on_top {
@@ -5811,6 +6212,320 @@ impl NativeApp {
         }
     }
 
+    fn place_quick_access(&self, event_loop: &ActiveEventLoop) {
+        if let Some(renderer) = self.renderers.get(&WindowKey::QuickAccess) {
+            place_quick_access_corner(
+                renderer.window(),
+                event_loop,
+                self.settings.quick_access.corner,
+            );
+        }
+    }
+
+    fn push_quick_access(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        item: super::quick_access::QuickAccessItem,
+    ) {
+        if !self.settings.quick_access.enabled {
+            return;
+        }
+        if let Err(error) = self.open_window(event_loop, WindowKey::QuickAccess) {
+            log::error!("open quick-access failed: {error}");
+            return;
+        }
+        let mut requested_size = None;
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::QuickAccess)
+            .and_then(WindowView::quick_access)
+        {
+            view.sync(self.settings.quick_access);
+            view.push(item, Instant::now());
+            requested_size = view.take_size_request().or(Some(view.size()));
+        }
+        if let Some(size) = requested_size {
+            if let Some(renderer) = self.renderers.get(&WindowKey::QuickAccess) {
+                let _ = renderer
+                    .window()
+                    .request_inner_size(LogicalSize::new(f64::from(size.x), f64::from(size.y)));
+            }
+        }
+        self.place_quick_access(event_loop);
+        self.request_redraw(WindowKey::QuickAccess);
+    }
+
+    fn handle_quick_access_commands(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        commands: Vec<super::quick_access::QuickAccessCommand>,
+    ) {
+        use super::quick_access::QuickAccessCommand;
+        for command in commands {
+            match command {
+                QuickAccessCommand::Dismiss { id } => {
+                    let empty = self
+                        .views
+                        .get_mut(&WindowKey::QuickAccess)
+                        .and_then(WindowView::quick_access)
+                        .is_none_or(|qa| qa.dismiss(id));
+                    if empty {
+                        self.close_window(event_loop, WindowKey::QuickAccess);
+                    } else {
+                        if let Some(size) = self
+                            .views
+                            .get_mut(&WindowKey::QuickAccess)
+                            .and_then(WindowView::quick_access)
+                            .and_then(|qa| qa.take_size_request())
+                        {
+                            if let Some(renderer) = self.renderers.get(&WindowKey::QuickAccess) {
+                                let _ = renderer.window().request_inner_size(LogicalSize::new(
+                                    f64::from(size.x),
+                                    f64::from(size.y),
+                                ));
+                            }
+                            self.place_quick_access(event_loop);
+                        }
+                        self.request_redraw(WindowKey::QuickAccess);
+                    }
+                }
+                QuickAccessCommand::DismissAll => {
+                    self.close_window(event_loop, WindowKey::QuickAccess);
+                }
+                QuickAccessCommand::Copy { id } => {
+                    let Some(frame) = self
+                        .views
+                        .get_mut(&WindowKey::QuickAccess)
+                        .and_then(WindowView::quick_access)
+                        .and_then(|qa| qa.card(id))
+                        .map(|card| card.frame.clone())
+                    else {
+                        continue;
+                    };
+                    let export = self.settings.export.clone();
+                    crate::host::spawn(async move {
+                        let res = crate::host::spawn_blocking(move || {
+                            let output = crate::export::compose_output(frame, &export)?;
+                            crate::clipboard::copy_frame(&output)
+                                .map_err(|error| error.user_message())
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(())) => crate::capture::ui::show_toast_key(
+                                &crate::capture::CaptureHost,
+                                "toast.copied",
+                            ),
+                            Ok(Err(message)) => crate::capture::ui::show_toast_with_tone(
+                                &crate::capture::CaptureHost,
+                                &message,
+                                super::toast::ToastTone::Danger,
+                            ),
+                            Err(()) => crate::capture::ui::show_toast_key(
+                                &crate::capture::CaptureHost,
+                                "error.capture.export",
+                            ),
+                        }
+                    });
+                }
+                QuickAccessCommand::CopyFile { id } => {
+                    let Some((frame, mode, saved_path)) = self
+                        .views
+                        .get_mut(&WindowKey::QuickAccess)
+                        .and_then(WindowView::quick_access)
+                        .and_then(|qa| qa.card(id))
+                        .map(|card| (card.frame.clone(), card.mode, card.saved_path.clone()))
+                    else {
+                        continue;
+                    };
+                    let export = self.settings.export.clone();
+                    crate::host::spawn(async move {
+                        let res = crate::host::spawn_blocking(move || {
+                            let path = match saved_path {
+                                Some(path) if path.is_file() => path,
+                                _ => crate::export_temp::materialize_frame(
+                                    &frame, &export, mode, true,
+                                )?,
+                            };
+                            crate::clipboard::copy_file(&path)
+                                .map_err(|error| error.user_message())
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(())) => crate::capture::ui::show_toast_key(
+                                &crate::capture::CaptureHost,
+                                "toast.copied_file",
+                            ),
+                            Ok(Err(message)) => crate::capture::ui::show_toast_with_tone(
+                                &crate::capture::CaptureHost,
+                                &message,
+                                super::toast::ToastTone::Danger,
+                            ),
+                            Err(()) => crate::capture::ui::show_toast_key(
+                                &crate::capture::CaptureHost,
+                                "error.capture.export",
+                            ),
+                        }
+                    });
+                }
+                QuickAccessCommand::QuickSave { id } => {
+                    let Some((frame, mode)) = self
+                        .views
+                        .get_mut(&WindowKey::QuickAccess)
+                        .and_then(WindowView::quick_access)
+                        .and_then(|qa| qa.card(id))
+                        .map(|card| (card.frame.clone(), card.mode))
+                    else {
+                        continue;
+                    };
+                    let export = self.settings.export.clone();
+                    crate::host::spawn(async move {
+                        let res = crate::host::spawn_blocking(move || {
+                            crate::export::quick_save_frame(frame, &export, mode, true)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(outcome)) => crate::capture::ui::show_saved_toast(
+                                &crate::capture::CaptureHost,
+                                &outcome.name,
+                                outcome.path,
+                            ),
+                            Ok(Err(message)) => crate::capture::ui::show_toast_with_tone(
+                                &crate::capture::CaptureHost,
+                                &message,
+                                super::toast::ToastTone::Danger,
+                            ),
+                            Err(()) => crate::capture::ui::show_toast_key(
+                                &crate::capture::CaptureHost,
+                                "error.capture.export",
+                            ),
+                        }
+                    });
+                }
+                QuickAccessCommand::Pin { id } => {
+                    let Some(frame) = self
+                        .views
+                        .get_mut(&WindowKey::QuickAccess)
+                        .and_then(WindowView::quick_access)
+                        .and_then(|qa| qa.card(id))
+                        .map(|card| card.frame.clone())
+                    else {
+                        continue;
+                    };
+                    let target = self.resolve_pin_cursor_target(event_loop);
+                    match crate::pin::native_open_pin(frame, None, target.cursor, target.work) {
+                        Ok(pin) => {
+                            if let Err(error) =
+                                self.open_pin_window_with_scale(event_loop, pin, target.physical_scale)
+                            {
+                                self.show_toast_payload(
+                                    event_loop,
+                                    super::toast::ToastPayload::new(
+                                        error.to_string(),
+                                        super::toast::ToastTone::Danger,
+                                    ),
+                                );
+                            } else {
+                                let empty = self
+                                    .views
+                                    .get_mut(&WindowKey::QuickAccess)
+                                    .and_then(WindowView::quick_access)
+                                    .is_none_or(|qa| qa.dismiss(id));
+                                if empty {
+                                    self.close_window(event_loop, WindowKey::QuickAccess);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            self.show_toast_payload(
+                                event_loop,
+                                super::toast::ToastPayload::new(
+                                    error,
+                                    super::toast::ToastTone::Warning,
+                                ),
+                            );
+                        }
+                    }
+                }
+                QuickAccessCommand::OpenPreview { id } => {
+                    let Some(frame) = self
+                        .views
+                        .get_mut(&WindowKey::QuickAccess)
+                        .and_then(WindowView::quick_access)
+                        .and_then(|qa| qa.card(id))
+                        .map(|card| card.frame.clone())
+                    else {
+                        continue;
+                    };
+                    match session::adopt_history_frame(&crate::capture::CaptureHost, frame) {
+                        Ok(()) => {
+                            let empty = self
+                                .views
+                                .get_mut(&WindowKey::QuickAccess)
+                                .and_then(WindowView::quick_access)
+                                .is_none_or(|qa| qa.dismiss(id));
+                            if empty {
+                                self.close_window(event_loop, WindowKey::QuickAccess);
+                            }
+                            if let Err(error) = self.open_window(event_loop, WindowKey::Preview) {
+                                log::error!("open preview from quick-access failed: {error}");
+                            }
+                        }
+                        Err(error) => {
+                            self.show_toast_payload(
+                                event_loop,
+                                super::toast::ToastPayload::new(
+                                    error.user_message(),
+                                    super::toast::ToastTone::Danger,
+                                ),
+                            );
+                        }
+                    }
+                }
+                QuickAccessCommand::DragOut { id } => {
+                    let Some((frame, mode, saved_path)) = self
+                        .views
+                        .get_mut(&WindowKey::QuickAccess)
+                        .and_then(WindowView::quick_access)
+                        .and_then(|qa| qa.card(id))
+                        .map(|card| (card.frame.clone(), card.mode, card.saved_path.clone()))
+                    else {
+                        continue;
+                    };
+                    let path = match saved_path {
+                        Some(path) if path.is_file() => Ok(path),
+                        _ => crate::export_temp::materialize_frame(
+                            &frame,
+                            &self.settings.export,
+                            mode,
+                            true,
+                        ),
+                    };
+                    match path {
+                        Ok(path) => {
+                            if let Some(qa) = self
+                                .views
+                                .get_mut(&WindowKey::QuickAccess)
+                                .and_then(WindowView::quick_access)
+                            {
+                                qa.set_card_saved_path(id, path.clone());
+                            }
+                            self.run_native_drag_out(event_loop, WindowKey::QuickAccess, path);
+                        }
+                        Err(error) => {
+                            self.show_toast_payload(
+                                event_loop,
+                                super::toast::ToastPayload::new(
+                                    error,
+                                    super::toast::ToastTone::Danger,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn show_toast_payload(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -5942,6 +6657,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         std::thread::spawn(crate::updater::sweep_stale_downloads);
         crate::history::sweep_on_startup();
         crate::record::sweep_stale_temp_files_on_startup();
+        crate::export_temp::sweep_on_startup();
         #[cfg(target_os = "macos")]
         crate::dock::install_native();
         self.install_tray(event_loop);
@@ -6271,6 +6987,8 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 // 展开全文会改变窗口高度；保持底边不动重新贴回工作区右下。
                 if key == WindowKey::Toast {
                     self.place_toast(event_loop);
+                } else if key == WindowKey::QuickAccess {
+                    self.place_quick_access(event_loop);
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
@@ -6280,6 +6998,8 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
                 if key == WindowKey::Toast {
                     self.place_toast(event_loop);
+                } else if key == WindowKey::QuickAccess {
+                    self.place_quick_access(event_loop);
                 }
                 if matches!(key, WindowKey::Pin(_)) {
                     self.clamp_pins(event_loop);
@@ -7209,6 +7929,19 @@ fn place_toast_bottom_right(window: &Window, event_loop: &ActiveEventLoop) {
     window.set_outer_position(LogicalPosition::new(x, y));
 }
 
+fn place_quick_access_corner(
+    window: &Window,
+    event_loop: &ActiveEventLoop,
+    corner: crate::settings::QuickAccessCorner,
+) {
+    let area = work_area::cursor_work_area(window, event_loop);
+    let scale = window.scale_factor().max(f64::EPSILON);
+    let window_size = window.outer_size().to_logical::<f64>(scale);
+    let size = egui::Vec2::new(window_size.width as f32, window_size.height as f32);
+    let (x, y) = super::quick_access::quick_access_origin(area, size, corner);
+    window.set_outer_position(LogicalPosition::new(x, y));
+}
+
 fn record_shortcut(
     key: &winit::keyboard::Key,
     phase: Option<crate::record::RecordingPhase>,
@@ -7957,6 +8690,7 @@ mod tests {
         assert!(NativeApp::is_product_window(WindowKey::Guide));
         assert!(NativeApp::is_product_window(WindowKey::CaptureError));
         assert!(!NativeApp::is_product_window(WindowKey::Toast));
+        assert!(!NativeApp::is_product_window(WindowKey::QuickAccess));
         assert!(!NativeApp::is_product_window(WindowKey::Scroll));
         assert!(!NativeApp::is_product_window(WindowKey::Pin(1)));
     }

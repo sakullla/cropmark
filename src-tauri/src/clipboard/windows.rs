@@ -1,3 +1,6 @@
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+
 use crate::capture::buffer::{validate_frame, Frame};
 use crate::capture::error::CaptureError;
 
@@ -98,6 +101,65 @@ pub(super) fn copy_frame_with_png(frame: &Frame, png: &[u8]) -> Result<(), Captu
     Ok(())
 }
 
+/// 构造 Win32 `CF_HDROP` 所需的 `DROPFILES` 载荷（UTF-16LE，双空字符结尾）。
+/// 剪贴板「复制为文件」与 COM `IDataObject` 原生拖出共用此载荷。
+pub(crate) fn build_dropfiles_payload(paths: &[&Path]) -> Result<Vec<u8>, CaptureError> {
+    if paths.is_empty() {
+        return Err(CaptureError::invalid_buffer("error.capture.copy_file_failed"));
+    }
+    // struct DROPFILES { DWORD pFiles; POINT pt; BOOL fNC; BOOL fWide; } = 20 bytes
+    const HEADER_SIZE: u32 = 20;
+    let mut payload = Vec::with_capacity(HEADER_SIZE as usize + paths.len() * 64);
+    payload.extend_from_slice(&HEADER_SIZE.to_le_bytes()); // pFiles
+    payload.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    payload.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    payload.extend_from_slice(&0u32.to_le_bytes()); // fNC
+    payload.extend_from_slice(&1u32.to_le_bytes()); // fWide = TRUE (UTF-16LE)
+
+    let mut written = 0usize;
+    for path in paths {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.is_empty() || wide.contains(&0) {
+            continue;
+        }
+        for unit in wide {
+            payload.extend_from_slice(&unit.to_le_bytes());
+        }
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        written += 1;
+    }
+    if written == 0 {
+        return Err(CaptureError::invalid_buffer("error.capture.copy_file_failed"));
+    }
+    // 双空字符终止列表。
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    Ok(payload)
+}
+
+pub(super) fn copy_files(paths: &[&Path]) -> Result<(), CaptureError> {
+    let payload = build_dropfiles_payload(paths)?;
+    let fail = |_error| {
+        log::warn!("clipboard write failed kind=file");
+        CaptureError::api("error.capture.copy_file_failed")
+    };
+    let mut attempts = 0;
+    let _clipboard = loop {
+        match clipboard_win::Clipboard::new() {
+            Ok(clipboard) => break clipboard,
+            Err(error) if attempts == 5 => return Err(fail(error)),
+            Err(_) => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    };
+    clipboard_win::raw::empty().map_err(fail)?;
+    clipboard_win::raw::set_without_clear(clipboard_win::formats::CF_HDROP, &payload)
+        .map_err(fail)?;
+    log::info!("clipboard files count={}", paths.len());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +204,25 @@ mod tests {
             scale: 1.0,
         };
         assert!(copy_frame_with_png(&frame, b"invalid").is_err());
+    }
+
+    #[test]
+    fn dropfiles_payload_encodes_header_utf16_paths_and_double_null() {
+        let p1 = Path::new(r"C:\Temp\shot_1.png");
+        let p2 = Path::new(r"C:\Temp\截图.png");
+        let payload = build_dropfiles_payload(&[p1, p2]).unwrap();
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(payload[16..20].try_into().unwrap()), 1);
+        let units: Vec<u16> = payload[20..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        // Ends with two consecutive NUL code units.
+        assert!(units.len() >= 2);
+        assert_eq!(&units[units.len() - 2..], &[0, 0]);
+        let decoded = String::from_utf16(&units[..units.len() - 2]).unwrap();
+        assert_eq!(decoded, "C:\\Temp\\shot_1.png\0C:\\Temp\\截图.png");
+        assert!(build_dropfiles_payload(&[]).is_err());
     }
 
     #[test]

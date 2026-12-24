@@ -20,6 +20,7 @@ pub const HISTORY: &str = "history";
 pub const GUIDE: &str = "guide";
 pub const HUB: &str = "hub";
 pub const TOAST: &str = "toast";
+pub const QUICK_ACCESS: &str = "quick-access";
 
 pub(crate) const TOAST_WIDTH: f64 = 320.0;
 // 三行结果句。两行会把长截图失败提示的后半句操作说明裁掉。
@@ -114,14 +115,17 @@ pub fn tone_for_key(key: &str) -> ToastTone {
             | "clipboard.hint.truncated"
             | "toast.reveal_missing"
             | "toast.reveal_failed"
+            | "toast.drag_out_unsupported"
     ) {
         return ToastTone::Warning;
     }
     if matches!(
         key,
         "toast.copied"
+            | "toast.copied_file"
             | "toast.color_copied"
             | "toast.saved"
+            | "toast.quick_saved"
             | "toast.pinned"
             | "toast.ocr_copied"
             | "toast.recording_started"

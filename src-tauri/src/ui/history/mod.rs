@@ -102,7 +102,10 @@ impl ModeFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryCommand {
     Copy { id: String },
+    CopyFile { id: String },
+    DragOut { id: String },
     Save { id: String },
+    QuickSave { id: String },
     Pin { id: String },
     Reedit { id: String },
     Ocr { id: String },
@@ -511,6 +514,9 @@ pub struct HistoryView {
     detail_full: Option<(String, ThumbSlot)>,
     requested_thumb_ids: HashSet<String>,
     requested_full_ids: HashSet<String>,
+    /// 原生文件拖出手柄拖拽起点与触发标记（R2）。
+    drag_out_origin: Option<(String, egui::Pos2)>,
+    drag_out_triggered: bool,
     status: Option<Status>,
     dirty: bool,
 }
@@ -557,6 +563,8 @@ impl HistoryView {
             detail_full: None,
             requested_thumb_ids: HashSet::new(),
             requested_full_ids: HashSet::new(),
+            drag_out_origin: None,
+            drag_out_triggered: false,
             status: None,
             dirty: false,
         };
@@ -606,6 +614,8 @@ impl HistoryView {
             detail_full: None,
             requested_thumb_ids: HashSet::new(),
             requested_full_ids: HashSet::new(),
+            drag_out_origin: None,
+            drag_out_triggered: false,
             status: None,
             dirty: false,
         };
@@ -1324,6 +1334,12 @@ fn handle_keys(
         if !entry.image_missing {
             if ui.input(|input| input.modifiers.command && input.key_pressed(Key::C)) {
                 commands.push(HistoryCommand::Copy {
+                    id: entry.id.clone(),
+                });
+            } else if ui.input_mut(|input| {
+                input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::S)
+            }) {
+                commands.push(HistoryCommand::QuickSave {
                     id: entry.id.clone(),
                 });
             } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::S)) {
@@ -2853,6 +2869,126 @@ fn detail_drawer(
                         );
                         ui.add_space(3.0);
                         note_editor(ui, view, &entry, note_label.id, commands);
+                    }
+
+                    // 截后效率流快捷导出（快存 / 复制为文件 / 原生拖出）
+                    if !entry.image_missing {
+                        ui.add_space(8.0);
+                        let btn_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+                        let btn_size = vec2(btn_w, 28.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if design::action_sized(
+                                ui,
+                                "save",
+                                &i18n::t("history.detail.quick_save"),
+                                false,
+                                btn_size,
+                            )
+                            .clicked()
+                            {
+                                commands.push(HistoryCommand::QuickSave {
+                                    id: entry.id.clone(),
+                                });
+                            }
+                            if design::action_sized(
+                                ui,
+                                "folder",
+                                &i18n::t("history.detail.copy_file"),
+                                false,
+                                btn_size,
+                            )
+                            .clicked()
+                            {
+                                commands.push(HistoryCommand::CopyFile {
+                                    id: entry.id.clone(),
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let drag_label = i18n::t("history.detail.drag_out");
+                        let drag_tip = i18n::t("history.detail.drag_out_title");
+                        let full_w = ui.available_width().max(120.0);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            vec2(full_w, 28.0),
+                            Sense::click_and_drag(),
+                        );
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::accesskit::Role::Button,
+                                true,
+                                drag_label.clone(),
+                            )
+                        });
+                        let fill = if resp.hovered() || resp.dragged() {
+                            palette.accent_soft
+                        } else {
+                            palette.panel
+                        };
+                        let stroke = if resp.hovered() || resp.dragged() {
+                            palette.accent.gamma_multiply(0.45)
+                        } else {
+                            palette.line
+                        };
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(8),
+                            fill,
+                            Stroke::new(1.0, stroke),
+                            StrokeKind::Inside,
+                        );
+                        let fg = if resp.hovered() || resp.dragged() {
+                            palette.accent
+                        } else {
+                            palette.ink
+                        };
+                        let galley = ui.painter().layout_no_wrap(
+                            drag_label,
+                            egui::FontId::proportional(12.0),
+                            fg,
+                        );
+                        let total_w = 14.0 + 6.0 + galley.size().x;
+                        let start_x = rect.center().x - total_w * 0.5;
+                        design::paint(
+                            ui,
+                            "export",
+                            egui::pos2(start_x + 7.0, rect.center().y),
+                            Vec2::splat(14.0),
+                            fg,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                start_x + 20.0,
+                                rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            fg,
+                        );
+                        if resp.drag_started() {
+                            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                view.drag_out_origin = Some((entry.id.clone(), pos));
+                                view.drag_out_triggered = false;
+                            }
+                        }
+                        if resp.dragged() && !view.drag_out_triggered {
+                            if let (Some((ref drag_id, origin)), Some(curr)) = (
+                                view.drag_out_origin.as_ref(),
+                                ui.input(|i| i.pointer.interact_pos()),
+                            ) {
+                                if drag_id == &entry.id && origin.distance(curr) >= 6.0 {
+                                    view.drag_out_triggered = true;
+                                    commands.push(HistoryCommand::DragOut {
+                                        id: entry.id.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        if !ui.input(|i| i.pointer.primary_down()) {
+                            view.drag_out_origin = None;
+                            view.drag_out_triggered = false;
+                        }
+                        resp.on_hover_text(drag_tip)
+                            .on_hover_cursor(egui::CursorIcon::Grab);
                     }
                 });
         });

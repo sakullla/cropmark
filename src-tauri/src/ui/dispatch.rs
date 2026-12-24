@@ -31,6 +31,8 @@ pub enum UiCommand {
     Event(AppEvent),
     /// 显式语义与可选动作的 Toast 载荷（R9）。
     ShowToast(crate::ui::toast::ToastPayload),
+    /// R2: 推送一条新截图成品到角落快捷浮窗（Quick Access Overlay）。
+    PushQuickAccess(crate::ui::quick_access::QuickAccessItem),
     /// 静默抓取后的「贴图」动作：在 UI 线程读取保留帧并打开贴图窗口。
     PinRetained,
     /// None 调整全部贴图，Some 仅恢复再标注的来源贴图。
@@ -58,6 +60,9 @@ impl fmt::Debug for UiCommand {
             Self::Task(_) => formatter.write_str("Task(..)"),
             Self::Event(event) => formatter.debug_tuple("Event").field(event).finish(),
             Self::ShowToast(payload) => formatter.debug_tuple("ShowToast").field(payload).finish(),
+            Self::PushQuickAccess(item) => {
+                formatter.debug_tuple("PushQuickAccess").field(item).finish()
+            }
             Self::PinLevel { key, on_top } => formatter
                 .debug_struct("PinLevel")
                 .field("key", key)

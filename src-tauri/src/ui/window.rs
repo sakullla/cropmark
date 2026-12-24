@@ -24,6 +24,7 @@ pub enum WindowKey {
     RecordControl,
     RecordOverlay,
     Toast,
+    QuickAccess,
     CaptureDelay,
     CaptureError,
     PinMenu,
@@ -32,7 +33,7 @@ pub enum WindowKey {
 
 impl WindowKey {
     /// 非贴图窗口，按现有入口顺序排列。
-    pub const STANDARD: [Self; 12] = [
+    pub const STANDARD: [Self; 13] = [
         Self::Hub,
         Self::Settings,
         Self::Preview,
@@ -42,6 +43,7 @@ impl WindowKey {
         Self::RecordControl,
         Self::RecordOverlay,
         Self::Toast,
+        Self::QuickAccess,
         Self::CaptureDelay,
         Self::CaptureError,
         Self::PinMenu,
@@ -59,6 +61,7 @@ impl WindowKey {
             Self::RecordControl => Cow::Borrowed("record-control"),
             Self::RecordOverlay => Cow::Borrowed("record-overlay"),
             Self::Toast => Cow::Borrowed("toast"),
+            Self::QuickAccess => Cow::Borrowed("quick-access"),
             Self::CaptureDelay => Cow::Borrowed("capture-delay"),
             Self::CaptureError => Cow::Borrowed("capture-error"),
             Self::PinMenu => Cow::Borrowed("pin-menu"),
@@ -78,6 +81,7 @@ impl WindowKey {
             "record-control" => Self::RecordControl,
             "record-overlay" => Self::RecordOverlay,
             "toast" => Self::Toast,
+            "quick-access" => Self::QuickAccess,
             "capture-delay" => Self::CaptureDelay,
             "capture-error" => Self::CaptureError,
             "pin-menu" => Self::PinMenu,
@@ -102,6 +106,7 @@ impl WindowKey {
             | Self::RecordControl
             | Self::RecordOverlay
             | Self::Toast
+            | Self::QuickAccess
             | Self::CaptureDelay
             | Self::CaptureError
             | Self::Pin(_) => "Cropmark".to_owned(),
@@ -224,6 +229,18 @@ impl WindowKey {
                 visible_on_all_workspaces: false,
                 close_behavior: CloseBehavior::Destroy,
             },
+            Self::QuickAccess => WindowSpec {
+                initial_size: (308.0, 168.0),
+                min_size: None,
+                resizable: false,
+                decorations: false,
+                transparent: true,
+                always_on_top: true,
+                skip_taskbar: true,
+                focus_on_create: false,
+                visible_on_all_workspaces: false,
+                close_behavior: CloseBehavior::Destroy,
+            },
             Self::CaptureDelay => WindowSpec {
                 initial_size: (280.0, 88.0),
                 min_size: None,
@@ -288,6 +305,7 @@ impl WindowKey {
                 | Self::RecordControl
                 | Self::RecordOverlay
                 | Self::Toast
+                | Self::QuickAccess
                 | Self::CaptureDelay
                 | Self::PinMenu
                 | Self::Pin(_)
@@ -302,7 +320,7 @@ impl WindowKey {
             Self::Guide => "guide",
             Self::Preview | Self::CaptureDelay | Self::CaptureError => "capture",
             Self::Scroll | Self::RecordControl | Self::RecordOverlay => "capture",
-            Self::Toast | Self::PinMenu | Self::Pin(_) => "alert",
+            Self::Toast | Self::QuickAccess | Self::PinMenu | Self::Pin(_) => "alert",
         }
     }
 }
@@ -385,6 +403,13 @@ mod tests {
         assert!(WindowKey::CaptureDelay.spec().transparent);
         assert!(WindowKey::CaptureError.spec().transparent);
         assert!(WindowKey::PinMenu.spec().transparent);
+        let qa = WindowKey::QuickAccess.spec();
+        assert!(!qa.focus_on_create);
+        assert!(qa.always_on_top);
+        assert!(!qa.decorations);
+        assert!(qa.transparent);
+        assert!(qa.skip_taskbar);
+        assert_eq!(qa.close_behavior, CloseBehavior::Destroy);
 
         let pin = WindowKey::Pin(1).spec();
         assert_eq!(pin.close_behavior, CloseBehavior::Hide);
@@ -416,6 +441,10 @@ mod tests {
         );
         assert_eq!(WindowKey::Guide.label().as_ref(), crate::capture::ui::GUIDE);
         assert_eq!(WindowKey::Toast.label().as_ref(), crate::capture::ui::TOAST);
+        assert_eq!(
+            WindowKey::QuickAccess.label().as_ref(),
+            crate::capture::ui::QUICK_ACCESS
+        );
         assert_eq!(
             WindowKey::CaptureDelay.label().as_ref(),
             crate::capture::ui::DELAY

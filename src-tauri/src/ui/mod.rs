@@ -28,6 +28,7 @@ pub mod error;
 pub mod ocr;
 pub mod preview;
 pub mod qr;
+pub mod quick_access;
 pub mod toast;
 pub mod video;
 

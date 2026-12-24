@@ -23,6 +23,21 @@ use std::time::Instant;
 pub const SELECTION_HISTORY_CAP: usize = 12;
 
 static SELECTION_HISTORY: Mutex<Vec<PhysicalRect>> = Mutex::new(Vec::new());
+/// 选区覆盖层按下 `Ctrl/Cmd+Shift+S` 或 `Shift+点击保存` 时标记本次 `Save` 出口走一键快存（R2）。
+static PENDING_QUICK_SAVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn request_pending_quick_save() {
+    PENDING_QUICK_SAVE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn take_pending_quick_save() -> bool {
+    PENDING_QUICK_SAVE.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn clear_pending_quick_save() {
+    PENDING_QUICK_SAVE.store(false, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// 将一次成功确认的选区写入近期选区历史（连续去重，最多保留 `SELECTION_HISTORY_CAP` 条）。
 pub fn record_selection_history(rect: PhysicalRect) {
@@ -958,6 +973,7 @@ pub enum WindowExit {
     Preview,
     Copy,
     Save,
+    QuickSave,
     Pin,
     Ocr,
     Qr,
@@ -1002,6 +1018,7 @@ pub enum WindowSubState {
 pub enum WindowBarButton {
     Copy,
     Save,
+    QuickSave,
     Pin,
     Preview,
     Ocr,
@@ -2663,7 +2680,17 @@ impl SelectionEngine {
                 }
                 match button {
                     WindowBarButton::Copy => self.finish_window_action(locked_idx, WindowExit::Copy),
-                    WindowBarButton::Save => self.finish_window_action(locked_idx, WindowExit::Save),
+                    WindowBarButton::Save => {
+                        let exit = if self.modifiers.shift {
+                            WindowExit::QuickSave
+                        } else {
+                            WindowExit::Save
+                        };
+                        self.finish_window_action(locked_idx, exit)
+                    }
+                    WindowBarButton::QuickSave => {
+                        self.finish_window_action(locked_idx, WindowExit::QuickSave)
+                    }
                     WindowBarButton::Pin => self.finish_window_action(locked_idx, WindowExit::Pin),
                     WindowBarButton::Preview => {
                         self.finish_window_action(locked_idx, WindowExit::Preview)
@@ -2916,9 +2943,14 @@ impl SelectionEngine {
                         .unwrap_or(EngineOutcome::Redraw);
                 }
                 LogicalKey::SaveAction => {
+                    let exit = if shift {
+                        WindowExit::QuickSave
+                    } else {
+                        WindowExit::Save
+                    };
                     return self
                         .picker_selected_window_index()
-                        .map(|idx| self.finish_window_action(idx, WindowExit::Save))
+                        .map(|idx| self.finish_window_action(idx, exit))
                         .unwrap_or(EngineOutcome::Redraw);
                 }
                 _ => return EngineOutcome::Redraw,
@@ -2935,7 +2967,14 @@ impl SelectionEngine {
                 }
                 LogicalKey::Enter => self.finish_window_action(locked_idx, WindowExit::Preview),
                 LogicalKey::CopyAction => self.finish_window_action(locked_idx, WindowExit::Copy),
-                LogicalKey::SaveAction => self.finish_window_action(locked_idx, WindowExit::Save),
+                LogicalKey::SaveAction => self.finish_window_action(
+                    locked_idx,
+                    if shift {
+                        WindowExit::QuickSave
+                    } else {
+                        WindowExit::Save
+                    },
+                ),
                 LogicalKey::Mode(ToolMode::Pen) => {
                     self.finish_window_action(locked_idx, WindowExit::Pin)
                 }
@@ -2958,7 +2997,16 @@ impl SelectionEngine {
                     .unwrap_or(EngineOutcome::Redraw),
                 LogicalKey::SaveAction => self
                     .workspace_hovered
-                    .map(|idx| self.finish_window_action(idx, WindowExit::Save))
+                    .map(|idx| {
+                        self.finish_window_action(
+                            idx,
+                            if shift {
+                                WindowExit::QuickSave
+                            } else {
+                                WindowExit::Save
+                            },
+                        )
+                    })
                     .unwrap_or(EngineOutcome::Redraw),
                 LogicalKey::Mode(ToolMode::Pen) => self
                     .workspace_hovered
@@ -3411,6 +3459,9 @@ impl SelectionEngine {
                     } else if let Some(outcome) = self.recording_confirm_outcome(action) {
                         outcome
                     } else {
+                        if action == SelectionAction::Save && self.modifiers.shift {
+                            request_pending_quick_save();
+                        }
                         EngineOutcome::Action(action)
                     }
                 } else {
@@ -3521,6 +3572,9 @@ impl SelectionEngine {
                     && self.selection.is_some()
                     && self.flags.toolbar_save
                 {
+                    if shift {
+                        request_pending_quick_save();
+                    }
                     EngineOutcome::Action(SelectionAction::Save)
                 } else {
                     EngineOutcome::Redraw
@@ -9343,6 +9397,54 @@ mod tests {
         assert!(
             bounds.3 >= 150.0,
             "bubble bounds should cover tail apex: {bounds:?}"
+        );
+    }
+
+    #[test]
+    fn shift_save_shortcut_triggers_quick_save_in_region_and_window_modes() {
+        clear_pending_quick_save();
+        let mut engine = inline_engine(400, 300);
+        drag_selection(&mut engine, (40, 40), (220, 180));
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::SaveAction,
+                shift: true,
+            }),
+            EngineOutcome::Action(SelectionAction::Save)
+        );
+        assert!(take_pending_quick_save());
+        assert!(!take_pending_quick_save());
+
+        let mut win_engine = SelectionEngine::new(400, 300, FeatureFlags::default())
+            .with_workspace(WorkspaceRequest {
+                mode: WorkspaceMode::Window,
+                windows: vec![WorkspaceWindow {
+                    id: "w1".into(),
+                    app_name: "App".into(),
+                    title: "Main".into(),
+                    monitor_id: "m1".into(),
+                    monitor_label: "Display 1".into(),
+                    raw_width: 200,
+                    raw_height: 120,
+                    rect: Some(PhysicalRect {
+                        x: 20,
+                        y: 20,
+                        width: 200,
+                        height: 120,
+                    }),
+                }],
+            });
+        win_engine.handle_event(InputEvent::PointerMove { x: 80, y: 80 });
+        assert_eq!(
+            win_engine.handle_event(InputEvent::Key {
+                key: LogicalKey::SaveAction,
+                shift: true,
+            }),
+            EngineOutcome::WindowSelected(0)
+        );
+        assert_eq!(
+            win_engine.take_window_action().unwrap().exit,
+            WindowExit::QuickSave
         );
     }
 }

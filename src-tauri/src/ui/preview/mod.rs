@@ -314,7 +314,13 @@ pub enum PreviewCommand {
     Copy,
     /// 复制当前含标注与美化的图片，异步写入剪贴板成功后再关闭预览窗口。
     CopyAndClose,
+    /// 将当前成品物化为文件并以系统文件对象写入剪贴板（R2）。
+    CopyFile,
+    /// 从拖动手柄发起系统原生文件拖出（R2）。
+    DragOut,
     Save,
+    /// 按默认目录与模板静默一键快存（R2）。
+    QuickSave,
     Pin,
     UpdatePin,
     CaptureAgain,
@@ -433,6 +439,9 @@ pub struct PreviewView {
     pub eyedropper_format: crate::capture::selection::ColorFormat,
     /// 像素标尺悬停自动边缘测距结果（帧物理像素）。
     ruler_hover: Option<crate::annotate::ContrastEdges>,
+    /// 原生文件拖出手柄拖拽起点与本轮已触发标记（R2）。
+    drag_out_origin: Option<Pos2>,
+    drag_out_triggered: bool,
     dirty: bool,
 }
 
@@ -484,6 +493,8 @@ impl PreviewView {
             ime_active_frame: false,
             eyedropper_format: crate::capture::selection::ColorFormat::Hex,
             ruler_hover: None,
+            drag_out_origin: None,
+            drag_out_triggered: false,
             dirty: true,
         }
     }
@@ -1346,7 +1357,11 @@ fn keyboard(
     if copy_pressed {
         commands.push(PreviewCommand::Copy);
     }
-    if !view.busy && root.input_mut(|input| input.consume_key(command, Key::S)) {
+    if !view.busy
+        && root.input_mut(|input| input.consume_key(command | Modifiers::SHIFT, Key::S))
+    {
+        commands.push(PreviewCommand::QuickSave);
+    } else if !view.busy && root.input_mut(|input| input.consume_key(command, Key::S)) {
         commands.push(PreviewCommand::Save);
     }
     let duplicate_pressed =
@@ -1692,6 +1707,84 @@ fn top_bar(
                 .clicked()
             {
                 commands.push(PreviewCommand::Save);
+            }
+            if ui
+                .add_enabled(!view.busy, |ui: &mut Ui| {
+                    let label = i18n::t("preview.action.quick_save");
+                    let tip = i18n::t("preview.action.quick_save_title");
+                    if medium {
+                        design::action(ui, "save", &label, false).on_hover_text(tip)
+                    } else {
+                        top_icon_button(ui, "save", &label, &tip, false)
+                    }
+                })
+                .clicked()
+            {
+                commands.push(PreviewCommand::QuickSave);
+            }
+            if ui
+                .add_enabled(!view.busy, |ui: &mut Ui| {
+                    top_icon_button(
+                        ui,
+                        "folder",
+                        &i18n::t("preview.action.copy_file"),
+                        &i18n::t("preview.action.copy_file_title"),
+                        false,
+                    )
+                })
+                .clicked()
+            {
+                commands.push(PreviewCommand::CopyFile);
+            }
+            // 原生文件拖出手柄：按住并拖动超过 6px 触发系统文件拖拽。
+            {
+                let palette = Palette::from_ui(ui);
+                let drag_label = i18n::t("preview.action.drag_out");
+                let drag_tip = i18n::t("preview.action.drag_out_title");
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click_and_drag());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::accesskit::Role::Button,
+                        !view.busy,
+                        drag_label.clone(),
+                    )
+                });
+                let fill = if resp.hovered() || resp.dragged() {
+                    palette.panel
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                let fg = if resp.hovered() || resp.dragged() {
+                    palette.accent
+                } else {
+                    palette.muted
+                };
+                ui.painter()
+                    .rect_filled(rect, egui::CornerRadius::same(7), fill);
+                design::paint(ui, "export", rect.center(), Vec2::splat(15.0), fg);
+                if !view.busy {
+                    if resp.drag_started() {
+                        view.drag_out_origin = ui.input(|i| i.pointer.interact_pos());
+                        view.drag_out_triggered = false;
+                    }
+                    if resp.dragged() && !view.drag_out_triggered {
+                        if let (Some(origin), Some(curr)) =
+                            (view.drag_out_origin, ui.input(|i| i.pointer.interact_pos()))
+                        {
+                            if origin.distance(curr) >= 6.0 {
+                                view.drag_out_triggered = true;
+                                commands.push(PreviewCommand::DragOut);
+                            }
+                        }
+                    }
+                    if !ui.input(|i| i.pointer.primary_down()) {
+                        view.drag_out_origin = None;
+                        view.drag_out_triggered = false;
+                    }
+                }
+                resp.on_hover_text(drag_tip)
+                    .on_hover_cursor(egui::CursorIcon::Grab);
             }
             if ui
                 .add_enabled(!view.busy, |ui: &mut Ui| {

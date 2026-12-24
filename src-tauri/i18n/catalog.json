@@ -4702,5 +4702,193 @@
   "settings.pin.text_size_hint": {
     "zh-CN": "通过剪贴板创建文本贴图时的默认文字大小。",
     "en": "Default font size for clipboard text pins."
+  },
+  "error.capture.quick_save_dir_missing": {
+    "zh-CN": "默认保存目录不可用：{path}。请在导出设置中重新选择目录，或使用另存为。",
+    "en": "Default save folder is unavailable: {path}. Pick another folder in Export settings or use Save As."
+  },
+  "error.capture.copy_file_failed": {
+    "zh-CN": "无法以文件形式写入剪贴板。",
+    "en": "Could not copy image as a file to the clipboard."
+  },
+  "error.capture.copy_file_wayland_unsupported": {
+    "zh-CN": "当前 Wayland 会话不支持复制为文件，请使用快速保存。",
+    "en": "Copy as file is unavailable in this Wayland session. Use Quick Save instead."
+  },
+  "error.capture.drag_out_failed": {
+    "zh-CN": "无法开始文件拖出，请改用复制为文件或快速保存。",
+    "en": "Could not start file drag. Use Copy as File or Quick Save instead."
+  },
+  "toast.copied_file": {
+    "zh-CN": "已复制为文件。",
+    "en": "Copied as file."
+  },
+  "toast.quick_saved": {
+    "zh-CN": "已快速保存。",
+    "en": "Quick saved."
+  },
+  "toast.drag_out_unsupported": {
+    "zh-CN": "当前桌面环境不支持原生拖出，请使用复制为文件或快速保存。",
+    "en": "Native drag-out is unavailable here. Use Copy as File or Quick Save."
+  },
+  "selection.action.quick_save": {
+    "zh-CN": "快速保存",
+    "en": "Quick save"
+  },
+  "preview.action.quick_save": {
+    "zh-CN": "快存",
+    "en": "Quick save"
+  },
+  "preview.action.quick_save_title": {
+    "zh-CN": "按默认目录快速保存（Ctrl+Shift+S）",
+    "en": "Quick save to default folder (Ctrl/Cmd+Shift+S)"
+  },
+  "preview.action.copy_file": {
+    "zh-CN": "复制为文件",
+    "en": "Copy as file"
+  },
+  "preview.action.copy_file_title": {
+    "zh-CN": "复制为文件，可直接贴入应用或文件夹",
+    "en": "Copy as a file to paste into apps or file managers"
+  },
+  "preview.action.drag_out": {
+    "zh-CN": "拖出文件",
+    "en": "Drag file out"
+  },
+  "preview.action.drag_out_title": {
+    "zh-CN": "按住拖动，将图片作为文件拖到其它应用",
+    "en": "Drag to drop this image as a file into another app"
+  },
+  "preview.note.copied_file": {
+    "zh-CN": "已复制为文件，可直接贴入。",
+    "en": "Copied as file."
+  },
+  "pin.toolbar.drag_out": {
+    "zh-CN": "拖出文件",
+    "en": "Drag file"
+  },
+  "pin.toolbar.drag_out_title": {
+    "zh-CN": "按住拖动，将贴图作为文件拖到其它应用",
+    "en": "Drag to drop this pin as a file into another app"
+  },
+  "pin.menu.copy_file": {
+    "zh-CN": "复制为文件",
+    "en": "Copy as file"
+  },
+  "pin.menu.quick_save": {
+    "zh-CN": "快速保存",
+    "en": "Quick save"
+  },
+  "history.detail.quick_save": {
+    "zh-CN": "快速保存",
+    "en": "Quick save"
+  },
+  "history.detail.copy_file": {
+    "zh-CN": "复制为文件",
+    "en": "Copy as file"
+  },
+  "history.detail.drag_out": {
+    "zh-CN": "按住拖出文件",
+    "en": "Drag file out"
+  },
+  "history.detail.drag_out_title": {
+    "zh-CN": "按住并拖动到外部应用或文件夹",
+    "en": "Press and drag into an external app or folder"
+  },
+  "quick_access.thumb_hint": {
+    "zh-CN": "点击打开预览，按住可拖出文件",
+    "en": "Click to open preview, or drag to drop as a file"
+  },
+  "quick_access.action.drag_out": {
+    "zh-CN": "拖出文件",
+    "en": "Drag file out"
+  },
+  "quick_access.action.copy": {
+    "zh-CN": "复制图片",
+    "en": "Copy image"
+  },
+  "quick_access.action.copy_file": {
+    "zh-CN": "复制为文件",
+    "en": "Copy as file"
+  },
+  "quick_access.action.quick_save": {
+    "zh-CN": "快速保存",
+    "en": "Quick save"
+  },
+  "quick_access.action.pin": {
+    "zh-CN": "贴图",
+    "en": "Pin"
+  },
+  "quick_access.action.edit": {
+    "zh-CN": "预览",
+    "en": "Preview"
+  },
+  "quick_access.action.preview": {
+    "zh-CN": "打开预览窗口标注",
+    "en": "Open in preview to annotate"
+  },
+  "quick_access.action.dismiss": {
+    "zh-CN": "关闭条目",
+    "en": "Dismiss card"
+  },
+  "settings.export.workflow_title": {
+    "zh-CN": "截后快捷动作与浮窗",
+    "en": "Post-capture actions and overlay"
+  },
+  "settings.export.auto_save_label": {
+    "zh-CN": "截后自动保存",
+    "en": "Auto-save after capture"
+  },
+  "settings.export.auto_save_hint": {
+    "zh-CN": "完成截图后按默认目录和文件名模板自动静默保存。",
+    "en": "Automatically save captures silently to the default folder using your template."
+  },
+  "settings.export.auto_copy_label": {
+    "zh-CN": "截后自动复制",
+    "en": "Auto-copy after capture"
+  },
+  "settings.export.auto_copy_hint": {
+    "zh-CN": "完成截图进入预览或直出时自动写入剪贴板。",
+    "en": "Automatically copy captures to the clipboard on completion."
+  },
+  "settings.quick_access.enabled_label": {
+    "zh-CN": "截后显示边角快捷浮窗",
+    "en": "Show Quick Access corner overlay"
+  },
+  "settings.quick_access.enabled_hint": {
+    "zh-CN": "快捷复制、保存或全屏截图后在屏幕边角显示不切换前台窗口的缩略图浮窗，支持拖出与快捷处理。",
+    "en": "Show a non-focus-stealing corner thumbnail after quick captures for instant drag-out, save, pin, or preview."
+  },
+  "settings.quick_access.corner_label": {
+    "zh-CN": "浮窗位置",
+    "en": "Overlay corner"
+  },
+  "settings.quick_access.corner_hint": {
+    "zh-CN": "选择边角快捷浮窗在当前显示器工作区的显示位置。",
+    "en": "Choose which corner of the active display work area shows Quick Access cards."
+  },
+  "settings.quick_access.corner.top_left": {
+    "zh-CN": "左上角",
+    "en": "Top left"
+  },
+  "settings.quick_access.corner.top_right": {
+    "zh-CN": "右上角",
+    "en": "Top right"
+  },
+  "settings.quick_access.corner.bottom_left": {
+    "zh-CN": "左下角",
+    "en": "Bottom left"
+  },
+  "settings.quick_access.corner.bottom_right": {
+    "zh-CN": "右下角",
+    "en": "Bottom right"
+  },
+  "settings.quick_access.duration_label": {
+    "zh-CN": "浮窗停留时间",
+    "en": "Overlay duration"
+  },
+  "settings.quick_access.duration_hint": {
+    "zh-CN": "浮窗自动隐藏前的停留秒数；鼠标悬停期间暂停倒计时。",
+    "en": "Seconds before a card auto-dismisses. Hovering pauses the countdown."
   }
 }

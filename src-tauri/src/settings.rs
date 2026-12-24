@@ -223,6 +223,12 @@ pub struct ExportSettings {
     pub apply_beautify: bool,
     /// 预览保存是否套用文件名模板。默认关闭。
     pub use_filename_template: bool,
+    /// 截后自动保存（按默认导出目录与模板静默落盘，默认关闭）。
+    #[serde(default)]
+    pub auto_save: bool,
+    /// 截后自动复制（完成截图时自动写入剪贴板，默认关闭）。
+    #[serde(default)]
+    pub auto_copy: bool,
 }
 
 impl Default for ExportSettings {
@@ -235,6 +241,8 @@ impl Default for ExportSettings {
             filename_template: String::new(),
             apply_beautify: false,
             use_filename_template: false,
+            auto_save: false,
+            auto_copy: false,
         }
     }
 }
@@ -258,6 +266,69 @@ impl ExportSettings {
         let dir = self.last_dir.as_deref()?;
         let path = std::path::Path::new(dir);
         path.is_dir().then_some(path)
+    }
+}
+
+/// 角落快捷浮窗停留时长合法范围（秒）。
+pub const MIN_QUICK_ACCESS_SECONDS: u32 = 3;
+pub const MAX_QUICK_ACCESS_SECONDS: u32 = 30;
+pub const DEFAULT_QUICK_ACCESS_SECONDS: u32 = 8;
+
+/// 截后角落快捷浮窗停靠角落（R2）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickAccessCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
+
+impl QuickAccessCorner {
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+}
+
+/// 截后角落快捷浮窗配置（R2）：默认关闭，不抢前台焦点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuickAccessSettings {
+    pub enabled: bool,
+    pub corner: QuickAccessCorner,
+    pub duration_secs: u32,
+}
+
+impl Default for QuickAccessSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            corner: QuickAccessCorner::BottomRight,
+            duration_secs: DEFAULT_QUICK_ACCESS_SECONDS,
+        }
+    }
+}
+
+impl QuickAccessSettings {
+    pub fn sanitized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            corner: self.corner,
+            duration_secs: self
+                .duration_secs
+                .clamp(MIN_QUICK_ACCESS_SECONDS, MAX_QUICK_ACCESS_SECONDS),
+        }
+    }
+
+    pub fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(
+            self.duration_secs
+                .clamp(MIN_QUICK_ACCESS_SECONDS, MAX_QUICK_ACCESS_SECONDS),
+        ))
     }
 }
 
@@ -458,6 +529,8 @@ pub struct StoredSettings {
     #[serde(default)]
     pub export: ExportSettings,
     #[serde(default)]
+    pub quick_access: QuickAccessSettings,
+    #[serde(default)]
     pub pin: PinSettings,
     #[serde(default)]
     pub update: UpdateSettings,
@@ -498,6 +571,7 @@ impl StoredSettings {
             capture: self.capture.sanitized(),
             history: self.history.sanitized(),
             export: self.export.sanitized(),
+            quick_access: self.quick_access.sanitized(),
             recording: self.recording.sanitized(),
             last_region: self.last_region.and_then(LastRegion::sanitized),
             language: sanitize_language(&self.language),
@@ -607,6 +681,7 @@ pub struct SessionState {
     pub capture: Mutex<CaptureSettings>,
     pub history: Mutex<HistorySettings>,
     pub export: Mutex<ExportSettings>,
+    pub quick_access: Mutex<QuickAccessSettings>,
     pub pin: Mutex<PinSettings>,
     pub update: Mutex<UpdateSettings>,
     pub recording: Mutex<RecordingSettings>,
@@ -634,6 +709,7 @@ impl SessionState {
             capture: Mutex::new(stored.capture.sanitized()),
             history: Mutex::new(stored.history.sanitized()),
             export: Mutex::new(stored.export.sanitized()),
+            quick_access: Mutex::new(stored.quick_access.sanitized()),
             pin: Mutex::new(stored.pin),
             update: Mutex::new(stored.update),
             recording: Mutex::new(recording),
@@ -883,6 +959,7 @@ fn stored_from_state(state: &SessionState) -> StoredSettings {
         capture: *lock(&state.capture),
         history: *lock(&state.history),
         export: lock(&state.export).clone(),
+        quick_access: *lock(&state.quick_access),
         pin: *lock(&state.pin),
         update: *lock(&state.update),
         recording: *lock(&state.recording),
@@ -985,6 +1062,13 @@ mod tests {
                 filename_template: "shot_{mode}_{seq}".into(),
                 apply_beautify: true,
                 use_filename_template: true,
+                auto_save: true,
+                auto_copy: true,
+            },
+            quick_access: QuickAccessSettings {
+                enabled: true,
+                corner: QuickAccessCorner::TopRight,
+                duration_secs: 12,
             },
             pin: PinSettings {
                 restore: true,
@@ -1017,8 +1101,15 @@ mod tests {
         };
         save_to_path(&path, &stored).unwrap();
         let text = fs::read_to_string(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(!text.contains("autostart"));
-        assert!(!text.contains("autoCopy"));
+        assert!(
+            parsed["capture"].get("autoCopy").is_none(),
+            "legacy capture.autoCopy must remain removed"
+        );
+        assert_eq!(parsed["export"]["autoCopy"], serde_json::json!(true));
+        assert_eq!(parsed["export"]["autoSave"], serde_json::json!(true));
+        assert_eq!(parsed["quickAccess"]["enabled"], serde_json::json!(true));
         assert!(!text.contains("finishAction"));
         // R9:旧功能开关与标注工具开关不再进入持久化结构。
         assert!(!text.contains("\"features\""));
@@ -1546,6 +1637,8 @@ mod tests {
             filename_template: "  a\nb  ".into(),
             apply_beautify: true,
             use_filename_template: true,
+            auto_save: false,
+            auto_copy: false,
         }
         .sanitized();
         assert_eq!(blank.last_dir, None);
@@ -2070,5 +2163,35 @@ mod tests {
             .fps,
             Some(15)
         );
+    }
+
+    #[test]
+    fn quick_access_and_auto_export_default_off_and_sanitize_bounds() {
+        let legacy: StoredSettings = serde_json::from_str(r#"{"export":{"lastFormat":"webp"}}"#)
+            .expect("legacy json parses cleanly");
+        assert!(!legacy.export.auto_save);
+        assert!(!legacy.export.auto_copy);
+        assert!(!legacy.quick_access.enabled);
+        assert_eq!(legacy.quick_access.corner, QuickAccessCorner::BottomRight);
+        assert_eq!(
+            legacy.quick_access.duration_secs,
+            DEFAULT_QUICK_ACCESS_SECONDS
+        );
+
+        let clamped_low = QuickAccessSettings {
+            enabled: true,
+            corner: QuickAccessCorner::TopLeft,
+            duration_secs: 0,
+        }
+        .sanitized();
+        assert_eq!(clamped_low.duration_secs, MIN_QUICK_ACCESS_SECONDS);
+
+        let clamped_high = QuickAccessSettings {
+            enabled: true,
+            corner: QuickAccessCorner::TopRight,
+            duration_secs: 999,
+        }
+        .sanitized();
+        assert_eq!(clamped_high.duration_secs, MAX_QUICK_ACCESS_SECONDS);
     }
 }

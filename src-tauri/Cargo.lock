@@ -954,6 +954,7 @@ dependencies = [
  "webp",
  "wgpu",
  "windows",
+ "windows-core",
  "winit",
  "winreg",
  "x11rb",

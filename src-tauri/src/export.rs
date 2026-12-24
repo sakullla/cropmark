@@ -189,6 +189,108 @@ fn uniquify_suggested_name(directory: Option<&Path>, file_name: &str) -> String 
         .unwrap_or_else(|| file_name.to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickSaveOutcome {
+    pub path: PathBuf,
+    pub name: String,
+    pub format: ExportFormat,
+}
+
+/// 确定一键快存的目标目录：
+/// - 若用户显式配置了 `export.last_dir`，要求该目录必须真实存在，否则返回明确错误
+///   （不静默改写到未知位置，调用方可提示切换目录或退回另存为）。
+/// - 未配置默认目录时回退到系统图片目录（缺省回退桌面或应用数据目录下的 `captures`）。
+pub fn resolve_quick_save_dir(export: &crate::settings::ExportSettings) -> Result<PathBuf, String> {
+    if let Some(configured) = export
+        .last_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+    {
+        let dir = PathBuf::from(configured);
+        if dir.is_dir() {
+            return Ok(dir);
+        }
+        return Err(i18n::tp(
+            "error.capture.quick_save_dir_missing",
+            &[("path", &dir.display().to_string())],
+        ));
+    }
+    default_quick_save_dir()
+}
+
+fn default_quick_save_dir() -> Result<PathBuf, String> {
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+    {
+        for candidate in [home.join("Pictures"), home.join("Desktop")] {
+            if candidate.is_dir() {
+                return Ok(candidate);
+            }
+        }
+    }
+    let fallback = crate::context::get()
+        .map(|ctx| ctx.paths.data_dir.join("captures"))
+        .unwrap_or_else(|| crate::paths::AppPaths::platform().data_dir.join("captures"));
+    std::fs::create_dir_all(&fallback).map_err(|error| save_error(&fallback, &error))?;
+    Ok(fallback)
+}
+
+/// 一键快存（R2）：按默认目录 + 格式/质量 + 文件名模板自动避重名静默写盘，不弹出保存框。
+pub fn quick_save_frame(
+    frame: Frame,
+    export: &crate::settings::ExportSettings,
+    mode: Option<CaptureMode>,
+    apply_beautify: bool,
+) -> Result<QuickSaveOutcome, String> {
+    let dir = resolve_quick_save_dir(export)?;
+    quick_save_frame_to_dir(frame, export, mode, apply_beautify, &dir)
+}
+
+/// 指定目录的一键快存核心实现（自动避重名，便于单元测试与可控调用）。
+pub fn quick_save_frame_to_dir(
+    frame: Frame,
+    export: &crate::settings::ExportSettings,
+    mode: Option<CaptureMode>,
+    apply_beautify: bool,
+    dir: &Path,
+) -> Result<QuickSaveOutcome, String> {
+    if !dir.is_dir() {
+        return Err(i18n::tp(
+            "error.capture.quick_save_dir_missing",
+            &[("path", &dir.display().to_string())],
+        ));
+    }
+    let format = export.last_format;
+    let ext = format.extension();
+    let suggested = if export.use_filename_template {
+        let mode_token = mode.map(capture_mode_token).unwrap_or("region");
+        filename_template::suggest_with(
+            Some(dir),
+            true,
+            &export.filename_template,
+            &NameParts::now(mode_token),
+            ext,
+        )
+    } else {
+        default_capture_file_name(ext)
+    };
+    let path = filename_template::unique_path(&dir.join(suggested));
+    let output = if apply_beautify {
+        compose_output(frame, export)?
+    } else {
+        frame
+    };
+    write_export(&path, &output, format, export.quality.value())?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| default_capture_file_name(ext));
+    Ok(QuickSaveOutcome { path, name, format })
+}
+
 /// 用户输入路径 → 实际保存路径与格式(R3):已知扩展名以用户输入为准
 /// (`jpg`/`jpeg` 都是 JPEG);缺失或未知扩展名回退上次格式并补全规范
 /// 后缀,避免写出扩展名与内容不符的文件。
@@ -497,5 +599,75 @@ mod tests {
             .chunks_exact(4)
             .any(|px| px[0] > 180 && px[1] < 90);
         assert!(hit);
+    }
+
+    #[test]
+    fn write_export_overwrites_existing_file_without_renaming() {
+        let dir = std::env::temp_dir().join(format!("cropmark-overwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("same.png");
+
+        let first = solid(8, 8, [10, 20, 30, 255]);
+        write_export(&target, &first, ExportFormat::Png, 90).unwrap();
+        let second = solid(8, 8, [220, 40, 10, 255]);
+        write_export(&target, &second, ExportFormat::Png, 90).unwrap();
+
+        let decoded = decode_png(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(&decoded.rgba[0..4], &[220, 40, 10, 255]);
+        assert!(
+            !dir.join("same (1).png").exists(),
+            "explicit overwrite must not create a (1) sibling"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_save_frame_writes_with_template_and_avoids_collisions() {
+        let dir = std::env::temp_dir().join(format!("cropmark-quicksave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let export = crate::settings::ExportSettings {
+            last_format: ExportFormat::Png,
+            last_dir: Some(dir.to_string_lossy().into_owned()),
+            use_filename_template: true,
+            filename_template: "shot_{mode}".into(),
+            ..Default::default()
+        };
+        let first = quick_save_frame(
+            solid(12, 8, [1, 2, 3, 255]),
+            &export,
+            Some(CaptureMode::Window),
+            false,
+        )
+        .unwrap();
+        assert_eq!(first.name, "shot_window.png");
+        assert!(first.path.is_file());
+
+        let second = quick_save_frame(
+            solid(12, 8, [4, 5, 6, 255]),
+            &export,
+            Some(CaptureMode::Window),
+            false,
+        )
+        .unwrap();
+        assert_ne!(second.path, first.path);
+        assert!(second.path.is_file());
+        assert!(second.name.starts_with("shot_window"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_save_reports_missing_configured_directory() {
+        let missing = std::env::temp_dir()
+            .join(format!("cropmark-missing-dir-{}", std::process::id()))
+            .join("does-not-exist");
+        let export = crate::settings::ExportSettings {
+            last_dir: Some(missing.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let err = quick_save_frame(solid(4, 4, [0, 0, 0, 255]), &export, None, false).unwrap_err();
+        assert!(!err.trim().is_empty());
     }
 }

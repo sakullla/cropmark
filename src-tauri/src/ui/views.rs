@@ -20,6 +20,7 @@ use super::hub::{self, HubOutcome, HubPinAction, HubTab, HubView};
 use super::icons::{Icon, IconCache};
 use super::pin::{self as pin_view, PinCommand, PinMenuOutcome, PinMenuView, PinOutcome, PinView};
 use super::preview::{self as preview_view, PreviewCommand, PreviewOutcome, PreviewView};
+use super::quick_access::{QuickAccessCommand, QuickAccessOutcome, QuickAccessView};
 use super::record::border::{self as record_border, BorderView};
 use super::record::{self as record_view, RecordCommand, RecordOutcome, RecordView};
 use super::scroll::{self as scroll_view, ScrollCommand, ScrollOutcome, ScrollView};
@@ -49,6 +50,7 @@ pub enum ViewRequest {
     Preview(Vec<PreviewCommand>),
     Scroll(Vec<ScrollCommand>),
     Record(Vec<RecordCommand>),
+    QuickAccess(Vec<QuickAccessCommand>),
     ToastAction(super::toast::ToastAction),
     RetryCapture(crate::capture::error::RetryRequest),
     OpenSystemPermissions,
@@ -165,6 +167,7 @@ pub fn icon_for(key: WindowKey) -> Icon {
         | WindowKey::RecordControl
         | WindowKey::RecordOverlay => Icon::Capture,
         WindowKey::Toast
+        | WindowKey::QuickAccess
         | WindowKey::CaptureDelay
         | WindowKey::CaptureError
         | WindowKey::PinMenu
@@ -210,6 +213,7 @@ pub enum WindowView {
     History(HistoryView),
     Guide(GuideView),
     Toast(ToastView),
+    QuickAccess(QuickAccessView),
     Delay(DelayView),
     Error(ErrorView),
     Pin(PinView),
@@ -236,6 +240,7 @@ impl WindowView {
             WindowKey::History => Self::History(HistoryView::new(settings)),
             WindowKey::Guide => Self::Guide(GuideView::new(settings.clone())),
             WindowKey::Toast => Self::Toast(ToastView::new()),
+            WindowKey::QuickAccess => Self::QuickAccess(QuickAccessView::new(settings.quick_access)),
             WindowKey::CaptureDelay => Self::Delay(DelayView::new()),
             WindowKey::CaptureError => Self::Error(ErrorView::new()),
             WindowKey::PinMenu => Self::PinMenu(PinMenuView::empty(crate::pin::native_options(
@@ -280,6 +285,7 @@ impl WindowView {
             )),
             Self::Preview(view) => view.sync(settings),
             Self::Record(view) => view.set_settings(settings.recording),
+            Self::QuickAccess(view) => view.sync(settings.quick_access),
             Self::Scroll(_) | Self::RecordBorder(_) => {}
             // 提示窗口的文案每帧从 i18n 解析，不需要快照；主题由 egui 上下文提供。
             Self::Toast(_) | Self::Delay(_) | Self::Error(_) => {}
@@ -294,6 +300,7 @@ impl WindowView {
             Self::History(view) => view.take_dirty(),
             Self::Guide(view) => std::mem::take(&mut view.dirty),
             Self::Toast(view) => view.take_dirty(),
+            Self::QuickAccess(view) => view.take_dirty(),
             Self::Delay(view) => view.take_dirty(),
             Self::Error(view) => view.take_dirty(),
             Self::Pin(view) => view.take_dirty(),
@@ -331,6 +338,13 @@ impl WindowView {
     pub fn toast(&mut self) -> Option<&mut ToastView> {
         match self {
             Self::Toast(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn quick_access(&mut self) -> Option<&mut QuickAccessView> {
+        match self {
+            Self::QuickAccess(view) => Some(view),
             _ => None,
         }
     }
@@ -442,6 +456,11 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
             ToastOutcome::None => None,
             ToastOutcome::Hide => Some(ViewRequest::Close(WindowKey::Toast)),
             ToastOutcome::Action(action) => Some(ViewRequest::ToastAction(action)),
+        },
+        WindowView::QuickAccess(view) => match view.ui(root, Instant::now()) {
+            QuickAccessOutcome::None => None,
+            QuickAccessOutcome::Commands(commands) => Some(ViewRequest::QuickAccess(commands)),
+            QuickAccessOutcome::Close => Some(ViewRequest::Close(WindowKey::QuickAccess)),
         },
         WindowView::Delay(view) => match view.ui(root, Instant::now()) {
             DelayOutcome::None => None,
@@ -771,6 +790,10 @@ mod tests {
         assert!(matches!(
             WindowView::new(WindowKey::Toast, &settings, theme),
             WindowView::Toast(_)
+        ));
+        assert!(matches!(
+            WindowView::new(WindowKey::QuickAccess, &settings, theme),
+            WindowView::QuickAccess(_)
         ));
         assert!(matches!(
             WindowView::new(WindowKey::CaptureDelay, &settings, theme),
