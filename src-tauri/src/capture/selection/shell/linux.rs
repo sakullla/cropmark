@@ -3068,8 +3068,8 @@ mod tests {
         assert_eq!(map.logical_key(14), Some(LogicalKey::CopyColor));
         // 15:第 0 列 NoSymbol 回退到第 1 列(大写 C 同样是取字键)。
         assert_eq!(map.logical_key(15), Some(LogicalKey::CopyColor));
-        // 16:'D' 不在引擎语义内;17-21:数字小键盘的 Enter/方向键与主键盘同义。
-        assert_eq!(map.logical_key(16), None);
+        // 16:'D' 为选区吸管快捷键;17-21:数字小键盘的 Enter/方向键与主键盘同义。
+        assert_eq!(map.logical_key(16), Some(LogicalKey::ToggleEyedropper));
         assert_eq!(map.logical_key(17), Some(LogicalKey::Enter));
         assert_eq!(map.logical_key(18), Some(LogicalKey::ArrowLeft));
         assert_eq!(map.logical_key(19), Some(LogicalKey::ArrowUp));
@@ -3146,7 +3146,7 @@ mod tests {
             Some(LogicalKey::Tool(AnnotationTool::Arrow))
         );
         assert_eq!(map.logical_key(23), Some(LogicalKey::Mode(ToolMode::Blur)));
-        assert_eq!(map.logical_key(24), None);
+        assert_eq!(map.logical_key(24), Some(LogicalKey::ToggleEyedropper));
     }
 
     #[test]

@@ -95,6 +95,8 @@ pub struct ScrollView {
     dirty: bool,
     #[cfg(test)]
     test_lang: Option<i18n::Language>,
+    #[cfg(test)]
+    auto_scroll_support_override: Option<(bool, Option<&'static str>)>,
 }
 
 impl Default for ScrollView {
@@ -114,6 +116,8 @@ impl Default for ScrollView {
             dirty: true,
             #[cfg(test)]
             test_lang: None,
+            #[cfg(test)]
+            auto_scroll_support_override: None,
         }
     }
 }
@@ -149,8 +153,17 @@ impl ScrollView {
         if let Some(status) = status.as_ref() {
             self.axis = status.axis;
             self.auto_scroll = scroll::auto_scroll_enabled();
-            self.auto_scroll_supported = scroll::auto_scroll_supported();
-            self.auto_scroll_notice = scroll::auto_scroll_fallback_notice();
+            #[cfg(test)]
+            let support_override = self.auto_scroll_support_override;
+            #[cfg(not(test))]
+            let support_override: Option<(bool, Option<&'static str>)> = None;
+            if let Some((supported, notice)) = support_override {
+                self.auto_scroll_supported = supported;
+                self.auto_scroll_notice = notice;
+            } else {
+                self.auto_scroll_supported = scroll::auto_scroll_supported();
+                self.auto_scroll_notice = scroll::auto_scroll_fallback_notice();
+            }
             self.auto_finish = scroll::auto_finish_enabled();
             // 首次拿到状态即说明控制窗已经能显示方向与动作，允许核心开始计时。
             if self.status.is_none() {
@@ -186,6 +199,7 @@ impl ScrollView {
         supported: bool,
         notice: Option<&'static str>,
     ) {
+        self.auto_scroll_support_override = Some((supported, notice));
         self.auto_scroll_supported = supported;
         self.auto_scroll_notice = notice;
         self.dirty = true;

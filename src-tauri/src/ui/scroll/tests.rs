@@ -242,6 +242,7 @@ fn english_scroll_hud_fits_within_320x232_without_horizontal_overflow() {
     ] {
         let mut view = ScrollView::new();
         view.set_test_language(Language::En);
+        view.set_auto_scroll_support_for_test(true, None);
         view.apply_status(Some(status(
             state_name,
             axis,
@@ -377,6 +378,7 @@ fn scroll_horizontal_preview_thumbnail_hugs_height_and_keeps_hint_visible() {
 
     let mut view = ScrollView::new();
     view.set_test_language(Language::En);
+    view.set_auto_scroll_support_for_test(true, None);
     view.apply_status(Some(status(
         "running",
         CaptureAxis::Vertical,

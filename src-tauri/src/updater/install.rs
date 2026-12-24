@@ -560,7 +560,8 @@ mod tests {
             r#"{{
                 "version": "99.0.0",
                 "platforms": {{
-                    "darwin-aarch64-app": {{"signature": "sig", "url": "{MAC_URL}"}}
+                    "darwin-aarch64-app": {{"signature": "sig", "url": "{MAC_URL}"}},
+                    "darwin-x86_64-app": {{"signature": "sig", "url": "{MAC_URL}"}}
                 }}
             }}"#
         );

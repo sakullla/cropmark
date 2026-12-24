@@ -323,7 +323,18 @@ pub fn export_trimmed_recording(
     target: &Path,
     options: RecordExportOptions,
     cancel: &AtomicBool,
+    on_progress: impl FnMut(f32),
+) -> Result<RecordExportOutcome, RecordExportError> {
+    export_trimmed_recording_inner(output, target, options, cancel, on_progress, |_| {})
+}
+
+fn export_trimmed_recording_inner(
+    output: &RecordingOutput,
+    target: &Path,
+    options: RecordExportOptions,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(f32),
+    mut on_temp_created: impl FnMut(&Path),
 ) -> Result<RecordExportOutcome, RecordExportError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(RecordExportError::Cancelled);
@@ -393,6 +404,7 @@ pub fn export_trimmed_recording(
     let mut enc = encoder::open(&reencode_config, reencode_region)
         .map_err(|err| RecordExportError::Failed(err.user_message()))?;
     let temp_encoded = enc.temp_path().to_path_buf();
+    on_temp_created(&temp_encoded);
     temp_cleanup.0 = Some(temp_encoded.clone());
 
     let mut pushed = 0u64;
@@ -751,43 +763,33 @@ mod tests {
         assert!(!cancelled_target.exists());
         assert!(temp_path.exists(), "original temp recording must stay intact after cancel");
 
-        // 1b) 编码中途（推完第 1 帧后）取消：不残留中途编码的临时文件且保留原录像。
-        let before_mid_cancel: std::collections::HashSet<PathBuf> = fs::read_dir(std::env::temp_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("cropmark-recording-") && n.ends_with(".mp4"))
-            })
-            .collect();
+        // 1b) 编码中途（推完第 1 帧后）取消：直接观察本次编码生成的临时文件，确认中途存在且取消后立即清理，
+        // 避免受并发测试在公共 temp 目录写文件干扰。
         let mid_cancel = AtomicBool::new(false);
         let mid_target = dir.join("mid-cancelled.mp4");
+        let mut mid_temp_encoded: Option<PathBuf> = None;
         assert_eq!(
-            export_trimmed_recording(&output, &mid_target, opts, &mid_cancel, |_| {
-                mid_cancel.store(true, Ordering::Relaxed);
-            }),
+            export_trimmed_recording_inner(
+                &output,
+                &mid_target,
+                opts,
+                &mid_cancel,
+                |_| {
+                    mid_cancel.store(true, Ordering::Relaxed);
+                },
+                |temp| {
+                    mid_temp_encoded = Some(temp.to_path_buf());
+                },
+            ),
             Err(RecordExportError::Cancelled)
         );
         assert!(!mid_target.exists());
         assert!(temp_path.exists(), "original temp recording must remain after mid-stream cancel");
-        let after_mid_cancel: std::collections::HashSet<PathBuf> = fs::read_dir(std::env::temp_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("cropmark-recording-") && n.ends_with(".mp4"))
-            })
-            .collect();
-        assert_eq!(
-            after_mid_cancel.difference(&before_mid_cancel).count(),
-            0,
-            "mid-stream cancel must not leak temporary encoded mp4 files"
+        let leaked_temp = mid_temp_encoded.expect("reencode should create a temporary file");
+        assert!(
+            !leaked_temp.exists(),
+            "mid-stream cancel must delete temporary encoded mp4 file: {}",
+            leaked_temp.display()
         );
 
         // 2) 正常裁剪 [100ms, 500ms) 并缩放到 50% (40x30) 导出
