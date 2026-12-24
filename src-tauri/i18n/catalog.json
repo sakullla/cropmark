@@ -3148,8 +3148,8 @@
     "en": "Copy"
   },
   "pin.toolbar.save_title": {
-    "zh-CN": "保存 PNG",
-    "en": "Save PNG"
+    "zh-CN": "保存图片",
+    "en": "Save image"
   },
   "pin.toolbar.save": {
     "zh-CN": "保存",
@@ -3204,8 +3204,8 @@
     "en": "Copy text"
   },
   "pin.menu.save": {
-    "zh-CN": "保存 PNG…",
-    "en": "Save PNG…"
+    "zh-CN": "保存图片…",
+    "en": "Save image…"
   },
   "pin.menu.rotate": {
     "zh-CN": "顺时针旋转 90°",
@@ -4638,6 +4638,10 @@
   "hub.pins.show": {
     "zh-CN": "显示",
     "en": "Show"
+  },
+  "hub.drop_to_pin": {
+    "zh-CN": "松开以贴图",
+    "en": "Drop image to pin"
   },
   "settings.pin.double_click_label": {
     "zh-CN": "双击贴图动作",

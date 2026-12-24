@@ -1812,10 +1812,14 @@ pub(crate) fn native_reset_zoom(label: &str) -> Result<Vec<NativePin>, String> {
         Ok(group_targets(slots, slot))
     })?;
     let reset = with_store(|slots| {
+        let mut changed = Vec::new();
         for &slot in &targets {
             let Some(entry) = slots[slot].as_mut() else {
                 continue;
             };
+            if entry.locked {
+                continue;
+            }
             let (base_pos, base_size) = if entry.collapsed {
                 entry.collapsed = false;
                 let pos = entry.expanded_position.take().unwrap_or(entry.position);
@@ -1837,8 +1841,9 @@ pub(crate) fn native_reset_zoom(label: &str) -> Result<Vec<NativePin>, String> {
                 center.0 - entry.window_width / 2.0,
                 center.1 - entry.window_height / 2.0,
             );
+            changed.push(slot);
         }
-        targets
+        changed
             .iter()
             .filter_map(|&slot| native_from(slots, slot))
             .collect::<Vec<_>>()
@@ -3234,6 +3239,35 @@ mod tests {
         assert_eq!(cleared.len(), 2);
         assert!(!native_pin(first.label()).unwrap().state.click_through);
         assert!(!has_click_through());
+        close_all_for_test();
+    }
+
+    #[test]
+    fn native_reset_zoom_skips_locked_pins_including_group_members() {
+        let _guard = native_test_guard();
+        let first = open_native(1);
+        let second = open_native(2);
+        native_join_group(first.label(), 1).unwrap();
+        native_join_group(second.label(), 1).unwrap();
+        // 先一起放大，再锁定 first。
+        native_zoom_pin(first.label(), true, None).unwrap();
+        let zoomed_first = native_pin(first.label()).unwrap();
+        let zoomed_second = native_pin(second.label()).unwrap();
+        assert!(zoomed_first.state.window_width > zoomed_first.state.logical_width);
+        assert!(zoomed_second.state.window_width > zoomed_second.state.logical_width);
+
+        native_toggle_lock(first.label()).unwrap();
+        // 对锁定贴图直接重置缩放 -> 不得改动已锁定的 first，同组未锁定的 second 可正常重置。
+        let reset = native_reset_zoom(first.label()).unwrap();
+        assert_eq!(reset.len(), 1);
+        assert_eq!(reset[0].label(), second.label());
+
+        let after_first = native_pin(first.label()).unwrap();
+        assert!((after_first.state.window_width - zoomed_first.state.window_width).abs() < 1e-6);
+        assert!((after_first.position.0 - zoomed_first.position.0).abs() < 1e-6);
+
+        let after_second = native_pin(second.label()).unwrap();
+        assert!((after_second.state.window_width - after_second.state.logical_width).abs() < 1e-6);
         close_all_for_test();
     }
 }

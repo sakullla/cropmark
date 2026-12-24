@@ -256,10 +256,17 @@ pub fn apply_transparent_window(window: &Window) {
 
 /// 窗口级原生透明度（仅用于表面不支持透明合成时的平台回退路径）。
 ///
-/// 返回 `true` 表示平台成功接管窗口级透明度；Windows DX12 透明交换链直接走 GPU 透明合成
-/// （避免 `WS_EX_LAYERED` 与 DX12 swapchain 冲突），返回 `false`。
+/// 返回 `true` 表示平台成功接管窗口级透明度；
+/// - Windows：当表面不支持透明合成（如回退至非 DX12 / GL 路径）且未启用
+///   `WS_EX_NOREDIRECTIONBITMAP` 时，回退为 `WS_EX_LAYERED` + `SetLayeredWindowAttributes(LWA_ALPHA)`；
+/// - macOS：`NSWindow::setAlphaValue`；
+/// - Linux X11：EWMH `_NET_WM_WINDOW_OPACITY`。
 pub fn set_window_opacity(window: &Window, opacity: f32) -> bool {
     let clamped = opacity.clamp(crate::pin::MIN_OPACITY, 1.0);
+    #[cfg(target_os = "windows")]
+    {
+        win32::set_window_opacity(window, clamped)
+    }
     #[cfg(target_os = "macos")]
     {
         macos::set_window_opacity(window, clamped)
@@ -268,7 +275,7 @@ pub fn set_window_opacity(window: &Window, opacity: f32) -> bool {
     {
         linux::set_window_opacity(window, clamped)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (window, clamped);
         false
@@ -289,7 +296,7 @@ pub fn apply_pin_effects(window: &Window) {
 
 #[cfg(target_os = "windows")]
 mod win32 {
-    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Foundation::{COLORREF, HWND, POINT};
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMNCRP_ENABLED, DWMWA_NCRENDERING_POLICY,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
@@ -298,7 +305,9 @@ mod win32 {
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, SetWindowDisplayAffinity, WINDOW_DISPLAY_AFFINITY,
+        GetCursorPos, GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+        SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA, WINDOW_DISPLAY_AFFINITY, WS_EX_LAYERED,
+        WS_EX_NOREDIRECTIONBITMAP,
     };
     use winit::event_loop::ActiveEventLoop;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -382,6 +391,38 @@ mod win32 {
         fn DwmExtendFrameIntoClientArea(hwnd: HWND, p_mar_inset: *const Margins) -> i32;
     }
 
+    pub fn set_window_opacity(window: &Window, opacity: f32) -> bool {
+        let Ok(handle) = window.window_handle() else {
+            return false;
+        };
+        let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+            return false;
+        };
+        let hwnd = HWND(raw.hwnd.get() as *mut _);
+        // SAFETY: hwnd 来自存活中的 winit 窗口句柄；WS_EX_NOREDIRECTIONBITMAP 与 WS_EX_LAYERED
+        // 在 Win32 中互斥，先检查扩展样式再设置 LWA_ALPHA，避免破坏 DirectComposition 窗口。
+        unsafe {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let ex_bits = ex_style as u32;
+            if (ex_bits & WS_EX_NOREDIRECTIONBITMAP.0) != 0 {
+                return false;
+            }
+            let alpha = (opacity.clamp(crate::pin::MIN_OPACITY, 1.0) * 255.0)
+                .round()
+                .clamp(1.0, 255.0) as u8;
+            if alpha == 255 {
+                if (ex_bits & WS_EX_LAYERED.0) != 0 {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                }
+                return true;
+            }
+            if (ex_bits & WS_EX_LAYERED.0) == 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_LAYERED.0 as isize));
+            }
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA).is_ok()
+        }
+    }
+
     pub fn apply_pin_shadow(window: &Window) {
         let Ok(handle) = window.window_handle() else {
             return;
@@ -391,7 +432,13 @@ mod win32 {
         };
         let hwnd = HWND(raw.hwnd.get() as *mut _);
         // SAFETY: hwnd 来自存活中的 winit 窗口句柄，传给 DWM 属性只读写该窗口非客户区渲染参数。
+        // DirectComposition 透明窗（WS_EX_NOREDIRECTIONBITMAP）不套用 DwmExtendFrameIntoClientArea
+        // 或小圆角裁切，避免在透明圆角浮层/半透明贴图边缘引入方底或玻璃残边。
         unsafe {
+            let ex_bits = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_bits & WS_EX_NOREDIRECTIONBITMAP.0) != 0 {
+                return;
+            }
             let policy = DWMNCRP_ENABLED;
             let _ = DwmSetWindowAttribute(
                 hwnd,

@@ -119,6 +119,7 @@ pub struct HubView {
     pub active_pins: Vec<HubPinSummary>,
     pub has_closed_pins: bool,
     pub pins_panel_open: bool,
+    pub hovered_file_drop: bool,
     pub tray_available: bool,
     guide_shown: bool,
     had_keyboard_focus: bool,
@@ -146,6 +147,7 @@ impl HubView {
             active_pins: Vec::new(),
             has_closed_pins: false,
             pins_panel_open: false,
+            hovered_file_drop: false,
             tray_available,
             guide_shown: initial_tab == HubTab::Guide,
             had_keyboard_focus: false,
@@ -174,10 +176,18 @@ impl HubView {
             active_pins: Vec::new(),
             has_closed_pins: false,
             pins_panel_open: false,
+            hovered_file_drop: false,
             tray_available,
             guide_shown: initial_tab == HubTab::Guide,
             had_keyboard_focus: false,
             dirty: true,
+        }
+    }
+
+    pub fn set_hovered_file_drop(&mut self, hovering: bool) {
+        if self.hovered_file_drop != hovering {
+            self.hovered_file_drop = hovering;
+            self.dirty = true;
         }
     }
 
@@ -387,6 +397,41 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
 
     let wants_keyboard_after = root.ctx().egui_wants_keyboard_input();
     view.had_keyboard_focus = wants_keyboard_after;
+
+    if view.hovered_file_drop {
+        let screen = root.ctx().content_rect();
+        egui::Area::new(egui::Id::unique("cropmark-hub-drop-overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .interactable(false)
+            .show(root.ctx(), |ui| {
+                ui.set_min_size(screen.size());
+                let painter = ui.painter();
+                painter.rect_filled(screen, 0.0, palette.accent.gamma_multiply(0.08));
+                painter.rect_stroke(
+                    screen.shrink(8.0),
+                    12.0,
+                    Stroke::new(2.0, palette.accent),
+                    egui::StrokeKind::Inside,
+                );
+                let pill_size = Vec2::new(220.0, 44.0);
+                let pill_rect = egui::Rect::from_center_size(screen.center(), pill_size);
+                painter.rect_filled(pill_rect, 22.0, palette.elevated);
+                painter.rect_stroke(
+                    pill_rect,
+                    22.0,
+                    Stroke::new(1.5, palette.accent),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    pill_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    i18n::t("hub.drop_to_pin"),
+                    egui::FontId::proportional(14.0),
+                    palette.ink,
+                );
+            });
+    }
 
     if launch != HubOutcome::None {
         return launch;
@@ -1454,5 +1499,19 @@ mod tests {
             .state()
             .1
             .contains(&HubOutcome::PinAction(HubPinAction::RestoreLastClosed)));
+    }
+
+    #[test]
+    fn hovered_file_drop_flag_toggles_dirty_and_renders_cleanly() {
+        let mut hub = test_hub(HubTab::History, true);
+        let _ = hub.take_dirty();
+        hub.set_hovered_file_drop(true);
+        assert!(hub.hovered_file_drop);
+        assert!(hub.take_dirty());
+        let mut harness = build_harness(hub, [960.0, 640.0]);
+        harness.run();
+        harness.check_accessibility();
+        harness.state_mut().0.set_hovered_file_drop(false);
+        assert!(!harness.state().0.hovered_file_drop);
     }
 }

@@ -304,7 +304,11 @@ fn platform_clipboard_file_paths() -> Vec<PathBuf> {
         let Some(url) = NSURL::URLWithString(&url_str) else {
             continue;
         };
-        if let Some(path) = url.path() {
+        if let Some(path) = url
+            .filePathURL()
+            .and_then(|resolved| resolved.path())
+            .or_else(|| url.path())
+        {
             paths.push(PathBuf::from(path.to_string()));
         }
     }

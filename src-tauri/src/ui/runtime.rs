@@ -220,7 +220,10 @@ enum PreviewJob {
         close_after: bool,
     },
     Save(Result<Option<PreviewSaveOutcome>, String>),
-    Pin(Result<crate::pin::NativePin, String>),
+    Pin {
+        result: Result<crate::pin::NativePin, String>,
+        physical_scale: Option<f64>,
+    },
     UpdatePin {
         label: String,
         result: Result<(), String>,
@@ -259,6 +262,10 @@ enum PinJob {
         label: String,
         result: Result<Option<PinSaveOutcome>, String>,
     },
+    DroppedFile {
+        result: Result<(crate::pin::NativePin, bool), String>,
+        physical_scale: Option<f64>,
+    },
 }
 
 /// 录屏异步保存后台任务结果（文件对话框 + 原子移动不在 UI 线程阻塞）。
@@ -293,7 +300,10 @@ enum HistoryJob {
         payload: Box<crate::history::HistoryListPayload>,
         status_key: Option<&'static str>,
     },
-    OpenPin(Result<crate::pin::NativePin, String>),
+    OpenPin {
+        result: Result<crate::pin::NativePin, String>,
+        physical_scale: Option<f64>,
+    },
     OpenPreview(Result<(), String>),
 }
 
@@ -478,6 +488,29 @@ fn close_pin_menu_on_blur(was_focused: bool, has_focus: bool) -> bool {
 /// 判断贴图窗口当前逻辑尺寸是否偏离核心权威几何（任一轴超过 1.5px 需回正 OS 窗口尺寸）。
 fn pin_size_needs_correction(expected: (f64, f64), actual: (f64, f64)) -> bool {
     (expected.0 - actual.0).abs() > 1.5 || (expected.1 - actual.1).abs() > 1.5
+}
+
+/// 判定当前是否所有非截屏隐藏的存活贴图都已被用户隐藏（含一键隐藏、按组隐藏与逐条隐藏）。
+fn effective_pins_hidden(
+    pins_user_hidden: bool,
+    keys: impl IntoIterator<Item = WindowKey>,
+    hidden_pins: &BTreeSet<WindowKey>,
+    capture_hidden: &HashSet<WindowKey>,
+) -> bool {
+    if pins_user_hidden {
+        return true;
+    }
+    let mut saw_non_capture_pin = false;
+    for key in keys {
+        if !matches!(key, WindowKey::Pin(_)) || capture_hidden.contains(&key) {
+            continue;
+        }
+        saw_non_capture_pin = true;
+        if !hidden_pins.contains(&key) {
+            return false;
+        }
+    }
+    saw_non_capture_pin
 }
 
 /// 规划用户主动「隐藏/显示全部贴图」动作，与截屏前自动隐藏集 `capture_hidden` 严格隔离：
@@ -924,7 +957,7 @@ impl NativeApp {
         state.click_through = crate::pin::has_click_through();
         state.has_closed_pins = crate::pin::has_closed_pins();
         state.pin_count = crate::pin::native_pin_count();
-        state.pins_hidden = self.pins_user_hidden;
+        state.pins_hidden = self.effective_pins_hidden();
         state.known_update = self.known_update.clone();
         menu::set_state(state.clone());
         state
@@ -987,7 +1020,7 @@ impl NativeApp {
         state.click_through = crate::pin::has_click_through();
         state.has_closed_pins = crate::pin::has_closed_pins();
         state.pin_count = crate::pin::native_pin_count();
-        state.pins_hidden = self.pins_user_hidden;
+        state.pins_hidden = self.effective_pins_hidden();
         state.known_update = self.known_update.clone();
         menu::set_state(state.clone());
         let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
@@ -1260,19 +1293,31 @@ impl NativeApp {
             }
         }
         #[cfg(windows)]
-        {
+        let use_no_redirection = {
             use winit::platform::windows::WindowAttributesExtWindows;
             attributes = attributes.with_skip_taskbar(spec.skip_taskbar);
-        }
+            // Windows DX12 使用 DirectComposition Visual 交换链呈现透明窗口；
+            // 禁用 GDI 重定向位图可避免圆角浮层与半透明贴图出现黑角或 GDI 残影。
+            // 若已回退到非 DX12 后端（如 GL），保持重定向位图以兼容 WGL 与 WS_EX_LAYERED。
+            let enable = spec.transparent
+                && self
+                    .gpu
+                    .as_ref()
+                    .is_none_or(|gpu| gpu.adapter.get_info().backend == wgpu::Backend::Dx12);
+            if enable {
+                attributes = attributes.with_no_redirection_bitmap(true);
+            }
+            enable
+        };
         #[cfg(not(windows))]
         {
             // Linux X11 的任务栏隐藏走 EWMH，winit 创建属性没有对应接口；
             // 窗口创建后由 `window_effects` 应用（贴图统一走 apply_pin_effects）。
         }
 
-        let window = Arc::new(
+        let mut window = Arc::new(
             event_loop
-                .create_window(attributes)
+                .create_window(attributes.clone())
                 .map_err(|error| NativeError(format!("创建窗口 {} 失败: {error}", key.label())))?,
         );
         #[cfg(not(windows))]
@@ -1301,12 +1346,50 @@ impl NativeApp {
         };
         let renderer = match self.gpu.as_ref() {
             Some(gpu) => WindowRenderer::new(gpu, window.clone(), &init, spec.transparent)?,
-            None => {
-                let (renderer, gpu) =
-                    WindowRenderer::create_first(window.clone(), &init, spec.transparent)?;
-                self.gpu = Some(gpu);
-                renderer
-            }
+            None => match WindowRenderer::create_first(window.clone(), &init, spec.transparent) {
+                Ok((renderer, gpu)) => {
+                    #[cfg(windows)]
+                    let (renderer, gpu) = if use_no_redirection
+                        && gpu.adapter.get_info().backend != wgpu::Backend::Dx12
+                    {
+                        // 首窗是透明窗且最终回退到非 DX12（如 GL）：重建无 WS_EX_NOREDIRECTIONBITMAP
+                        // 的隐藏窗口，确保 WGL 呈现与 WS_EX_LAYERED 透明回退均可用。
+                        use winit::platform::windows::WindowAttributesExtWindows;
+                        drop(renderer);
+                        let fallback_attrs = attributes.with_no_redirection_bitmap(false);
+                        window = Arc::new(event_loop.create_window(fallback_attrs).map_err(
+                            |error| NativeError(format!("创建窗口 {} 失败: {error}", key.label())),
+                        )?);
+                        let renderer =
+                            WindowRenderer::new(&gpu, window.clone(), &init, spec.transparent)?;
+                        (renderer, gpu)
+                    } else {
+                        (renderer, gpu)
+                    };
+                    self.gpu = Some(gpu);
+                    renderer
+                }
+                Err(first_err) => {
+                    #[cfg(windows)]
+                    if use_no_redirection {
+                        use winit::platform::windows::WindowAttributesExtWindows;
+                        let fallback_attrs = attributes.with_no_redirection_bitmap(false);
+                        window = Arc::new(event_loop.create_window(fallback_attrs).map_err(
+                            |error| NativeError(format!("创建窗口 {} 失败: {error}", key.label())),
+                        )?);
+                        let (renderer, gpu) =
+                            WindowRenderer::create_first(window.clone(), &init, spec.transparent)?;
+                        self.gpu = Some(gpu);
+                        renderer
+                    } else {
+                        return Err(first_err);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        return Err(first_err);
+                    }
+                }
+            },
         };
         self.renderers.insert(key, renderer);
 
@@ -1565,6 +1648,14 @@ impl NativeApp {
 
     /// 把核心几何应用到窗口：位置 + 逻辑尺寸。缩放/旋转/缩略图/锁定/编组联动共用。
     fn apply_pin_geometry(&self, pin: &crate::pin::NativePin) {
+        self.apply_pin_geometry_with_scale(pin, None);
+    }
+
+    fn apply_pin_geometry_with_scale(
+        &self,
+        pin: &crate::pin::NativePin,
+        physical_scale: Option<f64>,
+    ) {
         let Some(key) = WindowKey::from_label(pin.label()) else {
             return;
         };
@@ -1577,7 +1668,9 @@ impl NativeApp {
         window.set_min_inner_size(Some(LogicalSize::new(min_width, min_height)));
         #[cfg(not(target_os = "macos"))]
         {
-            let scale = window.scale_factor().max(f64::EPSILON);
+            let scale = physical_scale
+                .unwrap_or_else(|| window.scale_factor())
+                .max(f64::EPSILON);
             let ((px, py), (pw, ph)) = window_effects::logical_to_physical_rect(
                 pin.position,
                 (pin.state.window_width, pin.state.window_height),
@@ -1588,6 +1681,7 @@ impl NativeApp {
         }
         #[cfg(target_os = "macos")]
         {
+            let _ = physical_scale;
             window.set_outer_position(LogicalPosition::new(pin.position.0, pin.position.1));
             let _ = window.request_inner_size(LogicalSize::new(
                 pin.state.window_width,
@@ -1627,7 +1721,7 @@ impl NativeApp {
             },
         );
         let result = if self.renderers.contains_key(&key) {
-            self.apply_pin_geometry(&pin);
+            self.apply_pin_geometry_with_scale(&pin, physical_scale);
             self.seed_pin_view(key);
             self.sync_pin_window_opacity(pin.label());
             self.reveal_window(event_loop, key);
@@ -1817,6 +1911,44 @@ impl NativeApp {
             }
             Err(message) => self.show_pin_toast(message, super::toast::ToastTone::Warning),
         }
+    }
+
+    /// R5: 将拖入主中心的本地图片文件在后台解码并按真实光标位置生成贴图（超 8K 安全降采样）。
+    fn pin_from_dropped_file(&mut self, event_loop: &ActiveEventLoop, path: std::path::PathBuf) {
+        if !crate::clipboard::read::is_supported_image_path(&path) {
+            self.show_pin_toast(
+                i18n::t("clipboard.hint.unsupported"),
+                super::toast::ToastTone::Warning,
+            );
+            return;
+        }
+        let target = self.resolve_pin_cursor_target(event_loop);
+        let cursor = target.cursor;
+        let work = target.work;
+        let physical_scale = target.physical_scale;
+        let jobs = self.pin_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let result = match crate::host::spawn_blocking(move || {
+                crate::clipboard::read::load_image_file(&path).and_then(|(frame, downsampled)| {
+                    crate::pin::native_open_pin(frame, None, cursor, work)
+                        .map(|pin| (pin, downsampled))
+                })
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(()) => Err(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_pin_job(
+                &jobs,
+                &proxy,
+                PinJob::DroppedFile {
+                    result,
+                    physical_scale,
+                },
+            );
+        });
     }
 
     /// 静默抓取后的贴图：读取会话保留帧（含 TTL 校验）后按实时光标位置建窗；失败只提示。
@@ -3154,6 +3286,7 @@ impl NativeApp {
                         self.hidden_pins.contains(&key) || self.pins_user_hidden;
                     self.set_pin_window_hidden(key, !currently_hidden);
                     self.sync_hub_pins();
+                    self.refresh_tray_click_through();
                 }
             }
             HubPinAction::ExitClickThrough(label) => {
@@ -3350,6 +3483,7 @@ impl NativeApp {
                         }
                     }
                     self.sync_hub_pins();
+                    self.refresh_tray_click_through();
                 }
             }
             PinCommand::Ungroup => match crate::pin::native_ungroup_pin(label) {
@@ -3699,6 +3833,7 @@ impl NativeApp {
         let target = self.resolve_pin_cursor_target(event_loop);
         let cursor = target.cursor;
         let work = target.work;
+        let physical_scale = target.physical_scale;
         let Some((generation, annotations, _)) = self.begin_preview_export_job() else {
             return;
         };
@@ -3714,7 +3849,15 @@ impl NativeApp {
                 .map_err(|error| error.user_message())
                 .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
                 .and_then(|rendered| crate::pin::native_open_pin(rendered, None, cursor, work));
-                Self::push_preview_job(&queue, &proxy, generation, PreviewJob::Pin(result));
+                Self::push_preview_job(
+                    &queue,
+                    &proxy,
+                    generation,
+                    PreviewJob::Pin {
+                        result,
+                        physical_scale,
+                    },
+                );
             });
         if spawned.is_err() {
             if let Some(view) = self.preview_view() {
@@ -4130,12 +4273,19 @@ impl NativeApp {
                         Err(message) => self.preview_error(message),
                     }
                 }
-                PreviewJob::Pin(result) => {
+                PreviewJob::Pin {
+                    result,
+                    physical_scale,
+                } => {
                     if let Some(view) = self.preview_view() {
                         view.set_busy(false);
                     }
                     match result {
-                        Ok(pin) => match self.open_pin_window(event_loop, pin) {
+                        Ok(pin) => match self.open_pin_window_with_scale(
+                            event_loop,
+                            pin,
+                            physical_scale,
+                        ) {
                             Ok(()) => self.preview_note("preview.note.pinned"),
                             Err(error) => self.preview_error(error.to_string()),
                         },
@@ -4522,8 +4672,8 @@ impl NativeApp {
         });
     }
 
-    /// 取回贴图异步复制与保存结果：更新导出记忆、发射带 `RevealFile` 的 Toast 与贴图内提示。
-    fn poll_pin_jobs(&mut self) {
+    /// 取回贴图异步复制、保存与拖入文件贴图结果：更新导出记忆、发射带 `RevealFile` 的 Toast 与贴图内提示。
+    fn poll_pin_jobs(&mut self, event_loop: &ActiveEventLoop) {
         let jobs = self
             .pin_jobs
             .lock()
@@ -4567,6 +4717,39 @@ impl NativeApp {
                     Err(error) => {
                         self.pin_note(&label, error.clone(), true);
                         self.show_pin_toast(error, super::toast::ToastTone::Danger);
+                    }
+                },
+                PinJob::DroppedFile {
+                    result,
+                    physical_scale,
+                } => match result {
+                    Ok((pin, downsampled)) => {
+                        if let Err(error) =
+                            self.open_pin_window_with_scale(event_loop, pin, physical_scale)
+                        {
+                            log::error!("dropped image pin window failed: {error}");
+                            self.show_pin_toast(
+                                i18n::tp(
+                                    "error.pin.window_create",
+                                    &[("error", &error.to_string())],
+                                ),
+                                super::toast::ToastTone::Danger,
+                            );
+                        } else if downsampled {
+                            self.show_pin_toast(
+                                i18n::tp(
+                                    "clipboard.hint.downsampled",
+                                    &[(
+                                        "side",
+                                        &crate::clipboard::read::MAX_IMAGE_FILE_SIDE.to_string(),
+                                    )],
+                                ),
+                                super::toast::ToastTone::Info,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        self.show_pin_toast(error, super::toast::ToastTone::Warning);
                     }
                 },
             }
@@ -4684,6 +4867,15 @@ impl NativeApp {
         self.refresh_tray_click_through();
     }
 
+    fn effective_pins_hidden(&self) -> bool {
+        effective_pins_hidden(
+            self.pins_user_hidden,
+            self.renderers.keys().copied(),
+            &self.hidden_pins,
+            &self.capture_hidden_pins,
+        )
+    }
+
     /// 一键隐藏/显示全部贴图（R4）：仅切换用户可见态，与截屏前自动隐藏 `capture_hidden_pins` 严格分离，
     /// 保留 `STORE` 与持久化记录。
     fn toggle_all_pins_visibility(&mut self, event_loop: &ActiveEventLoop) {
@@ -4695,8 +4887,9 @@ impl NativeApp {
             self.refresh_tray_click_through();
             return;
         }
+        let currently_hidden = self.effective_pins_hidden();
         let (next_hidden, targets) = plan_toggle_all_pins(
-            self.pins_user_hidden,
+            currently_hidden,
             self.renderers.keys().copied(),
             &self.capture_hidden_pins,
         );
@@ -4815,7 +5008,7 @@ impl NativeApp {
         state.click_through = crate::pin::has_click_through();
         state.has_closed_pins = crate::pin::has_closed_pins();
         state.pin_count = crate::pin::native_pin_count();
-        state.pins_hidden = self.pins_user_hidden;
+        state.pins_hidden = self.effective_pins_hidden();
         state.known_update = self.known_update.clone();
         menu::set_state(state.clone());
         let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
@@ -4893,9 +5086,14 @@ impl NativeApp {
                         self.set_history_status(key);
                     }
                 }
-                HistoryJob::OpenPin(result) => match result {
+                HistoryJob::OpenPin {
+                    result,
+                    physical_scale,
+                } => match result {
                     Ok(pin) => {
-                        if let Err(error) = self.open_pin_window(event_loop, pin) {
+                        if let Err(error) =
+                            self.open_pin_window_with_scale(event_loop, pin, physical_scale)
+                        {
                             log::error!("history pin window failed: {error}");
                             self.set_history_error(i18n::tp(
                                 "error.pin.window_create",
@@ -4982,6 +5180,7 @@ impl NativeApp {
         let target = self.resolve_pin_cursor_target(event_loop);
         let cursor = target.cursor;
         let work = target.work;
+        let physical_scale = target.physical_scale;
         let export_settings = self.settings.export.clone();
         for command in commands {
             let dir = dir.clone();
@@ -5079,7 +5278,14 @@ impl NativeApp {
                             Ok(outcome) => outcome,
                             Err(()) => Err(i18n::t("error.capture.thread_failed")),
                         };
-                        Self::push_history_job(&jobs, &proxy, HistoryJob::OpenPin(result));
+                        Self::push_history_job(
+                            &jobs,
+                            &proxy,
+                            HistoryJob::OpenPin {
+                                result,
+                                physical_scale,
+                            },
+                        );
                     });
                 }
                 HistoryCommand::Reedit { id } => {
@@ -5452,7 +5658,7 @@ impl NativeApp {
             UiCommand::Task(task) => {
                 task();
                 self.poll_settings_jobs();
-                self.poll_pin_jobs();
+                self.poll_pin_jobs(event_loop);
                 self.poll_record_jobs(event_loop);
                 self.poll_preview_jobs(event_loop);
                 self.poll_history_jobs(event_loop);
@@ -6079,6 +6285,34 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                     self.clamp_pins(event_loop);
                 }
             }
+            WindowEvent::HoveredFile(path) => {
+                if key == WindowKey::Hub && crate::clipboard::read::is_supported_image_path(&path) {
+                    if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub)
+                    {
+                        hub.set_hovered_file_drop(true);
+                    }
+                    self.request_redraw(WindowKey::Hub);
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if key == WindowKey::Hub {
+                    if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub)
+                    {
+                        hub.set_hovered_file_drop(false);
+                    }
+                    self.request_redraw(WindowKey::Hub);
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                if key == WindowKey::Hub {
+                    if let Some(hub) = self.views.get_mut(&WindowKey::Hub).and_then(WindowView::hub)
+                    {
+                        hub.set_hovered_file_drop(false);
+                    }
+                    self.request_redraw(WindowKey::Hub);
+                    self.pin_from_dropped_file(event_loop, path);
+                }
+            }
             WindowEvent::ThemeChanged(theme) => {
                 if self.theme.mode == ThemeMode::System {
                     self.system_dark = theme == winit::window::Theme::Dark;
@@ -6225,7 +6459,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
             }
             NativeEvent::RedrawAll => {
                 self.poll_settings_jobs();
-                self.poll_pin_jobs();
+                self.poll_pin_jobs(event_loop);
                 self.poll_record_jobs(event_loop);
                 self.poll_preview_jobs(event_loop);
                 self.poll_history_jobs(event_loop);
@@ -6237,7 +6471,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // 事件循环醒来时的兜底：宿主也可能通过 `run_on_ui` 以外的路径投递。
         self.poll_settings_jobs();
-        self.poll_pin_jobs();
+        self.poll_pin_jobs(event_loop);
         self.poll_record_jobs(event_loop);
         self.poll_preview_jobs(event_loop);
         self.poll_history_jobs(event_loop);
@@ -6363,7 +6597,11 @@ fn pick_alpha_mode(
     supported: &[wgpu::CompositeAlphaMode],
 ) -> wgpu::CompositeAlphaMode {
     if !transparent {
-        return wgpu::CompositeAlphaMode::Auto;
+        return if supported.contains(&wgpu::CompositeAlphaMode::Opaque) {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            wgpu::CompositeAlphaMode::Auto
+        };
     }
     if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
         wgpu::CompositeAlphaMode::PreMultiplied
@@ -6375,20 +6613,31 @@ fn pick_alpha_mode(
 }
 
 impl GpuShared {
-    #[cfg(test)]
-    fn instance_descriptor() -> wgpu::InstanceDescriptor {
+    fn instance_descriptor_for(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        if cfg!(target_os = "windows") {
-            // Windows 优先 DX12，绝不默认触发 Vulkan（避免部分 Intel 驱动 igvk64.dll 崩溃）。
-            descriptor.backends = wgpu::Backends::DX12;
+        descriptor.backends = backends;
+        if cfg!(target_os = "windows") && backends.contains(wgpu::Backends::DX12) {
+            // Windows DX12 启用 DirectComposition Visual 交换链（DxgiFromVisual），
+            // 让透明圆角浮层与半透明贴图支持 PreMultiplied 合成，同时保持不透明窗口的 Opaque 模式。
+            descriptor.backend_options.dx12.presentation_system =
+                wgpu::Dx12SwapchainKind::DxgiFromVisual;
         }
         descriptor
     }
 
+    #[cfg(test)]
+    fn instance_descriptor() -> wgpu::InstanceDescriptor {
+        let backends = if cfg!(target_os = "windows") {
+            // Windows 优先 DX12，绝不默认触发 Vulkan（避免部分 Intel 驱动 igvk64.dll 崩溃）。
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::all()
+        };
+        Self::instance_descriptor_for(backends)
+    }
+
     fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = backends;
-        wgpu::Instance::new(descriptor)
+        wgpu::Instance::new(Self::instance_descriptor_for(backends))
     }
 
     fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), NativeError> {
@@ -6722,7 +6971,7 @@ impl WindowRenderer {
     }
 
     fn clear_color(&self, background: egui::Color32) -> wgpu::Color {
-        if self.transparent {
+        if self.supports_surface_alpha() {
             return wgpu::Color::TRANSPARENT;
         }
         let clear = if self.config.format.is_srgb() {
@@ -7260,9 +7509,13 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_ui_initializes_only_dx12() {
-        let backends = GpuShared::instance_descriptor().backends;
-        assert_eq!(backends, wgpu::Backends::DX12);
-        assert!(wgpu::Instance::enabled_backend_features().contains(backends));
+        let descriptor = GpuShared::instance_descriptor();
+        assert_eq!(descriptor.backends, wgpu::Backends::DX12);
+        assert_eq!(
+            descriptor.backend_options.dx12.presentation_system,
+            wgpu::Dx12SwapchainKind::DxgiFromVisual
+        );
+        assert!(wgpu::Instance::enabled_backend_features().contains(descriptor.backends));
     }
 
     #[test]
@@ -8144,6 +8397,41 @@ mod tests {
             PostMultiplied
         );
         assert_eq!(pick_alpha_mode(true, &[Opaque]), Auto);
+        assert_eq!(
+            pick_alpha_mode(false, &[Auto, Opaque, PreMultiplied]),
+            Opaque
+        );
         assert_eq!(pick_alpha_mode(false, &[PreMultiplied, PostMultiplied]), Auto);
+    }
+
+    #[test]
+    fn effective_pins_hidden_treats_individually_or_group_hidden_all_pins_as_hidden() {
+        let keys = [WindowKey::Pin(1), WindowKey::Pin(2), WindowKey::Hub];
+        let mut hidden_pins = BTreeSet::new();
+        let mut capture_hidden = HashSet::new();
+
+        // 均可见 -> false，点击「隐藏全部」应执行隐藏。
+        assert!(!effective_pins_hidden(false, keys, &hidden_pins, &capture_hidden));
+
+        // 仅隐藏单张 -> false，仍有一张可见。
+        hidden_pins.insert(WindowKey::Pin(1));
+        assert!(!effective_pins_hidden(false, keys, &hidden_pins, &capture_hidden));
+
+        // 全部贴图均经单条/按组隐藏 -> true，点击主中心「显示全部」应一次全部显示。
+        hidden_pins.insert(WindowKey::Pin(2));
+        assert!(effective_pins_hidden(false, keys, &hidden_pins, &capture_hidden));
+        let (next_hidden, targets) = plan_toggle_all_pins(
+            effective_pins_hidden(false, keys, &hidden_pins, &capture_hidden),
+            keys,
+            &capture_hidden,
+        );
+        assert!(!next_hidden);
+        assert_eq!(targets, vec![WindowKey::Pin(1), WindowKey::Pin(2)]);
+
+        // 截屏自动隐藏的贴图与用户隐藏严格隔离：仅在 capture_hidden 中不算用户隐藏。
+        hidden_pins.clear();
+        capture_hidden.insert(WindowKey::Pin(1));
+        capture_hidden.insert(WindowKey::Pin(2));
+        assert!(!effective_pins_hidden(false, keys, &hidden_pins, &capture_hidden));
     }
 }

@@ -1027,3 +1027,69 @@ fn auto_pixel_mode_switches_to_nearest_at_or_above_200_percent() {
     let manual = PinView::new(pin, options());
     assert!(!manual.effective_nearest());
 }
+
+#[test]
+fn locked_pin_blocks_plus_minus_zero_shortcuts_without_showing_zoom_badge() {
+    let mut pin = state();
+    pin.locked = true;
+    pin.window_width = 300.0;
+    pin.window_height = 180.0;
+    let mut harness = harness(pin, options());
+    harness.run();
+
+    harness.key_press(egui::Key::Plus);
+    harness.key_press(egui::Key::Equals);
+    harness.key_press(egui::Key::Minus);
+    harness.key_press(egui::Key::Num0);
+    harness.run();
+
+    assert!(
+        !commands(&harness)
+            .iter()
+            .any(|c| matches!(c, PinCommand::Zoom { .. } | PinCommand::ResetZoom)),
+        "locked pin must ignore +/-/0 zoom shortcuts: {:?}",
+        commands(&harness)
+    );
+    assert!(
+        harness.state().0.badge_text().is_none(),
+        "locked pin must not show fake zoom badge"
+    );
+}
+
+#[test]
+fn pin_menu_at_360x480_switches_to_two_columns_and_exposes_window_actions_without_clipping() {
+    let mut pin = state();
+    pin.logical_width = 360.0;
+    pin.logical_height = 480.0;
+    pin.window_width = 360.0;
+    pin.window_height = 480.0;
+    let mut harness = harness_with_size(pin, options(), Vec2::new(360.0, 480.0));
+    harness.state_mut().0.set_pin_count(2);
+    harness.state_mut().0.open_menu();
+    harness.run_steps(2);
+
+    for key in [
+        "pin.menu.lock",
+        "pin.menu.click_through",
+        "pin.menu.group",
+        "pin.menu.close",
+    ] {
+        let label = i18n::t(key);
+        let node = harness.get_by_label(&label);
+        let rect = node.rect();
+        assert!(
+            rect.max.y <= 480.0 && rect.max.x <= 360.0 && rect.min.y >= 0.0,
+            "menu item {key} at {rect:?} must stay visible within 360x480 without clipping"
+        );
+    }
+
+    // 宽度不足以双列且高度不足以容纳单列全部分组时，应自动切独立 PinMenu 浮层。
+    assert!(needs_external_menu(Rect::from_min_size(
+        Pos2::ZERO,
+        Vec2::new(280.0, 480.0),
+    )));
+    assert!(!needs_external_menu(Rect::from_min_size(
+        Pos2::ZERO,
+        Vec2::new(360.0, 480.0),
+    )));
+}

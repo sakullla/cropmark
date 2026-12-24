@@ -46,7 +46,9 @@ const WHEEL_IDLE: Duration = Duration::from_millis(250);
 const ZOOM_STEP_FACTOR: f64 = 1.1;
 /// 贴图视口小于此阈值时右键/更多唤出独立浮层 `WindowKey::PinMenu`，避免菜单被压扁裁切。
 pub(crate) const EXTERNAL_MENU_MIN_WIDTH: f32 = 250.0;
-pub(crate) const EXTERNAL_MENU_MIN_HEIGHT: f32 = 340.0;
+pub(crate) const EXTERNAL_MENU_MIN_HEIGHT: f32 = 380.0;
+/// 无法切双列（宽度 < 300px）时单列菜单所需的最小高度。
+pub(crate) const EXTERNAL_MENU_SINGLE_COL_MIN_HEIGHT: f32 = 620.0;
 /// 独立右键菜单浮层默认宽度（逻辑像素）。
 pub(crate) const EXTERNAL_MENU_WIDTH: f32 = 256.0;
 /// 透明度档位，与旧壳 1 → 0.75 → 0.5 → 0.25 循环一致。
@@ -54,7 +56,10 @@ pub const OPACITY_STEPS: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
 
 /// 当前贴图视口是否过小、需要唤出独立菜单浮层 `WindowKey::PinMenu`。
 pub(crate) fn needs_external_menu(screen: Rect) -> bool {
-    screen.width() < EXTERNAL_MENU_MIN_WIDTH || screen.height() < EXTERNAL_MENU_MIN_HEIGHT
+    if screen.width() < EXTERNAL_MENU_MIN_WIDTH || screen.height() < EXTERNAL_MENU_MIN_HEIGHT {
+        return true;
+    }
+    screen.width() < 300.0 && screen.height() < EXTERNAL_MENU_SINGLE_COL_MIN_HEIGHT
 }
 
 /// 视图发给运行时的副作用。运行时负责窗口、剪贴板、导出与再标注。
@@ -745,6 +750,7 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
         commands.push(PinCommand::SetOpacity(next));
     }
     if !view.state.collapsed
+        && !view.state.locked
         && (root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Plus))
             || root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Equals)))
     {
@@ -756,6 +762,7 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
         });
     }
     if !view.state.collapsed
+        && !view.state.locked
         && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Minus))
     {
         let next = (view.zoom_percent() / ZOOM_STEP_FACTOR).round() as i32;
@@ -765,7 +772,9 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
             anchor: screen.size() * 0.5,
         });
     }
-    if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Num0)) {
+    if !view.state.locked
+        && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Num0))
+    {
         view.show_zoom_badge(100);
         commands.push(PinCommand::ResetZoom);
     }
@@ -1630,7 +1639,7 @@ fn toolbar_ui(
 
 fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> Rect {
     let screen = ui.ctx().content_rect();
-    let columns = screen.height() < 420.0 && screen.width() >= 300.0;
+    let columns = screen.height() < 640.0 && screen.width() >= 300.0;
     let width = (screen.width() - EDGE_MARGIN * 2.0 - 14.0)
         .clamp(70.0, if columns { 476.0 } else { 244.0 });
     let position = view.menu_pos.unwrap_or_else(|| {
@@ -1848,7 +1857,7 @@ fn transform_actions(
     menu_button(
         ui,
         &i18n::t("pin.menu.reset"),
-        !ctx.is_default_zoom,
+        !ctx.is_default_zoom && !ctx.state.locked,
         None,
         row_height,
         PinCommand::ResetZoom,
@@ -2054,7 +2063,7 @@ fn window_actions(
     // 选择性多组编组快捷胶囊（G1..G4）：可自由将不同贴图加入独立分组。
     if ctx.pin_count >= 2 || ctx.state.group.is_some() {
         let palette = Palette::from_ui(ui);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
             for num in 1..=4u32 {
                 let active = ctx.state.group_number == Some(num);
@@ -2072,7 +2081,7 @@ fn window_actions(
                             if active { palette.accent } else { palette.line },
                         ))
                         .corner_radius(CornerRadius::same(10))
-                        .min_size(Vec2::new(40.0, 22.0)),
+                        .min_size(Vec2::new(34.0, 22.0)),
                     )
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(i18n::tp(
