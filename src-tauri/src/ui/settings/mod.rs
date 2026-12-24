@@ -206,6 +206,8 @@ pub enum SettingsCommand {
     PruneHistory(u32),
     /// R8: 异步弹出系统文件夹选择器设置默认导出目录。
     PickExportDirectory,
+    /// R4: 异步弹出系统文件选择器挑选默认美化背景图片。
+    PickBeautifyImage,
     Open(crate::ui::window::WindowKey),
     /// 触发统一状态机检查更新。
     CheckUpdates,
@@ -253,6 +255,8 @@ pub struct SettingsView {
     tray_available: bool,
     pub dirty: bool,
     save_needed: bool,
+    /// 滑块拖动期间只更新内存态预览，待 `drag_stopped()` 再统一落盘（R9）。
+    pending_slider_save: bool,
     recording: Option<HotkeySlot>,
     held: Vec<String>,
     native_modifiers: Option<NativeModifiers>,
@@ -295,6 +299,7 @@ impl SettingsView {
             tray_available: true,
             dirty: false,
             save_needed: false,
+            pending_slider_save: false,
             recording: None,
             held: Vec::new(),
             native_modifiers: None,

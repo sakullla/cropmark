@@ -123,6 +123,16 @@ pub(crate) fn compose_output(
     beautify::compose_frame(frame, true, options).map_err(fail)
 }
 
+/// 贴图 / 更新贴图成品合成（R4）：先栅格化标注，开启美化时再套用同一 `compose_output`。
+pub(crate) fn compose_pin_frame(
+    frame: Frame,
+    annotations: &[Annotation],
+    export: &crate::settings::ExportSettings,
+) -> Result<Frame, String> {
+    let rendered = annotated_frame(frame, annotations)?;
+    compose_output(rendered, export)
+}
+
 /// 预览保存套用文件名模板;静默保存保持时间戳命名。两者都不覆盖已有文件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileNaming {
@@ -541,6 +551,7 @@ mod tests {
             padding: 6,
             radius: 4,
             shadow: false,
+            ..Default::default()
         };
         let out = crate::beautify::apply(&frame, &options).unwrap();
         assert!(out.width > frame.width && out.height > frame.height);
@@ -669,5 +680,28 @@ mod tests {
         };
         let err = quick_save_frame(solid(4, 4, [0, 0, 0, 255]), &export, None, false).unwrap_err();
         assert!(!err.trim().is_empty());
+    }
+
+    #[test]
+    fn compose_pin_frame_applies_beautify_when_enabled_and_preserves_raw_when_disabled() {
+        let frame = solid(24, 16, [10, 80, 200, 255]);
+        let mut export = crate::settings::ExportSettings {
+            apply_beautify: false,
+            beautify: crate::beautify::BeautifyOptions {
+                preset: "ink".into(),
+                padding: 10,
+                radius: 6,
+                shadow: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let raw_pin = compose_pin_frame(frame.clone(), &[], &export).unwrap();
+        assert_eq!((raw_pin.width, raw_pin.height), (24, 16));
+
+        export.apply_beautify = true;
+        let beautified_pin = compose_pin_frame(frame, &[], &export).unwrap();
+        assert_eq!((beautified_pin.width, beautified_pin.height), (44, 36));
+        assert_eq!(&beautified_pin.rgba[0..4], &[0x0B, 0x12, 0x20, 255]);
     }
 }

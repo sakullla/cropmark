@@ -9,6 +9,7 @@
 //! 记为托盘不可用并继续运行，不影响采集入口。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use crate::hotkeys::CaptureMode;
 use crate::i18n;
@@ -159,23 +160,55 @@ fn tray_tooltip(recording_active: bool) -> String {
     }
 }
 
+/// `NativeTray::refresh` 等值去重守卫（R9）：
+/// 仅当 `MenuState` 或界面语言真正变化时才重建原生托盘菜单，避免美化滑块、
+/// 标注默认值等无关设置变更反复触发操作系统托盘重建。
+struct TrayRefreshGate {
+    last: Mutex<Option<(MenuState, i18n::Language)>>,
+}
+
+impl TrayRefreshGate {
+    fn new(initial: Option<(MenuState, i18n::Language)>) -> Self {
+        Self {
+            last: Mutex::new(initial),
+        }
+    }
+
+    fn needs_refresh(&self, state: &MenuState, lang: i18n::Language) -> bool {
+        let guard = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        !matches!(guard.as_ref(), Some((prev_state, prev_lang)) if prev_state == state && *prev_lang == lang)
+    }
+
+    fn commit(&self, state: &MenuState, lang: i18n::Language) {
+        let mut guard = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((state.clone(), lang));
+    }
+}
+
 /// native 托盘。Windows/macOS 的 TrayIcon 是主线程对象，必须由事件循环
 /// 所在的线程持有；Linux 的 StatusNotifierItem 服务自带 D-Bus 线程。
 #[cfg(not(target_os = "linux"))]
 pub struct NativeTray {
     tray: tray_icon::TrayIcon,
     recording_icon: AtomicBool,
+    gate: TrayRefreshGate,
 }
 
 #[cfg(target_os = "linux")]
 pub struct NativeTray {
     tray: crate::system::tray_linux::LinuxTrayHandle,
+    gate: TrayRefreshGate,
 }
 
 #[cfg(not(target_os = "linux"))]
 impl NativeTray {
     /// 用同一份菜单模型重建内容，并同步录制态红点图标与左键行为偏好（R8）。
+    /// `MenuState` 与当前界面语言均未变化时直接跳过重建（R9）。
     pub fn refresh(&self, state: &MenuState) -> Result<(), String> {
+        let lang = i18n::current();
+        if !self.gate.needs_refresh(state, lang) {
+            return Ok(());
+        }
         let menu = native_menu(&menu::tray_menu(state))?;
         self.tray.set_menu(Some(Box::new(menu)));
         self.tray
@@ -192,15 +225,22 @@ impl NativeTray {
                 .tray
                 .set_tooltip(Some(tray_tooltip(state.recording_active)));
         }
+        self.gate.commit(state, lang);
         Ok(())
     }
 }
 
 #[cfg(target_os = "linux")]
 impl NativeTray {
-    /// 把新状态交给 StatusNotifierItem 服务线程；服务已停止时返回错误。
+    /// 把新状态交给 StatusNotifierItem 服务线程；状态与语言未变化时跳过重建（R9）。
     pub fn refresh(&self, state: &MenuState) -> Result<(), String> {
-        self.tray.refresh(state)
+        let lang = i18n::current();
+        if !self.gate.needs_refresh(state, lang) {
+            return Ok(());
+        }
+        self.tray.refresh(state)?;
+        self.gate.commit(state, lang);
+        Ok(())
     }
 }
 
@@ -217,7 +257,10 @@ pub fn install_native_guarded(state: &MenuState) -> Result<NativeTray, String> {
 #[cfg(target_os = "linux")]
 fn install_native(state: &MenuState) -> Result<NativeTray, String> {
     let tray = crate::system::tray_linux::install(state)?;
-    Ok(NativeTray { tray })
+    Ok(NativeTray {
+        tray,
+        gate: TrayRefreshGate::new(Some((state.clone(), i18n::current()))),
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -237,6 +280,7 @@ fn install_native(state: &MenuState) -> Result<NativeTray, String> {
     Ok(NativeTray {
         tray,
         recording_icon: AtomicBool::new(state.recording_active),
+        gate: TrayRefreshGate::new(Some((state.clone(), i18n::current()))),
     })
 }
 
@@ -602,5 +646,32 @@ mod tests {
             left_click_command(TrayLeftClickAction::Hub),
             Some(MenuCommand::OpenHub)
         );
+    }
+
+    #[test]
+    fn tray_refresh_gate_deduplicates_unrelated_settings_and_triggers_on_changes() {
+        let mut settings = crate::settings::StoredSettings::default();
+        let initial = MenuState::from_settings(&settings);
+        let gate = TrayRefreshGate::new(Some((initial.clone(), i18n::Language::ZhCn)));
+
+        // 无关设置（美化参数、质量等）变动不会改变 MenuState，应跳过托盘重建。
+        settings.export.beautify.padding = 96;
+        settings.export.beautify.radius = 28;
+        settings.export.quality = crate::settings::ExportQuality::Low;
+        let unchanged = MenuState::from_settings(&settings);
+        assert_eq!(unchanged, initial);
+        assert!(!gate.needs_refresh(&unchanged, i18n::Language::ZhCn));
+
+        // 切换界面语言必须触发重建，即使 MenuState 相同。
+        assert!(gate.needs_refresh(&unchanged, i18n::Language::En));
+        gate.commit(&unchanged, i18n::Language::En);
+        assert!(!gate.needs_refresh(&unchanged, i18n::Language::En));
+
+        // 托盘相关设置变化（如左键行为或录屏开关）必须触发重建。
+        settings.tray_left_click = TrayLeftClickAction::Hub;
+        let changed = MenuState::from_settings(&settings);
+        assert!(gate.needs_refresh(&changed, i18n::Language::En));
+        gate.commit(&changed, i18n::Language::En);
+        assert!(!gate.needs_refresh(&changed, i18n::Language::En));
     }
 }

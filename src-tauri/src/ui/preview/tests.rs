@@ -274,12 +274,24 @@ fn beautify_toggle_emits_state_and_presets_apply() {
         .click();
     harness.run();
     assert!(harness.state().0.export.apply_beautify);
-    assert!(!commands(&harness).is_empty());
+    // R4/R9：预览内调参仅更新当次会话态，不自动写盘污染全局默认。
+    assert!(commands(&harness).is_empty());
 
     let preset = i18n::t("settings.export.preset.slate");
     harness.get_by_label(&preset).click();
     harness.run();
     assert_eq!(harness.state().0.export.beautify.preset, "slate");
+    assert!(commands(&harness).is_empty());
+
+    // 显式点击「设为默认」才下发持久化命令。
+    harness
+        .get_by_label(&i18n::t("preview.beautify.set_default"))
+        .click();
+    harness.run();
+    assert!(commands(&harness).iter().any(|cmd| matches!(
+        cmd,
+        PreviewCommand::SaveBeautifyDefaults { apply_beautify: true, options } if options.preset == "slate"
+    )));
 }
 
 #[test]
@@ -1112,26 +1124,34 @@ fn beautify_inspector_controls_update_live_options_and_auto_enable() {
     let mut harness = harness(view);
     harness.run_steps(2);
 
-    // 关闭阴影开关应同步更新美化选项、标记参数脏位并自动启用美化预览。
-    harness
-        .get_by_role_and_label(
-            egui::accesskit::Role::CheckBox,
-            &i18n::t("preview.beautify.shadow"),
-        )
-        .click();
-    harness.run_steps(2);
-    assert!(!harness.state().0.export.beautify.shadow);
-    assert!(harness.state().0.export.apply_beautify);
-    assert!(harness.state_mut().0.take_beautify_options_dirty());
-    assert!(commands(&harness).contains(&PreviewCommand::SetBeautify(true)));
-
-    // 切换预设卡同步下发预设命令。
+    // 切换预设卡自动启用本次预览美化并标记会话态脏位，但不立即写盘。
     harness
         .get_by_label(&i18n::t("settings.export.preset.ocean"))
         .click();
     harness.run_steps(2);
     assert_eq!(harness.state().0.export.beautify.preset, "ocean");
-    assert!(commands(&harness).contains(&PreviewCommand::SetBeautifyPreset("ocean".into())));
+    assert!(harness.state().0.export.apply_beautify);
+    assert!(commands(&harness).is_empty());
+
+    // 切换 16:9 画幅比例与点击「重置」恢复默认配置。
+    harness.get_by_label("16:9").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().0.export.beautify.aspect_ratio,
+        crate::beautify::BeautifyAspectRatio::Ratio16x9
+    );
+    assert!(harness.state_mut().0.take_beautify_options_dirty());
+
+    harness
+        .get_by_label(&i18n::t("preview.beautify.reset"))
+        .click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().0.export.beautify.preset, "paper");
+    assert_eq!(
+        harness.state().0.export.beautify.aspect_ratio,
+        crate::beautify::BeautifyAspectRatio::Auto
+    );
+    assert!(!harness.state().0.export.apply_beautify);
 }
 
 #[test]
@@ -1301,71 +1321,49 @@ fn sync_preserves_dirty_beautify_options_across_set_beautify_preset_and_quality(
     let mut harness = harness(view);
     harness.run_steps(2);
 
-    // 在 apply_beautify = false 时修改阴影开关并调整留白/圆角，模拟预览内实时编辑。
+    // 预览内临时调整会话美化参数（留白/圆角/预设），不触发落盘。
     {
         let v = &mut harness.state_mut().0;
         v.export.beautify.padding = 84;
         v.export.beautify.radius = 24;
+        v.export.beautify.shadow = false;
     }
-    harness
-        .get_by_role_and_label(
-            egui::accesskit::Role::CheckBox,
-            &i18n::t("preview.beautify.shadow"),
-        )
-        .click();
-    harness.run_steps(2);
-    assert!(commands(&harness).contains(&PreviewCommand::SetBeautify(true)));
-
-    // 模拟 runtime.rs 处理 SetBeautify(true) 后立即回调 view.sync(&settings)（旧 padding/radius/shadow）。
-    persisted.export.apply_beautify = true;
-    harness.state_mut().0.sync(&persisted);
-    harness.run_steps(1);
-    {
-        let beautify = &harness.state().0.export.beautify;
-        assert!(harness.state().0.export.apply_beautify);
-        assert_eq!(beautify.padding, 84, "SetBeautify 同步不得回弹内边距");
-        assert_eq!(beautify.radius, 24, "SetBeautify 同步不得回弹圆角");
-        assert!(!beautify.shadow, "SetBeautify 同步不得回弹阴影开关");
-    }
-
-    // 模拟切换预设卡后 runtime.rs 回调 view.sync(&settings)。
     harness
         .get_by_label(&i18n::t("settings.export.preset.ocean"))
         .click();
     harness.run_steps(2);
-    assert!(commands(&harness).contains(&PreviewCommand::SetBeautifyPreset("ocean".into())));
-    persisted.export.beautify.preset = "ocean".into();
-    harness.state_mut().0.sync(&persisted);
-    harness.run_steps(1);
-    {
-        let beautify = &harness.state().0.export.beautify;
-        assert_eq!(beautify.preset, "ocean");
-        assert_eq!(beautify.padding, 84, "切换预设同步不得丢失内边距");
-        assert_eq!(beautify.radius, 24, "切换预设同步不得丢失圆角");
-        assert!(!beautify.shadow, "切换预设同步不得丢失阴影开关");
-    }
+    assert!(commands(&harness).is_empty());
 
-    // 模拟更改保存质量后 runtime.rs 回调 view.sync(&settings)。
+    // 模拟外部更改保存质量后 runtime.rs 回调 view.sync(&settings)：会话态美化参数应完整保留。
     persisted.export.quality = crate::settings::ExportQuality::Medium;
     harness.state_mut().0.sync(&persisted);
     {
         let export = &harness.state().0.export;
         assert_eq!(export.quality, crate::settings::ExportQuality::Medium);
+        assert_eq!(export.beautify.preset, "ocean");
         assert_eq!(export.beautify.padding, 84);
         assert_eq!(export.beautify.radius, 24);
         assert!(!export.beautify.shadow);
     }
 
-    // 运行时持久化并消费 dirty 标记后，后续外部设置同步应正常生效。
-    assert!(harness.state_mut().0.take_beautify_options_dirty());
-    persisted.export.beautify.padding = 32;
-    persisted.export.beautify.radius = 8;
-    persisted.export.beautify.shadow = true;
-    harness.state_mut().0.sync(&persisted);
-    let beautify = &harness.state().0.export.beautify;
-    assert_eq!(beautify.padding, 32);
-    assert_eq!(beautify.radius, 8);
-    assert!(beautify.shadow);
+    // 载入新截图会话后，自动回到全局默认美化配置，不继承上一次临时调参。
+    harness.state_mut().0.load(PreviewInput {
+        frame: frame(120, 80),
+        annotations: Vec::new(),
+        writeback: None,
+        mode: CaptureMode::Region,
+        long_capture: false,
+        copy_state: 0,
+        generation: 99,
+    });
+    {
+        let export = &harness.state().0.export;
+        assert!(!export.apply_beautify);
+        assert_eq!(export.beautify.preset, "paper");
+        assert_eq!(export.beautify.padding, 48);
+        assert_eq!(export.beautify.radius, 12);
+        assert!(export.beautify.shadow);
+    }
 }
 
 #[test]
@@ -2277,4 +2275,189 @@ fn select_eyedropper_ruler_shortcuts_z_order_and_shift_c_crop_work() {
     harness.key_press_modifiers(Modifiers::SHIFT, egui::Key::C);
     harness.run();
     assert!(harness.state().0.crop.is_some());
+}
+
+#[test]
+fn incremental_pixel_bake_matches_full_bake_and_restricts_dirty_rect_on_4k_drag() {
+    // 1. 像素级精确等价性校验（马赛克、模糊、放大镜、擦除连续放大/缩小/平移草稿）。
+    let src = frame(240, 160);
+    let committed = vec![rect(10.0, 10.0, 40.0, 30.0)];
+    let base = render_committed_bake_rgba(&src, &committed);
+    let mut working = base.clone();
+    let mut prev_dirty = None;
+
+    let steps = [
+        Annotation::Mosaic {
+            x: 30.0,
+            y: 25.0,
+            width: 60.0,
+            height: 40.0,
+            block: 8,
+        },
+        Annotation::Mosaic {
+            x: 30.0,
+            y: 25.0,
+            width: 110.0,
+            height: 75.0,
+            block: 8,
+        },
+        Annotation::Blur {
+            x: 70.0,
+            y: 50.0,
+            width: 50.0,
+            height: 45.0,
+            sigma: 5.0,
+        },
+        Annotation::Magnifier {
+            x: 100.0,
+            y: 30.0,
+            width: 64.0,
+            height: 48.0,
+            zoom: 2.0,
+            color: crate::annotate::DEFAULT_COLOR.into(),
+        },
+        Annotation::Erase {
+            x: 40.0,
+            y: 60.0,
+            width: 50.0,
+            height: 36.0,
+            color: None,
+        },
+    ];
+
+    for draft in &steps {
+        let (upload_dirty, next_dirty) = apply_draft_incremental(
+            &mut working,
+            &base,
+            src.width,
+            src.height,
+            src.scale,
+            prev_dirty,
+            Some(draft),
+        );
+        prev_dirty = next_dirty;
+        assert!(upload_dirty.is_some(), "active draft must produce a dirty rect");
+        let mut expected_ops = committed.clone();
+        expected_ops.push(draft.clone());
+        let expected = render_pixel_bake_rgba(&src, &expected_ops, true);
+        assert_eq!(working, expected, "incremental bake diverged for {draft:?}");
+    }
+
+    // 撤销草稿后应完整还原为底图 base。
+    let (restore_dirty, next_dirty) =
+        apply_draft_incremental(&mut working, &base, src.width, src.height, src.scale, prev_dirty, None);
+    assert!(restore_dirty.is_some());
+    assert!(next_dirty.is_none());
+    assert_eq!(working, base);
+
+    // 2. 4K 画面拖拽局部马赛克/模糊：确认上传脏矩形远小于整帧（< 2% 像素面积）。
+    let (w4k, h4k) = (3840u32, 2160u32);
+    let base_4k = vec![120u8; (w4k * h4k * 4) as usize];
+    let mut work_4k = base_4k.clone();
+    let draft_a = Annotation::Mosaic {
+        x: 600.0,
+        y: 400.0,
+        width: 180.0,
+        height: 120.0,
+        block: 10,
+    };
+    let (dirty_a, prev_a) =
+        apply_draft_incremental(&mut work_4k, &base_4k, w4k, h4k, 1.0, None, Some(&draft_a));
+    let rect_a = dirty_a.expect("4k dirty rect A");
+    let area_a = u64::from(rect_a.width) * u64::from(rect_a.height);
+    assert!(
+        area_a < u64::from(w4k) * u64::from(h4k) / 50,
+        "4K dirty rect should stay tiny, got {rect_a:?}"
+    );
+
+    let draft_b = Annotation::Blur {
+        x: 620.0,
+        y: 410.0,
+        width: 200.0,
+        height: 140.0,
+        sigma: 6.0,
+    };
+    let (dirty_b, _) =
+        apply_draft_incremental(&mut work_4k, &base_4k, w4k, h4k, 1.0, prev_a, Some(&draft_b));
+    let rect_b = dirty_b.expect("4k dirty rect B");
+    assert!(rect_b.width <= 260 && rect_b.height <= 200, "got {rect_b:?}");
+}
+
+#[test]
+fn rounded_beautify_clips_vector_annotations_via_unified_bake_plan() {
+    let vector_ops = vec![rect(0.0, 0.0, 40.0, 30.0)];
+    // 未开圆角裁切时，纯矢量标注无需烘焙（零开销直绘）。
+    assert_eq!(pixel_bake_plan_ex(&vector_ops, None, false), None);
+    // 开启圆角裁切（force_bake_all = true）时，所有矢量标注统一走烘焙纹理以严格按圆角裁切。
+    assert_eq!(
+        pixel_bake_plan_ex(&vector_ops, None, true),
+        Some((1, false))
+    );
+    let draft = rect(2.0, 2.0, 20.0, 20.0);
+    assert_eq!(
+        pixel_bake_plan_ex(&vector_ops, Some(&draft), true),
+        Some((1, true))
+    );
+}
+
+#[test]
+fn preview_beautify_sliders_never_emit_disk_persist_commands_while_dragging() {
+    let mut view = view_with(Vec::new());
+    view.show_beautify();
+    view.export.apply_beautify = true;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1000.0, 960.0))
+        .with_step_dt(0.05)
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = preview_ui(ui, &mut state.0);
+                if !outcome.is_empty() {
+                    state.1.push(outcome);
+                }
+            },
+            (view, Vec::new()),
+        );
+    harness.run_steps(2);
+
+    let padding_rect = harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Slider,
+            &i18n::t("preview.beautify.padding"),
+        )
+        .rect();
+    // 模拟在预览美化内边距滑块上多步拖动。
+    let start = egui::pos2(padding_rect.left() + 8.0, padding_rect.center().y);
+    let mid = egui::pos2(padding_rect.center().x, padding_rect.center().y);
+    let end = egui::pos2(padding_rect.right() - 8.0, padding_rect.center().y);
+    harness.input_mut().events.push(egui::Event::PointerMoved(start));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: start,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerMoved(mid));
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerMoved(end));
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: end,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+
+    // 整个拖动与松手过程更新了内存会话态，但写入磁盘命令次数为 0。
+    assert!(
+        harness.state().0.export.beautify.padding != 32,
+        "dragging padding slider should update in-memory session state"
+    );
+    assert!(
+        commands(&harness).is_empty(),
+        "preview slider dragging must not emit disk-writing commands: {:?}",
+        commands(&harness)
+    );
 }

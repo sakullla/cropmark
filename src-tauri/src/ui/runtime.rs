@@ -9,7 +9,7 @@ pub use offscreen::render_ui;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -197,6 +197,8 @@ fn cancel_pre_capture_recording_session() {
     }
 }
 
+type SettingsSaveResultSlot = Arc<Mutex<Option<(u64, Result<(), String>)>>>;
+
 /// 预览后台任务结果：变换/识别/光栅化导出在主线程之外计算，完成后定向唤醒
 /// `WindowKey::Preview`，避免重绘全部无关窗口。
 enum PreviewJob {
@@ -230,6 +232,7 @@ enum PreviewJob {
         label: String,
         result: Result<(), String>,
     },
+    PickBeautifyImage(Option<String>),
 }
 
 /// 附带预览会话代际的后台任务回执：防止旧任务（例如保存对话框打开期间切换了新截图）
@@ -711,6 +714,12 @@ struct NativeApp {
     history_jobs: Arc<Mutex<Vec<HistoryJob>>>,
     /// R8: 异步文件夹选择对话框回传的默认导出目录。
     picked_export_dir: Arc<Mutex<Option<String>>>,
+    /// R4: 异步文件选择对话框回传的默认美化背景图片路径。
+    picked_beautify_image: Arc<Mutex<Option<String>>>,
+    /// R9: 异步设置落盘序号与串行写锁，避免在 UI 线程同步写盘且保证最新快照胜出。
+    settings_save_seq: Arc<AtomicU64>,
+    settings_save_lock: Arc<Mutex<()>>,
+    settings_save_result: SettingsSaveResultSlot,
     /// R8: 按窗口追踪 winit 原生键盘修饰键（含 Win/Super），用于设置页热键录制直通。
     window_modifiers: HashMap<WindowId, winit::keyboard::ModifiersState>,
     /// 历史写命令按需串行队列（空时不驻留线程，保证 FIFO 落盘与单调快照序号）。
@@ -799,6 +808,10 @@ impl NativeApp {
             ocr_cancel: None,
             history_jobs: Arc::new(Mutex::new(Vec::new())),
             picked_export_dir: Arc::new(Mutex::new(None)),
+            picked_beautify_image: Arc::new(Mutex::new(None)),
+            settings_save_seq: Arc::new(AtomicU64::new(0)),
+            settings_save_lock: Arc::new(Mutex::new(())),
+            settings_save_result: Arc::new(Mutex::new(None)),
             window_modifiers: HashMap::new(),
             history_writes: Arc::new(Mutex::new(HistoryWriteQueue::default())),
             last_history_payload_seq: 0,
@@ -3239,6 +3252,27 @@ impl NativeApp {
                     }
                 });
             }
+            SettingsCommand::PickBeautifyImage => {
+                let slot = Arc::clone(&self.picked_beautify_image);
+                let proxy = self.proxy.clone();
+                crate::host::spawn(async move {
+                    let dialog = rfd::AsyncFileDialog::new()
+                        .add_filter(
+                            i18n::t("dialog.images_filter"),
+                            &["png", "jpg", "jpeg", "webp"],
+                        )
+                        .set_title(i18n::t("dialog.pick_beautify_image_title"));
+                    if let Some(file) = dialog.pick_file().await {
+                        let chosen = file.path().to_string_lossy().into_owned();
+                        if !chosen.trim().is_empty() {
+                            if let Ok(mut guard) = slot.lock() {
+                                *guard = Some(chosen);
+                            }
+                            wake_event_loop(&proxy);
+                        }
+                    }
+                });
+            }
             SettingsCommand::Open(target) => {
                 if let Err(error) = self.open_window(event_loop, target) {
                     log::error!("open {} failed: {error}", target.label());
@@ -3988,7 +4022,7 @@ impl NativeApp {
         let cursor = target.cursor;
         let work = target.work;
         let physical_scale = target.physical_scale;
-        let Some((generation, annotations, _)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
             return;
         };
         let queue = self.preview_jobs.clone();
@@ -4001,7 +4035,7 @@ impl NativeApp {
                     generation,
                 )
                 .map_err(|error| error.user_message())
-                .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
+                .and_then(|frame| crate::export::compose_pin_frame(frame, &annotations, &export))
                 .and_then(|rendered| crate::pin::native_open_pin(rendered, None, cursor, work));
                 Self::push_preview_job(
                     &queue,
@@ -4026,7 +4060,7 @@ impl NativeApp {
             self.preview_error(i18n::t("error.pin.not_editing"));
             return;
         };
-        let Some((generation, annotations, _)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
             return;
         };
         let queue = self.preview_jobs.clone();
@@ -4039,7 +4073,7 @@ impl NativeApp {
                     generation,
                 )
                 .map_err(|error| error.user_message())
-                .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
+                .and_then(|frame| crate::export::compose_pin_frame(frame, &annotations, &export))
                 .and_then(|rendered| {
                     crate::pin::native_replace_content(&label, rendered).map(|_| ())
                 });
@@ -4533,6 +4567,13 @@ impl NativeApp {
                         Err(message) => self.preview_error(message),
                     }
                 }
+                PreviewJob::PickBeautifyImage(picked) => {
+                    if let Some(path) = picked {
+                        if let Some(view) = self.preview_view() {
+                            view.set_beautify_image_path(path);
+                        }
+                    }
+                }
             }
         }
         if redraw_preview && self.renderers.contains_key(&WindowKey::Preview) {
@@ -4754,6 +4795,44 @@ impl NativeApp {
                 if let Some(view) = self.preview_view() {
                     view.take_beautify_options_dirty();
                 }
+                false
+            }
+            PreviewCommand::SaveBeautifyDefaults {
+                apply_beautify,
+                options,
+            } => {
+                let mut next = self.settings.clone();
+                next.export.apply_beautify = apply_beautify;
+                next.export.beautify = options.sanitized();
+                self.apply_settings(next, true);
+                if let Some(view) = self.preview_view() {
+                    view.take_beautify_options_dirty();
+                }
+                false
+            }
+            PreviewCommand::PickBeautifyImage => {
+                let generation = self.preview_view().map_or(0, |view| view.generation());
+                let queue = self.preview_jobs.clone();
+                let proxy = self.proxy.clone();
+                crate::host::spawn(async move {
+                    let dialog = rfd::AsyncFileDialog::new()
+                        .add_filter(
+                            i18n::t("dialog.images_filter"),
+                            &["png", "jpg", "jpeg", "webp"],
+                        )
+                        .set_title(i18n::t("dialog.pick_beautify_image_title"));
+                    let picked = dialog
+                        .pick_file()
+                        .await
+                        .map(|file| file.path().to_string_lossy().into_owned())
+                        .filter(|p| !p.trim().is_empty());
+                    Self::push_preview_job(
+                        &queue,
+                        &proxy,
+                        generation,
+                        PreviewJob::PickBeautifyImage(picked),
+                    );
+                });
                 false
             }
             PreviewCommand::Reload => {
@@ -5366,6 +5445,49 @@ impl NativeApp {
             next.export.last_dir = Some(dir);
             self.apply_settings(next, true);
         }
+        let picked_bg = self
+            .picked_beautify_image
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(path) = picked_bg {
+            let mut next = self.settings.clone();
+            let (blur, fit) = match &next.export.beautify.background_mode {
+                crate::beautify::BeautifyBackgroundMode::Image { blur, fit, .. } => (*blur, *fit),
+                _ => (0.0, crate::beautify::BackgroundImageFit::Cover),
+            };
+            next.export.beautify.background_mode =
+                crate::beautify::BeautifyBackgroundMode::Image { path, blur, fit };
+            next.export.apply_beautify = true;
+            self.apply_settings(next, true);
+        }
+        let save_outcome = self
+            .settings_save_result
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some((seq, result)) = save_outcome {
+            if seq == self.settings_save_seq.load(Ordering::Acquire) {
+                match result {
+                    Ok(()) => {
+                        if let Some(view) = self.settings_view_mut() {
+                            view.set_saved();
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("save settings failed: {error}");
+                        if let Some(view) = self.settings_view_mut() {
+                            view.set_error(i18n::tp(
+                                "notice.persist_failed",
+                                &[("applied", &i18n::t("settings.saved")), ("error", &error)],
+                            ));
+                        }
+                    }
+                }
+                self.request_redraw(WindowKey::Settings);
+                self.request_redraw(WindowKey::Hub);
+            }
+        }
     }
 
     /// 取回历史后台任务结果并定向重绘主中心/历史窗口。
@@ -5845,19 +5967,30 @@ impl NativeApp {
         if let Some(context) = crate::context::get() {
             context.replace_settings(self.settings.clone());
             if persist {
-                if let Err(error) =
-                    crate::settings::save_to_path(&context.paths.settings_file(), &self.settings)
-                {
-                    log::warn!("save settings failed: {error}");
-                    if let Some(view) = self.settings_view_mut() {
-                        view.set_error(i18n::tp(
-                            "notice.persist_failed",
-                            &[("applied", &i18n::t("settings.saved")), ("error", &error)],
-                        ));
+                // R9: 异步串行落盘，不在 UI 线程同步阻塞写盘；高序号快照自动跳过已过期的待写快照。
+                let path = context.paths.settings_file();
+                let snapshot = self.settings.clone();
+                let seq = self.settings_save_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                let seq_counter = Arc::clone(&self.settings_save_seq);
+                let write_lock = Arc::clone(&self.settings_save_lock);
+                let result_slot = Arc::clone(&self.settings_save_result);
+                let proxy = self.proxy.clone();
+                crate::host::spawn(async move {
+                    let outcome = crate::host::spawn_blocking(move || {
+                        let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if seq_counter.load(Ordering::Acquire) != seq {
+                            return None;
+                        }
+                        Some(crate::settings::save_to_path(&path, &snapshot))
+                    })
+                    .await;
+                    if let Ok(Some(res)) = outcome {
+                        if let Ok(mut slot) = result_slot.lock() {
+                            *slot = Some((seq, res));
+                        }
+                        wake_event_loop(&proxy);
                     }
-                } else if let Some(view) = self.settings_view_mut() {
-                    view.set_saved();
-                }
+                });
                 context.events.emit(AppEvent::SettingsChanged);
             }
         } else if persist {

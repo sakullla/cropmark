@@ -886,8 +886,8 @@ fn beautify_preview_geometry(
     let stage_size = vec2(out_w * scale, out_h * scale);
     let stage_origin = rect.center() - stage_size * 0.5;
     let card_rect = Rect::from_min_size(
-        stage_origin + vec2(geom.origin_x as f32 * scale, geom.origin_y as f32 * scale),
-        vec2(MOCK_W as f32 * scale, MOCK_H as f32 * scale),
+        stage_origin + vec2(geom.card_x as f32 * scale, geom.card_y as f32 * scale),
+        vec2(geom.card_width as f32 * scale, geom.card_height as f32 * scale),
     );
     let max_card_corner = (card_rect.width() * 0.5).min(card_rect.height() * 0.5);
     let card_margin_x = (card_rect.left() - rect.left())
@@ -1041,20 +1041,77 @@ pub fn live_beautify_preview(
 
     let layout = beautify_preview_geometry(rect, &sanitized);
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    painter.add(rounded_gradient_mesh(
-        layout.bg_rect,
-        layout.bg_radius,
-        start,
-        end,
-    ));
+    match &sanitized.background_mode {
+        crate::beautify::BeautifyBackgroundMode::Transparent => {
+            let bg_radius_u8 = layout.bg_radius.round().clamp(0.0, 255.0) as u8;
+            let light = if palette.is_dark {
+                Color32::from_rgb(54, 60, 72)
+            } else {
+                Color32::from_rgb(235, 238, 244)
+            };
+            let dark = if palette.is_dark {
+                Color32::from_rgb(38, 43, 53)
+            } else {
+                Color32::from_rgb(214, 219, 228)
+            };
+            painter.rect_filled(layout.bg_rect, CornerRadius::same(bg_radius_u8), light);
+            let cell = 8.0f32;
+            let cols = (layout.bg_rect.width() / cell).ceil() as usize;
+            let rows = (layout.bg_rect.height() / cell).ceil() as usize;
+            for r in 0..rows {
+                for c in 0..cols {
+                    if (r + c) % 2 == 1 {
+                        let min = layout.bg_rect.min + vec2(c as f32 * cell, r as f32 * cell);
+                        let tile = Rect::from_min_size(min, vec2(cell, cell))
+                            .intersect(layout.bg_rect.shrink(1.0));
+                        if tile.is_positive() {
+                            painter.rect_filled(tile, CornerRadius::ZERO, dark);
+                        }
+                    }
+                }
+            }
+        }
+        crate::beautify::BeautifyBackgroundMode::Solid { color } => {
+            let rgb = crate::beautify::parse_rgb_hex(color, start_rgb);
+            let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            painter.add(rounded_gradient_mesh(layout.bg_rect, layout.bg_radius, c, c));
+        }
+        crate::beautify::BeautifyBackgroundMode::Gradient {
+            start: s_hex,
+            end: e_hex,
+            ..
+        } => {
+            let s_rgb = crate::beautify::parse_rgb_hex(s_hex, start_rgb);
+            let e_rgb = crate::beautify::parse_rgb_hex(e_hex, end_rgb);
+            painter.add(rounded_gradient_mesh(
+                layout.bg_rect,
+                layout.bg_radius,
+                Color32::from_rgb(s_rgb[0], s_rgb[1], s_rgb[2]),
+                Color32::from_rgb(e_rgb[0], e_rgb[1], e_rgb[2]),
+            ));
+        }
+        crate::beautify::BeautifyBackgroundMode::Preset
+        | crate::beautify::BeautifyBackgroundMode::Image { .. } => {
+            painter.add(rounded_gradient_mesh(
+                layout.bg_rect,
+                layout.bg_radius,
+                start,
+                end,
+            ));
+        }
+    }
 
     if let Some(shadow) = &layout.shadow {
         let shadow_corner_u8 = shadow.corner.round().clamp(0.0, 255.0) as u8;
+        let base_alpha = if palette.is_dark { 110.0 } else { 88.0 };
+        let scaled_alpha = (base_alpha * (sanitized.shadow_strength / 0.38).clamp(0.0, 2.2))
+            .round()
+            .clamp(0.0, 220.0) as u8;
         painter.add(
             egui::epaint::RectShape::filled(
                 shadow.rect,
                 CornerRadius::same(shadow_corner_u8),
-                Color32::from_black_alpha(if palette.is_dark { 110 } else { 88 }),
+                Color32::from_black_alpha(scaled_alpha),
             )
             .with_blur_width(shadow.blur),
         );
@@ -1064,18 +1121,29 @@ pub fn live_beautify_preview(
     let card_painter = ui
         .painter()
         .with_clip_rect(ui.clip_rect().intersect(layout.card_rect));
+    let border_stroke = if sanitized.border_width > 0.0 {
+        let b = crate::beautify::parse_rgba_hex(&sanitized.border_color, [255, 255, 255, 255]);
+        Stroke::new(
+            (sanitized.border_width * 0.45).clamp(1.0, 4.0),
+            Color32::from_rgba_unmultiplied(b[0], b[1], b[2], b[3]),
+        )
+    } else {
+        Stroke::new(1.0, palette.line)
+    };
     card_painter.rect(
         layout.card_rect,
         CornerRadius::same(layout.card_corner_u8),
         palette.card,
-        Stroke::new(1.0, palette.line),
+        border_stroke,
         StrokeKind::Inside,
     );
-    for (dot, dot_color) in layout
-        .dots
-        .into_iter()
-        .zip([palette.danger, palette.warning, palette.success])
-    {
+    let dot_palette = match sanitized.frame_style {
+        crate::beautify::BeautifyFrameStyle::MinimalBar => {
+            [palette.muted, palette.muted, palette.muted]
+        }
+        _ => [palette.danger, palette.warning, palette.success],
+    };
+    for (dot, dot_color) in layout.dots.into_iter().zip(dot_palette) {
         if let Some((center, dot_r)) = dot {
             card_painter.circle_filled(center, dot_r, dot_color);
         }
@@ -1085,6 +1153,33 @@ pub fn live_beautify_preview(
     }
     for line_rect in layout.body_lines {
         card_painter.rect_filled(line_rect, CornerRadius::same(2), palette.panel);
+    }
+
+    if sanitized.watermark.is_active() {
+        let wm_rgb = crate::beautify::parse_rgb_hex(&sanitized.watermark.color, [255, 255, 255]);
+        let wm_alpha = (sanitized.watermark.opacity * 220.0).round().clamp(30.0, 255.0) as u8;
+        let wm_color = Color32::from_rgba_unmultiplied(wm_rgb[0], wm_rgb[1], wm_rgb[2], wm_alpha);
+        let align = match sanitized.watermark.position {
+            crate::beautify::WatermarkPosition::TopLeft => egui::Align2::LEFT_TOP,
+            crate::beautify::WatermarkPosition::TopRight => egui::Align2::RIGHT_TOP,
+            crate::beautify::WatermarkPosition::BottomLeft => egui::Align2::LEFT_BOTTOM,
+            crate::beautify::WatermarkPosition::BottomRight => egui::Align2::RIGHT_BOTTOM,
+            crate::beautify::WatermarkPosition::Center => egui::Align2::CENTER_CENTER,
+        };
+        let pos = match sanitized.watermark.position {
+            crate::beautify::WatermarkPosition::TopLeft => layout.bg_rect.left_top() + vec2(8.0, 6.0),
+            crate::beautify::WatermarkPosition::TopRight => layout.bg_rect.right_top() + vec2(-8.0, 6.0),
+            crate::beautify::WatermarkPosition::BottomLeft => layout.bg_rect.left_bottom() + vec2(8.0, -6.0),
+            crate::beautify::WatermarkPosition::BottomRight => layout.bg_rect.right_bottom() + vec2(-8.0, -6.0),
+            crate::beautify::WatermarkPosition::Center => layout.bg_rect.center(),
+        };
+        painter.text(
+            pos,
+            align,
+            sanitized.watermark.text.trim(),
+            egui::FontId::proportional(9.5),
+            wm_color,
+        );
     }
 
     // 外框细腻描边收尾
@@ -1834,6 +1929,7 @@ mod tests {
             padding: 36,
             radius: 18,
             shadow: true,
+            ..Default::default()
         };
         let mut fonts_installed = false;
         let mut harness = Harness::builder()
@@ -1936,6 +2032,7 @@ mod tests {
                     padding: 24,
                     radius: 16,
                     shadow: true,
+                    ..Default::default()
                 };
                 let mut preview_rect = Rect::NOTHING;
                 let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -1995,6 +2092,7 @@ mod tests {
                             padding,
                             radius,
                             shadow,
+                            ..Default::default()
                         }
                         .sanitized();
                         let layout = beautify_preview_geometry(rect, &options);

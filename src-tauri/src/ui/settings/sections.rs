@@ -190,8 +190,16 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
                 "settings.export.beautify_hint",
             ),
             (
+                "settings.export.bg_mode_label",
+                "settings.export.bg_mode_hint",
+            ),
+            (
                 "settings.export.preset_label",
                 "settings.export.beautify_hint",
+            ),
+            (
+                "settings.export.aspect_label",
+                "settings.export.aspect_hint",
             ),
             (
                 "settings.export.padding_label",
@@ -202,8 +210,16 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
                 "settings.export.radius_hint",
             ),
             (
+                "settings.export.frame_label",
+                "settings.export.frame_hint",
+            ),
+            (
                 "settings.export.shadow_label",
                 "settings.export.shadow_hint",
+            ),
+            (
+                "settings.export.watermark_label",
+                "settings.export.watermark_hint",
             ),
             (
                 "settings.export.apply_template_label",
@@ -1351,10 +1367,17 @@ impl SettingsView {
     fn export_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
         let palette = Palette::from_ui(ui);
         let mut export = self.settings.export.clone();
+        let mut slider_dragging = false;
+        let mut slider_commit = false;
+        let mut non_slider_export_changed = false;
 
         let show_apply = filter.row(
             "settings.export.apply_label",
             "settings.export.beautify_hint",
+        );
+        let show_bg_mode = filter.row(
+            "settings.export.bg_mode_label",
+            "settings.export.bg_mode_hint",
         );
         let show_preset = filter.row_with(&[
             "settings.export.preset_label",
@@ -1366,6 +1389,10 @@ impl SettingsView {
             "settings.export.preset.ocean",
             "settings.export.preset.dusk",
         ]);
+        let show_aspect = filter.row(
+            "settings.export.aspect_label",
+            "settings.export.aspect_hint",
+        );
         let show_padding = filter.row(
             "settings.export.padding_label",
             "settings.export.padding_hint",
@@ -1374,12 +1401,27 @@ impl SettingsView {
             "settings.export.radius_label",
             "settings.export.radius_hint",
         );
+        let show_frame = filter.row(
+            "settings.export.frame_label",
+            "settings.export.frame_hint",
+        );
         let show_shadow = filter.row(
             "settings.export.shadow_label",
             "settings.export.shadow_hint",
         );
-        let show_beautify_card =
-            show_apply || show_preset || show_padding || show_radius || show_shadow;
+        let show_watermark = filter.row(
+            "settings.export.watermark_label",
+            "settings.export.watermark_hint",
+        );
+        let show_beautify_card = show_apply
+            || show_bg_mode
+            || show_preset
+            || show_aspect
+            || show_padding
+            || show_radius
+            || show_frame
+            || show_shadow
+            || show_watermark;
 
         if show_beautify_card {
             design::sheet(ui).show(ui, |ui| {
@@ -1425,7 +1467,7 @@ impl SettingsView {
                         .color(palette.muted),
                 );
 
-                // 默认美化实时缩略预览：随预设、内边距、圆角与阴影即时变化。
+                // 默认美化实时缩略预览：随背景源、比例、内边距、圆角、边框与阴影即时变化。
                 ui.add_space(4.0);
                 Frame::new()
                     .fill(palette.panel)
@@ -1459,10 +1501,256 @@ impl SettingsView {
                     );
                     if response.changed() {
                         export.apply_beautify = value;
+                        non_slider_export_changed = true;
                     }
                 }
 
                 let beautify_on = export.apply_beautify;
+                let show_advanced = beautify_on || !self.search.trim().is_empty();
+                if show_bg_mode && show_advanced {
+                    ui.separator();
+                    let current_kind = match &export.beautify.background_mode {
+                        crate::beautify::BeautifyBackgroundMode::Preset => 0usize,
+                        crate::beautify::BeautifyBackgroundMode::Solid { .. } => 1,
+                        crate::beautify::BeautifyBackgroundMode::Gradient { .. } => 2,
+                        crate::beautify::BeautifyBackgroundMode::Image { .. } => 3,
+                        crate::beautify::BeautifyBackgroundMode::Transparent => 4,
+                    };
+                    let mut next_kind = current_kind;
+                    let mode_options = [
+                        (0usize, i18n::t("preview.beautify.bg_mode.preset")),
+                        (1, i18n::t("preview.beautify.bg_mode.solid")),
+                        (2, i18n::t("preview.beautify.bg_mode.gradient")),
+                        (3, i18n::t("preview.beautify.bg_mode.image")),
+                        (4, i18n::t("preview.beautify.bg_mode.transparent")),
+                    ];
+                    labeled_row(
+                        ui,
+                        "export-bg-mode",
+                        "settings.export.bg_mode_label",
+                        "settings.export.bg_mode_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "export-bg-mode-group",
+                                &mut next_kind,
+                                &mode_options,
+                                beautify_on,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if next_kind != current_kind {
+                        export.beautify.background_mode = match next_kind {
+                            0 => crate::beautify::BeautifyBackgroundMode::Preset,
+                            1 => crate::beautify::BeautifyBackgroundMode::Solid {
+                                color: crate::beautify::DEFAULT_SOLID_COLOR.into(),
+                            },
+                            2 => crate::beautify::BeautifyBackgroundMode::Gradient {
+                                start: crate::beautify::DEFAULT_GRADIENT_START.into(),
+                                end: crate::beautify::DEFAULT_GRADIENT_END.into(),
+                                angle_deg: crate::beautify::DEFAULT_GRADIENT_ANGLE,
+                            },
+                            3 => crate::beautify::BeautifyBackgroundMode::Image {
+                                path: String::new(),
+                                blur: 0.0,
+                                fit: crate::beautify::BackgroundImageFit::Cover,
+                            },
+                            _ => crate::beautify::BeautifyBackgroundMode::Transparent,
+                        };
+                        non_slider_export_changed = true;
+                    }
+
+                    match &mut export.beautify.background_mode {
+                        crate::beautify::BeautifyBackgroundMode::Solid { color } => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_enabled_ui(beautify_on, |ui| {
+                                    let lbl = ui.label(
+                                        RichText::new(i18n::t("preview.beautify.solid_color"))
+                                            .size(12.5)
+                                            .color(palette.muted),
+                                    );
+                                    let edit = ui
+                                        .add(
+                                            TextEdit::singleline(color)
+                                                .desired_width(92.0)
+                                                .char_limit(9),
+                                        )
+                                        .labelled_by(lbl.id);
+                                    if edit.changed() && parse_hex_color(color.trim()).is_some() {
+                                        non_slider_export_changed = true;
+                                    }
+                                });
+                            });
+                        }
+                        crate::beautify::BeautifyBackgroundMode::Gradient {
+                            start,
+                            end,
+                            angle_deg,
+                        } => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_enabled_ui(beautify_on, |ui| {
+                                    let s_lbl = ui.label(
+                                        RichText::new(i18n::t("preview.beautify.gradient_start"))
+                                            .size(12.5)
+                                            .color(palette.muted),
+                                    );
+                                    let s_edit = ui
+                                        .add(
+                                            TextEdit::singleline(start)
+                                                .desired_width(82.0)
+                                                .char_limit(9),
+                                        )
+                                        .labelled_by(s_lbl.id);
+                                    if s_edit.changed() && parse_hex_color(start.trim()).is_some() {
+                                        non_slider_export_changed = true;
+                                    }
+                                    let e_lbl = ui.label(
+                                        RichText::new(i18n::t("preview.beautify.gradient_end"))
+                                            .size(12.5)
+                                            .color(palette.muted),
+                                    );
+                                    let e_edit = ui
+                                        .add(
+                                            TextEdit::singleline(end)
+                                                .desired_width(82.0)
+                                                .char_limit(9),
+                                        )
+                                        .labelled_by(e_lbl.id);
+                                    if e_edit.changed() && parse_hex_color(end.trim()).is_some() {
+                                        non_slider_export_changed = true;
+                                    }
+                                    let a_lbl = ui.label(
+                                        RichText::new(i18n::t("preview.beautify.gradient_angle"))
+                                            .size(12.5)
+                                            .color(palette.muted),
+                                    );
+                                    let angle_resp = ui
+                                        .add(
+                                            Slider::new(angle_deg, 0.0..=360.0)
+                                                .step_by(5.0)
+                                                .suffix("°"),
+                                        )
+                                        .labelled_by(a_lbl.id);
+                                    if angle_resp.dragged() {
+                                        slider_dragging = true;
+                                        if angle_resp.changed() {
+                                            self.pending_slider_save = true;
+                                        }
+                                    } else if angle_resp.drag_stopped() {
+                                        if self.pending_slider_save || angle_resp.changed() {
+                                            self.pending_slider_save = false;
+                                            slider_commit = true;
+                                        }
+                                    } else if angle_resp.changed() {
+                                        slider_commit = true;
+                                    }
+                                });
+                            });
+                        }
+                        crate::beautify::BeautifyBackgroundMode::Image { path, blur, fit } => {
+                            let has_path = !path.trim().is_empty();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_enabled_ui(beautify_on, |ui| {
+                                    if design::action(
+                                        ui,
+                                        "folder",
+                                        &i18n::t("preview.beautify.image_choose"),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.commands.push(SettingsCommand::PickBeautifyImage);
+                                    }
+                                    if has_path
+                                        && design::choice(
+                                            ui,
+                                            &i18n::t("preview.beautify.image_clear"),
+                                            false,
+                                            None,
+                                        )
+                                        .clicked()
+                                    {
+                                        path.clear();
+                                        non_slider_export_changed = true;
+                                    }
+                                    let b_lbl = ui.label(
+                                        RichText::new(i18n::t("preview.beautify.image_blur"))
+                                            .size(12.5)
+                                            .color(palette.muted),
+                                    );
+                                    let blur_resp = ui
+                                        .add(
+                                            Slider::new(
+                                                blur,
+                                                0.0..=crate::beautify::MAX_BG_IMAGE_BLUR,
+                                            )
+                                            .step_by(1.0)
+                                            .suffix(" px"),
+                                        )
+                                        .labelled_by(b_lbl.id);
+                                    if blur_resp.dragged() {
+                                        slider_dragging = true;
+                                        if blur_resp.changed() {
+                                            self.pending_slider_save = true;
+                                        }
+                                    } else if blur_resp.drag_stopped() {
+                                        if self.pending_slider_save || blur_resp.changed() {
+                                            self.pending_slider_save = false;
+                                            slider_commit = true;
+                                        }
+                                    } else if blur_resp.changed() {
+                                        slider_commit = true;
+                                    }
+                                    let mut next_fit = *fit;
+                                    let fit_options = [
+                                        (
+                                            crate::beautify::BackgroundImageFit::Cover,
+                                            i18n::t("preview.beautify.image_fit.cover"),
+                                        ),
+                                        (
+                                            crate::beautify::BackgroundImageFit::Contain,
+                                            i18n::t("preview.beautify.image_fit.contain"),
+                                        ),
+                                        (
+                                            crate::beautify::BackgroundImageFit::Stretch,
+                                            i18n::t("preview.beautify.image_fit.stretch"),
+                                        ),
+                                    ];
+                                    radio_group(
+                                        ui,
+                                        "export-bg-fit-group",
+                                        &mut next_fit,
+                                        &fit_options,
+                                        beautify_on,
+                                    );
+                                    if next_fit != *fit {
+                                        *fit = next_fit;
+                                        non_slider_export_changed = true;
+                                    }
+                                });
+                            });
+                            if crate::beautify::background_image_missing(&export.beautify) {
+                                design::status_badge(
+                                    ui,
+                                    &i18n::t("preview.beautify.image_missing"),
+                                    BadgeTone::Warning,
+                                );
+                            }
+                        }
+                        crate::beautify::BeautifyBackgroundMode::Transparent => {
+                            if export.last_format == ExportFormat::Jpeg {
+                                design::status_badge(
+                                    ui,
+                                    &i18n::t("preview.beautify.transparent_jpeg_hint"),
+                                    BadgeTone::Warning,
+                                );
+                            }
+                        }
+                        crate::beautify::BeautifyBackgroundMode::Preset => {}
+                    }
+                }
+
                 if show_preset {
                     ui.separator();
                     let mut preset = export.beautify.preset.clone();
@@ -1497,6 +1785,42 @@ impl SettingsView {
                     );
                     if preset != export.beautify.preset {
                         export.beautify.preset = preset;
+                        non_slider_export_changed = true;
+                    }
+                }
+
+                if show_aspect && show_advanced {
+                    ui.separator();
+                    let mut aspect = export.beautify.aspect_ratio;
+                    let aspect_options = crate::beautify::BeautifyAspectRatio::ALL
+                        .iter()
+                        .map(|&ratio| {
+                            let label = ratio
+                                .short_label()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| i18n::t("preview.beautify.aspect.auto"));
+                            (ratio, label)
+                        })
+                        .collect::<Vec<_>>();
+                    labeled_row(
+                        ui,
+                        "export-aspect-ratio",
+                        "settings.export.aspect_label",
+                        "settings.export.aspect_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "export-aspect-group",
+                                &mut aspect,
+                                &aspect_options,
+                                beautify_on,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if aspect != export.beautify.aspect_ratio {
+                        export.beautify.aspect_ratio = aspect;
+                        non_slider_export_changed = true;
                     }
                 }
 
@@ -1519,6 +1843,19 @@ impl SettingsView {
                     if response.changed() {
                         export.beautify.padding = padding;
                     }
+                    if response.dragged() {
+                        slider_dragging = true;
+                        if response.changed() {
+                            self.pending_slider_save = true;
+                        }
+                    } else if response.drag_stopped() {
+                        if self.pending_slider_save || response.changed() {
+                            self.pending_slider_save = false;
+                            slider_commit = true;
+                        }
+                    } else if response.changed() {
+                        slider_commit = true;
+                    }
                 }
 
                 if show_radius {
@@ -1540,6 +1877,120 @@ impl SettingsView {
                     if response.changed() {
                         export.beautify.radius = radius;
                     }
+                    if response.dragged() {
+                        slider_dragging = true;
+                        if response.changed() {
+                            self.pending_slider_save = true;
+                        }
+                    } else if response.drag_stopped() {
+                        if self.pending_slider_save || response.changed() {
+                            self.pending_slider_save = false;
+                            slider_commit = true;
+                        }
+                    } else if response.changed() {
+                        slider_commit = true;
+                    }
+                }
+
+                if show_frame && show_advanced {
+                    ui.separator();
+                    let mut frame_style = export.beautify.frame_style;
+                    let frame_options = [
+                        (
+                            crate::beautify::BeautifyFrameStyle::None,
+                            i18n::t("preview.beautify.frame.none"),
+                        ),
+                        (
+                            crate::beautify::BeautifyFrameStyle::MacTitlebar,
+                            i18n::t("preview.beautify.frame.mac"),
+                        ),
+                        (
+                            crate::beautify::BeautifyFrameStyle::MinimalBar,
+                            i18n::t("preview.beautify.frame.minimal"),
+                        ),
+                    ];
+                    labeled_row(
+                        ui,
+                        "export-frame-style",
+                        "settings.export.frame_label",
+                        "settings.export.frame_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "export-frame-group",
+                                &mut frame_style,
+                                &frame_options,
+                                beautify_on,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if frame_style != export.beautify.frame_style {
+                        export.beautify.frame_style = frame_style;
+                        non_slider_export_changed = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(beautify_on, |ui| {
+                            let inset_lbl = ui.label(
+                                RichText::new(i18n::t("preview.beautify.inset"))
+                                    .size(12.5)
+                                    .color(palette.muted),
+                            );
+                            let mut inset = export.beautify.inset;
+                            let inset_resp = ui
+                                .add(
+                                    Slider::new(&mut inset, 0..=crate::beautify::MAX_INSET)
+                                        .suffix(" px"),
+                                )
+                                .labelled_by(inset_lbl.id);
+                            if inset_resp.changed() {
+                                export.beautify.inset = inset;
+                            }
+                            if inset_resp.dragged() {
+                                slider_dragging = true;
+                                if inset_resp.changed() {
+                                    self.pending_slider_save = true;
+                                }
+                            } else if inset_resp.drag_stopped() {
+                                if self.pending_slider_save || inset_resp.changed() {
+                                    self.pending_slider_save = false;
+                                    slider_commit = true;
+                                }
+                            } else if inset_resp.changed() {
+                                slider_commit = true;
+                            }
+
+                            let bw_lbl = ui.label(
+                                RichText::new(i18n::t("preview.beautify.border"))
+                                    .size(12.5)
+                                    .color(palette.muted),
+                            );
+                            let mut bw = export.beautify.border_width;
+                            let bw_resp = ui
+                                .add(
+                                    Slider::new(&mut bw, 0.0..=crate::beautify::MAX_BORDER_WIDTH)
+                                        .step_by(1.0)
+                                        .suffix(" px"),
+                                )
+                                .labelled_by(bw_lbl.id);
+                            if bw_resp.changed() {
+                                export.beautify.border_width = bw;
+                            }
+                            if bw_resp.dragged() {
+                                slider_dragging = true;
+                                if bw_resp.changed() {
+                                    self.pending_slider_save = true;
+                                }
+                            } else if bw_resp.drag_stopped() {
+                                if self.pending_slider_save || bw_resp.changed() {
+                                    self.pending_slider_save = false;
+                                    slider_commit = true;
+                                }
+                            } else if bw_resp.changed() {
+                                slider_commit = true;
+                            }
+                        });
+                    });
                 }
 
                 if show_shadow {
@@ -1561,6 +2012,179 @@ impl SettingsView {
                     );
                     if response.changed() {
                         export.beautify.shadow = value;
+                        non_slider_export_changed = true;
+                    }
+                    if export.beautify.shadow && show_advanced {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(beautify_on, |ui| {
+                                let s_lbl = ui.label(
+                                    RichText::new(i18n::t("preview.beautify.shadow_strength"))
+                                        .size(12.5)
+                                        .color(palette.muted),
+                                );
+                                let mut strength = export.beautify.shadow_strength;
+                                let s_resp = ui
+                                    .add(Slider::new(&mut strength, 0.0..=1.0))
+                                    .labelled_by(s_lbl.id);
+                                if s_resp.changed() {
+                                    export.beautify.shadow_strength = strength;
+                                }
+                                if s_resp.dragged() {
+                                    slider_dragging = true;
+                                    if s_resp.changed() {
+                                        self.pending_slider_save = true;
+                                    }
+                                } else if s_resp.drag_stopped() {
+                                    if self.pending_slider_save || s_resp.changed() {
+                                        self.pending_slider_save = false;
+                                        slider_commit = true;
+                                    }
+                                } else if s_resp.changed() {
+                                    slider_commit = true;
+                                }
+
+                                let b_lbl = ui.label(
+                                    RichText::new(i18n::t("preview.beautify.shadow_blur"))
+                                        .size(12.5)
+                                        .color(palette.muted),
+                                );
+                                let mut blur = export.beautify.shadow_blur;
+                                let b_resp = ui
+                                    .add(
+                                        Slider::new(
+                                            &mut blur,
+                                            crate::beautify::MIN_SHADOW_BLUR
+                                                ..=crate::beautify::MAX_SHADOW_BLUR,
+                                        )
+                                        .suffix("x"),
+                                    )
+                                    .labelled_by(b_lbl.id);
+                                if b_resp.changed() {
+                                    export.beautify.shadow_blur = blur;
+                                }
+                                if b_resp.dragged() {
+                                    slider_dragging = true;
+                                    if b_resp.changed() {
+                                        self.pending_slider_save = true;
+                                    }
+                                } else if b_resp.drag_stopped() {
+                                    if self.pending_slider_save || b_resp.changed() {
+                                        self.pending_slider_save = false;
+                                        slider_commit = true;
+                                    }
+                                } else if b_resp.changed() {
+                                    slider_commit = true;
+                                }
+                            });
+                        });
+                    }
+                }
+
+                if show_watermark && show_advanced {
+                    ui.separator();
+                    let mut wm_on = export.beautify.watermark.enabled;
+                    let response = labeled_row(
+                        ui,
+                        "export-watermark",
+                        "settings.export.watermark_label",
+                        "settings.export.watermark_hint",
+                        |ui, label| {
+                            let name = i18n::t("settings.export.watermark_label");
+                            ui.add_enabled(
+                                beautify_on,
+                                design::toggle_labeled(&mut wm_on, &name),
+                            )
+                            .labelled_by(label)
+                        },
+                    );
+                    if response.changed() {
+                        export.beautify.watermark.enabled = wm_on;
+                        non_slider_export_changed = true;
+                    }
+                    if export.beautify.watermark.enabled {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(beautify_on, |ui| {
+                                let edit = ui.add(
+                                    TextEdit::singleline(&mut export.beautify.watermark.text)
+                                        .desired_width(180.0)
+                                        .char_limit(crate::beautify::MAX_WATERMARK_CHARS)
+                                        .hint_text(i18n::t(
+                                            "preview.beautify.watermark_placeholder",
+                                        )),
+                                );
+                                let wm_placeholder =
+                                    i18n::t("preview.beautify.watermark_placeholder");
+                                ui.ctx().accesskit_node_builder(edit.id, |node| {
+                                    node.set_label(wm_placeholder);
+                                });
+                                if edit.lost_focus() {
+                                    non_slider_export_changed = true;
+                                }
+                                let fs_lbl = ui.label(
+                                    RichText::new(i18n::t("preview.beautify.watermark_size"))
+                                        .size(12.5)
+                                        .color(palette.muted),
+                                );
+                                let mut fs = export.beautify.watermark.font_size;
+                                let fs_resp = ui
+                                    .add(
+                                        Slider::new(
+                                            &mut fs,
+                                            crate::beautify::MIN_WATERMARK_SIZE
+                                                ..=crate::beautify::MAX_WATERMARK_SIZE,
+                                        )
+                                        .step_by(1.0)
+                                        .suffix(" px"),
+                                    )
+                                    .labelled_by(fs_lbl.id);
+                                if fs_resp.changed() {
+                                    export.beautify.watermark.font_size = fs;
+                                }
+                                if fs_resp.dragged() {
+                                    slider_dragging = true;
+                                    if fs_resp.changed() {
+                                        self.pending_slider_save = true;
+                                    }
+                                } else if fs_resp.drag_stopped() {
+                                    if self.pending_slider_save || fs_resp.changed() {
+                                        self.pending_slider_save = false;
+                                        slider_commit = true;
+                                    }
+                                } else if fs_resp.changed() {
+                                    slider_commit = true;
+                                }
+
+                                let op_lbl = ui.label(
+                                    RichText::new(i18n::t("preview.beautify.watermark_opacity"))
+                                        .size(12.5)
+                                        .color(palette.muted),
+                                );
+                                let mut op = export.beautify.watermark.opacity;
+                                let op_resp = ui
+                                    .add(Slider::new(
+                                        &mut op,
+                                        crate::beautify::MIN_WATERMARK_OPACITY
+                                            ..=crate::beautify::MAX_WATERMARK_OPACITY,
+                                    ))
+                                    .labelled_by(op_lbl.id);
+                                if op_resp.changed() {
+                                    export.beautify.watermark.opacity = op;
+                                }
+                                if op_resp.dragged() {
+                                    slider_dragging = true;
+                                    if op_resp.changed() {
+                                        self.pending_slider_save = true;
+                                    }
+                                } else if op_resp.drag_stopped() {
+                                    if self.pending_slider_save || op_resp.changed() {
+                                        self.pending_slider_save = false;
+                                        slider_commit = true;
+                                    }
+                                } else if op_resp.changed() {
+                                    slider_commit = true;
+                                }
+                            });
+                        });
                     }
                 }
             });
@@ -2051,17 +2675,41 @@ impl SettingsView {
                     if response.changed() {
                         quick_access.duration_secs = secs;
                     }
+                    if response.dragged() {
+                        slider_dragging = true;
+                        if response.changed() {
+                            self.pending_slider_save = true;
+                        }
+                    } else if response.drag_stopped() {
+                        if self.pending_slider_save || response.changed() {
+                            self.pending_slider_save = false;
+                            slider_commit = true;
+                        }
+                    } else if response.changed() {
+                        slider_commit = true;
+                    }
                 }
             });
         }
 
-        if export != self.settings.export {
-            self.settings.export = export.sanitized();
-            self.mark_dirty();
+        // 区分滑块拖动中（仅更新内存态供缩略图 60fps 预览，不触发写盘）与松手/非滑块改动（触发持久化）。
+        let sanitized_export = export.sanitized();
+        let sanitized_qa = quick_access.sanitized();
+        let export_changed = sanitized_export != self.settings.export;
+        let qa_changed = sanitized_qa != self.settings.quick_access;
+        if export_changed {
+            self.settings.export = sanitized_export;
+            self.dirty = true;
         }
-        if quick_access != self.settings.quick_access {
-            self.settings.quick_access = quick_access.sanitized();
-            self.mark_dirty();
+        if qa_changed {
+            self.settings.quick_access = sanitized_qa;
+            self.dirty = true;
+        }
+        if slider_commit
+            || non_slider_export_changed
+            || ((export_changed || qa_changed) && !slider_dragging && !self.pending_slider_save)
+        {
+            self.save_needed = true;
         }
     }
 
@@ -3530,6 +4178,107 @@ mod tests {
             "second row ({}) must not overlap first row ({})",
             second_row_top.get(),
             first_row_bottom.get()
+        );
+    }
+
+    #[test]
+    fn settings_beautify_slider_updates_memory_during_drag_and_persists_once_on_release() {
+        use crate::autostart::AutostartState;
+        use crate::settings::StoredSettings;
+        use crate::ui::settings::{settings_ui, Section, SettingsCommand, SettingsOutcome, SettingsView};
+        use egui_kittest::kittest::Queryable;
+
+        let mut stored = StoredSettings::default();
+        stored.export.apply_beautify = true;
+        stored.export.beautify.padding = 32;
+        let mut view = SettingsView::new(
+            stored,
+            AutostartState {
+                enabled: false,
+                message: None,
+                rejection: None,
+            },
+        );
+        view.section = Section::Export;
+
+        let mut harness = Harness::builder()
+            .with_size(vec2(960.0, 1100.0))
+            .with_context_setup(|ctx| {
+                crate::ui::fonts::install(ctx);
+                Theme::with(ThemeMode::Light, Accent::Cobalt).apply(ctx, false);
+            })
+            .build_ui_state(
+                |ui, state: &mut (SettingsView, Vec<SettingsCommand>)| {
+                    if let SettingsOutcome::Commands(cmds) = settings_ui(ui, &mut state.0) {
+                        state.1.extend(cmds);
+                    }
+                },
+                (view, Vec::new()),
+            );
+        harness.run_steps(2);
+        harness.state_mut().1.clear();
+
+        let slider_rect = harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::Slider,
+                &i18n::t("settings.export.padding_label"),
+            )
+            .rect();
+        let p0 = egui::pos2(slider_rect.left() + 8.0, slider_rect.center().y);
+        let p1 = egui::pos2(slider_rect.center().x, slider_rect.center().y);
+        let p2 = egui::pos2(slider_rect.right() - 10.0, slider_rect.center().y);
+
+        // 按下并拖动滑块：期间内存态实时更新，但不发任何 Save 写盘命令。
+        harness.input_mut().events.push(egui::Event::PointerMoved(p0));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: p0,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        harness.input_mut().events.push(egui::Event::PointerMoved(p1));
+        harness.step();
+        harness.input_mut().events.push(egui::Event::PointerMoved(p2));
+        harness.step();
+
+        let during_drag_saves = harness
+            .state()
+            .1
+            .iter()
+            .filter(|cmd| matches!(cmd, SettingsCommand::Save(_)))
+            .count();
+        assert_eq!(
+            during_drag_saves, 0,
+            "dragging settings beautify slider must emit 0 Save commands during drag"
+        );
+        let dragged_padding = harness.state().0.settings.export.beautify.padding;
+        assert_ne!(
+            dragged_padding, 32,
+            "dragging slider should update in-memory preview state immediately"
+        );
+
+        // 松手（drag_stopped）后应精确下发 1 次 Save 命令持久化最终值。
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: p2,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        let after_release_saves: Vec<_> = harness
+            .state()
+            .1
+            .iter()
+            .filter_map(|cmd| match cmd {
+                SettingsCommand::Save(s) => Some(s.export.beautify.padding),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            after_release_saves,
+            vec![dragged_padding],
+            "releasing slider must commit exactly 1 Save with final value"
         );
     }
 }

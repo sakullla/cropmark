@@ -1058,6 +1058,7 @@ mod tests {
                     padding: 12,
                     radius: 6,
                     shadow: false,
+                    ..Default::default()
                 },
                 filename_template: "shot_{mode}_{seq}".into(),
                 apply_beautify: true,
@@ -1633,6 +1634,7 @@ mod tests {
                 padding: 9_999,
                 radius: 9_999,
                 shadow: true,
+                ..Default::default()
             },
             filename_template: "  a\nb  ".into(),
             apply_beautify: true,

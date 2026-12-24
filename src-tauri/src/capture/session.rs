@@ -5440,6 +5440,7 @@ mod tests {
             padding: 4,
             radius: 0,
             shadow: false,
+            ..Default::default()
         };
         let output = quiet_clipboard_frame(&frame, &options).unwrap();
         assert_eq!((frame.width, frame.height), (8, 8));

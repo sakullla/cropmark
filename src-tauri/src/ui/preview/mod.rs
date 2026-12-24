@@ -8,6 +8,7 @@
 //! 画布上的标注是 egui 即时绘制，导出仍调用 `crate::annotate::rasterize`，
 //! 因此复制/保存与所见同源。
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -352,6 +353,13 @@ pub enum PreviewCommand {
     SetBeautify(bool),
     SetBeautifyPreset(String),
     SetBeautifyOptions(crate::beautify::BeautifyOptions),
+    /// 显式将当前预览会话的美化开关与参数保存为全局默认（R4/R9）。
+    SaveBeautifyDefaults {
+        apply_beautify: bool,
+        options: crate::beautify::BeautifyOptions,
+    },
+    /// 异步弹出系统文件选择框挑选本地美化背景图片（R4）。
+    PickBeautifyImage,
     /// 载入失败后的重试：重新读取当前会话。
     Reload,
 }
@@ -415,8 +423,20 @@ pub struct PreviewView {
     /// 窗口销毁时随视图自动释放。
     source_frame: Option<Frame>,
     frame_rev: u64,
-    baked_key: Option<(u64, Vec<Annotation>, bool)>,
+    /// 已确认前缀标注的底图缓存（R9）：拖拽像素标注草稿期间直接复用，避免 4K 全图重烘。
+    pre_draft_key: Option<(u64, Vec<Annotation>)>,
+    pre_draft_rgba: Option<Arc<Vec<u8>>>,
+    working_rgba: Vec<u8>,
+    last_draft_dirty: Option<PixelDirtyRect>,
+    baked_key: Option<(u64, Vec<Annotation>, Option<Annotation>)>,
     baked_texture: Option<egui::TextureHandle>,
+    /// 本地美化背景图 GPU 纹理缓存（按路径、模糊、适配与目标尺寸键控）。
+    bg_image_key: Option<(String, u32, crate::beautify::BackgroundImageFit, u32, u32)>,
+    bg_image_texture: Option<egui::TextureHandle>,
+    bg_image_missing: bool,
+    /// 全局默认美化开关与参数（与当次预览会话态 `self.export` 分离，R4）。
+    default_apply_beautify: bool,
+    default_beautify: crate::beautify::BeautifyOptions,
     upload_pending: bool,
     pan_target: Option<Vec2>,
     loaded: bool,
@@ -475,8 +495,17 @@ impl PreviewView {
             texture: None,
             source_frame: None,
             frame_rev: 0,
+            pre_draft_key: None,
+            pre_draft_rgba: None,
+            working_rgba: Vec::new(),
+            last_draft_dirty: None,
             baked_key: None,
             baked_texture: None,
+            bg_image_key: None,
+            bg_image_texture: None,
+            bg_image_missing: false,
+            default_apply_beautify: settings.export.apply_beautify,
+            default_beautify: settings.export.beautify.clone(),
             upload_pending: false,
             pan_target: None,
             loaded: false,
@@ -519,16 +548,15 @@ impl PreviewView {
     }
 
     pub fn sync(&mut self, settings: &StoredSettings) {
-        let preserved_beautify = self.beautify_options_dirty.then_some((
-            self.export.beautify.padding,
-            self.export.beautify.radius,
-            self.export.beautify.shadow,
-        ));
+        self.default_apply_beautify = settings.export.apply_beautify;
+        self.default_beautify = settings.export.beautify.clone();
+        let preserved = self
+            .beautify_options_dirty
+            .then_some((self.export.apply_beautify, self.export.beautify.clone()));
         self.export = settings.export.clone();
-        if let Some((padding, radius, shadow)) = preserved_beautify {
-            self.export.beautify.padding = padding;
-            self.export.beautify.radius = radius;
-            self.export.beautify.shadow = shadow;
+        if let Some((apply_beautify, beautify)) = preserved {
+            self.export.apply_beautify = apply_beautify;
+            self.export.beautify = beautify;
         }
         self.tools = settings.region_tools;
         let enabled = tool_mask(&settings.region_tools);
@@ -573,13 +601,60 @@ impl PreviewView {
             | self.qr.take_dirty()
     }
 
-    /// 供运行时检查预览内美化参数（留白/圆角/阴影）是否有未持久化的更新。
+    /// 供运行时检查预览内美化参数是否有未持久化的会话态自定义。
     #[allow(dead_code)]
     pub fn take_beautify_options_dirty(&mut self) -> bool {
         std::mem::take(&mut self.beautify_options_dirty)
     }
 
-    /// 载入（或重载）一次预览会话。
+    /// 设置本次预览会话的本地背景图片路径（不污染全局默认）。
+    pub fn set_beautify_image_path(&mut self, path: String) {
+        let (blur, fit) = match &self.export.beautify.background_mode {
+            crate::beautify::BeautifyBackgroundMode::Image { blur, fit, .. } => (*blur, *fit),
+            _ => (0.0, crate::beautify::BackgroundImageFit::Cover),
+        };
+        self.export.beautify.background_mode = crate::beautify::BeautifyBackgroundMode::Image {
+            path,
+            blur,
+            fit,
+        };
+        self.export.apply_beautify = true;
+        self.beautify_options_dirty = true;
+        self.bg_image_key = None;
+        self.bg_image_texture = None;
+        self.bg_image_missing = false;
+        self.dirty = true;
+    }
+
+    /// 将当前会话美化参数同步为已保存默认值并提示用户。
+    pub fn mark_beautify_defaults_saved(&mut self) {
+        self.default_apply_beautify = self.export.apply_beautify;
+        self.default_beautify = self.export.beautify.clone();
+        self.beautify_options_dirty = false;
+        self.set_note_key("preview.beautify.saved_default");
+    }
+
+    /// 重置本次预览会话的美化参数到当前全局默认值（不写盘）。
+    pub fn reset_session_beautify(&mut self) {
+        self.export.apply_beautify = self.default_apply_beautify;
+        self.export.beautify = self.default_beautify.clone();
+        self.beautify_options_dirty = false;
+        self.bg_image_key = None;
+        self.bg_image_texture = None;
+        self.bg_image_missing = false;
+        self.set_note_key("preview.beautify.reset_done");
+    }
+
+    fn clear_pixel_bake_cache(&mut self) {
+        self.pre_draft_key = None;
+        self.pre_draft_rgba = None;
+        self.working_rgba.clear();
+        self.last_draft_dirty = None;
+        self.baked_key = None;
+        self.baked_texture = None;
+    }
+
+    /// 载入（或重载）一次预览会话。新会话从全局默认美化偏好起步，不继承上次临时调参。
     pub fn load(&mut self, input: PreviewInput) {
         let PreviewInput {
             frame,
@@ -596,8 +671,12 @@ impl PreviewView {
         self.editor.set_frame_scale(frame.scale);
         self.source_frame = Some(frame);
         self.frame_rev = self.frame_rev.wrapping_add(1);
-        self.baked_key = None;
-        self.baked_texture = None;
+        self.clear_pixel_bake_cache();
+        self.bg_image_key = None;
+        self.bg_image_texture = None;
+        self.bg_image_missing = false;
+        self.export.apply_beautify = self.default_apply_beautify;
+        self.export.beautify = self.default_beautify.clone();
         self.upload_pending = true;
         self.editor.set_annotations(annotations);
         self.writeback = writeback;
@@ -632,8 +711,7 @@ impl PreviewView {
         self.load_error = Some(message.into());
         self.upload_pending = false;
         self.source_frame = None;
-        self.baked_key = None;
-        self.baked_texture = None;
+        self.clear_pixel_bake_cache();
         self.texture = None;
         self.pan_target = None;
         self.size = (0, 0);
@@ -649,8 +727,7 @@ impl PreviewView {
         self.size = (frame.width, frame.height);
         self.source_frame = Some(frame);
         self.frame_rev = self.frame_rev.wrapping_add(1);
-        self.baked_key = None;
-        self.baked_texture = None;
+        self.clear_pixel_bake_cache();
         self.upload_pending = true;
         self.pan_target = None;
         self.dirty = true;
@@ -858,31 +935,84 @@ impl PreviewView {
         self.dirty = true;
     }
 
-    /// 当存在像素类标注（马赛克/模糊/放大镜/擦除）或对应草稿时，定位最后一个像素类图元，
-    /// 按原始 Z-order 将此前缀（含像素草稿）经 `annotate::raster` 烘焙到原始帧副本，
-    /// 保证画布层级与最终导出完全一致。
+    /// 当存在像素类标注（马赛克/模糊/放大镜/擦除）、像素类草稿，或美化圆角开启且存在标注时，
+    /// 将需要烘焙的标注按原始 Z-order 合成到底图纹理：
+    /// - 已确认前缀 `ops[..baked_prefix]` 缓存为 `pre_draft_rgba`，草稿拖动期间零全图克隆与零重复重烘；
+    /// - 拖动马赛克/模糊/放大镜/擦除等草稿时仅还原上一帧脏区并重算当前脏区，通过 `set_partial`
+    ///   局部更新 GPU 纹理，显著降低 4K 截图拖动帧耗时（R9）。
     fn update_pixel_preview(
         &mut self,
         ctx: &egui::Context,
         ops: &[Annotation],
         draft: Option<&Annotation>,
+        force_bake_all: bool,
     ) -> Option<PixelPreviewBake> {
-        let Some((baked_prefix, draft_baked, baked_ops)) = pixel_bake_plan(ops, draft) else {
-            if self.baked_texture.is_some() || self.baked_key.is_some() {
-                self.baked_texture = None;
-                self.baked_key = None;
+        let Some((baked_prefix, draft_baked)) = pixel_bake_plan_ex(ops, draft, force_bake_all)
+        else {
+            if self.baked_texture.is_some()
+                || self.baked_key.is_some()
+                || self.pre_draft_rgba.is_some()
+            {
+                self.clear_pixel_bake_cache();
             }
             return None;
         };
         let source = self.source_frame.as_ref()?;
-        let cache_hit = self.baked_key.as_ref().is_some_and(|(rev, prev, prev_draft)| {
-            *rev == self.frame_rev && *prev_draft == draft_baked && prev == &baked_ops
+        let committed_slice = &ops[..baked_prefix];
+        let active_draft = draft_baked.then_some(draft).flatten();
+
+        let exact_hit = self.baked_key.as_ref().is_some_and(|(rev, prev_ops, prev_draft)| {
+            *rev == self.frame_rev
+                && prev_ops.as_slice() == committed_slice
+                && prev_draft.as_ref() == active_draft
         });
-        if !cache_hit {
-            let rgba = render_pixel_bake_rgba(source, &baked_ops, draft_baked);
+        if exact_hit && self.baked_texture.is_some() {
+            return Some(PixelPreviewBake {
+                baked_prefix,
+                draft_baked,
+            });
+        }
+
+        // 1. 维护已确认前缀的 `pre_draft_rgba` 缓存：仅在帧或已提交前缀变化时重建。
+        let base_hit = self.pre_draft_key.as_ref().is_some_and(|(rev, prev_ops)| {
+            *rev == self.frame_rev && prev_ops.as_slice() == committed_slice
+        });
+        let mut need_full_upload = self.baked_texture.is_none();
+        if !base_hit || self.pre_draft_rgba.is_none() {
+            let base = render_committed_bake_rgba(source, committed_slice);
+            self.working_rgba.clear();
+            self.working_rgba.extend_from_slice(&base);
+            self.pre_draft_rgba = Some(Arc::new(base));
+            self.pre_draft_key = Some((self.frame_rev, committed_slice.to_vec()));
+            self.last_draft_dirty = None;
+            need_full_upload = true;
+        }
+
+        let base_arc = self.pre_draft_rgba.as_ref()?;
+        if self.working_rgba.len() != base_arc.len() {
+            self.working_rgba.clear();
+            self.working_rgba.extend_from_slice(base_arc);
+            self.last_draft_dirty = None;
+            need_full_upload = true;
+        }
+
+        // 2. 增量应用/还原当前草稿脏矩形。
+        let (upload_dirty, next_dirty) = apply_draft_incremental(
+            &mut self.working_rgba,
+            base_arc,
+            source.width,
+            source.height,
+            source.scale,
+            self.last_draft_dirty,
+            active_draft,
+        );
+        self.last_draft_dirty = next_dirty;
+
+        // 3. 按需全量或局部 `set_partial` 上传纹理。
+        if need_full_upload {
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [source.width as usize, source.height as usize],
-                &rgba,
+                &self.working_rgba,
             );
             if let Some(handle) = self.baked_texture.as_mut() {
                 handle.set(image, egui::TextureOptions::LINEAR);
@@ -893,12 +1023,104 @@ impl PreviewView {
                     egui::TextureOptions::LINEAR,
                 ));
             }
-            self.baked_key = Some((self.frame_rev, baked_ops, draft_baked));
+        } else if let (Some(handle), Some(dirty)) = (self.baked_texture.as_mut(), upload_dirty) {
+            if dirty.width > 0 && dirty.height > 0 {
+                let patch = extract_rgba_patch(&self.working_rgba, source.width, dirty);
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [dirty.width as usize, dirty.height as usize],
+                    &patch,
+                );
+                handle.set_partial(
+                    [dirty.x as usize, dirty.y as usize],
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+            }
         }
+
+        self.baked_key = Some((
+            self.frame_rev,
+            committed_slice.to_vec(),
+            active_draft.cloned(),
+        ));
         self.baked_texture.is_some().then_some(PixelPreviewBake {
             baked_prefix,
             draft_baked,
         })
+    }
+
+    /// 缓存本地美化壁纸的 GPU 纹理（按路径/模糊/适配/目标尺寸键控，最大边 1024px 保显存）。
+    fn update_bg_image_texture(
+        &mut self,
+        ctx: &egui::Context,
+        options: &crate::beautify::BeautifyOptions,
+        output_w: u32,
+        output_h: u32,
+    ) -> Option<egui::TextureId> {
+        let crate::beautify::BeautifyBackgroundMode::Image { path, blur, fit } =
+            &options.background_mode
+        else {
+            self.bg_image_missing = false;
+            return None;
+        };
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            self.bg_image_missing = false;
+            self.bg_image_key = None;
+            self.bg_image_texture = None;
+            return None;
+        }
+        let max_preview_edge = 1024u32;
+        let max_dim = output_w.max(output_h).max(1);
+        let (tw, th) = if max_dim > max_preview_edge {
+            let s = f64::from(max_preview_edge) / f64::from(max_dim);
+            (
+                ((f64::from(output_w) * s).round() as u32).max(2),
+                ((f64::from(output_h) * s).round() as u32).max(2),
+            )
+        } else {
+            (output_w.max(2), output_h.max(2))
+        };
+        let blur_q = (blur.clamp(0.0, crate::beautify::MAX_BG_IMAGE_BLUR) * 10.0).round() as u32;
+        let key = (trimmed.to_string(), blur_q, *fit, tw, th);
+        if self.bg_image_key.as_ref() != Some(&key) {
+            let (fallback_rgb, _) = crate::beautify::preset_colors(&options.preset);
+            let scaled_blur = if max_dim > max_preview_edge {
+                blur * (tw.max(th) as f32 / max_dim as f32)
+            } else {
+                *blur
+            };
+            match crate::beautify::load_background_image_rgba(
+                trimmed,
+                tw,
+                th,
+                *fit,
+                scaled_blur,
+                fallback_rgb,
+            ) {
+                Ok(rgba) => {
+                    let image =
+                        egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &rgba);
+                    if let Some(handle) = self.bg_image_texture.as_mut() {
+                        handle.set(image, egui::TextureOptions::LINEAR);
+                    } else {
+                        self.bg_image_texture = Some(ctx.load_texture(
+                            "preview-beautify-bg",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    self.bg_image_missing = false;
+                    self.bg_image_key = Some(key);
+                }
+                Err(_) => {
+                    self.bg_image_missing = true;
+                    self.bg_image_texture = None;
+                    self.bg_image_key = Some(key);
+                }
+            }
+        }
+        self.bg_image_texture.as_ref().map(|t| t.id())
     }
 
     fn upload_pending(&mut self, ctx: &egui::Context) {
@@ -965,8 +1187,18 @@ impl PreviewView {
 
     fn frame_view(&self, rect: Rect) -> FrameView {
         let scale = self.scale_for(rect);
-        let display = self.image_size() * scale;
         let rect = self.image_viewport(rect);
+        if self.export.apply_beautify {
+            let layout = crate::beautify::layout(self.size.0, self.size.1, &self.export.beautify);
+            let output_display =
+                Vec2::new(layout.output_width as f32, layout.output_height as f32) * scale;
+            let pan = clamped_pan_with(self.pan, rect, output_display);
+            let canvas_origin = rect.center() - output_display / 2.0 + pan;
+            let origin =
+                canvas_origin + Vec2::new(layout.origin_x as f32, layout.origin_y as f32) * scale;
+            return FrameView { origin, scale };
+        }
+        let display = self.image_size() * scale;
         let pan = clamped_pan_with(self.pan, rect, display);
         let origin = rect.center() - display / 2.0 + pan;
         FrameView { origin, scale }
@@ -1001,16 +1233,24 @@ impl PreviewView {
 
     /// 以 `anchor` 为不动点切换缩放倍率；`anchor` 下的图像坐标保持不变。
     fn set_scale(&mut self, rect: Rect, scale: f32, anchor: Option<Pos2>) {
-        let size = self.image_size();
         let scale = scale.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
         let before = self.frame_view(rect);
         let rect = self.image_viewport(rect);
         let anchor = anchor.unwrap_or_else(|| rect.center());
         let (fx, fy) = before.to_frame(anchor);
         self.zoom = ZoomMode::Manual(scale);
-        let pan =
-            anchor - rect.center() + size * scale / 2.0 - Vec2::new(fx as f32, fy as f32) * scale;
-        self.pan = clamped_pan_with(pan, rect, size * scale);
+        let (display, frame_offset) = if self.export.apply_beautify {
+            let layout = crate::beautify::layout(self.size.0, self.size.1, &self.export.beautify);
+            (
+                Vec2::new(layout.output_width as f32, layout.output_height as f32) * scale,
+                Vec2::new(layout.origin_x as f32, layout.origin_y as f32) * scale,
+            )
+        } else {
+            (self.image_size() * scale, Vec2::ZERO)
+        };
+        let pan = anchor - rect.center() + display / 2.0
+            - (frame_offset + Vec2::new(fx as f32, fy as f32) * scale);
+        self.pan = clamped_pan_with(pan, rect, display);
         self.pan_target = None;
         self.dirty = true;
     }
@@ -1069,6 +1309,56 @@ struct PixelPreviewBake {
     draft_baked: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PixelDirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PixelDirtyRect {
+    pub(crate) fn from_bounds(
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        pad: f64,
+        frame_w: u32,
+        frame_h: u32,
+    ) -> Option<Self> {
+        if frame_w == 0 || frame_h == 0 {
+            return None;
+        }
+        let left = (x0.min(x1) - pad).floor().clamp(0.0, f64::from(frame_w)) as u32;
+        let top = (y0.min(y1) - pad).floor().clamp(0.0, f64::from(frame_h)) as u32;
+        let right = (x0.max(x1) + pad).ceil().clamp(0.0, f64::from(frame_w)) as u32;
+        let bottom = (y0.max(y1) + pad).ceil().clamp(0.0, f64::from(frame_h)) as u32;
+        if right <= left || bottom <= top {
+            return None;
+        }
+        Some(Self {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = (self.x + self.width).max(other.x + other.width);
+        let y1 = (self.y + self.height).max(other.y + other.height);
+        Self {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0),
+            height: y1.saturating_sub(y0),
+        }
+    }
+}
+
 fn is_pixel_effect(op: &Annotation) -> bool {
     matches!(
         op,
@@ -1080,33 +1370,45 @@ fn is_pixel_effect(op: &Annotation) -> bool {
 }
 
 /// 计算需要按原始 Z-order 烘焙到预览底图的图元前缀。
-/// - 若存在像素类草稿：全部既有 `ops` + 该草稿均按顺序烘焙（`draft_baked = true`）；
+/// - `force_bake_all`（如美化圆角开启时）：有任意标注或草稿即全部烘焙，使所有矢量与像素标注统一受圆角裁切；
+/// - 否则若存在像素类草稿：全部既有 `ops` + 该草稿均按顺序烘焙（`draft_baked = true`）；
 /// - 否则若 `ops` 含像素类图元：定位最后一个像素类图元 `last_pixel`，烘焙 `ops[..=last_pixel]`；
 /// - 其余情况无需烘焙，直接走零开销原图纹理 + 矢量叠加路径。
+fn pixel_bake_plan_ex(
+    ops: &[Annotation],
+    draft: Option<&Annotation>,
+    force_bake_all: bool,
+) -> Option<(usize, bool)> {
+    if force_bake_all && (!ops.is_empty() || draft.is_some()) {
+        return Some((ops.len(), draft.is_some()));
+    }
+    if let Some(draft_op) = draft {
+        if is_pixel_effect(draft_op) {
+            return Some((ops.len(), true));
+        }
+    }
+    let last_pixel = ops.iter().rposition(is_pixel_effect)?;
+    Some((last_pixel + 1, false))
+}
+
+#[cfg(test)]
 fn pixel_bake_plan(
     ops: &[Annotation],
     draft: Option<&Annotation>,
 ) -> Option<(usize, bool, Vec<Annotation>)> {
-    if let Some(draft_op) = draft {
-        if is_pixel_effect(draft_op) {
-            let mut baked = ops.to_vec();
+    let (prefix, draft_baked) = pixel_bake_plan_ex(ops, draft, false)?;
+    let mut baked = ops[..prefix].to_vec();
+    if draft_baked {
+        if let Some(draft_op) = draft {
             baked.push(draft_op.clone());
-            return Some((ops.len(), true, baked));
         }
     }
-    let last_pixel = ops.iter().rposition(is_pixel_effect)?;
-    let prefix = last_pixel + 1;
-    Some((prefix, false, ops[..prefix].to_vec()))
+    Some((prefix, draft_baked, baked))
 }
 
-fn render_pixel_bake_rgba(source: &Frame, baked_ops: &[Annotation], draft_baked: bool) -> Vec<u8> {
+fn render_committed_bake_rgba(source: &Frame, committed_ops: &[Annotation]) -> Vec<u8> {
     let mut rgba = source.rgba.clone();
-    let committed_end = if draft_baked {
-        baked_ops.len().saturating_sub(1)
-    } else {
-        baked_ops.len()
-    };
-    for op in &baked_ops[..committed_end] {
+    for op in committed_ops {
         if op.is_exportable() {
             let _ = crate::annotate::raster::apply_annotation(
                 &mut rgba,
@@ -1117,6 +1419,17 @@ fn render_pixel_bake_rgba(source: &Frame, baked_ops: &[Annotation], draft_baked:
             );
         }
     }
+    rgba
+}
+
+#[cfg(test)]
+fn render_pixel_bake_rgba(source: &Frame, baked_ops: &[Annotation], draft_baked: bool) -> Vec<u8> {
+    let committed_end = if draft_baked {
+        baked_ops.len().saturating_sub(1)
+    } else {
+        baked_ops.len()
+    };
+    let mut rgba = render_committed_bake_rgba(source, &baked_ops[..committed_end]);
     if draft_baked {
         if let Some(draft_op) = baked_ops.last() {
             let _ = crate::annotate::raster::apply_annotation(
@@ -1129,6 +1442,122 @@ fn render_pixel_bake_rgba(source: &Frame, baked_ops: &[Annotation], draft_baked:
         }
     }
     rgba
+}
+
+/// 估算单个草稿图元可能改写的保守像素包围盒（用于增量还原与 `set_partial` 局部上传）。
+pub(crate) fn annotation_dirty_rect(
+    op: &Annotation,
+    frame_w: u32,
+    frame_h: u32,
+    scale: f64,
+) -> Option<PixelDirtyRect> {
+    let stroke_pad = f64::from(crate::annotate::raster::resolve_stroke(scale, None)) + 6.0;
+    match op {
+        Annotation::Mosaic {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | Annotation::Blur {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => PixelDirtyRect::from_bounds(*x, *y, *x + *width, *y + *height, 2.0, frame_w, frame_h),
+        Annotation::Magnifier {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => PixelDirtyRect::from_bounds(
+            *x,
+            *y,
+            *x + *width,
+            *y + *height,
+            stroke_pad,
+            frame_w,
+            frame_h,
+        ),
+        Annotation::Erase {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => PixelDirtyRect::from_bounds(*x, *y, *x + *width, *y + *height, 2.0, frame_w, frame_h),
+        Annotation::Spotlight { .. } => {
+            // 聚光灯压暗选区外部，影响整幅画面。
+            (frame_w > 0 && frame_h > 0).then_some(PixelDirtyRect {
+                x: 0,
+                y: 0,
+                width: frame_w,
+                height: frame_h,
+            })
+        }
+        _ => {
+            let (bx, by, bw, bh) = super::annotation::bounds_of(op)?;
+            let extra = stroke_pad.max(32.0);
+            PixelDirtyRect::from_bounds(bx, by, bx + bw, by + bh, extra, frame_w, frame_h)
+        }
+    }
+}
+
+fn copy_rgba_rect(dst: &mut [u8], src: &[u8], frame_w: u32, rect: PixelDirtyRect) {
+    let stride = frame_w as usize * 4;
+    let row_bytes = rect.width as usize * 4;
+    let x_off = rect.x as usize * 4;
+    for row in 0..rect.height as usize {
+        let start = (rect.y as usize + row) * stride + x_off;
+        if start + row_bytes <= dst.len() && start + row_bytes <= src.len() {
+            dst[start..start + row_bytes].copy_from_slice(&src[start..start + row_bytes]);
+        }
+    }
+}
+
+fn extract_rgba_patch(rgba: &[u8], frame_w: u32, rect: PixelDirtyRect) -> Vec<u8> {
+    let stride = frame_w as usize * 4;
+    let row_bytes = rect.width as usize * 4;
+    let x_off = rect.x as usize * 4;
+    let mut patch = Vec::with_capacity(row_bytes * rect.height as usize);
+    for row in 0..rect.height as usize {
+        let start = (rect.y as usize + row) * stride + x_off;
+        if start + row_bytes <= rgba.len() {
+            patch.extend_from_slice(&rgba[start..start + row_bytes]);
+        }
+    }
+    patch
+}
+
+/// 增量应用草稿标注：仅从 `base` 恢复上一帧脏区 `prev_dirty`，再把当前 `draft`
+/// 应用到 `working`，返回 `(需要上传的并集脏区, 本帧脏区)`。
+pub(crate) fn apply_draft_incremental(
+    working: &mut [u8],
+    base: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    scale: f64,
+    prev_dirty: Option<PixelDirtyRect>,
+    draft: Option<&Annotation>,
+) -> (Option<PixelDirtyRect>, Option<PixelDirtyRect>) {
+    if let Some(prev) = prev_dirty {
+        copy_rgba_rect(working, base, frame_w, prev);
+    }
+    let Some(draft_op) = draft else {
+        return (prev_dirty, None);
+    };
+    let curr_dirty = annotation_dirty_rect(draft_op, frame_w, frame_h, scale);
+    let _ = crate::annotate::raster::apply_annotation(working, frame_w, frame_h, scale, draft_op);
+    let upload_dirty = match (prev_dirty, curr_dirty) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    (upload_dirty, curr_dirty)
 }
 
 /// 撤销一次变换所需的逆映射；`width`/`height` 是变换后的帧尺寸。
@@ -1931,7 +2360,7 @@ fn top_bar(
                     view.show_beautify();
                     if !view.export.apply_beautify {
                         view.export.apply_beautify = true;
-                        commands.push(PreviewCommand::SetBeautify(true));
+                        view.beautify_options_dirty = true;
                     }
                 }
             }
@@ -2174,6 +2603,65 @@ fn beautify_preset_card(
         ))
 }
 
+const BEAUTIFY_SWATCH_COLORS: [&str; 8] = [
+    "#f4f1ea", "#ffffff", "#0b1220", "#334155", "#38bdf8", "#6366f1", "#fb7185", "#10b981",
+];
+
+fn paint_color_chip_row(
+    ui: &mut Ui,
+    current_hex: &mut String,
+    id_prefix: &str,
+) -> bool {
+    let palette = Palette::from_ui(ui);
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        for &hex in &BEAUTIFY_SWATCH_COLORS {
+            let rgb = crate::beautify::parse_rgb_hex(hex, [244, 241, 234]);
+            let selected = current_hex.eq_ignore_ascii_case(hex);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::accesskit::Role::RadioButton,
+                    ui.is_enabled(),
+                    selected,
+                    format!("{id_prefix} {hex}"),
+                )
+            });
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(6),
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+            );
+            let stroke = if selected {
+                Stroke::new(2.0, palette.accent)
+            } else {
+                Stroke::new(1.0, palette.line_strong)
+            };
+            ui.painter()
+                .rect_stroke(rect, CornerRadius::same(6), stroke, StrokeKind::Inside);
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                *current_hex = hex.to_string();
+                changed = true;
+            }
+        }
+        let hex_resp = ui.add(
+            egui::TextEdit::singleline(current_hex)
+                .id(Id::unique(id_prefix))
+                .desired_width(72.0)
+                .char_limit(9)
+                .font(egui::FontId::monospace(11.5)),
+        );
+        ui.ctx().accesskit_node_builder(hex_resp.id, |node| {
+            node.set_label(id_prefix.to_string());
+        });
+        if hex_resp.changed() && crate::annotate::parse_hex_color(current_hex.trim()).is_some() {
+            changed = true;
+        }
+    });
+    changed
+}
+
 fn beautify_inspector_body(
     ui: &mut Ui,
     view: &mut PreviewView,
@@ -2183,10 +2671,9 @@ fn beautify_inspector_body(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 12.0;
+            ui.spacing_mut().item_spacing.y = 10.0;
 
-            // 开启美化总开关（左侧主画布即为实时 GPU 预览，此处省略冗余占位图，
-            // 让全部 6 组预设、留白/圆角滑块与阴影开关在默认高度内一屏完整展示）。
+            // 开启美化总开关 + 会话态「设为默认 / 重置」（R4/R9：预览调参仅改内存态，绝不每帧写盘）。
             EguiFrame::new()
                 .fill(palette.panel)
                 .stroke(Stroke::new(1.0, palette.line))
@@ -2194,6 +2681,7 @@ fn beautify_inspector_body(
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(i18n::t("preview.beautify.enable"))
@@ -2209,45 +2697,353 @@ fn beautify_inspector_body(
                                 .accesskit_node_builder(toggle.id, |node| node.set_label(label));
                             if toggle.changed() {
                                 view.export.apply_beautify = enabled;
+                                view.beautify_options_dirty = true;
                                 view.dirty = true;
-                                commands.push(PreviewCommand::SetBeautify(enabled));
                             }
                         });
                     });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if design::choice(
+                            ui,
+                            &i18n::t("preview.beautify.set_default"),
+                            false,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            commands.push(PreviewCommand::SaveBeautifyDefaults {
+                                apply_beautify: view.export.apply_beautify,
+                                options: view.export.beautify.clone().sanitized(),
+                            });
+                            view.mark_beautify_defaults_saved();
+                        }
+                        if design::choice(ui, &i18n::t("preview.beautify.reset"), false, None)
+                            .clicked()
+                        {
+                            view.reset_session_beautify();
+                        }
+                    });
                 });
 
-            // 6 渐变预设卡（3×2 网格）
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.label(
-                    RichText::new(i18n::t("preview.beautify.preset"))
-                        .strong()
-                        .size(13.0)
-                        .color(palette.ink),
-                );
-                let gap = 8.0;
-                let card_w = ((ui.available_width() - gap * 2.0) / 3.0).max(54.0);
-                for row in BEAUTIFY_PRESETS.chunks(3) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for &(id, label_key, _, _) in row {
-                            let label = i18n::t(label_key);
-                            let selected = view.export.beautify.preset == id;
-                            if beautify_preset_card(ui, id, &label, selected, card_w).clicked() {
-                                view.export.beautify.preset = id.to_owned();
-                                if !view.export.apply_beautify {
-                                    view.export.apply_beautify = true;
-                                    commands.push(PreviewCommand::SetBeautify(true));
-                                }
+            // 背景来源切换：预设 / 纯色 / 渐变 / 本地图片 / 透明画布
+            EguiFrame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.line))
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.label(
+                        RichText::new(i18n::t("preview.beautify.bg_mode"))
+                            .strong()
+                            .size(13.0)
+                            .color(palette.ink),
+                    );
+                    let current_kind = match &view.export.beautify.background_mode {
+                        crate::beautify::BeautifyBackgroundMode::Preset => 0usize,
+                        crate::beautify::BeautifyBackgroundMode::Solid { .. } => 1,
+                        crate::beautify::BeautifyBackgroundMode::Gradient { .. } => 2,
+                        crate::beautify::BeautifyBackgroundMode::Image { .. } => 3,
+                        crate::beautify::BeautifyBackgroundMode::Transparent => 4,
+                    };
+                    let mode_labels = [
+                        (0usize, "preview.beautify.bg_mode.preset"),
+                        (1, "preview.beautify.bg_mode.solid"),
+                        (2, "preview.beautify.bg_mode.gradient"),
+                        (3, "preview.beautify.bg_mode.image"),
+                        (4, "preview.beautify.bg_mode.transparent"),
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        for (idx, key) in mode_labels {
+                            if design::pill_filter(ui, &i18n::t(key), current_kind == idx, None)
+                                .clicked()
+                            {
+                                view.export.beautify.background_mode = match idx {
+                                    0 => crate::beautify::BeautifyBackgroundMode::Preset,
+                                    1 => crate::beautify::BeautifyBackgroundMode::Solid {
+                                        color: crate::beautify::DEFAULT_SOLID_COLOR.into(),
+                                    },
+                                    2 => crate::beautify::BeautifyBackgroundMode::Gradient {
+                                        start: crate::beautify::DEFAULT_GRADIENT_START.into(),
+                                        end: crate::beautify::DEFAULT_GRADIENT_END.into(),
+                                        angle_deg: crate::beautify::DEFAULT_GRADIENT_ANGLE,
+                                    },
+                                    3 => crate::beautify::BeautifyBackgroundMode::Image {
+                                        path: String::new(),
+                                        blur: 0.0,
+                                        fit: crate::beautify::BackgroundImageFit::Cover,
+                                    },
+                                    _ => crate::beautify::BeautifyBackgroundMode::Transparent,
+                                };
+                                view.export.apply_beautify = true;
+                                view.beautify_options_dirty = true;
                                 view.dirty = true;
-                                commands.push(PreviewCommand::SetBeautifyPreset(id.to_owned()));
                             }
                         }
                     });
-                }
-            });
 
-            // 内边距 / 圆角 / 阴影参数卡片（实时驱动 GPU 画布预览）
+                    match &mut view.export.beautify.background_mode {
+                        crate::beautify::BeautifyBackgroundMode::Preset => {
+                            let gap = 8.0;
+                            let card_w = ((ui.available_width() - gap * 2.0) / 3.0).max(52.0);
+                            for row in BEAUTIFY_PRESETS.chunks(3) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for &(id, label_key, _, _) in row {
+                                        let label = i18n::t(label_key);
+                                        let selected = view.export.beautify.preset == id;
+                                        if beautify_preset_card(ui, id, &label, selected, card_w)
+                                            .clicked()
+                                        {
+                                            view.export.beautify.preset = id.to_owned();
+                                            view.export.apply_beautify = true;
+                                            view.beautify_options_dirty = true;
+                                            view.dirty = true;
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        crate::beautify::BeautifyBackgroundMode::Solid { color } => {
+                            ui.label(
+                                RichText::new(i18n::t("preview.beautify.solid_color"))
+                                    .size(12.5)
+                                    .color(palette.muted),
+                            );
+                            if paint_color_chip_row(ui, color, "solid-bg") {
+                                view.export.apply_beautify = true;
+                                view.beautify_options_dirty = true;
+                                view.dirty = true;
+                            }
+                        }
+                        crate::beautify::BeautifyBackgroundMode::Gradient {
+                            start,
+                            end,
+                            angle_deg,
+                        } => {
+                            ui.label(
+                                RichText::new(i18n::t("preview.beautify.gradient_start"))
+                                    .size(12.5)
+                                    .color(palette.muted),
+                            );
+                            if paint_color_chip_row(ui, start, "grad-start") {
+                                view.export.apply_beautify = true;
+                                view.beautify_options_dirty = true;
+                                view.dirty = true;
+                            }
+                            ui.label(
+                                RichText::new(i18n::t("preview.beautify.gradient_end"))
+                                    .size(12.5)
+                                    .color(palette.muted),
+                            );
+                            if paint_color_chip_row(ui, end, "grad-end") {
+                                view.export.apply_beautify = true;
+                                view.beautify_options_dirty = true;
+                                view.dirty = true;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(i18n::t("preview.beautify.gradient_angle"))
+                                        .size(12.5)
+                                        .color(palette.ink),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:.0}°", *angle_deg))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(palette.muted),
+                                        );
+                                    },
+                                );
+                            });
+                            let angle_slider = ui.add(
+                                egui::Slider::new(angle_deg, 0.0..=360.0)
+                                    .step_by(5.0)
+                                    .show_value(false),
+                            );
+                            let angle_label = i18n::t("preview.beautify.gradient_angle");
+                            ui.ctx()
+                                .accesskit_node_builder(angle_slider.id, |node| {
+                                    node.set_label(angle_label)
+                                });
+                            if angle_slider.changed() {
+                                view.export.apply_beautify = true;
+                                view.beautify_options_dirty = true;
+                                view.dirty = true;
+                            }
+                        }
+                        crate::beautify::BeautifyBackgroundMode::Image { path, blur, fit } => {
+                            let has_path = !path.trim().is_empty();
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if design::action(
+                                    ui,
+                                    "folder",
+                                    &i18n::t("preview.beautify.image_choose"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    commands.push(PreviewCommand::PickBeautifyImage);
+                                }
+                                if has_path
+                                    && design::choice(
+                                        ui,
+                                        &i18n::t("preview.beautify.image_clear"),
+                                        false,
+                                        None,
+                                    )
+                                    .clicked()
+                                {
+                                    path.clear();
+                                    view.bg_image_key = None;
+                                    view.bg_image_texture = None;
+                                    view.bg_image_missing = false;
+                                    view.beautify_options_dirty = true;
+                                    view.dirty = true;
+                                }
+                            });
+                            let display_name = if has_path {
+                                std::path::Path::new(path.trim())
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.clone())
+                            } else {
+                                i18n::t("preview.beautify.image_unset")
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(display_name)
+                                        .size(12.0)
+                                        .color(palette.muted),
+                                )
+                                .truncate(),
+                            );
+                            if view.bg_image_missing
+                                || (has_path && !std::path::Path::new(path.trim()).is_file())
+                            {
+                                design::status_badge(
+                                    ui,
+                                    &i18n::t("preview.beautify.image_missing"),
+                                    BadgeTone::Warning,
+                                );
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(i18n::t("preview.beautify.image_blur"))
+                                        .size(12.5)
+                                        .color(palette.ink),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:.0} px", *blur))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(palette.muted),
+                                        );
+                                    },
+                                );
+                            });
+                            let blur_slider = ui.add(
+                                egui::Slider::new(blur, 0.0..=crate::beautify::MAX_BG_IMAGE_BLUR)
+                                    .step_by(1.0)
+                                    .show_value(false),
+                            );
+                            let blur_label = i18n::t("preview.beautify.image_blur");
+                            ui.ctx().accesskit_node_builder(blur_slider.id, |node| {
+                                node.set_label(blur_label)
+                            });
+                            if blur_slider.changed() {
+                                view.export.apply_beautify = true;
+                                view.beautify_options_dirty = true;
+                                view.dirty = true;
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                for (mode, key) in [
+                                    (
+                                        crate::beautify::BackgroundImageFit::Cover,
+                                        "preview.beautify.image_fit.cover",
+                                    ),
+                                    (
+                                        crate::beautify::BackgroundImageFit::Contain,
+                                        "preview.beautify.image_fit.contain",
+                                    ),
+                                    (
+                                        crate::beautify::BackgroundImageFit::Stretch,
+                                        "preview.beautify.image_fit.stretch",
+                                    ),
+                                ] {
+                                    if design::pill_filter(ui, &i18n::t(key), *fit == mode, None)
+                                        .clicked()
+                                    {
+                                        *fit = mode;
+                                        view.export.apply_beautify = true;
+                                        view.beautify_options_dirty = true;
+                                        view.dirty = true;
+                                    }
+                                }
+                            });
+                        }
+                        crate::beautify::BeautifyBackgroundMode::Transparent => {
+                            ui.label(
+                                RichText::new(i18n::t("preview.beautify.transparent_hint"))
+                                    .size(12.0)
+                                    .color(palette.muted),
+                            );
+                            if view.export.last_format == crate::settings::ExportFormat::Jpeg {
+                                design::status_badge(
+                                    ui,
+                                    &i18n::t("preview.beautify.transparent_jpeg_hint"),
+                                    BadgeTone::Warning,
+                                );
+                            }
+                        }
+                    }
+                });
+
+            // 画幅比例预设
+            EguiFrame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.line))
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.label(
+                        RichText::new(i18n::t("preview.beautify.aspect"))
+                            .strong()
+                            .size(13.0)
+                            .color(palette.ink),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        for ratio in crate::beautify::BeautifyAspectRatio::ALL {
+                            let label = ratio
+                                .short_label()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| i18n::t("preview.beautify.aspect.auto"));
+                            let selected = view.export.beautify.aspect_ratio == ratio;
+                            if design::pill_filter(ui, &label, selected, None).clicked() {
+                                view.export.beautify.aspect_ratio = ratio;
+                                view.export.apply_beautify = true;
+                                view.beautify_options_dirty = true;
+                                view.dirty = true;
+                            }
+                        }
+                    });
+                });
+
+            // 留白 / 圆角 / 内框 / 描边 / 窗口样机
             EguiFrame::new()
                 .fill(palette.panel)
                 .stroke(Stroke::new(1.0, palette.line))
@@ -2255,9 +3051,9 @@ fn beautify_inspector_body(
                 .inner_margin(egui::Margin::symmetric(12, 12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.spacing_mut().item_spacing.y = 9.0;
 
-                    // 留白（内边距）滑块 + 快捷档位胶囊
+                    // 留白
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(i18n::t("preview.beautify.padding"))
@@ -2297,18 +3093,12 @@ fn beautify_inspector_body(
                     });
                     if padding_changed {
                         view.export.beautify.padding = padding;
+                        view.export.apply_beautify = true;
                         view.beautify_options_dirty = true;
-                        if !view.export.apply_beautify {
-                            view.export.apply_beautify = true;
-                            commands.push(PreviewCommand::SetBeautify(true));
-                        }
-                        commands.push(PreviewCommand::SetBeautifyOptions(
-                            view.export.beautify.clone(),
-                        ));
                         view.dirty = true;
                     }
 
-                    // 圆角滑块
+                    // 圆角
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(i18n::t("preview.beautify.radius"))
@@ -2335,21 +3125,122 @@ fn beautify_inspector_body(
                     });
                     if radius_slider.changed() {
                         view.export.beautify.radius = radius;
+                        view.export.apply_beautify = true;
                         view.beautify_options_dirty = true;
-                        if !view.export.apply_beautify {
-                            view.export.apply_beautify = true;
-                            commands.push(PreviewCommand::SetBeautify(true));
-                        }
-                        commands.push(PreviewCommand::SetBeautifyOptions(
-                            view.export.beautify.clone(),
-                        ));
                         view.dirty = true;
                     }
 
-                    // 阴影开关
+                    // 内框留白 (Inset)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.inset"))
+                                .size(13.0)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} px", view.export.beautify.inset))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(palette.muted),
+                            );
+                        });
+                    });
+                    let mut inset = view.export.beautify.inset;
+                    let inset_slider = ui.add(
+                        egui::Slider::new(&mut inset, 0..=crate::beautify::MAX_INSET)
+                            .show_value(false),
+                    );
+                    let inset_label = i18n::t("preview.beautify.inset");
+                    ui.ctx().accesskit_node_builder(inset_slider.id, |node| {
+                        node.set_label(inset_label);
+                    });
+                    if inset_slider.changed() {
+                        view.export.beautify.inset = inset;
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+
+                    // 内框描边
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.border"))
+                                .size(13.0)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.0} px", view.export.beautify.border_width))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(palette.muted),
+                            );
+                        });
+                    });
+                    let mut bw = view.export.beautify.border_width;
+                    let bw_slider = ui.add(
+                        egui::Slider::new(&mut bw, 0.0..=crate::beautify::MAX_BORDER_WIDTH)
+                            .step_by(1.0)
+                            .show_value(false),
+                    );
+                    let bw_label = i18n::t("preview.beautify.border");
+                    ui.ctx().accesskit_node_builder(bw_slider.id, |node| {
+                        node.set_label(bw_label);
+                    });
+                    if bw_slider.changed() {
+                        view.export.beautify.border_width = bw;
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+
+                    // 窗口样机
+                    ui.label(
+                        RichText::new(i18n::t("preview.beautify.frame"))
+                            .size(13.0)
+                            .color(palette.ink),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        for (style, key) in [
+                            (
+                                crate::beautify::BeautifyFrameStyle::None,
+                                "preview.beautify.frame.none",
+                            ),
+                            (
+                                crate::beautify::BeautifyFrameStyle::MacTitlebar,
+                                "preview.beautify.frame.mac",
+                            ),
+                            (
+                                crate::beautify::BeautifyFrameStyle::MinimalBar,
+                                "preview.beautify.frame.minimal",
+                            ),
+                        ] {
+                            let selected = view.export.beautify.frame_style == style;
+                            if design::pill_filter(ui, &i18n::t(key), selected, None).clicked() {
+                                view.export.beautify.frame_style = style;
+                                view.export.apply_beautify = true;
+                                view.beautify_options_dirty = true;
+                                view.dirty = true;
+                            }
+                        }
+                    });
+                });
+
+            // 阴影强度与柔化卡片
+            EguiFrame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.line))
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(i18n::t("preview.beautify.shadow"))
+                                .strong()
                                 .size(13.0)
                                 .color(palette.ink),
                         );
@@ -2362,18 +3253,235 @@ fn beautify_inspector_body(
                             });
                             if toggle.changed() {
                                 view.export.beautify.shadow = shadow;
+                                view.export.apply_beautify = true;
                                 view.beautify_options_dirty = true;
-                                if !view.export.apply_beautify {
-                                    view.export.apply_beautify = true;
-                                    commands.push(PreviewCommand::SetBeautify(true));
-                                }
-                                commands.push(PreviewCommand::SetBeautifyOptions(
-                                    view.export.beautify.clone(),
-                                ));
                                 view.dirty = true;
                             }
                         });
                     });
+                    if view.export.beautify.shadow {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n::t("preview.beautify.shadow_strength"))
+                                    .size(12.5)
+                                    .color(palette.ink),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.0}%",
+                                        view.export.beautify.shadow_strength * 100.0
+                                    ))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(palette.muted),
+                                );
+                            });
+                        });
+                        let mut strength = view.export.beautify.shadow_strength;
+                        let s_slider =
+                            ui.add(egui::Slider::new(&mut strength, 0.0..=1.0).show_value(false));
+                        let s_label = i18n::t("preview.beautify.shadow_strength");
+                        ui.ctx()
+                            .accesskit_node_builder(s_slider.id, |node| node.set_label(s_label));
+                        if s_slider.changed() {
+                            view.export.beautify.shadow_strength = strength;
+                            view.export.apply_beautify = true;
+                            view.beautify_options_dirty = true;
+                            view.dirty = true;
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n::t("preview.beautify.shadow_blur"))
+                                    .size(12.5)
+                                    .color(palette.ink),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.2}x",
+                                        view.export.beautify.shadow_blur
+                                    ))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(palette.muted),
+                                );
+                            });
+                        });
+                        let mut blur = view.export.beautify.shadow_blur;
+                        let b_slider = ui.add(
+                            egui::Slider::new(
+                                &mut blur,
+                                crate::beautify::MIN_SHADOW_BLUR..=crate::beautify::MAX_SHADOW_BLUR,
+                            )
+                            .show_value(false),
+                        );
+                        let b_label = i18n::t("preview.beautify.shadow_blur");
+                        ui.ctx()
+                            .accesskit_node_builder(b_slider.id, |node| node.set_label(b_label));
+                        if b_slider.changed() {
+                            view.export.beautify.shadow_blur = blur;
+                            view.export.apply_beautify = true;
+                            view.beautify_options_dirty = true;
+                            view.dirty = true;
+                        }
+                    }
+                });
+
+            // 文字水印卡片
+            EguiFrame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.line))
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.watermark"))
+                                .strong()
+                                .size(13.0)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut enabled = view.export.beautify.watermark.enabled;
+                            let toggle = ui.add(design::toggle(&mut enabled));
+                            let label = i18n::t("preview.beautify.watermark");
+                            ui.ctx()
+                                .accesskit_node_builder(toggle.id, |node| node.set_label(label));
+                            if toggle.changed() {
+                                view.export.beautify.watermark.enabled = enabled;
+                                view.export.apply_beautify = true;
+                                view.beautify_options_dirty = true;
+                                view.dirty = true;
+                            }
+                        });
+                    });
+                    if view.export.beautify.watermark.enabled {
+                        let wm_edit = ui.add(
+                            egui::TextEdit::singleline(&mut view.export.beautify.watermark.text)
+                                .desired_width(ui.available_width())
+                                .char_limit(crate::beautify::MAX_WATERMARK_CHARS)
+                                .hint_text(i18n::t("preview.beautify.watermark_placeholder")),
+                        );
+                        let wm_label = i18n::t("preview.beautify.watermark_placeholder");
+                        ui.ctx()
+                            .accesskit_node_builder(wm_edit.id, |node| node.set_label(wm_label));
+                        if wm_edit.changed() {
+                            view.export.apply_beautify = true;
+                            view.beautify_options_dirty = true;
+                            view.dirty = true;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            for (pos, key) in [
+                                (
+                                    crate::beautify::WatermarkPosition::TopLeft,
+                                    "settings.quick_access.corner.top_left",
+                                ),
+                                (
+                                    crate::beautify::WatermarkPosition::TopRight,
+                                    "settings.quick_access.corner.top_right",
+                                ),
+                                (
+                                    crate::beautify::WatermarkPosition::BottomLeft,
+                                    "settings.quick_access.corner.bottom_left",
+                                ),
+                                (
+                                    crate::beautify::WatermarkPosition::BottomRight,
+                                    "settings.quick_access.corner.bottom_right",
+                                ),
+                                (
+                                    crate::beautify::WatermarkPosition::Center,
+                                    "preview.beautify.watermark_pos.center",
+                                ),
+                            ] {
+                                let selected = view.export.beautify.watermark.position == pos;
+                                if design::pill_filter(ui, &i18n::t(key), selected, None).clicked()
+                                {
+                                    view.export.beautify.watermark.position = pos;
+                                    view.export.apply_beautify = true;
+                                    view.beautify_options_dirty = true;
+                                    view.dirty = true;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n::t("preview.beautify.watermark_size"))
+                                    .size(12.5)
+                                    .color(palette.ink),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.0} px",
+                                        view.export.beautify.watermark.font_size
+                                    ))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(palette.muted),
+                                );
+                            });
+                        });
+                        let mut fs = view.export.beautify.watermark.font_size;
+                        let fs_slider = ui.add(
+                            egui::Slider::new(
+                                &mut fs,
+                                crate::beautify::MIN_WATERMARK_SIZE
+                                    ..=crate::beautify::MAX_WATERMARK_SIZE,
+                            )
+                            .step_by(1.0)
+                            .show_value(false),
+                        );
+                        let fs_label = i18n::t("preview.beautify.watermark_size");
+                        ui.ctx()
+                            .accesskit_node_builder(fs_slider.id, |node| node.set_label(fs_label));
+                        if fs_slider.changed() {
+                            view.export.beautify.watermark.font_size = fs;
+                            view.export.apply_beautify = true;
+                            view.beautify_options_dirty = true;
+                            view.dirty = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n::t("preview.beautify.watermark_opacity"))
+                                    .size(12.5)
+                                    .color(palette.ink),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.0}%",
+                                        view.export.beautify.watermark.opacity * 100.0
+                                    ))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(palette.muted),
+                                );
+                            });
+                        });
+                        let mut op = view.export.beautify.watermark.opacity;
+                        let op_slider = ui.add(
+                            egui::Slider::new(
+                                &mut op,
+                                crate::beautify::MIN_WATERMARK_OPACITY
+                                    ..=crate::beautify::MAX_WATERMARK_OPACITY,
+                            )
+                            .show_value(false),
+                        );
+                        let op_label = i18n::t("preview.beautify.watermark_opacity");
+                        ui.ctx()
+                            .accesskit_node_builder(op_slider.id, |node| node.set_label(op_label));
+                        if op_slider.changed() {
+                            view.export.beautify.watermark.opacity = op;
+                            view.export.apply_beautify = true;
+                            view.beautify_options_dirty = true;
+                            view.dirty = true;
+                        }
+                    }
                 });
         });
 }
@@ -2413,6 +3521,24 @@ fn paint_rounded_gradient_rect(
     start: [u8; 3],
     end: [u8; 3],
 ) {
+    paint_rounded_gradient_rect_angled(
+        painter,
+        rect,
+        radius,
+        start,
+        end,
+        crate::beautify::DEFAULT_GRADIENT_ANGLE,
+    );
+}
+
+fn paint_rounded_gradient_rect_angled(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    start: [u8; 3],
+    end: [u8; 3],
+    angle_deg: f32,
+) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
@@ -2428,9 +3554,14 @@ fn paint_rounded_gradient_rect(
     }
     let radius = radius.clamp(0.0, (rect.width() * 0.5).min(rect.height() * 0.5));
     let color_at = |point: Pos2| -> Color32 {
-        let tx = ((point.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-        let ty = ((point.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-        first.lerp_to_gamma(last, (tx + ty) * 0.5)
+        let t = crate::beautify::gradient_t_angled(
+            point.x - rect.left(),
+            point.y - rect.top(),
+            rect.width().max(1.0),
+            rect.height().max(1.0),
+            angle_deg,
+        );
+        first.lerp_to_gamma(last, t)
     };
     let mut mesh = egui::Mesh::default();
     if radius <= 0.0 {
@@ -2506,6 +3637,40 @@ fn paint_rounded_gradient_rect(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+fn paint_checkerboard(painter: &egui::Painter, rect: Rect, dark_theme: bool) {
+    if !rect.is_positive() {
+        return;
+    }
+    let light = if dark_theme {
+        Color32::from_rgb(56, 62, 74)
+    } else {
+        Color32::from_rgb(240, 242, 246)
+    };
+    let dark = if dark_theme {
+        Color32::from_rgb(40, 45, 55)
+    } else {
+        Color32::from_rgb(218, 222, 230)
+    };
+    painter.rect_filled(rect, CornerRadius::ZERO, light);
+    let cell = 12.0f32;
+    let cols = (rect.width() / cell).ceil() as usize;
+    let rows = (rect.height() / cell).ceil() as usize;
+    for r in 0..rows {
+        for c in 0..cols {
+            if (r + c) % 2 == 1 {
+                let tile = Rect::from_min_size(
+                    rect.min + Vec2::new(c as f32 * cell, r as f32 * cell),
+                    Vec2::splat(cell),
+                )
+                .intersect(rect);
+                if tile.is_positive() {
+                    painter.rect_filled(tile, CornerRadius::ZERO, dark);
+                }
+            }
+        }
+    }
+}
+
 fn image_corner_radius_for(radius: u32, scale: f32) -> u8 {
     (radius as f32 * scale).round().clamp(0.0, 255.0) as u8
 }
@@ -2551,14 +3716,25 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     let image_rect = Rect::from_min_size(view_transform.origin, display);
 
     // 美化预览与 `beautify::layout` / `beautify::apply` 同源几何与配色。
-    let mut image_corner_radius = 0u8;
+    let mut image_corner_radius = CornerRadius::ZERO;
+    let mut clip_annotations_to_radius = false;
+    let mut beautify_overlay: Option<(crate::beautify::BeautifyOptions, crate::beautify::BeautifyLayout, Rect, Rect)> = None;
     if view.export.apply_beautify {
         let options = view.export.beautify.clone().sanitized();
         let layout = crate::beautify::layout(view.size.0, view.size.1, &options);
         let scale = view_transform.scale;
-        let (start, end) = crate::beautify::preset_colors(&options.preset);
-        let inset = (layout.padding + layout.shadow_margin) as f32 * scale;
-        let backdrop_rect = image_rect.expand(inset);
+        let backdrop_min =
+            image_rect.min - Vec2::new(layout.origin_x as f32 * scale, layout.origin_y as f32 * scale);
+        let backdrop_rect = Rect::from_min_size(
+            backdrop_min,
+            Vec2::new(layout.output_width as f32 * scale, layout.output_height as f32 * scale),
+        );
+        let card_rect = Rect::from_min_size(
+            backdrop_min + Vec2::new(layout.card_x as f32 * scale, layout.card_y as f32 * scale),
+            Vec2::new(layout.card_width as f32 * scale, layout.card_height as f32 * scale),
+        );
+        let card_r = image_corner_radius_for(layout.radius, scale);
+
         painter.add(
             egui::epaint::RectShape::filled(
                 backdrop_rect.translate(Vec2::new(0.0, 6.0)),
@@ -2567,28 +3743,172 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
             )
             .with_blur_width(18.0),
         );
-        paint_rounded_gradient_rect(&painter, backdrop_rect, 0.0, start, end);
+
+        let (preset_start, preset_end) = crate::beautify::preset_colors(&options.preset);
+        match &options.background_mode {
+            crate::beautify::BeautifyBackgroundMode::Preset => {
+                paint_rounded_gradient_rect(&painter, backdrop_rect, 0.0, preset_start, preset_end);
+            }
+            crate::beautify::BeautifyBackgroundMode::Solid { color } => {
+                let rgb = crate::beautify::parse_rgb_hex(color, preset_start);
+                painter.rect_filled(
+                    backdrop_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                );
+            }
+            crate::beautify::BeautifyBackgroundMode::Gradient {
+                start,
+                end,
+                angle_deg,
+            } => {
+                let s = crate::beautify::parse_rgb_hex(start, preset_start);
+                let e = crate::beautify::parse_rgb_hex(end, preset_end);
+                paint_rounded_gradient_rect_angled(&painter, backdrop_rect, 0.0, s, e, *angle_deg);
+            }
+            crate::beautify::BeautifyBackgroundMode::Image { .. } => {
+                if let Some(bg_id) = view.update_bg_image_texture(
+                    ui.ctx(),
+                    &options,
+                    layout.output_width,
+                    layout.output_height,
+                ) {
+                    painter.image(
+                        bg_id,
+                        backdrop_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    paint_rounded_gradient_rect(
+                        &painter,
+                        backdrop_rect,
+                        0.0,
+                        preset_start,
+                        preset_end,
+                    );
+                }
+            }
+            crate::beautify::BeautifyBackgroundMode::Transparent => {
+                paint_checkerboard(&painter, backdrop_rect, palette.is_dark);
+            }
+        }
+
         painter.rect_stroke(
             backdrop_rect,
             CornerRadius::ZERO,
             Stroke::new(1.0, palette.line.gamma_multiply(0.8)),
             StrokeKind::Inside,
         );
-        if layout.shadow_margin > 0 {
+
+        if layout.shadow_margin > 0 && options.shadow_strength > 0.0 {
             let dy = crate::beautify::shadow_offset_y(layout.shadow_margin) * scale;
-            let blur = (crate::beautify::shadow_blur_radius(layout.shadow_margin) * 2.4 * scale)
-                .clamp(2.0, 96.0);
-            let radius = image_corner_radius_for(layout.radius, scale);
+            let blur = (crate::beautify::shadow_blur_radius(layout.shadow_margin)
+                * options.shadow_blur
+                * 2.4
+                * scale)
+                .clamp(2.0, 128.0);
+            let alpha = (options.shadow_strength * 255.0).round().clamp(0.0, 230.0) as u8;
             painter.add(
                 egui::epaint::RectShape::filled(
-                    image_rect.translate(Vec2::new(0.0, dy)),
-                    CornerRadius::same(radius),
-                    Color32::from_black_alpha(97),
+                    card_rect.translate(Vec2::new(0.0, dy)),
+                    CornerRadius::same(card_r),
+                    Color32::from_black_alpha(alpha),
                 )
                 .with_blur_width(blur),
             );
         }
-        image_corner_radius = image_corner_radius_for(layout.radius, scale);
+
+        // 内框留白与窗口样机顶栏底色（位于截图下方，沿卡片圆角裁切）
+        if layout.inset > 0 || layout.titlebar_height > 0 {
+            let edge_rgb = view
+                .source_frame
+                .as_ref()
+                .map(crate::beautify::sample_edge_color)
+                .unwrap_or([0xF8, 0xFA, 0xFC]);
+            let (bar_rgb, sep_rgb) = crate::beautify::titlebar_colors(edge_rgb);
+            painter.rect_filled(
+                card_rect,
+                CornerRadius::same(card_r),
+                Color32::from_rgb(edge_rgb[0], edge_rgb[1], edge_rgb[2]),
+            );
+            if layout.titlebar_height > 0 {
+                let bar_h = layout.titlebar_height as f32 * scale;
+                let bar_rect = Rect::from_min_size(card_rect.min, Vec2::new(card_rect.width(), bar_h));
+                painter.rect_filled(
+                    bar_rect,
+                    CornerRadius {
+                        nw: card_r,
+                        ne: card_r,
+                        sw: 0,
+                        se: 0,
+                    },
+                    Color32::from_rgb(bar_rgb[0], bar_rgb[1], bar_rgb[2]),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(bar_rect.left(), bar_rect.bottom()),
+                        Pos2::new(bar_rect.right(), bar_rect.bottom()),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgb(sep_rgb[0], sep_rgb[1], sep_rgb[2])),
+                );
+                let dot_colors = match options.frame_style {
+                    crate::beautify::BeautifyFrameStyle::MacTitlebar => [
+                        Color32::from_rgb(0xFF, 0x5F, 0x56),
+                        Color32::from_rgb(0xFF, 0xBD, 0x2E),
+                        Color32::from_rgb(0x27, 0xC9, 0x3F),
+                    ],
+                    crate::beautify::BeautifyFrameStyle::MinimalBar => {
+                        let luma = 0.299 * f32::from(bar_rgb[0])
+                            + 0.587 * f32::from(bar_rgb[1])
+                            + 0.114 * f32::from(bar_rgb[2]);
+                        let dot = if luma < 128.0 {
+                            Color32::from_rgb(0x64, 0x74, 0x8B)
+                        } else {
+                            Color32::from_rgb(0xB4, 0xBE, 0xCC)
+                        };
+                        [dot, dot, dot]
+                    }
+                    crate::beautify::BeautifyFrameStyle::None => [Color32::TRANSPARENT; 3],
+                };
+                let dot_r = (bar_h * 0.19).clamp(2.0, 7.0);
+                let dot_cy = bar_rect.center().y;
+                let start_x = bar_rect.left() + (bar_h * 0.55).max(dot_r * 2.2);
+                let spacing = dot_r * 3.1;
+                for (idx, color) in dot_colors.into_iter().enumerate() {
+                    let cx = start_x + idx as f32 * spacing;
+                    if cx + dot_r < bar_rect.right() {
+                        painter.circle_filled(Pos2::new(cx, dot_cy), dot_r, color);
+                    }
+                }
+            }
+        }
+
+        // 计算截图区域的实际圆角裁切：有顶栏时顶角归顶栏、底角沿卡片圆角裁切；有内框时按差值收缩。
+        if layout.inset == 0 && layout.titlebar_height == 0 {
+            image_corner_radius = CornerRadius::same(card_r);
+        } else if layout.inset == 0 && layout.titlebar_height > 0 {
+            image_corner_radius = CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: card_r,
+                se: card_r,
+            };
+        } else {
+            let inner_r = card_r.saturating_sub((layout.inset as f32 * scale).round() as u8);
+            image_corner_radius = if layout.titlebar_height > 0 {
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: inner_r,
+                    se: inner_r,
+                }
+            } else {
+                CornerRadius::same(inner_r)
+            };
+        }
+        clip_annotations_to_radius = image_corner_radius != CornerRadius::ZERO;
+        beautify_overlay = Some((options, layout, backdrop_rect, card_rect));
     } else {
         painter.add(
             egui::epaint::RectShape::filled(
@@ -2602,7 +3922,8 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
 
     let annotations = view.editor.annotations();
     let draft = view.editor.draft_annotation();
-    let pixel_bake = view.update_pixel_preview(ui.ctx(), &annotations, draft.as_ref());
+    let pixel_bake =
+        view.update_pixel_preview(ui.ctx(), &annotations, draft.as_ref(), clip_annotations_to_radius);
     let active_texture = if pixel_bake.is_some() {
         view.baked_texture.as_ref().or(view.texture.as_ref())
     } else {
@@ -2610,17 +3931,13 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     };
 
     if let Some(texture) = active_texture {
-        if image_corner_radius > 0 {
+        if image_corner_radius != CornerRadius::ZERO {
             painter.add(
-                egui::epaint::RectShape::filled(
-                    image_rect,
-                    CornerRadius::same(image_corner_radius),
-                    Color32::WHITE,
-                )
-                .with_texture(
-                    texture.id(),
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                ),
+                egui::epaint::RectShape::filled(image_rect, image_corner_radius, Color32::WHITE)
+                    .with_texture(
+                        texture.id(),
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    ),
             );
         } else {
             painter.image(
@@ -2631,7 +3948,46 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
             );
         }
     }
-    if !view.export.apply_beautify {
+    if let Some((options, layout, backdrop_rect, card_rect)) = beautify_overlay {
+        let scale = view_transform.scale;
+        if options.border_width > 0.0 {
+            let b = crate::beautify::parse_rgba_hex(&options.border_color, [255, 255, 255, 255]);
+            let card_r = image_corner_radius_for(layout.radius, scale);
+            painter.rect_stroke(
+                card_rect,
+                CornerRadius::same(card_r),
+                Stroke::new(
+                    (options.border_width * scale).max(1.0),
+                    Color32::from_rgba_unmultiplied(b[0], b[1], b[2], b[3]),
+                ),
+                StrokeKind::Inside,
+            );
+        }
+        if options.watermark.is_active() {
+            let text = options.watermark.text.trim();
+            let font_size = (options.watermark.font_size * scale).clamp(8.0, 96.0);
+            let font_id = egui::FontId::proportional(font_size);
+            let rgb = crate::beautify::parse_rgb_hex(&options.watermark.color, [255, 255, 255]);
+            let fg_alpha = (options.watermark.opacity * 255.0).round().clamp(1.0, 255.0) as u8;
+            let sh_alpha =
+                (options.watermark.opacity * 0.45 * 255.0).round().clamp(1.0, 255.0) as u8;
+            let fg_color = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], fg_alpha);
+            let sh_color = Color32::from_rgba_unmultiplied(0, 0, 0, sh_alpha);
+            let galley = painter.layout_no_wrap(text.to_string(), font_id.clone(), fg_color);
+            let (wx, wy) = crate::beautify::watermark_origin(
+                backdrop_rect.width(),
+                backdrop_rect.height(),
+                galley.size().x,
+                galley.size().y,
+                font_size,
+                options.watermark.position,
+            );
+            let pos = backdrop_rect.min + Vec2::new(wx, wy);
+            let sh_galley = painter.layout_no_wrap(text.to_string(), font_id, sh_color);
+            painter.galley(pos + Vec2::splat(1.0), sh_galley, sh_color);
+            painter.galley(pos, galley, fg_color);
+        }
+    } else {
         painter.rect_stroke(
             image_rect,
             CornerRadius::ZERO,

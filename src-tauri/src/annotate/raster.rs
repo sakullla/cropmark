@@ -1979,7 +1979,41 @@ fn blend_pixel(
     rgba[i + 3] = 255;
 }
 
-fn measure_text_bounds(text: &str, size: f32) -> (f32, f32) {
+/// Porter-Duff over 透明通道混合，用于透明画布上的文字水印绘制，避免写死不透明底块。
+fn blend_pixel_over(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    color: [u8; 4],
+    cover: f32,
+) {
+    if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+        return;
+    }
+    let i = ((y as u32 * width + x as u32) * 4) as usize;
+    if i + 3 >= rgba.len() {
+        return;
+    }
+    let src_a = (f32::from(color[3]) / 255.0) * cover.clamp(0.0, 1.0);
+    if src_a <= 0.0 {
+        return;
+    }
+    let dst_a = f32::from(rgba[i + 3]) / 255.0;
+    let out_a = src_a + dst_a * (1.0 - src_a);
+    if out_a <= 0.0 {
+        return;
+    }
+    for c in 0..3 {
+        let s = f32::from(color[c]) * src_a;
+        let d = f32::from(rgba[i + c]) * dst_a * (1.0 - src_a);
+        rgba[i + c] = ((s + d) / out_a).round().clamp(0.0, 255.0) as u8;
+    }
+    rgba[i + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+pub(crate) fn measure_text_bounds(text: &str, size: f32) -> (f32, f32) {
     let lines: Vec<&str> = text.split('\n').collect();
     let line_count = lines.len().max(1);
     let Some(primary) = ui_font() else {
@@ -2033,7 +2067,7 @@ fn measure_text_bounds(text: &str, size: f32) -> (f32, f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text(
+pub(crate) fn draw_text(
     rgba: &mut [u8],
     width: u32,
     height: u32,
@@ -2066,6 +2100,40 @@ fn draw_text(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_text_alpha(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    text: &str,
+    size: f32,
+    color: [u8; 4],
+    clip: Option<(f32, f32, f32, f32)>,
+) -> Result<(), CaptureError> {
+    let Some(font) = ui_font() else {
+        return Err(CaptureError::api("error.capture.text_font_missing"));
+    };
+    let prefer_latin = crate::ui::fonts::system_cjk_font().is_none();
+    draw_text_with_fonts_ex(
+        rgba,
+        width,
+        height,
+        x,
+        y,
+        text,
+        size,
+        color,
+        clip,
+        &font,
+        fallback_latin_font().as_ref(),
+        prefer_latin,
+        true,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_text_with_fonts(
     rgba: &mut [u8],
     width: u32,
@@ -2079,6 +2147,39 @@ fn draw_text_with_fonts(
     primary: &UiFont,
     fallback: Option<&UiFont>,
     prefer_fallback_for_ascii: bool,
+) {
+    draw_text_with_fonts_ex(
+        rgba,
+        width,
+        height,
+        x,
+        y,
+        text,
+        size,
+        color,
+        clip,
+        primary,
+        fallback,
+        prefer_fallback_for_ascii,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_with_fonts_ex(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    text: &str,
+    size: f32,
+    color: [u8; 4],
+    clip: Option<(f32, f32, f32, f32)>,
+    primary: &UiFont,
+    fallback: Option<&UiFont>,
+    prefer_fallback_for_ascii: bool,
+    preserve_alpha: bool,
 ) {
     let scale = PxScale::from(size);
     let primary_scaled = primary.as_scaled(scale);
@@ -2128,7 +2229,11 @@ fn draw_text_with_fonts(
                         return;
                     }
                 }
-                blend_pixel(rgba, width, height, gx, gy, color, cover);
+                if preserve_alpha {
+                    blend_pixel_over(rgba, width, height, gx, gy, color, cover);
+                } else {
+                    blend_pixel(rgba, width, height, gx, gy, color, cover);
+                }
             });
         }
         caret_x += active_scaled.h_advance(glyph_id);

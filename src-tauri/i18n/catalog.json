@@ -4890,5 +4890,205 @@
   "settings.quick_access.duration_hint": {
     "zh-CN": "浮窗自动隐藏前的停留秒数；鼠标悬停期间暂停倒计时。",
     "en": "Seconds before a card auto-dismisses. Hovering pauses the countdown."
+  },
+  "dialog.pick_beautify_image_title": {
+    "zh-CN": "选择美化背景图片",
+    "en": "Choose beautify background image"
+  },
+  "preview.beautify.bg_mode": {
+    "zh-CN": "背景来源",
+    "en": "Background"
+  },
+  "preview.beautify.bg_mode.preset": {
+    "zh-CN": "预设",
+    "en": "Preset"
+  },
+  "preview.beautify.bg_mode.solid": {
+    "zh-CN": "单色",
+    "en": "Solid"
+  },
+  "preview.beautify.bg_mode.gradient": {
+    "zh-CN": "双色",
+    "en": "Gradient"
+  },
+  "preview.beautify.bg_mode.image": {
+    "zh-CN": "图片",
+    "en": "Image"
+  },
+  "preview.beautify.bg_mode.transparent": {
+    "zh-CN": "透明",
+    "en": "Transparent"
+  },
+  "preview.beautify.solid_color": {
+    "zh-CN": "背景颜色",
+    "en": "Background color"
+  },
+  "preview.beautify.gradient_start": {
+    "zh-CN": "起始色",
+    "en": "Start color"
+  },
+  "preview.beautify.gradient_end": {
+    "zh-CN": "结束色",
+    "en": "End color"
+  },
+  "preview.beautify.gradient_angle": {
+    "zh-CN": "双色角度",
+    "en": "Gradient angle"
+  },
+  "preview.beautify.image_choose": {
+    "zh-CN": "选择图片",
+    "en": "Choose image"
+  },
+  "preview.beautify.image_clear": {
+    "zh-CN": "清除",
+    "en": "Clear"
+  },
+  "preview.beautify.image_unset": {
+    "zh-CN": "未选择本地图片（回退默认背景）",
+    "en": "No local image selected (using preset fallback)"
+  },
+  "preview.beautify.image_missing": {
+    "zh-CN": "背景图片已移动或删除，当前已自动回退到预设背景。",
+    "en": "Background image not found; falling back to preset backdrop."
+  },
+  "preview.beautify.image_blur": {
+    "zh-CN": "背景模糊",
+    "en": "Background blur"
+  },
+  "preview.beautify.image_fit": {
+    "zh-CN": "填充方式",
+    "en": "Image fit"
+  },
+  "preview.beautify.image_fit.cover": {
+    "zh-CN": "填充",
+    "en": "Cover"
+  },
+  "preview.beautify.image_fit.contain": {
+    "zh-CN": "完整",
+    "en": "Contain"
+  },
+  "preview.beautify.image_fit.stretch": {
+    "zh-CN": "展开",
+    "en": "Stretch"
+  },
+  "preview.beautify.transparent_hint": {
+    "zh-CN": "透明画布保留圆角与外阴影（PNG / WebP 保留透明通道）。",
+    "en": "Transparent canvas keeps rounded corners and soft shadow in PNG / WebP."
+  },
+  "preview.beautify.transparent_jpeg_hint": {
+    "zh-CN": "当前默认格式为 JPEG，不支持透明通道，导出时将按白色背景合成。",
+    "en": "JPEG does not support transparency; transparent areas will composite over white."
+  },
+  "preview.beautify.aspect": {
+    "zh-CN": "画面比例",
+    "en": "Aspect ratio"
+  },
+  "preview.beautify.aspect.auto": {
+    "zh-CN": "自适应",
+    "en": "Auto"
+  },
+  "preview.beautify.inset": {
+    "zh-CN": "内框留白",
+    "en": "Inset"
+  },
+  "preview.beautify.border": {
+    "zh-CN": "内边框",
+    "en": "Inner border"
+  },
+  "preview.beautify.frame": {
+    "zh-CN": "窗口样式",
+    "en": "Window frame"
+  },
+  "preview.beautify.frame.none": {
+    "zh-CN": "无",
+    "en": "None"
+  },
+  "preview.beautify.frame.mac": {
+    "zh-CN": "窗口栏",
+    "en": "Titlebar"
+  },
+  "preview.beautify.frame.minimal": {
+    "zh-CN": "简明栏",
+    "en": "Minimal"
+  },
+  "preview.beautify.shadow_strength": {
+    "zh-CN": "阴影深度",
+    "en": "Shadow strength"
+  },
+  "preview.beautify.shadow_blur": {
+    "zh-CN": "阴影范围",
+    "en": "Shadow softness"
+  },
+  "preview.beautify.watermark": {
+    "zh-CN": "角标文字",
+    "en": "Text watermark"
+  },
+  "preview.beautify.watermark_placeholder": {
+    "zh-CN": "输入角标文字",
+    "en": "Watermark text"
+  },
+  "preview.beautify.watermark_pos": {
+    "zh-CN": "角标位置",
+    "en": "Position"
+  },
+  "preview.beautify.watermark_pos.center": {
+    "zh-CN": "中心",
+    "en": "Center"
+  },
+  "preview.beautify.watermark_size": {
+    "zh-CN": "角标字号",
+    "en": "Font size"
+  },
+  "preview.beautify.watermark_opacity": {
+    "zh-CN": "角标透明度",
+    "en": "Opacity"
+  },
+  "preview.beautify.set_default": {
+    "zh-CN": "设为默认",
+    "en": "Set default"
+  },
+  "preview.beautify.reset": {
+    "zh-CN": "重置",
+    "en": "Reset"
+  },
+  "preview.beautify.saved_default": {
+    "zh-CN": "已将当前美化配置设为默认。",
+    "en": "Saved current beautify settings as default."
+  },
+  "preview.beautify.reset_done": {
+    "zh-CN": "已恢复默认美化配置。",
+    "en": "Restored default beautify settings."
+  },
+  "settings.export.bg_mode_label": {
+    "zh-CN": "背景来源",
+    "en": "Background source"
+  },
+  "settings.export.bg_mode_hint": {
+    "zh-CN": "支持预设、单色、双色、本地图片背景或透明画布。",
+    "en": "Use built-in presets, solid color, custom gradient, local wallpaper, or transparent canvas."
+  },
+  "settings.export.aspect_label": {
+    "zh-CN": "画面比例",
+    "en": "Aspect ratio"
+  },
+  "settings.export.aspect_hint": {
+    "zh-CN": "固定比例时自动中心对齐并补齐四周留白，适合文档与展示。",
+    "en": "Centers the capture inside a balanced fixed-ratio canvas."
+  },
+  "settings.export.frame_label": {
+    "zh-CN": "窗口样式与内框",
+    "en": "Window frame & inset"
+  },
+  "settings.export.frame_hint": {
+    "zh-CN": "可选窗口栏、内框留白与内边框线。",
+    "en": "Optional titlebar chrome, inset padding, and inner border stroke."
+  },
+  "settings.export.watermark_label": {
+    "zh-CN": "角标文字",
+    "en": "Text watermark"
+  },
+  "settings.export.watermark_hint": {
+    "zh-CN": "在美化画布上叠加可选文字标记，支持位置、字号与透明度。",
+    "en": "Overlay optional text watermark with position, size, and opacity controls."
   }
 }
