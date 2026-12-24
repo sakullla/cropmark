@@ -704,10 +704,9 @@ fn begin_capture(
                 fullscreen_target_kind(&target)
             );
             // A lingering toast or QuickAccess overlay must not leak into the next capture
-            // (hide-before-capture); 仅隐藏/关闭它们并清理上一轮选区快存标记。
-            super::selection::clear_pending_quick_save();
+            // (hide-before-capture); QuickAccess 通过关闭销毁释放渲染器与过期卡片。
             ui::hide_window(app, ui::TOAST);
-            ui::hide_window(app, ui::QUICK_ACCESS);
+            ui::close_window(app, ui::QUICK_ACCESS);
             // 上一轮延时窗的取消不得跨会话误取消本次抓取。
             let _ = crate::ui::delay::take_cancel();
             set_last_error(app, None);
@@ -840,7 +839,7 @@ fn hide_product_surfaces(app: &CaptureHost, generation: u64) -> Result<(), Captu
     host::lower_pins();
     let quick_access_was_visible = ui::is_visible(app, ui::QUICK_ACCESS);
     if quick_access_was_visible {
-        ui::hide_window(app, ui::QUICK_ACCESS);
+        ui::close_window(app, ui::QUICK_ACCESS);
     }
     for label in ui::session_window_labels() {
         if label != ui::DELAY && ui::is_visible(app, label) {
@@ -1276,13 +1275,6 @@ async fn capture_region_native_with(
             }
             // 复制/保存/快存/贴图在选区上直接完成,不打开工作区。
             RegionOutcome::Quiet(rect, action, annotations) => {
-                let action = if action == QuietAction::Save
-                    && super::selection::take_pending_quick_save()
-                {
-                    QuietAction::QuickSave
-                } else {
-                    action
-                };
                 quiet_result = true;
                 finish_region_with(
                     app,
@@ -3676,6 +3668,32 @@ fn open_workspace_preview(
     open_workspace_preview_on(app, frame, annotations, None, expected)
 }
 
+/// 计算打开预览工作台时的自动复制与跳过自动保存标志：
+/// 直接 OCR / QR 识别路径不污染剪贴板，也不触发自动落盘。
+fn preview_auto_flags(
+    recognize_mode: bool,
+    export: &crate::settings::ExportSettings,
+) -> (bool, bool) {
+    let auto_copy = !recognize_mode && export.auto_copy;
+    let skip_auto_save = recognize_mode;
+    (auto_copy, skip_auto_save)
+}
+
+/// Preview 路径触发自动复制或自动保存时，若携带选区即时标注，则在独立输出副本上
+/// 栅格化标注，确保外部成品与所见一致，同时保持预览底图无损可继续编辑。
+fn preview_annotated_auto_output(
+    frame: &Frame,
+    annotations: &[Annotation],
+    disposition: FinishDisposition,
+    auto_copy: bool,
+    auto_save_enabled: bool,
+) -> Option<Frame> {
+    (disposition == FinishDisposition::Preview
+        && !annotations.is_empty()
+        && (auto_copy || auto_save_enabled))
+        .then(|| rasterize_lenient(frame, annotations))
+}
+
 fn open_workspace_preview_on(
     app: &CaptureHost,
     frame: Frame,
@@ -3688,7 +3706,8 @@ fn open_workspace_preview_on(
             current.pending_ocr || current.pending_qr || current.direct_ocr
         })
     });
-    let auto_copy = !recognize_mode && super::export_settings().auto_copy;
+    let export = super::export_settings();
+    let (auto_copy, skip_auto_save) = preview_auto_flags(recognize_mode, &export);
     match finish_with_ttl_opts(
         app,
         frame,
@@ -3696,7 +3715,7 @@ fn open_workspace_preview_on(
         FinishDisposition::Preview,
         DEFAULT_FRAME_TTL,
         auto_copy,
-        false,
+        skip_auto_save,
         monitor,
         expected,
     ) {
@@ -3897,7 +3916,16 @@ fn finish_with_ttl_opts(
     };
     // 历史记录在后台编码。只在复制需要 PNG 时提前生成，并交给历史复用。
     validate_frame(&frame)?;
-    let png = auto_copy.then(|| encode_png(&frame)).transpose()?;
+    let auto_save_enabled = !skip_auto_save && super::export_settings().auto_save;
+    let annotated_preview_output = preview_annotated_auto_output(
+        &frame,
+        &annotations,
+        disposition,
+        auto_copy,
+        auto_save_enabled,
+    );
+    let export_frame = annotated_preview_output.as_ref().unwrap_or(&frame);
+    let png = auto_copy.then(|| encode_png(export_frame)).transpose()?;
     let encoded_at = started.elapsed();
     if is_cancelled(app) || finish_generation_stale(app, expected) {
         return Err(CaptureError::cancelled());
@@ -3907,7 +3935,7 @@ fn finish_with_ttl_opts(
     // 静默保存因此只在写盘时美化一次。
     let clipboard_error = png
         .as_deref()
-        .and_then(|bytes| write_finish_clipboard(app, &frame, bytes).err());
+        .and_then(|bytes| write_finish_clipboard(app, export_frame, bytes).err());
     let copied_at = started.elapsed();
     let clipboard_written = auto_copy && clipboard_error.is_none();
     let copy_state = match (auto_copy, clipboard_error.is_none()) {
@@ -3968,10 +3996,19 @@ fn finish_with_ttl_opts(
         let _ = ui::open_error(app, error);
     }
     let (width, height) = (frame.width, frame.height);
-    if !skip_auto_save && super::export_settings().auto_save {
-        host::auto_save_capture(frame.clone(), Some(mode));
+    if auto_save_enabled {
+        let save_frame = annotated_preview_output
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| frame.clone());
+        host::auto_save_capture(save_frame, Some(mode));
     }
-    host::record_capture(frame, Some(mode), png);
+    let history_png = if annotated_preview_output.is_some() {
+        None
+    } else {
+        png
+    };
+    host::record_capture(frame, Some(mode), history_png);
     host::restore_pins();
     if take_cursor_unavailable(app) {
         ui::show_toast_key(app, "toast.cursor_unavailable");
@@ -6654,10 +6691,90 @@ mod tests {
             result.expect("hide_product_surfaces succeeds once QuickAccess hides");
         });
         assert!(
-            commands.iter().any(|cmd| cmd == "Hide(QuickAccess)"),
-            "expected Hide(QuickAccess) in {commands:?}"
+            commands.iter().any(|cmd| cmd == "Close(QuickAccess)"),
+            "expected Close(QuickAccess) in {commands:?}"
         );
         assert!(!ui::is_visible(&CaptureHost, ui::QUICK_ACCESS));
         with_session_mut(&CaptureHost, |slot| *slot = None);
+    }
+
+    #[test]
+    fn preview_auto_flags_skip_auto_copy_and_auto_save_in_recognize_mode() {
+        let mut export = crate::settings::ExportSettings {
+            auto_copy: true,
+            auto_save: true,
+            ..Default::default()
+        };
+        assert_eq!(preview_auto_flags(true, &export), (false, true));
+        assert_eq!(preview_auto_flags(false, &export), (true, false));
+
+        export.auto_copy = false;
+        assert_eq!(preview_auto_flags(false, &export), (false, false));
+    }
+
+    #[test]
+    fn preview_annotated_auto_output_bakes_inline_annotations_without_mutating_base() {
+        let base = Frame {
+            width: 32,
+            height: 32,
+            scale: 1.0,
+            rgba: vec![255u8; 32 * 32 * 4],
+        };
+        let annotations = vec![Annotation::Rect {
+            x: 4.0,
+            y: 4.0,
+            width: 24.0,
+            height: 24.0,
+            color: "#ff0000".into(),
+            stroke_width: Some(3.0),
+            filled: true,
+            dashed: false,
+        }];
+        // 无自动动作或无标注或非 Preview 路径时不做重复栅格化。
+        assert!(preview_annotated_auto_output(
+            &base,
+            &annotations,
+            FinishDisposition::Preview,
+            false,
+            false,
+        )
+        .is_none());
+        assert!(preview_annotated_auto_output(
+            &base,
+            &[],
+            FinishDisposition::Preview,
+            true,
+            true,
+        )
+        .is_none());
+        assert!(preview_annotated_auto_output(
+            &base,
+            &annotations,
+            FinishDisposition::Quiet,
+            true,
+            true,
+        )
+        .is_none());
+
+        // Preview 路径带即时标注且启用自动复制/自动保存时，输出副本应含红色填充像素，底图保持纯白。
+        let baked = preview_annotated_auto_output(
+            &base,
+            &annotations,
+            FinishDisposition::Preview,
+            false,
+            true,
+        )
+        .expect("annotated preview output should be rasterized");
+        let center_idx = (16 * 32 + 16) * 4;
+        assert_eq!(
+            &baked.rgba[center_idx..center_idx + 4],
+            &[255, 0, 0, 255],
+            "auto output should contain rasterized inline annotation"
+        );
+        assert_eq!(
+            &base.rgba[center_idx..center_idx + 4],
+            &[255, 255, 255, 255],
+            "base preview frame must stay unbaked for continued editing"
+        );
     }
 }

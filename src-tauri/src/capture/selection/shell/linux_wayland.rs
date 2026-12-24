@@ -806,6 +806,7 @@ fn quiet_action_for(action: SelectionAction) -> Option<QuietAction> {
     match action {
         SelectionAction::Copy => Some(QuietAction::Copy),
         SelectionAction::Save => Some(QuietAction::Save),
+        SelectionAction::QuickSave => Some(QuietAction::QuickSave),
         SelectionAction::Pin => Some(QuietAction::Pin),
         _ => None,
     }

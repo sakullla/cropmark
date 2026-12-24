@@ -217,8 +217,10 @@ impl QuickAccessView {
         std::mem::take(&mut self.dirty)
     }
 
-    /// 推入一张新卡片；超过 [`MAX_CARDS`] 时淘汰最旧的一张。
+    /// 推入一张新卡片；先按经过时间扣减既有卡片倒计时（避免过期旧卡被重置复活），
+    /// 超过 [`MAX_CARDS`] 时淘汰最旧的一张。
     pub fn push(&mut self, item: QuickAccessItem, now: Instant) -> u64 {
+        let _ = self.tick(now, self.hovered);
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         while self.cards.len() >= MAX_CARDS {
@@ -788,6 +790,24 @@ mod tests {
         // Advance past remaining 2s: card expires and queue reports empty.
         assert!(view.tick(start + Duration::from_secs(16), false));
         assert!(view.is_empty());
+    }
+
+    #[test]
+    fn push_after_expiry_drops_expired_cards_instead_of_resurrecting() {
+        let start = Instant::now();
+        let mut view = QuickAccessView::new(QuickAccessSettings {
+            enabled: true,
+            corner: QuickAccessCorner::BottomRight,
+            duration_secs: 5,
+        });
+        let stale_id = view.push(item([10, 20, 30, 255]), start);
+        let fresh_id = view.push(item([40, 50, 60, 255]), start + Duration::from_secs(10));
+        assert!(
+            view.card(stale_id).is_none(),
+            "expired card must not be resurrected when a new card arrives later"
+        );
+        assert!(view.card(fresh_id).is_some());
+        assert_eq!(view.len(), 1);
     }
 
     #[test]

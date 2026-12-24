@@ -8,6 +8,7 @@
 //! - Linux 纯 Wayland：优雅返回 [`DragOutOutcome::Unsupported`]，不崩溃，调用方提示使用「复制为文件」或「快速保存」
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use winit::window::Window;
 
@@ -417,6 +418,47 @@ mod macos {
     }
 }
 
+/// X11 拖拽事件循环的安全时间上限与状态判定（跨平台纯逻辑，便于单测回归）。
+#[allow(dead_code)]
+const X11_DROP_FINISH_TIMEOUT: Duration = Duration::from_secs(2);
+#[allow(dead_code)]
+const X11_MAX_DRAG_DURATION: Duration = Duration::from_secs(30);
+#[allow(dead_code)]
+const X11_POINTER_POLL_INTERVAL: Duration = Duration::from_millis(32);
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum X11DragTickDecision {
+    Continue,
+    ReleasePointer,
+    CancelAndExit,
+    FinishExit,
+}
+
+#[allow(dead_code)]
+fn evaluate_x11_drag_tick(
+    started_at: Instant,
+    drop_sent_at: Option<Instant>,
+    now: Instant,
+    button1_held: Option<bool>,
+    escape_pressed: bool,
+) -> X11DragTickDecision {
+    if let Some(sent_at) = drop_sent_at {
+        return if now.saturating_duration_since(sent_at) >= X11_DROP_FINISH_TIMEOUT {
+            X11DragTickDecision::FinishExit
+        } else {
+            X11DragTickDecision::Continue
+        };
+    }
+    if escape_pressed || now.saturating_duration_since(started_at) >= X11_MAX_DRAG_DURATION {
+        return X11DragTickDecision::CancelAndExit;
+    }
+    if button1_held != Some(true) {
+        return X11DragTickDecision::ReleasePointer;
+    }
+    X11DragTickDecision::Continue
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::{Path, PathBuf};
@@ -426,12 +468,36 @@ mod linux {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{
         self, AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt as XprotoExt,
-        EventMask, GrabMode, PropMode, WindowClass,
+        EventMask, GrabMode, GrabStatus, KeyButMask, PropMode, WindowClass,
     };
     use x11rb::protocol::Event;
     use x11rb::wrapper::ConnectionExt as WrapperExt;
 
-    use super::DragOutOutcome;
+    use super::{
+        evaluate_x11_drag_tick, DragOutOutcome, X11DragTickDecision, X11_POINTER_POLL_INTERVAL,
+    };
+
+    fn resolve_escape_keycode(conn: &impl Connection) -> u8 {
+        const XK_ESCAPE: u32 = 0xff1b;
+        let setup = conn.setup();
+        let min = setup.min_keycode;
+        let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
+        if let Ok(cookie) = conn.get_keyboard_mapping(min, count) {
+            if let Ok(reply) = cookie.reply() {
+                let per = reply.keysyms_per_keycode as usize;
+                if per > 0 {
+                    for i in 0..(count as usize) {
+                        let start = i * per;
+                        let end = (start + per).min(reply.keysyms.len());
+                        if reply.keysyms[start..end].contains(&XK_ESCAPE) {
+                            return min.saturating_add(i as u8);
+                        }
+                    }
+                }
+            }
+        }
+        9
+    }
 
     pub(super) fn start_file_drag(
         _window: &Window,
@@ -505,24 +571,72 @@ mod linux {
             &xproto::CreateWindowAux::new(),
         )
         .map_err(|_| crate::i18n::t("error.capture.drag_out_failed"))?;
-        conn.set_selection_owner(src, xdnd_selection, x11rb::CURRENT_TIME)
-            .map_err(|_| crate::i18n::t("error.capture.drag_out_failed"))?;
-        let _ = conn.grab_pointer(
-            false,
-            root,
-            EventMask::POINTER_MOTION | EventMask::BUTTON_RELEASE,
-            GrabMode::ASYNC,
-            GrabMode::ASYNC,
-            0u32,
-            0u32,
-            x11rb::CURRENT_TIME,
-        );
+        if conn
+            .set_selection_owner(src, xdnd_selection, x11rb::CURRENT_TIME)
+            .is_err()
+        {
+            let _ = conn.destroy_window(src);
+            let _ = conn.flush();
+            return Err(crate::i18n::t("error.capture.drag_out_failed"));
+        }
+
+        // 在活跃鼠标拖拽期间，winit 的 X11 连接通常已持有隐式被动指针抓取，
+        // 独立连接 grab_pointer 会返回 AlreadyGrabbed；必须校验 GrabStatus::SUCCESS，
+        // 失败时立即释放临时窗并优雅降级，绝不进入阻塞事件循环。
+        let grab_ok = conn
+            .grab_pointer(
+                false,
+                root,
+                EventMask::POINTER_MOTION | EventMask::BUTTON_RELEASE,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                0u32,
+                0u32,
+                x11rb::CURRENT_TIME,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.status == GrabStatus::SUCCESS);
+        if !grab_ok {
+            let _ = conn.destroy_window(src);
+            let _ = conn.flush();
+            log::warn!(
+                "dnd drag_out x11 grab_pointer unavailable (already grabbed); degrading gracefully"
+            );
+            return Ok(DragOutOutcome::Unsupported);
+        }
+
+        let button1_held = || -> Option<bool> {
+            let reply = conn.query_pointer(root).ok()?.reply().ok()?;
+            Some(u16::from(reply.mask) & u16::from(KeyButMask::BUTTON1) != 0)
+        };
+        if button1_held() == Some(false) {
+            let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
+            let _ = conn.destroy_window(src);
+            let _ = conn.flush();
+            return Ok(DragOutOutcome::Completed { dropped: false });
+        }
+
+        let kb_grabbed = conn
+            .grab_keyboard(
+                false,
+                root,
+                x11rb::CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.status == GrabStatus::SUCCESS);
+        let escape_keycode = resolve_escape_keycode(&conn);
         let _ = conn.flush();
 
         let mut target: Option<u32> = None;
         let mut accepted = false;
         let mut dropped = false;
         let mut drop_sent_at: Option<Instant> = None;
+        let started_at = Instant::now();
+        let mut last_pointer_poll = started_at;
 
         let find_xdnd_target = |root_x: i16, root_y: i16| -> Option<u32> {
             let mut win = root;
@@ -536,7 +650,9 @@ mod linux {
                 chain.push(win);
             }
             for candidate in chain.into_iter().rev() {
-                if let Ok(cookie) = conn.get_property(false, candidate, xdnd_aware, AtomEnum::ATOM, 0, 1) {
+                if let Ok(cookie) =
+                    conn.get_property(false, candidate, xdnd_aware, AtomEnum::ATOM, 0, 1)
+                {
                     if let Ok(reply) = cookie.reply() {
                         if reply.value_len > 0 {
                             return Some(candidate);
@@ -561,12 +677,49 @@ mod linux {
             let _ = conn.flush();
         };
 
+        let release_grabs = || {
+            if kb_grabbed {
+                let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+            }
+            let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
+            let _ = conn.flush();
+        };
+
         loop {
-            if let Some(sent_at) = drop_sent_at {
-                if sent_at.elapsed() >= Duration::from_secs(2) {
+            let now = Instant::now();
+            let polled_button1 = if drop_sent_at.is_none()
+                && now.saturating_duration_since(last_pointer_poll) >= X11_POINTER_POLL_INTERVAL
+            {
+                last_pointer_poll = now;
+                button1_held()
+            } else {
+                Some(true)
+            };
+            match evaluate_x11_drag_tick(started_at, drop_sent_at, now, polled_button1, false) {
+                X11DragTickDecision::FinishExit => break,
+                X11DragTickDecision::CancelAndExit => {
+                    release_grabs();
+                    if let Some(curr) = target {
+                        send_client(curr, xdnd_leave, [src, 0, 0, 0, 0]);
+                    }
                     break;
                 }
+                X11DragTickDecision::ReleasePointer => {
+                    release_grabs();
+                    if let Some(curr) = target {
+                        if accepted {
+                            send_client(curr, xdnd_drop, [src, 0, x11rb::CURRENT_TIME, 0, 0]);
+                            drop_sent_at = Some(now);
+                            continue;
+                        } else {
+                            send_client(curr, xdnd_leave, [src, 0, 0, 0, 0]);
+                        }
+                    }
+                    break;
+                }
+                X11DragTickDecision::Continue => {}
             }
+
             let event = match conn.poll_for_event() {
                 Ok(Some(ev)) => ev,
                 Ok(None) => {
@@ -589,17 +742,30 @@ mod linux {
                         }
                     }
                     if let Some(curr) = target {
-                        let packed = ((ev.root_x as u32 & 0xffff) << 16) | (ev.root_y as u32 & 0xffff);
-                        send_client(curr, xdnd_position, [src, 0, packed, ev.time, xdnd_action_copy]);
+                        let packed =
+                            ((ev.root_x as u32 & 0xffff) << 16) | (ev.root_y as u32 & 0xffff);
+                        send_client(
+                            curr,
+                            xdnd_position,
+                            [src, 0, packed, ev.time, xdnd_action_copy],
+                        );
                     }
                 }
                 Event::ClientMessage(ev) if ev.type_ == xdnd_status => {
                     let data = ev.data.as_data32();
                     accepted = (data[1] & 1) != 0;
                 }
+                Event::KeyPress(ev)
+                    if drop_sent_at.is_none() && ev.detail == escape_keycode =>
+                {
+                    release_grabs();
+                    if let Some(curr) = target {
+                        send_client(curr, xdnd_leave, [src, 0, 0, 0, 0]);
+                    }
+                    break;
+                }
                 Event::ButtonRelease(ev) if drop_sent_at.is_none() => {
-                    let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
-                    let _ = conn.flush();
+                    release_grabs();
                     if let Some(curr) = target {
                         if accepted {
                             send_client(curr, xdnd_drop, [src, 0, ev.time, 0, 0]);
@@ -651,7 +817,7 @@ mod linux {
                 _ => {}
             }
         }
-        let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        release_grabs();
         let _ = conn.destroy_window(src);
         let _ = conn.flush();
         Ok(DragOutOutcome::Completed { dropped })
@@ -666,5 +832,42 @@ mod tests {
     fn drag_out_support_flag_matches_platform() {
         #[cfg(any(windows, target_os = "macos"))]
         assert!(is_supported());
+    }
+
+    #[test]
+    fn x11_drag_tick_exits_on_button_release_escape_or_timeout() {
+        let start = Instant::now();
+        assert_eq!(
+            evaluate_x11_drag_tick(start, None, start + Duration::from_millis(50), Some(true), false),
+            X11DragTickDecision::Continue
+        );
+        // 指针轮询发现 Button1 已松开或查询失败时必须释放并退出，绝不永久阻塞。
+        assert_eq!(
+            evaluate_x11_drag_tick(start, None, start + Duration::from_millis(50), Some(false), false),
+            X11DragTickDecision::ReleasePointer
+        );
+        assert_eq!(
+            evaluate_x11_drag_tick(start, None, start + Duration::from_millis(50), None, false),
+            X11DragTickDecision::ReleasePointer
+        );
+        // Esc 取消与总时长上限均立即中止拖拽。
+        assert_eq!(
+            evaluate_x11_drag_tick(start, None, start + Duration::from_millis(50), Some(true), true),
+            X11DragTickDecision::CancelAndExit
+        );
+        assert_eq!(
+            evaluate_x11_drag_tick(start, None, start + X11_MAX_DRAG_DURATION, Some(true), false),
+            X11DragTickDecision::CancelAndExit
+        );
+        // 发送 XdndDrop 后超过完成超时则退出等待。
+        let drop_at = start + Duration::from_secs(1);
+        assert_eq!(
+            evaluate_x11_drag_tick(start, Some(drop_at), drop_at + Duration::from_secs(1), Some(false), false),
+            X11DragTickDecision::Continue
+        );
+        assert_eq!(
+            evaluate_x11_drag_tick(start, Some(drop_at), drop_at + X11_DROP_FINISH_TIMEOUT, Some(false), false),
+            X11DragTickDecision::FinishExit
+        );
     }
 }

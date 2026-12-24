@@ -23,21 +23,6 @@ use std::time::Instant;
 pub const SELECTION_HISTORY_CAP: usize = 12;
 
 static SELECTION_HISTORY: Mutex<Vec<PhysicalRect>> = Mutex::new(Vec::new());
-/// 选区覆盖层按下 `Ctrl/Cmd+Shift+S` 或 `Shift+点击保存` 时标记本次 `Save` 出口走一键快存（R2）。
-static PENDING_QUICK_SAVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn request_pending_quick_save() {
-    PENDING_QUICK_SAVE.store(true, std::sync::atomic::Ordering::SeqCst);
-}
-
-pub(crate) fn take_pending_quick_save() -> bool {
-    PENDING_QUICK_SAVE.swap(false, std::sync::atomic::Ordering::SeqCst)
-}
-
-pub(crate) fn clear_pending_quick_save() {
-    PENDING_QUICK_SAVE.store(false, std::sync::atomic::Ordering::SeqCst);
-}
 
 /// 将一次成功确认的选区写入近期选区历史（连续去重，最多保留 `SELECTION_HISTORY_CAP` 条）。
 pub fn record_selection_history(rect: PhysicalRect) {
@@ -800,6 +785,8 @@ pub enum LogicalKey {
 pub enum SelectionAction {
     Copy,
     Save,
+    /// R2: 一键快速保存（按默认目录与命名模板静默落盘，不弹文件框）。
+    QuickSave,
     Pin,
     Annotate,
     Ocr,
@@ -2179,6 +2166,7 @@ impl SelectionEngine {
                 EngineOutcome::Action(
                     SelectionAction::Copy
                     | SelectionAction::Save
+                    | SelectionAction::QuickSave
                     | SelectionAction::Pin
                     | SelectionAction::Annotate
                     | SelectionAction::Ocr
@@ -3458,10 +3446,9 @@ impl SelectionEngine {
                         EngineOutcome::Cancelled
                     } else if let Some(outcome) = self.recording_confirm_outcome(action) {
                         outcome
+                    } else if action == SelectionAction::Save && self.modifiers.shift {
+                        EngineOutcome::Action(SelectionAction::QuickSave)
                     } else {
-                        if action == SelectionAction::Save && self.modifiers.shift {
-                            request_pending_quick_save();
-                        }
                         EngineOutcome::Action(action)
                     }
                 } else {
@@ -3573,9 +3560,10 @@ impl SelectionEngine {
                     && self.flags.toolbar_save
                 {
                     if shift {
-                        request_pending_quick_save();
+                        EngineOutcome::Action(SelectionAction::QuickSave)
+                    } else {
+                        EngineOutcome::Action(SelectionAction::Save)
                     }
-                    EngineOutcome::Action(SelectionAction::Save)
                 } else {
                     EngineOutcome::Redraw
                 }
@@ -7980,6 +7968,7 @@ mod tests {
                     | SelectionAction::Qr
                     | SelectionAction::Copy
                     | SelectionAction::Save
+                    | SelectionAction::QuickSave
                     | SelectionAction::Cancel
                     | SelectionAction::LongCapture
                     | SelectionAction::Recording
@@ -8012,10 +8001,13 @@ mod tests {
             .map(|(a, _)| *a)
             .collect();
         for action in bar_actions {
-            // 复制/保存/取消是会话层动作(取消=Cancelled),另有专项测试。
+            // 复制/保存/快存/取消是会话层动作(取消=Cancelled),另有专项测试。
             if matches!(
                 action,
-                SelectionAction::Copy | SelectionAction::Save | SelectionAction::Cancel
+                SelectionAction::Copy
+                    | SelectionAction::Save
+                    | SelectionAction::QuickSave
+                    | SelectionAction::Cancel
             ) {
                 continue;
             }
@@ -9401,19 +9393,82 @@ mod tests {
     }
 
     #[test]
-    fn shift_save_shortcut_triggers_quick_save_in_region_and_window_modes() {
-        clear_pending_quick_save();
-        let mut engine = inline_engine(400, 300);
-        drag_selection(&mut engine, (40, 40), (220, 180));
+    fn shift_save_shortcut_and_toolbar_trigger_quick_save_in_region_and_window_modes() {
+        let mut engine = inline_engine(800, 500);
+        drag_selection(&mut engine, (40, 40), (360, 260));
         assert_eq!(
             engine.handle_event(InputEvent::Key {
                 key: LogicalKey::SaveAction,
                 shift: true,
             }),
-            EngineOutcome::Action(SelectionAction::Save)
+            EngineOutcome::Action(SelectionAction::QuickSave)
         );
-        assert!(take_pending_quick_save());
-        assert!(!take_pending_quick_save());
+
+        // 区域选区工具条必须直接暴露可见的 QuickSave 按钮并可点击触发。
+        let quick_save_rect = engine
+            .unified_toolbar()
+            .and_then(|bar| {
+                bar.buttons
+                    .into_iter()
+                    .find(|(action, _)| *action == SelectionAction::QuickSave)
+                    .map(|(_, rect)| rect)
+            })
+            .expect("visible QuickSave button on region toolbar");
+        let (qx, qy) = quick_save_rect.center();
+        assert_eq!(
+            engine.handle_event(InputEvent::LeftDown { x: qx, y: qy }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(
+            engine.handle_event(InputEvent::LeftUp { x: qx, y: qy }),
+            EngineOutcome::Action(SelectionAction::QuickSave)
+        );
+
+        // 窄屏溢出后的右键上下文菜单包含 QuickSave 入口并可点击触发。
+        let mut narrow = SelectionEngine::new(
+            180,
+            240,
+            FeatureFlags {
+                inline_annotation: false,
+                ..FeatureFlags::default()
+            },
+        );
+        drag_selection(&mut narrow, (20, 20), (140, 140));
+        assert_eq!(
+            narrow.handle_event(InputEvent::RightDown { x: 60, y: 60 }),
+            EngineOutcome::Redraw
+        );
+        let items = narrow.current_menu_items();
+        assert!(
+            items.contains(&SelectionAction::QuickSave),
+            "narrow overflow context menu should include QuickSave: {items:?}"
+        );
+        let panel = composer::menu_panel(
+            narrow.metrics(),
+            narrow.menu_anchor(),
+            narrow.size(),
+            &items,
+        );
+        let separate = items.last() == Some(&SelectionAction::Cancel);
+        let (_, menu_rect) = composer::scrolled_action_rects(
+            narrow.metrics(),
+            panel,
+            &items,
+            0,
+            separate,
+        )
+        .into_iter()
+        .find(|(action, _)| *action == SelectionAction::QuickSave)
+        .expect("QuickSave rect in context menu");
+        let (mx, my) = menu_rect.center();
+        assert_eq!(
+            narrow.handle_event(InputEvent::LeftDown { x: mx, y: my }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(
+            narrow.handle_event(InputEvent::LeftUp { x: mx, y: my }),
+            EngineOutcome::Action(SelectionAction::QuickSave)
+        );
 
         let mut win_engine = SelectionEngine::new(400, 300, FeatureFlags::default())
             .with_workspace(WorkspaceRequest {

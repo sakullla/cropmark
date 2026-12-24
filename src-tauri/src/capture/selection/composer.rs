@@ -296,6 +296,7 @@ pub fn action_label(action: SelectionAction) -> String {
     i18n::t(match action {
         SelectionAction::Copy => "selection.action.copy",
         SelectionAction::Save => "selection.action.save",
+        SelectionAction::QuickSave => "selection.action.quick_save",
         SelectionAction::Pin => "selection.action.pin",
         SelectionAction::Annotate => "selection.action.annotate",
         SelectionAction::Ocr => "selection.action.ocr",
@@ -332,6 +333,7 @@ pub fn action_shortcut(action: SelectionAction) -> Option<String> {
     match action {
         SelectionAction::Copy => Some(format!("{MOD_LABEL}+C")),
         SelectionAction::Save => Some(format!("{MOD_LABEL}+S")),
+        SelectionAction::QuickSave => Some(format!("{MOD_LABEL}+Shift+S")),
         SelectionAction::Tool(AnnotationTool::Arrow) => Some("A".to_string()),
         SelectionAction::Tool(AnnotationTool::Rect) => Some("R".to_string()),
         SelectionAction::Tool(AnnotationTool::Ellipse) => Some("E".to_string()),
@@ -371,12 +373,13 @@ pub fn tooltip_label(action: SelectionAction) -> String {
 /// Annotate 恒在, LongCapture←`long_capture`(R1), Recording←`recording`(R3),
 /// Ocr←`ocr_entry`, Qr 恒在(R4), Cancel 恒在。
 fn capture_actions(flags: FeatureFlags) -> Vec<SelectionAction> {
-    let mut actions = Vec::with_capacity(9);
+    let mut actions = Vec::with_capacity(10);
     if flags.toolbar_copy {
         actions.push(SelectionAction::Copy);
     }
     if flags.toolbar_save {
         actions.push(SelectionAction::Save);
+        actions.push(SelectionAction::QuickSave);
     }
     if flags.toolbar_pin && flags.pin_entry {
         actions.push(SelectionAction::Pin);
@@ -404,7 +407,7 @@ fn capture_actions(flags: FeatureFlags) -> Vec<SelectionAction> {
 /// 取字/二维码/长截图/录屏默认收纳进「更多」与右键菜单,显著缩短默认横条宽度。
 /// 关闭即时标注时主行只留标注入口与核心输出组。
 pub fn toolbar_buttons(flags: FeatureFlags, text_input: bool) -> Vec<SelectionAction> {
-    let mut buttons = Vec::with_capacity(12);
+    let mut buttons = Vec::with_capacity(13);
     if flags.inline_annotation {
         for tool in AnnotationTool::PRIMARY {
             if !flags.tools.enabled(tool) {
@@ -423,6 +426,7 @@ pub fn toolbar_buttons(flags: FeatureFlags, text_input: bool) -> Vec<SelectionAc
     }
     if flags.toolbar_save {
         buttons.push(SelectionAction::Save);
+        buttons.push(SelectionAction::QuickSave);
     }
     if flags.toolbar_copy {
         buttons.push(SelectionAction::Copy);
@@ -529,7 +533,10 @@ fn is_history(action: SelectionAction) -> bool {
 fn is_completion(action: SelectionAction) -> bool {
     matches!(
         action,
-        SelectionAction::Pin | SelectionAction::Save | SelectionAction::Copy
+        SelectionAction::Pin
+            | SelectionAction::Save
+            | SelectionAction::QuickSave
+            | SelectionAction::Copy
     )
 }
 
@@ -4298,6 +4305,7 @@ impl Composer {
                         ),
                         SelectionAction::Pin
                             | SelectionAction::Save
+                            | SelectionAction::QuickSave
                             | SelectionAction::Copy
                             | SelectionAction::Ocr
                             | SelectionAction::Qr
@@ -4307,6 +4315,7 @@ impl Composer {
                         Some(
                             SelectionAction::Pin
                                 | SelectionAction::Save
+                                | SelectionAction::QuickSave
                                 | SelectionAction::Copy
                                 | SelectionAction::Ocr
                                 | SelectionAction::Qr
@@ -7043,6 +7052,7 @@ mod tests {
                 SelectionAction::Annotate,
                 SelectionAction::Pin,
                 SelectionAction::Save,
+                SelectionAction::QuickSave,
                 SelectionAction::Copy,
                 SelectionAction::Cancel,
             ]
@@ -7122,6 +7132,7 @@ mod tests {
                 SelectionAction::Undo,
                 SelectionAction::Pin,
                 SelectionAction::Save,
+                SelectionAction::QuickSave,
                 SelectionAction::Copy,
                 SelectionAction::Cancel,
             ]
@@ -7138,6 +7149,7 @@ mod tests {
                 SelectionAction::Undo,
                 SelectionAction::Pin,
                 SelectionAction::Save,
+                SelectionAction::QuickSave,
                 SelectionAction::Copy,
                 SelectionAction::Cancel,
             ]
@@ -7240,6 +7252,7 @@ mod tests {
                 SelectionAction::Undo,
                 SelectionAction::Pin,
                 SelectionAction::Save,
+                SelectionAction::QuickSave,
                 SelectionAction::Copy,
                 SelectionAction::Cancel,
             ]
@@ -7623,6 +7636,7 @@ mod tests {
         let actions = [
             SelectionAction::Copy,
             SelectionAction::Save,
+            SelectionAction::QuickSave,
             SelectionAction::Pin,
             SelectionAction::Annotate,
             SelectionAction::Ocr,
@@ -9796,9 +9810,9 @@ mod tests {
             height: 200,
         };
         let toolbar = unified_toolbar(metrics, center_sel, (1920, 1080), flags, true).unwrap();
-        // 默认主行 6 高频工具 + Undo + Pin + Save + Copy(2x) + Cancel + More = 13 槽 = 520px
-        // (较旧版 20 槽 800px 缩短 35%)。
-        assert_eq!(toolbar.panel.width, 13 * metrics.bar_button);
+        // 默认主行 6 高频工具 + Undo + Pin + Save + QuickSave + Copy(2x) + Cancel + More = 14 槽 = 560px
+        // (较旧版 20 槽 800px 缩短 30%)。
+        assert_eq!(toolbar.panel.width, 14 * metrics.bar_button);
         assert!(toolbar.panel.width <= 560);
         for tool in AnnotationTool::PRIMARY {
             assert!(
@@ -10112,6 +10126,12 @@ mod tests {
             action_shortcut(SelectionAction::Save),
             Some(format!("{MOD_LABEL}+S"))
         );
+        assert_eq!(
+            action_shortcut(SelectionAction::QuickSave),
+            Some(format!("{MOD_LABEL}+Shift+S"))
+        );
+        let capture_list = capture_actions(FeatureFlags::default());
+        assert!(capture_list.contains(&SelectionAction::QuickSave));
         assert_eq!(
             action_shortcut(SelectionAction::Undo),
             Some(format!("{MOD_LABEL}+Z"))

@@ -2102,6 +2102,7 @@ fn quiet_action_for(action: SelectionAction) -> Option<QuietAction> {
     match action {
         SelectionAction::Copy => Some(QuietAction::Copy),
         SelectionAction::Save => Some(QuietAction::Save),
+        SelectionAction::QuickSave => Some(QuietAction::QuickSave),
         SelectionAction::Pin => Some(QuietAction::Pin),
         SelectionAction::Annotate
         | SelectionAction::Ocr
@@ -3041,6 +3042,10 @@ mod tests {
         assert_eq!(
             quiet_action_for(SelectionAction::Save),
             Some(QuietAction::Save)
+        );
+        assert_eq!(
+            quiet_action_for(SelectionAction::QuickSave),
+            Some(QuietAction::QuickSave)
         );
         assert_eq!(
             quiet_action_for(SelectionAction::Pin),

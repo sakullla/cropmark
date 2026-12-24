@@ -1712,11 +1712,42 @@ fn top_bar(
                 .add_enabled(!view.busy, |ui: &mut Ui| {
                     let label = i18n::t("preview.action.quick_save");
                     let tip = i18n::t("preview.action.quick_save_title");
-                    if medium {
+                    let resp = if medium {
                         design::action(ui, "save", &label, false).on_hover_text(tip)
                     } else {
                         top_icon_button(ui, "save", &label, &tip, false)
-                    }
+                    };
+                    // 叠加醒目闪电徽标，在窄宽纯图标栏下与「另存为」一眼区分。
+                    let palette = Palette::from_ui(ui);
+                    let badge_origin = if medium {
+                        Pos2::new(resp.rect.left() + 18.0, resp.rect.top() + 7.0)
+                    } else {
+                        Pos2::new(resp.rect.right() - 7.5, resp.rect.top() + 5.5)
+                    };
+                    let bolt = [
+                        badge_origin + Vec2::new(1.5, -3.5),
+                        badge_origin + Vec2::new(-2.0, 0.5),
+                        badge_origin + Vec2::new(0.2, 0.5),
+                        badge_origin + Vec2::new(-1.2, 4.0),
+                        badge_origin + Vec2::new(2.5, -0.3),
+                        badge_origin + Vec2::new(0.3, -0.3),
+                    ];
+                    let bolt_color = if ui.is_enabled() {
+                        palette.accent
+                    } else {
+                        palette.muted.gamma_multiply(0.5)
+                    };
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![bolt[0], bolt[1], bolt[2]],
+                        bolt_color,
+                        Stroke::NONE,
+                    ));
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![bolt[2], bolt[3], bolt[4], bolt[5]],
+                        bolt_color,
+                        Stroke::NONE,
+                    ));
+                    resp
                 })
                 .clicked()
             {

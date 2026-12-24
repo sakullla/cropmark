@@ -19,6 +19,7 @@ impl IconName {
         match action {
             SelectionAction::Copy => Self::Copy,
             SelectionAction::Save => Self::Save,
+            SelectionAction::QuickSave => Self::Down,
             SelectionAction::Pin => Self::Pin,
             SelectionAction::Annotate => Self::Edit,
             SelectionAction::Ocr => Self::Ocr,

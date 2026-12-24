@@ -547,9 +547,14 @@ fn clamp_menu_origin(
     (anchor.0.clamp(wx, max_x), anchor.1.clamp(wy, max_y))
 }
 
-/// 抓取前后隐藏产品窗：始终隐藏复用，不因窗口规格的 `Destroy` 而销毁。
-fn disposal_for_capture_hide(_key: WindowKey) -> WindowDisposal {
-    WindowDisposal::Hide
+/// 抓取前后隐藏窗口：普通产品窗隐藏复用，不因窗口规格的 `Destroy` 而销毁；
+/// QuickAccess 截后快捷浮窗在取消截屏时不会恢复，直接销毁释放渲染器、缓存帧并允许触发 5 秒闲置清理。
+fn disposal_for_capture_hide(key: WindowKey) -> WindowDisposal {
+    if key == WindowKey::QuickAccess {
+        WindowDisposal::Destroy
+    } else {
+        WindowDisposal::Hide
+    }
 }
 
 /// 首次引导只在用户真实关闭帮助窗时算完成；抓取隐藏/取消不写状态。
@@ -6047,7 +6052,13 @@ impl NativeApp {
                 }
             }
             UiCommand::Close(key) => self.close_window(event_loop, key),
-            UiCommand::Hide(key) => self.hide_window(key),
+            UiCommand::Hide(key) => {
+                if disposal_for_capture_hide(key) == WindowDisposal::Destroy {
+                    self.close_window(event_loop, key);
+                } else {
+                    self.hide_window(key);
+                }
+            }
             UiCommand::Focus(key) => {
                 if let Some(tab) = HubTab::from_window_key(key) {
                     let _ = self.open_hub(event_loop, tab);
@@ -8463,6 +8474,14 @@ mod tests {
                 "capture hide must not finish onboarding for {key:?}"
             );
         }
+        assert!(!disposal_finishes_onboarding(
+            WindowDisposal::Destroy,
+            WindowKey::QuickAccess
+        ));
+        assert_eq!(
+            disposal_for_capture_hide(WindowKey::QuickAccess),
+            WindowDisposal::Destroy
+        );
         // 用户真实关闭帮助窗仍按规格销毁并记录引导完成；隐藏永远不记录。
         assert_eq!(
             WindowKey::Guide.spec().close_behavior,

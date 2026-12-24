@@ -2198,7 +2198,7 @@ fn gallery_card(
 
     ui.push_id(("cropmark-history-card", entry.id.as_str()), |ui| {
         let (card_rect, card_response) =
-            ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+            ui.allocate_exact_size(vec2(card_w, card_h), Sense::click_and_drag());
         let card_label = if entry.note.trim().is_empty() {
             format!(
                 "{} {}×{}",
@@ -2526,6 +2526,31 @@ fn gallery_card(
         }
 
         if !quick_action_clicked {
+            if !entry.image_missing {
+                if card_response.drag_started() {
+                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                        view.drag_out_origin = Some((entry.id.clone(), pos));
+                        view.drag_out_triggered = false;
+                    }
+                }
+                if card_response.dragged() && !view.drag_out_triggered {
+                    if let (Some((ref drag_id, origin)), Some(curr)) = (
+                        view.drag_out_origin.as_ref(),
+                        ui.input(|i| i.pointer.interact_pos()),
+                    ) {
+                        if drag_id == &entry.id && origin.distance(curr) >= 8.0 {
+                            view.drag_out_triggered = true;
+                            commands.push(HistoryCommand::DragOut {
+                                id: entry.id.clone(),
+                            });
+                        }
+                    }
+                }
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    view.drag_out_origin = None;
+                    view.drag_out_triggered = false;
+                }
+            }
             let modifiers = ui.input(|input| input.modifiers);
             if card_response.double_clicked() && !entry.image_missing && !modifiers.shift && !modifiers.command {
                 commands.push(HistoryCommand::Reedit {
@@ -2729,9 +2754,9 @@ fn detail_drawer(
                 .show(ui, |ui| {
                     // 大图预览舞台（异步加载全分辨率原图，加载完成前以缩略图占位）
                     let stage_w = ui.available_width().max(120.0);
-                    let stage_h = (stage_w * 0.54)
+                    let stage_h = (stage_w * 0.44)
                         .min(ui.available_height() - 128.0)
-                        .clamp(64.0, 166.0);
+                        .clamp(64.0, 108.0);
                     let stage_sense = if entry.image_missing {
                         Sense::hover()
                     } else {
@@ -2782,10 +2807,10 @@ fn detail_drawer(
                         );
                     }
 
-                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
 
                     let gap = 6.0;
-                    let size = vec2((ui.available_width() - gap) * 0.5, 32.0);
+                    let size = vec2((ui.available_width() - gap) * 0.5, 28.0);
                     ui.add_enabled_ui(!entry.image_missing, |ui| {
                         ui.spacing_mut().item_spacing = vec2(gap, gap);
                         let mut action =
@@ -2809,6 +2834,14 @@ fn detail_drawer(
                             });
                         });
                         ui.horizontal(|ui| {
+                            action(ui, "save", "history.detail.quick_save", |id| {
+                                HistoryCommand::QuickSave { id }
+                            });
+                            action(ui, "folder", "history.detail.copy_file", |id| {
+                                HistoryCommand::CopyFile { id }
+                            });
+                        });
+                        ui.horizontal(|ui| {
                             action(ui, "edit", "history.reedit", |id| HistoryCommand::Reedit {
                                 id,
                             });
@@ -2819,98 +2852,14 @@ fn detail_drawer(
                             action(ui, "qr", "history.qr", |id| HistoryCommand::Qr { id });
                         });
                     });
-                    ui.add_space(8.0);
 
-                    // 元信息卡片
-                    Frame::new()
-                        .fill(palette.panel)
-                        .stroke(Stroke::new(1.0, palette.line))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(10, 7))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            let dims = i18n::tp(
-                                "preview.zoom.dimensions",
-                                &[
-                                    ("width", &entry.width.to_string()),
-                                    ("height", &entry.height.to_string()),
-                                ],
-                            );
-                            meta_row(ui, &i18n::t("history.detail.resolution"), &dims, None);
-                            if view.tools_enabled {
-                                if let Some(mode_key) =
-                                    entry.mode.as_deref().and_then(mode_label_key)
-                                {
-                                    meta_row(
-                                        ui,
-                                        &i18n::t("history.detail.mode"),
-                                        &i18n::t(mode_key),
-                                        None,
-                                    );
-                                }
-                            }
-                            meta_row(
-                                ui,
-                                &i18n::t("history.detail.time"),
-                                &formatted.label,
-                                Some(&formatted.title),
-                            );
-                        });
-
-                    // 内联备注编辑
-                    if view.tools_enabled {
-                        ui.add_space(8.0);
-                        let note_label = ui.label(
-                            RichText::new(i18n::t("history.note_label"))
-                                .size(12.5)
-                                .strong()
-                                .color(palette.muted),
-                        );
-                        ui.add_space(3.0);
-                        note_editor(ui, view, &entry, note_label.id, commands);
-                    }
-
-                    // 截后效率流快捷导出（快存 / 复制为文件 / 原生拖出）
+                    // 原生拖出文件手柄（紧跟主操作组下方，首屏直达无需滚动）
                     if !entry.image_missing {
-                        ui.add_space(8.0);
-                        let btn_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
-                        let btn_size = vec2(btn_w, 28.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if design::action_sized(
-                                ui,
-                                "save",
-                                &i18n::t("history.detail.quick_save"),
-                                false,
-                                btn_size,
-                            )
-                            .clicked()
-                            {
-                                commands.push(HistoryCommand::QuickSave {
-                                    id: entry.id.clone(),
-                                });
-                            }
-                            if design::action_sized(
-                                ui,
-                                "folder",
-                                &i18n::t("history.detail.copy_file"),
-                                false,
-                                btn_size,
-                            )
-                            .clicked()
-                            {
-                                commands.push(HistoryCommand::CopyFile {
-                                    id: entry.id.clone(),
-                                });
-                            }
-                        });
-                        ui.add_space(4.0);
                         let drag_label = i18n::t("history.detail.drag_out");
                         let drag_tip = i18n::t("history.detail.drag_out_title");
                         let full_w = ui.available_width().max(120.0);
                         let (rect, resp) = ui.allocate_exact_size(
-                            vec2(full_w, 28.0),
+                            vec2(full_w, 26.0),
                             Sense::click_and_drag(),
                         );
                         resp.widget_info(|| {
@@ -2989,6 +2938,54 @@ fn detail_drawer(
                         }
                         resp.on_hover_text(drag_tip)
                             .on_hover_cursor(egui::CursorIcon::Grab);
+                    }
+
+                    // 元信息卡片
+                    Frame::new()
+                        .fill(palette.panel)
+                        .stroke(Stroke::new(1.0, palette.line))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            let dims = i18n::tp(
+                                "preview.zoom.dimensions",
+                                &[
+                                    ("width", &entry.width.to_string()),
+                                    ("height", &entry.height.to_string()),
+                                ],
+                            );
+                            meta_row(ui, &i18n::t("history.detail.resolution"), &dims, None);
+                            if view.tools_enabled {
+                                if let Some(mode_key) =
+                                    entry.mode.as_deref().and_then(mode_label_key)
+                                {
+                                    meta_row(
+                                        ui,
+                                        &i18n::t("history.detail.mode"),
+                                        &i18n::t(mode_key),
+                                        None,
+                                    );
+                                }
+                            }
+                            meta_row(
+                                ui,
+                                &i18n::t("history.detail.time"),
+                                &formatted.label,
+                                Some(&formatted.title),
+                            );
+                        });
+
+                    // 内联备注编辑
+                    if view.tools_enabled {
+                        let note_label = ui.label(
+                            RichText::new(i18n::t("history.note_label"))
+                                .size(12.5)
+                                .strong()
+                                .color(palette.muted),
+                        );
+                        note_editor(ui, view, &entry, note_label.id, commands);
                     }
                 });
         });
