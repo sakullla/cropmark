@@ -1,6 +1,7 @@
 mod engine;
 pub mod hit;
 mod models;
+pub mod redact;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -226,17 +227,34 @@ pub fn recognize_cancellable(
     cancel: Option<&AtomicBool>,
 ) -> Result<OcrDocument, OcrError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        recognize_inner(runtime, frame, model_dir, on_stage, cancel)
+        recognize_inner_ex(runtime, frame, model_dir, on_stage, cancel, true)
     }))
     .unwrap_or(Err(OcrError::Failed))
 }
 
-fn recognize_inner(
+/// 无状态离线识别接口（R6）：复用 `runtime.engine` 与 60s 空闲卸载策略，
+/// 支持中途取消，但**绝不读写或污染 `runtime.last`**。供「静默直接区域 OCR」与
+/// 「历史库后台 OCR 索引」安全调用，不影响预览检视器状态。
+pub fn recognize_detached(
     runtime: &OcrRuntime,
     frame: &Frame,
     model_dir: &Path,
     on_stage: &mut dyn FnMut(OcrStage),
     cancel: Option<&AtomicBool>,
+) -> Result<OcrDocument, OcrError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        recognize_inner_ex(runtime, frame, model_dir, on_stage, cancel, false)
+    }))
+    .unwrap_or(Err(OcrError::Failed))
+}
+
+fn recognize_inner_ex(
+    runtime: &OcrRuntime,
+    frame: &Frame,
+    model_dir: &Path,
+    on_stage: &mut dyn FnMut(OcrStage),
+    cancel: Option<&AtomicBool>,
+    write_last: bool,
 ) -> Result<OcrDocument, OcrError> {
     let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
     if is_cancelled() {
@@ -248,7 +266,11 @@ fn recognize_inner(
     on_stage(OcrStage::Preparing);
     // 识别开始时的文档代数:完成后仅当期间无重基写入时才更新最近结果,
     // 旧帧坐标不覆盖重基后的文档(R6:文档与帧同源)。
-    let revision = lock(&runtime.last).revision;
+    let revision = if write_last {
+        lock(&runtime.last).revision
+    } else {
+        0
+    };
     // 引擎槽锁只护住加载本身;随后释放,推理在内层引擎锁上进行。
     let engine = {
         let mut slot = lock(&runtime.engine);
@@ -260,7 +282,9 @@ fn recognize_inner(
                 }
                 Err(error) => {
                     log::warn!("ocr load failed kind={}", error.key());
-                    store_recognized(runtime, revision, None);
+                    if write_last {
+                        store_recognized(runtime, revision, None);
+                    }
                     return Err(error);
                 }
             }
@@ -287,11 +311,14 @@ fn recognize_inner(
                 return Err(OcrError::Cancelled);
             }
             log::info!(
-                "ocr recognized spans={} chars={} size={width}x{height}",
+                "ocr recognized spans={} chars={} size={width}x{height} detached={}",
                 doc.spans.len(),
-                doc.full_text.chars().count()
+                doc.full_text.chars().count(),
+                !write_last
             );
-            store_recognized(runtime, revision, Some(doc.clone()));
+            if write_last {
+                store_recognized(runtime, revision, Some(doc.clone()));
+            }
             Ok(doc)
         }
         Err(OcrError::Cancelled) => {
@@ -300,7 +327,9 @@ fn recognize_inner(
         }
         Err(error) => {
             log::warn!("ocr failed kind={}", error.key());
-            store_recognized(runtime, revision, None);
+            if write_last {
+                store_recognized(runtime, revision, None);
+            }
             Err(error)
         }
     }
@@ -619,6 +648,52 @@ mod tests {
         assert_eq!(
             document_snapshot(&runtime).map(|d| d.full_text),
             Some("existing".into())
+        );
+    }
+
+    #[test]
+    fn recognize_detached_never_pollutes_runtime_last_on_error_or_cancel() {
+        let runtime = OcrRuntime::default();
+        store_document(
+            &runtime,
+            Some(OcrDocument {
+                spans: Vec::new(),
+                full_text: "preview-doc".into(),
+            }),
+        );
+        let rev_before = lock(&runtime.last).revision;
+        let frame = Frame {
+            width: 8,
+            height: 8,
+            rgba: vec![255; 8 * 8 * 4],
+            scale: 1.0,
+        };
+        let err = recognize_detached(
+            &runtime,
+            &frame,
+            Path::new("nonexistent-model-dir"),
+            &mut |_| {},
+            None,
+        );
+        assert_eq!(err, Err(OcrError::MissingModels));
+        assert_eq!(
+            document_snapshot(&runtime).map(|d| d.full_text),
+            Some("preview-doc".into())
+        );
+        assert_eq!(lock(&runtime.last).revision, rev_before);
+
+        let cancel = AtomicBool::new(true);
+        let cancelled = recognize_detached(
+            &runtime,
+            &frame,
+            Path::new("nonexistent-model-dir"),
+            &mut |_| {},
+            Some(&cancel),
+        );
+        assert_eq!(cancelled, Err(OcrError::Cancelled));
+        assert_eq!(
+            document_snapshot(&runtime).map(|d| d.full_text),
+            Some("preview-doc".into())
         );
     }
 }

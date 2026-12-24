@@ -1,21 +1,27 @@
 use std::fs;
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 use crate::annotate::{parse_hex_color, DEFAULT_COLOR};
-use crate::autostart::{AutostartRejection, AutostartState};
 use crate::beautify::BeautifyOptions;
-use crate::hotkeys::{HotkeyErrors, Hotkeys};
-use crate::i18n::{self, Language};
+use crate::hotkeys::Hotkeys;
+use crate::i18n;
 
 /// 序号工具起始值允许范围；超出时钳制。
 pub const MIN_NUMBER_START: u32 = 1;
 pub const MAX_NUMBER_START: u32 = 999;
 /// 选区工具与录屏格式的一次性迁移修订号。写过之后不再猜测旧默认。
 pub const CHROME_REVISION: u32 = 2;
+/// 导出配置文件包格式版本号。导入高于此版本的文件将被安全拒绝，防止误覆盖当前设置。
+pub const CONFIG_EXPORT_VERSION: u32 = 1;
+/// 导出配置文件格式标识。
+pub const CONFIG_EXPORT_FORMAT: &str = "cropmark-settings";
 /// 录屏帧率只允许这三档。`None` 表示还没单独选过。
 pub const RECORDING_FPS_CHOICES: [u32; 3] = [10, 15, 30];
+
+fn default_true() -> bool {
+    true
+}
 
 /// 标注样式默认值：color 为 #hex；width/text_size 为 None 时沿用现有自动推导；
 /// number_start 为序号工具第一次放置的编号，连续放置自动递增并跨会话保留。
@@ -68,6 +74,17 @@ impl AnnotationDefaults {
 /// 延时合法上限(秒)。
 pub const MAX_DELAY_SECONDS: u32 = 60;
 
+/// 直接区域 OCR 完成后的默认动作偏好（R6）：
+/// - `Preview`：打开预览窗口并自动展开 OCR 检视器（默认）；
+/// - `SilentCopy`：静默识别并自动复制全文，右下角弹出带摘要与「查看检视器」入口的 Toast。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectOcrMode {
+    #[default]
+    Preview,
+    SilentCopy,
+}
+
 /// 截取延时与采集普通选项(R9)。完成后去向由浮层工作区决定,不再保存
 /// 「完成后动作」或「自动复制」。旧配置里的 `autoCopy` / `finishAction` 会被
 /// serde 忽略,也不会再写回。`capture_cursor` / `multi_monitor` 是配置精简后
@@ -85,6 +102,9 @@ pub struct CaptureSettings {
     pub long_capture: bool,
     /// 窗口截图是否保留柔和外投影（macOS 原生投影 / Windows & Linux 透明画布投影）。默认开启。
     pub window_shadow: bool,
+    /// 直接区域 OCR 完成后的行为偏好（打开预览检视器 / 静默识别并自动复制）。
+    #[serde(default)]
+    pub direct_ocr_mode: DirectOcrMode,
 }
 
 impl Default for CaptureSettings {
@@ -95,6 +115,7 @@ impl Default for CaptureSettings {
             multi_monitor: true,
             long_capture: true,
             window_shadow: true,
+            direct_ocr_mode: DirectOcrMode::Preview,
         }
     }
 }
@@ -117,13 +138,16 @@ impl CaptureSettings {
 pub const MIN_HISTORY_LIMIT: u32 = 5;
 pub const MAX_HISTORY_LIMIT: u32 = 200;
 
-/// 本地截图历史(R2):关闭后不新增记录,已有关闭前记录保留;
-/// limit 为保留条数上限,超出时按时间淘汰最旧。
+/// 本地截图历史(R2/R6):关闭后不新增记录,已有关闭前记录保留;
+/// limit 为保留条数上限,超出时按时间淘汰最旧的非收藏条目;
+/// `ocr_index_enabled` 控制是否在空闲低优先级后台为历史截图建立纯离线文字索引以支持全文搜图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HistorySettings {
     pub enabled: bool,
     pub limit: u32,
+    #[serde(default = "default_true")]
+    pub ocr_index_enabled: bool,
 }
 
 impl Default for HistorySettings {
@@ -131,6 +155,7 @@ impl Default for HistorySettings {
         Self {
             enabled: true,
             limit: 20,
+            ocr_index_enabled: true,
         }
     }
 }
@@ -141,6 +166,7 @@ impl HistorySettings {
         Self {
             enabled: self.enabled,
             limit: self.limit.clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT),
+            ocr_index_enabled: self.ocr_index_enabled,
         }
     }
 }
@@ -622,114 +648,65 @@ pub fn sanitize_language(value: &str) -> String {
     }
 }
 
-/// 设置值 + 解析结果:前端据此显示选项并作为切换后的重渲染输入。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// 导出/导入配置文件包结构（R8）：携带明确格式标识与版本号，导入时严格校验拒绝损坏或高版本文件。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LanguageInfo {
-    pub language: String,
-    pub resolved_language: Language,
+pub struct ExportedSettingsEnvelope {
+    pub format: String,
+    pub version: u32,
+    pub settings: StoredSettings,
 }
 
-/// R16:托盘可用性状态。托盘构建失败(Linux 桌面缺少 AppIndicator 等)时应用
-/// 继续运行,设置窗口据此展示无托盘提示并提供退出入口;状态不持久化,每次
-/// 启动以实际构建结果为准。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrayState {
-    pub available: bool,
-    pub message: Option<String>,
+/// 将当前设置序列化为带版本与格式头的 JSON 字符串，便于跨设备迁移或备份。
+pub fn export_settings_json(settings: &StoredSettings) -> Result<String, String> {
+    let envelope = ExportedSettingsEnvelope {
+        format: CONFIG_EXPORT_FORMAT.to_string(),
+        version: CONFIG_EXPORT_VERSION,
+        settings: settings.clone().sanitized(),
+    };
+    serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())
 }
 
-impl TrayState {
-    pub fn available() -> Self {
-        Self {
-            available: true,
-            message: None,
-        }
+/// 校验并反序列化导出的配置文件 JSON；损坏、格式不符或版本高于当前支持上限时
+/// 安全拒绝且返回本地化错误文案，绝不覆盖当前有效配置。
+pub fn import_settings_json(raw: &str) -> Result<StoredSettings, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| i18n::t("settings.config.import_invalid"))?;
+    let Some(obj) = value.as_object() else {
+        return Err(i18n::t("settings.config.import_invalid"));
+    };
+    let format = obj
+        .get("format")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| i18n::t("settings.config.import_invalid"))?;
+    if format != CONFIG_EXPORT_FORMAT {
+        return Err(i18n::t("settings.config.import_invalid"));
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UiSettings {
-    pub hotkeys: Hotkeys,
-    pub hotkey_errors: HotkeyErrors,
-    pub autostart: AutostartState,
-    pub notice: Option<String>,
-    pub annotation_defaults: AnnotationDefaults,
-    pub capture: CaptureSettings,
-    pub history: HistorySettings,
-    pub export: ExportSettings,
-    pub pin: PinSettings,
-    pub update: UpdateSettings,
-    pub recording: RecordingSettings,
-    pub region_tools: RegionTools,
-    pub tray: TrayState,
-    pub language: String,
-    pub theme: String,
-    pub accent: String,
-    pub tray_left_click: TrayLeftClickAction,
-    pub resolved_language: Language,
-}
-
-pub struct SessionState {
-    pub hotkeys: Mutex<Hotkeys>,
-    pub hotkey_errors: Mutex<HotkeyErrors>,
-    pub notice: Mutex<Option<String>>,
-    pub autostart_rejection: Mutex<Option<AutostartRejection>>,
-    pub annotation_defaults: Mutex<AnnotationDefaults>,
-    pub capture: Mutex<CaptureSettings>,
-    pub history: Mutex<HistorySettings>,
-    pub export: Mutex<ExportSettings>,
-    pub quick_access: Mutex<QuickAccessSettings>,
-    pub pin: Mutex<PinSettings>,
-    pub update: Mutex<UpdateSettings>,
-    pub recording: Mutex<RecordingSettings>,
-    pub region_tools: Mutex<RegionTools>,
-    pub last_region: Mutex<Option<LastRegion>>,
-    pub tray: Mutex<TrayState>,
-    pub language: Mutex<String>,
-    pub theme: Mutex<String>,
-    pub accent: Mutex<String>,
-    pub tray_left_click: Mutex<TrayLeftClickAction>,
-    pub onboarding_done: Mutex<bool>,
-    pub chrome_revision: Mutex<u32>,
-}
-
-impl SessionState {
-    pub fn from_stored(mut stored: StoredSettings) -> Self {
-        migrate_chrome_defaults(&mut stored);
-        let recording = stored.recording.sanitized();
-        Self {
-            hotkeys: Mutex::new(stored.hotkeys),
-            hotkey_errors: Mutex::new(HotkeyErrors::default()),
-            notice: Mutex::new(None),
-            autostart_rejection: Mutex::new(None),
-            annotation_defaults: Mutex::new(stored.annotation_defaults.sanitized()),
-            capture: Mutex::new(stored.capture.sanitized()),
-            history: Mutex::new(stored.history.sanitized()),
-            export: Mutex::new(stored.export.sanitized()),
-            quick_access: Mutex::new(stored.quick_access.sanitized()),
-            pin: Mutex::new(stored.pin),
-            update: Mutex::new(stored.update),
-            recording: Mutex::new(recording),
-            region_tools: Mutex::new(stored.region_tools),
-            last_region: Mutex::new(stored.last_region.and_then(LastRegion::sanitized)),
-            tray: Mutex::new(TrayState::available()),
-            language: Mutex::new(sanitize_language(&stored.language)),
-            theme: Mutex::new(sanitize_theme(&stored.theme)),
-            accent: Mutex::new(sanitize_accent(&stored.accent)),
-            tray_left_click: Mutex::new(stored.tray_left_click),
-            onboarding_done: Mutex::new(stored.onboarding_done),
-            chrome_revision: Mutex::new(stored.chrome_revision),
-        }
+    let version = obj
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| i18n::t("settings.config.import_invalid"))?;
+    if version == 0 || version > u64::from(CONFIG_EXPORT_VERSION) {
+        return Err(i18n::tp(
+            "settings.config.import_unsupported_version",
+            &[
+                ("version", &version.to_string()),
+                ("supported", &CONFIG_EXPORT_VERSION.to_string()),
+            ],
+        ));
     }
+    let settings_val = obj
+        .get("settings")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| i18n::t("settings.config.import_invalid"))?;
+    let mut parsed: StoredSettings = serde_json::from_value(settings_val.clone())
+        .map_err(|_| i18n::t("settings.config.import_invalid"))?;
+    migrate_chrome_defaults(&mut parsed);
+    Ok(parsed.sanitized())
 }
 
 /// 选区与预览里出现哪些标注工具。工具实现都保留;关闭的只是不放进工具条。
-/// 新默认打开箭头、矩形、椭圆、荧光笔、马赛克、文字和取字。
-/// 直线/模糊/贴图不再是独立开关:旧 JSON 里的键仍能读入,但界面不展示,
-/// 直线跟随箭头、模糊跟随马赛克,贴图固定出现。
+/// 历史遗留的 `line`/`blur`/`pin` 字段已从结构体移除，serde 默认宽容忽略旧 JSON 里的这些键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RegionTools {
@@ -745,12 +722,6 @@ pub struct RegionTools {
     pub bubble: bool,
     pub sticker: bool,
     pub erase: bool,
-    /// 旧配置里的直线开关。行为不再读取它。
-    pub line: bool,
-    /// 旧配置里的模糊开关。行为不再读取它。
-    pub blur: bool,
-    /// 旧配置里的贴图开关。行为不再读取它。
-    pub pin: bool,
     /// 菜单里的取字。
     pub ocr: bool,
     /// 菜单里的识别二维码。
@@ -772,9 +743,6 @@ impl Default for RegionTools {
             bubble: true,
             sticker: false,
             erase: true,
-            line: false,
-            blur: false,
-            pin: false,
             ocr: true,
             qr: true,
         }
@@ -796,9 +764,6 @@ fn v1_default_region_tools() -> RegionTools {
         bubble: false,
         sticker: false,
         erase: false,
-        line: false,
-        blur: false,
-        pin: false,
         ocr: true,
         qr: false,
     }
@@ -819,9 +784,6 @@ fn legacy_region_tools() -> RegionTools {
         bubble: true,
         sticker: true,
         erase: true,
-        line: true,
-        blur: true,
-        pin: true,
         ocr: true,
         qr: true,
     }
@@ -950,40 +912,9 @@ pub fn should_auto_open_onboarding(done: bool) -> bool {
     !done
 }
 
-/// 把会话状态折叠回持久化结构；设置测试与旧配置迁移校验使用。
-#[cfg_attr(not(test), allow(dead_code))]
-fn stored_from_state(state: &SessionState) -> StoredSettings {
-    StoredSettings {
-        hotkeys: lock(&state.hotkeys).clone(),
-        annotation_defaults: lock(&state.annotation_defaults).clone(),
-        capture: *lock(&state.capture),
-        history: *lock(&state.history),
-        export: lock(&state.export).clone(),
-        quick_access: *lock(&state.quick_access),
-        pin: *lock(&state.pin),
-        update: *lock(&state.update),
-        recording: *lock(&state.recording),
-        region_tools: *lock(&state.region_tools),
-        last_region: *lock(&state.last_region),
-        language: lock(&state.language).clone(),
-        theme: lock(&state.theme).clone(),
-        accent: lock(&state.accent).clone(),
-        tray_left_click: *lock(&state.tray_left_click),
-        onboarding_done: *lock(&state.onboarding_done),
-        chrome_revision: *lock(&state.chrome_revision),
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autostart;
     use std::fs;
 
     #[test]
@@ -1044,10 +975,12 @@ mod tests {
                 multi_monitor: false,
                 long_capture: true,
                 window_shadow: false,
+                direct_ocr_mode: DirectOcrMode::SilentCopy,
             },
             history: HistorySettings {
                 enabled: false,
                 limit: 50,
+                ocr_index_enabled: false,
             },
             export: ExportSettings {
                 last_format: ExportFormat::Jpeg,
@@ -1281,8 +1214,7 @@ mod tests {
         assert!(!parsed.update.check_on_startup);
         let serialized = serde_json::to_value(parsed.update).unwrap();
         assert_eq!(serialized["checkOnStartup"], false);
-        let rewritten = stored_from_state(&SessionState::from_stored(parsed));
-        assert!(!rewritten.update.check_on_startup);
+        assert!(!parsed.sanitized().update.check_on_startup);
     }
 
     #[test]
@@ -1353,7 +1285,7 @@ mod tests {
         let serialized = serde_json::to_value(parsed.recording).unwrap();
         assert_eq!(serialized["enabled"], true);
         assert_eq!(serialized["format"], "webp");
-        let rewritten = stored_from_state(&SessionState::from_stored(parsed));
+        let rewritten = parsed.sanitized();
         assert!(rewritten.recording.enabled);
         assert_eq!(
             rewritten.recording.format,
@@ -1393,15 +1325,17 @@ mod tests {
     #[test]
     fn legacy_keys_disappear_after_the_next_write_back() {
         let legacy: StoredSettings = serde_json::from_str(
-            r#"{"toggles":{"pinRestore":true,"captureCursor":true,"multiMonitor":false,"exportBeautify":true,"filenameTemplate":true},"annotationTools":{"rect":false,"spotlight":true},"features":{"pinEntry":false}}"#,
+            r#"{"toggles":{"pinRestore":true,"captureCursor":true,"multiMonitor":false,"exportBeautify":true,"filenameTemplate":true},"annotationTools":{"rect":false,"spotlight":true},"features":{"pinEntry":false},"regionTools":{"arrow":true,"line":true,"blur":true,"pin":true}}"#,
         )
         .unwrap();
-        let rewritten = stored_from_state(&SessionState::from_stored(legacy));
+        let rewritten = legacy.sanitized();
         let text = serde_json::to_string(&rewritten).unwrap();
-        // 旧键整组废弃:写回后文件里只剩新结构。
+        // 旧键与已废弃的 line/blur/pin 整组废弃:写回后文件里只剩新结构。
         assert!(!text.contains("\"toggles\""));
         assert!(!text.contains("\"annotationTools\""));
         assert!(!text.contains("\"features\""));
+        assert!(!text.contains("\"line\""));
+        assert!(!text.contains("\"blur\""));
         assert!(text.contains("\"pin\""));
         // 旧开关值不迁移,普通选项保持各自默认。
         assert!(!rewritten.pin.restore);
@@ -1409,49 +1343,6 @@ mod tests {
         assert!(rewritten.capture.multi_monitor);
         assert!(!rewritten.export.apply_beautify);
         assert!(!rewritten.export.use_filename_template);
-    }
-
-    #[test]
-    fn set_autostart_uses_set_enabled_result_not_blank_live_query() {
-        let result = autostart::map_platform_status(autostart::PlatformStatus::Denied(
-            "access denied".into(),
-        ));
-        let stored = autostart::remember_autostart_result(&result);
-        let live = autostart::map_platform_status(autostart::PlatformStatus::NotRegistered);
-        let merged = autostart::merge_autostart_ui(live, stored.clone());
-        let mut ui = UiSettings {
-            hotkeys: Hotkeys::default(),
-            hotkey_errors: HotkeyErrors::default(),
-            autostart: merged,
-            notice: None,
-            annotation_defaults: AnnotationDefaults::default(),
-            capture: CaptureSettings::default(),
-            history: HistorySettings::default(),
-            export: ExportSettings::default(),
-            pin: PinSettings::default(),
-            update: UpdateSettings::default(),
-            recording: RecordingSettings::default(),
-            region_tools: RegionTools::default(),
-            tray: TrayState::available(),
-            language: i18n::SYSTEM_LANGUAGE.to_string(),
-            theme: DEFAULT_THEME.to_string(),
-            accent: DEFAULT_ACCENT.to_string(),
-            tray_left_click: TrayLeftClickAction::Menu,
-            resolved_language: Language::ZhCn,
-        };
-        ui.autostart = result.clone();
-        assert!(!ui.autostart.enabled);
-        assert_eq!(ui.autostart.message, result.message);
-        assert!(ui.autostart.message.as_deref().unwrap().contains("拒绝"));
-        // R9:设置页载荷不再暴露功能开关与标注工具表;五项普通选项随所属结构返回。
-        let serialized = serde_json::to_value(&ui).unwrap();
-        assert!(serialized.get("toggles").is_none());
-        assert!(serialized.get("annotationTools").is_none());
-        assert_eq!(serialized["capture"]["captureCursor"], false);
-        assert_eq!(serialized["capture"]["multiMonitor"], true);
-        assert_eq!(serialized["export"]["applyBeautify"], false);
-        assert_eq!(serialized["export"]["useFilenameTemplate"], false);
-        assert_eq!(serialized["pin"]["restore"], false);
     }
 
     #[test]
@@ -1529,6 +1420,7 @@ mod tests {
         let history = HistorySettings::default();
         assert!(history.enabled);
         assert_eq!(history.limit, 20);
+        assert!(history.ocr_index_enabled);
         assert_eq!(history.sanitized(), history);
     }
 
@@ -1537,19 +1429,23 @@ mod tests {
         let low = HistorySettings {
             enabled: false,
             limit: 1,
+            ocr_index_enabled: false,
         }
         .sanitized();
         assert_eq!(low.limit, MIN_HISTORY_LIMIT);
         assert!(!low.enabled);
+        assert!(!low.ocr_index_enabled);
         let high = HistorySettings {
             enabled: true,
             limit: 9_999,
+            ocr_index_enabled: true,
         }
         .sanitized();
         assert_eq!(high.limit, MAX_HISTORY_LIMIT);
         let exact = HistorySettings {
             enabled: true,
             limit: MAX_HISTORY_LIMIT,
+            ocr_index_enabled: true,
         }
         .sanitized();
         assert_eq!(exact.limit, MAX_HISTORY_LIMIT);
@@ -1903,24 +1799,6 @@ mod tests {
     }
 
     #[test]
-    fn tray_defaults_to_available_without_message() {
-        let tray = TrayState::available();
-        assert!(tray.available);
-        assert_eq!(tray.message, None);
-    }
-
-    #[test]
-    fn tray_state_serializes_for_settings_window() {
-        let serialized = serde_json::to_value(TrayState {
-            available: false,
-            message: Some("当前桌面环境未提供托盘".into()),
-        })
-        .unwrap();
-        assert_eq!(serialized["available"], false);
-        assert_eq!(serialized["message"], "当前桌面环境未提供托盘");
-    }
-
-    #[test]
     fn language_defaults_to_system_and_rejects_unknown_values() {
         assert_eq!(default_language_setting(), "system");
         assert_eq!(sanitize_language("zh-CN"), "zh-CN");
@@ -1970,19 +1848,6 @@ mod tests {
     }
 
     #[test]
-    fn language_info_reports_setting_and_resolution() {
-        let info = LanguageInfo {
-            language: "system".into(),
-            resolved_language: i18n::resolve_setting("system"),
-        };
-        let serialized = serde_json::to_value(&info).unwrap();
-        assert_eq!(serialized["language"], "system");
-        assert!(
-            serialized["resolvedLanguage"] == "zh-CN" || serialized["resolvedLanguage"] == "en"
-        );
-    }
-
-    #[test]
     fn onboarding_auto_opens_once_until_the_window_is_closed() {
         let defaults = StoredSettings::default();
         assert!(!defaults.onboarding_done);
@@ -2013,12 +1878,6 @@ mod tests {
             serde_json::from_str(r#"{"toggles":{"onboarding":false}}"#).unwrap();
         assert!(!old_off.onboarding_done);
         assert!(should_auto_open_onboarding(old_off.onboarding_done));
-
-        let state = SessionState::from_stored(StoredSettings {
-            onboarding_done: true,
-            ..StoredSettings::default()
-        });
-        assert!(*lock(&state.onboarding_done));
     }
 
     fn legacy_all_region_tools() -> RegionTools {
@@ -2035,9 +1894,6 @@ mod tests {
             bubble: true,
             sticker: true,
             erase: true,
-            line: true,
-            blur: true,
-            pin: true,
             ocr: true,
             qr: true,
         }
@@ -2195,5 +2051,50 @@ mod tests {
         }
         .sanitized();
         assert_eq!(clamped_high.duration_secs, MAX_QUICK_ACCESS_SECONDS);
+    }
+
+    #[test]
+    fn export_and_import_settings_roundtrip_and_reject_corrupted_or_future_versions() {
+        let mut settings = StoredSettings::default();
+        settings.annotation_defaults.number_start = 42;
+        settings.capture.direct_ocr_mode = DirectOcrMode::SilentCopy;
+        settings.history.ocr_index_enabled = false;
+        settings.history.limit = 88;
+        settings.theme = "dark".into();
+        settings.chrome_revision = CHROME_REVISION;
+
+        let json = export_settings_json(&settings).expect("export json");
+        let imported = import_settings_json(&json).expect("import json");
+        assert_eq!(imported.annotation_defaults.number_start, 42);
+        assert_eq!(imported.capture.direct_ocr_mode, DirectOcrMode::SilentCopy);
+        assert!(!imported.history.ocr_index_enabled);
+        assert_eq!(imported.history.limit, 88);
+        assert_eq!(imported.theme, "dark");
+
+        // Malformed JSON
+        assert!(import_settings_json("{not valid").is_err());
+        // Wrong format identifier
+        assert!(
+            import_settings_json(r#"{"format":"other-app","version":1,"settings":{}}"#).is_err()
+        );
+        // Future unsupported version
+        let future = format!(
+            r#"{{"format":"{}","version":{},"settings":{{}}}}"#,
+            CONFIG_EXPORT_FORMAT,
+            CONFIG_EXPORT_VERSION + 1
+        );
+        assert!(import_settings_json(&future).is_err());
+        // Version 0 invalid
+        let zero = format!(
+            r#"{{"format":"{}","version":0,"settings":{{}}}}"#,
+            CONFIG_EXPORT_FORMAT
+        );
+        assert!(import_settings_json(&zero).is_err());
+        // Missing settings object
+        let missing = format!(
+            r#"{{"format":"{}","version":1}}"#,
+            CONFIG_EXPORT_FORMAT
+        );
+        assert!(import_settings_json(&missing).is_err());
     }
 }

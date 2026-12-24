@@ -204,6 +204,18 @@ pub enum SettingsCommand {
     Save(StoredSettings),
     Autostart(bool),
     PruneHistory(u32),
+    /// R8: 清理历史目录中未被引用的失效/孤立缓存文件。
+    CleanupHistoryOrphans,
+    /// R6: 手动触发为旧历史记录补建本地离线 OCR 索引。
+    RebuildHistoryOcrIndex,
+    /// R6: 清空历史库已建立的本地离线 OCR 索引文本。
+    ClearHistoryOcrIndex,
+    /// R8: 异步弹出保存框导出当前配置文件 JSON。
+    ExportSettings,
+    /// R8: 异步弹出文件框导入并校验配置文件 JSON。
+    ImportSettings,
+    /// R8: 二次确认后恢复全部设置为默认值。
+    ResetDefaults,
     /// R8: 异步弹出系统文件夹选择器设置默认导出目录。
     PickExportDirectory,
     /// R4: 异步弹出系统文件选择器挑选默认美化背景图片。
@@ -262,8 +274,11 @@ pub struct SettingsView {
     native_modifiers: Option<NativeModifiers>,
     delay_draft: String,
     delay_error: Option<String>,
+    number_start_draft: String,
+    number_start_error: Option<String>,
     history_draft: String,
     history_error: Option<String>,
+    pub history_disk_stats: crate::history::HistoryDiskStats,
     template_draft: String,
     beautify_solid_draft: String,
     beautify_grad_start_draft: String,
@@ -271,6 +286,7 @@ pub struct SettingsView {
     error: Option<String>,
     saved_until: Option<Instant>,
     quit_armed_at: Option<Instant>,
+    pub(crate) confirming_reset_defaults: bool,
     pub(crate) update: crate::updates::UpdateSnapshot,
     pub(crate) confirming_update_install: bool,
     commands: Vec<SettingsCommand>,
@@ -313,7 +329,9 @@ impl SettingsView {
             section: Section::default(),
             search: String::new(),
             delay_draft: settings.capture.delay_seconds.to_string(),
+            number_start_draft: settings.annotation_defaults.number_start.to_string(),
             history_draft: settings.history.limit.to_string(),
+            history_disk_stats: crate::history::HistoryDiskStats::default(),
             template_draft: settings.export.filename_template.clone(),
             beautify_solid_draft,
             beautify_grad_start_draft,
@@ -331,10 +349,12 @@ impl SettingsView {
             held: Vec::new(),
             native_modifiers: None,
             delay_error: None,
+            number_start_error: None,
             history_error: None,
             error: None,
             saved_until: None,
             quit_armed_at: None,
+            confirming_reset_defaults: false,
             update: crate::updates::snapshot(),
             confirming_update_install: false,
             commands: Vec::new(),
@@ -411,6 +431,13 @@ impl SettingsView {
         }
     }
 
+    pub fn set_history_disk_stats(&mut self, stats: crate::history::HistoryDiskStats) {
+        if self.history_disk_stats != stats {
+            self.history_disk_stats = stats;
+            self.dirty = true;
+        }
+    }
+
     pub fn tray_available(&self) -> bool {
         self.tray_available
     }
@@ -440,6 +467,8 @@ impl SettingsView {
         self.settings = settings.clone();
         self.delay_draft = settings.capture.delay_seconds.to_string();
         self.delay_error = None;
+        self.number_start_draft = settings.annotation_defaults.number_start.to_string();
+        self.number_start_error = None;
         self.history_draft = settings.history.limit.to_string();
         self.history_error = None;
         self.template_draft = settings.export.filename_template.clone();
@@ -546,6 +575,12 @@ impl SettingsView {
         if self.confirming_update_install {
             let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
             self.confirming_update_install = false;
+            self.dirty = true;
+            return;
+        }
+        if self.confirming_reset_defaults {
+            let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+            self.confirming_reset_defaults = false;
             self.dirty = true;
             return;
         }

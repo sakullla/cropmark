@@ -310,6 +310,70 @@ enum HistoryJob {
         physical_scale: Option<f64>,
     },
     OpenPreview(Result<(), String>),
+    /// 批量导出/清理孤立文件/重建或清空索引后的完成反馈与磁盘统计更新。
+    Toast {
+        message: String,
+        tone: super::toast::ToastTone,
+        action: Option<super::toast::ToastAction>,
+        reload: bool,
+    },
+}
+
+/// 静默直接区域 OCR 后台识别结果（R6）。
+struct SilentOcrJob {
+    frame: crate::capture::buffer::Frame,
+    result: Result<crate::ocr::OcrDocument, crate::ocr::OcrError>,
+}
+
+/// 历史库空闲低优先级后台 OCR 索引单步结果（R6）。
+enum HistoryOcrStep {
+    IndexedOne,
+    IdleComplete,
+    Stopped,
+}
+
+/// 配置导出/导入后台文件对话框结果（R8）。
+enum SettingsTransferResult {
+    Exported(std::path::PathBuf),
+    Imported(Box<crate::settings::StoredSettings>),
+    Error(String),
+}
+
+fn format_recent_capture_label(entry: &crate::history::HistoryEntry) -> String {
+    let dims = format!("{}×{}", entry.width, entry.height);
+    let note = entry.note.trim();
+    if !note.is_empty() {
+        let preview: String = note.chars().take(24).collect();
+        let suffix = if note.chars().count() > 24 { "…" } else { "" };
+        return format!("{preview}{suffix} ({dims})");
+    }
+    if let Some(mode) = entry.mode.as_deref() {
+        let key = match mode {
+            "region" => Some("history.mode.region"),
+            "window" => Some("history.mode.window"),
+            "fullscreen" => Some("history.mode.fullscreen"),
+            "long" => Some("history.mode.long"),
+            _ => None,
+        };
+        if let Some(key) = key {
+            return format!("{} · {dims}", i18n::t(key));
+        }
+    }
+    dims
+}
+
+fn format_ocr_excerpt(text: &str, max_chars: usize) -> String {
+    let collapsed: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        collapsed
+    } else {
+        let head: String = collapsed.chars().take(max_chars).collect();
+        format!("{head}…")
+    }
 }
 
 /// 历史写操作串行队列项：按提交顺序 FIFO 执行并生成单调递增快照序号，
@@ -678,6 +742,15 @@ pub fn run(options: NativeOptions) -> Result<(), NativeError> {
     Ok(())
 }
 
+type HistorySummarySlot = Arc<
+    Mutex<
+        Option<(
+            Vec<crate::system::menu::RecentCaptureItem>,
+            crate::history::HistoryDiskStats,
+        )>,
+    >,
+>;
+
 struct NativeApp {
     proxy: EventLoopProxy<NativeEvent>,
     manager: WindowManager,
@@ -710,6 +783,25 @@ struct NativeApp {
     /// OCR 后台识别代际与取消标志：取消或重启识别后忽略过期阶段与结果。
     ocr_job_id: u64,
     ocr_cancel: Option<Arc<AtomicBool>>,
+    /// R6: 直接区域 OCR 静默复制模式标记、在途取消与最近一次结果缓存（供 Toast 点击进入检视器）。
+    pending_silent_direct_ocr: bool,
+    silent_ocr_cancel: Option<Arc<AtomicBool>>,
+    silent_ocr_jobs: Arc<Mutex<Vec<SilentOcrJob>>>,
+    last_silent_ocr: Option<(crate::capture::buffer::Frame, crate::ocr::OcrDocument)>,
+    /// R6: 历史库空闲低优先级后台 OCR 索引器状态（遇截屏/录屏/前台 OCR 立即让路取消）。
+    history_ocr_cancel: Option<Arc<AtomicBool>>,
+    history_ocr_running: bool,
+    history_ocr_manual_rebuild: bool,
+    history_ocr_next_at: Option<Instant>,
+    history_ocr_steps: Arc<Mutex<Vec<HistoryOcrStep>>>,
+    /// R9: 历史待撤销删除的统一到期时刻（替代 8 秒睡眠线程）。
+    history_pending_deadline: Option<Instant>,
+    /// R8: 托盘「最近截图」摘要缓存与异步刷新槽位（同时带回历史磁盘统计）。
+    recent_captures: Vec<crate::system::menu::RecentCaptureItem>,
+    history_disk_stats: crate::history::HistoryDiskStats,
+    history_summary_slot: HistorySummarySlot,
+    /// R8: 异步导出/导入配置结果槽位。
+    settings_transfer_result: Arc<Mutex<Option<SettingsTransferResult>>>,
     /// 历史画廊后台任务结果队列。
     history_jobs: Arc<Mutex<Vec<HistoryJob>>>,
     /// R8: 异步文件夹选择对话框回传的默认导出目录。
@@ -806,6 +898,20 @@ impl NativeApp {
             preview_jobs: Arc::new(Mutex::new(Vec::new())),
             ocr_job_id: 0,
             ocr_cancel: None,
+            pending_silent_direct_ocr: false,
+            silent_ocr_cancel: None,
+            silent_ocr_jobs: Arc::new(Mutex::new(Vec::new())),
+            last_silent_ocr: None,
+            history_ocr_cancel: None,
+            history_ocr_running: false,
+            history_ocr_manual_rebuild: false,
+            history_ocr_next_at: None,
+            history_ocr_steps: Arc::new(Mutex::new(Vec::new())),
+            history_pending_deadline: None,
+            recent_captures: Vec::new(),
+            history_disk_stats: crate::history::HistoryDiskStats::default(),
+            history_summary_slot: Arc::new(Mutex::new(None)),
+            settings_transfer_result: Arc::new(Mutex::new(None)),
             history_jobs: Arc::new(Mutex::new(Vec::new())),
             picked_export_dir: Arc::new(Mutex::new(None)),
             picked_beautify_image: Arc::new(Mutex::new(None)),
@@ -980,6 +1086,7 @@ impl NativeApp {
         state.pin_count = crate::pin::native_pin_count();
         state.pins_hidden = self.effective_pins_hidden();
         state.known_update = self.known_update.clone();
+        state.recent_captures = self.recent_captures.clone();
         menu::set_state(state.clone());
         state
     }
@@ -1043,11 +1150,319 @@ impl NativeApp {
         state.pin_count = crate::pin::native_pin_count();
         state.pins_hidden = self.effective_pins_hidden();
         state.known_update = self.known_update.clone();
+        state.recent_captures = self.recent_captures.clone();
         menu::set_state(state.clone());
         let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
         if let Some(Err(error)) = outcome {
             self.report_tray_unavailable(error);
         }
+    }
+
+    /// 异步刷新托盘「最近 5 条截图」摘要与历史磁盘占用统计，不阻塞 UI 线程。
+    fn refresh_history_summary_async(&self) {
+        let Some(context) = crate::context::get() else {
+            return;
+        };
+        let dir = context.paths.history_dir();
+        let slot = Arc::clone(&self.history_summary_slot);
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let outcome = crate::host::spawn_blocking(move || {
+                let recent = crate::history::recent_entries(
+                    &dir,
+                    crate::system::menu::RECENT_CAPTURES_MAX,
+                )
+                .into_iter()
+                .map(|entry| crate::system::menu::RecentCaptureItem {
+                    label: format_recent_capture_label(&entry),
+                    id: entry.id,
+                })
+                .collect::<Vec<_>>();
+                let stats = crate::history::disk_usage(&dir);
+                (recent, stats)
+            })
+            .await;
+            if let Ok(summary) = outcome {
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(summary);
+                }
+                wake_event_loop(&proxy);
+            }
+        });
+    }
+
+    /// 遇到截屏、录屏或前台 OCR 时立即取消历史后台 OCR 索引，让出全部 CPU 与 ONNX 引擎锁（R6）。
+    fn cancel_history_ocr_indexer(&mut self) {
+        self.history_ocr_next_at = None;
+        self.history_ocr_manual_rebuild = false;
+        if let Some(flag) = self.history_ocr_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// 计划空闲后执行一条历史库离线 OCR 后台索引。
+    fn schedule_history_ocr_idle(&mut self, delay: Duration) {
+        if !(self.settings.history.ocr_index_enabled || self.history_ocr_manual_rebuild) {
+            return;
+        }
+        if self.history_ocr_running {
+            return;
+        }
+        let target = Instant::now() + delay;
+        self.history_ocr_next_at = Some(match self.history_ocr_next_at {
+            Some(existing) if existing <= target => existing,
+            _ => target,
+        });
+    }
+
+    /// 启动一条静默直接区域 OCR 后台任务（不打开预览窗，不污染 `ocr::runtime().last`）。
+    fn start_silent_direct_ocr(&mut self, frame: crate::capture::buffer::Frame) {
+        self.cancel_history_ocr_indexer();
+        if let Some(prev) = self.silent_ocr_cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.silent_ocr_cancel = Some(Arc::clone(&cancel));
+        let jobs = Arc::clone(&self.silent_ocr_jobs);
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cropmark-silent-ocr".into())
+            .spawn(move || {
+                let result =
+                    super::ocr::recognize_detached_with_progress(&frame, &mut |_| {}, &cancel);
+                if let Ok(mut guard) = jobs.lock() {
+                    guard.push(SilentOcrJob { frame, result });
+                }
+                wake_event_loop(&proxy);
+            });
+        if spawned.is_err() {
+            self.silent_ocr_cancel = None;
+            crate::capture::ui::show_toast_with_tone(
+                &crate::capture::CaptureHost,
+                &i18n::t("error.capture.thread_failed"),
+                super::toast::ToastTone::Danger,
+            );
+        }
+    }
+
+    fn poll_silent_ocr_jobs(&mut self, event_loop: &ActiveEventLoop) {
+        let jobs = self
+            .silent_ocr_jobs
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for job in jobs {
+            self.silent_ocr_cancel = None;
+            match job.result {
+                Ok(doc) => {
+                    let text = if crate::ocr::hit::panel_text_for(&doc.full_text).is_some() {
+                        doc.full_text.clone()
+                    } else {
+                        let all = crate::ocr::hit::all_indices(&doc.spans);
+                        crate::ocr::hit::join_spans(&doc.spans, &all)
+                    };
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        self.show_toast_payload(
+                            event_loop,
+                            super::toast::ToastPayload::new(
+                                crate::ocr::OcrError::NoText.user_message(),
+                                super::toast::ToastTone::Warning,
+                            ),
+                        );
+                        continue;
+                    }
+                    match crate::clipboard::copy_text(trimmed) {
+                        Ok(()) => {
+                            let excerpt = format_ocr_excerpt(trimmed, 48);
+                            self.last_silent_ocr = Some((job.frame, doc));
+                            self.show_toast_payload(
+                                event_loop,
+                                super::toast::ToastPayload::with_action(
+                                    i18n::tp(
+                                        "toast.direct_ocr_copied",
+                                        &[("excerpt", &excerpt)],
+                                    ),
+                                    super::toast::ToastTone::Success,
+                                    super::toast::ToastAction::OpenOcrInspector,
+                                ),
+                            );
+                        }
+                        Err(error) => {
+                            self.show_toast_payload(
+                                event_loop,
+                                super::toast::ToastPayload::new(
+                                    error.user_message(),
+                                    super::toast::ToastTone::Danger,
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(crate::ocr::OcrError::Cancelled) => {}
+                Err(error) => {
+                    self.show_toast_payload(
+                        event_loop,
+                        super::toast::ToastPayload::new(
+                            error.user_message(),
+                            super::toast::ToastTone::Warning,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn poll_history_ocr_and_summary(&mut self, event_loop: &ActiveEventLoop) {
+        let summary = self
+            .history_summary_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((recent, stats)) = summary {
+            let recent_changed = self.recent_captures != recent;
+            self.recent_captures = recent;
+            self.history_disk_stats = stats;
+            if let Some(view) = self.settings_view_mut() {
+                view.set_history_disk_stats(stats);
+            }
+            if let Some(view) = self.history_view_mut() {
+                view.set_disk_stats(stats);
+            }
+            self.redraw_settings_host();
+            self.redraw_history_host();
+            if recent_changed {
+                self.refresh_tray_from_settings();
+            }
+        }
+
+        let steps = self
+            .history_ocr_steps
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for step in steps {
+            self.history_ocr_running = false;
+            self.history_ocr_cancel = None;
+            match step {
+                HistoryOcrStep::IndexedOne => {
+                    if let Some(view) = self.history_view_mut() {
+                        view.request_reload();
+                    }
+                    self.refresh_history_summary_async();
+                    self.schedule_history_ocr_idle(Duration::from_millis(350));
+                }
+                HistoryOcrStep::IdleComplete => {
+                    let was_manual = std::mem::take(&mut self.history_ocr_manual_rebuild);
+                    self.refresh_history_summary_async();
+                    if was_manual {
+                        self.show_toast_payload(
+                            event_loop,
+                            super::toast::ToastPayload::new(
+                                i18n::t("history.ocr_index_rebuilt"),
+                                super::toast::ToastTone::Success,
+                            ),
+                        );
+                    }
+                }
+                HistoryOcrStep::Stopped => {
+                    self.history_ocr_manual_rebuild = false;
+                }
+            }
+        }
+    }
+
+    fn maybe_start_history_ocr_step(&mut self, now: Instant) {
+        let Some(due) = self.history_ocr_next_at else {
+            return;
+        };
+        if now < due {
+            return;
+        }
+        self.history_ocr_next_at = None;
+        if !(self.settings.history.ocr_index_enabled || self.history_ocr_manual_rebuild) {
+            return;
+        }
+        if self.history_ocr_running
+            || self.record_active
+            || self.ocr_cancel.is_some()
+            || self.silent_ocr_cancel.is_some()
+            || crate::capture::native_overlay::shell_is_active()
+        {
+            return;
+        }
+        let Some(context) = crate::context::get() else {
+            return;
+        };
+        let dir = context.paths.history_dir();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.history_ocr_cancel = Some(Arc::clone(&cancel));
+        self.history_ocr_running = true;
+        let steps = Arc::clone(&self.history_ocr_steps);
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cropmark-history-ocr-index".into())
+            .spawn(move || {
+                let step = (|| -> HistoryOcrStep {
+                    if cancel.load(Ordering::Acquire) {
+                        return HistoryOcrStep::Stopped;
+                    }
+                    let Some(entry) = crate::history::next_unindexed_entry(&dir) else {
+                        return HistoryOcrStep::IdleComplete;
+                    };
+                    let Ok(frame) = crate::history::load_entry_frame(&dir, &entry.id) else {
+                        let _ = crate::history::set_entry_ocr_text(&dir, &entry.id, None);
+                        return HistoryOcrStep::IndexedOne;
+                    };
+                    match super::ocr::recognize_detached_with_progress(&frame, &mut |_| {}, &cancel)
+                    {
+                        Ok(doc) => {
+                            let text = if crate::ocr::hit::panel_text_for(&doc.full_text).is_some()
+                            {
+                                doc.full_text
+                            } else {
+                                let all = crate::ocr::hit::all_indices(&doc.spans);
+                                crate::ocr::hit::join_spans(&doc.spans, &all)
+                            };
+                            let _ = crate::history::set_entry_ocr_text(
+                                &dir,
+                                &entry.id,
+                                Some(text.as_str()),
+                            );
+                            HistoryOcrStep::IndexedOne
+                        }
+                        Err(crate::ocr::OcrError::NoText) => {
+                            let _ = crate::history::set_entry_ocr_text(&dir, &entry.id, None);
+                            HistoryOcrStep::IndexedOne
+                        }
+                        Err(crate::ocr::OcrError::Cancelled)
+                        | Err(crate::ocr::OcrError::MissingModels) => HistoryOcrStep::Stopped,
+                        Err(_) => {
+                            let _ = crate::history::set_entry_ocr_text(&dir, &entry.id, None);
+                            HistoryOcrStep::IndexedOne
+                        }
+                    }
+                })();
+                if let Ok(mut guard) = steps.lock() {
+                    guard.push(step);
+                }
+                wake_event_loop(&proxy);
+            });
+        if spawned.is_err() {
+            self.history_ocr_running = false;
+            self.history_ocr_cancel = None;
+        }
+    }
+
+    fn update_history_pending_deadline(&mut self, pending: Option<&crate::history::PendingUndoPayload>) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.history_pending_deadline = pending.map(|p| {
+            let wait_ms = p.expires_at.saturating_sub(now_ms).saturating_add(60);
+            Instant::now() + Duration::from_millis(wait_ms)
+        });
     }
 
     /// 将托盘录制状态（红点图标、提示与菜单项）与核心录屏会话对齐；状态变更时返回 `true`。
@@ -1430,7 +1845,12 @@ impl NativeApp {
             });
             self.seed_settings_feedback();
             self.seed_settings_update_state();
+            let stats = self.history_disk_stats;
+            if let Some(view) = self.settings_view_mut() {
+                view.set_history_disk_stats(stats);
+            }
             self.sync_hub_pins();
+            self.refresh_history_summary_async();
         } else {
             self.views
                 .entry(key)
@@ -1439,6 +1859,11 @@ impl NativeApp {
         if key == WindowKey::Settings {
             self.seed_settings_feedback();
             self.seed_settings_update_state();
+            let stats = self.history_disk_stats;
+            if let Some(view) = self.settings_view_mut() {
+                view.set_history_disk_stats(stats);
+            }
+            self.refresh_history_summary_async();
         }
         if key == WindowKey::History {
             let waker = self.make_history_waker();
@@ -3102,6 +3527,36 @@ impl NativeApp {
                                 );
                             }
                         }
+                        super::toast::ToastAction::OpenOcrInspector => {
+                            if let Some((frame, doc)) = self.last_silent_ocr.take() {
+                                if let Err(error) = session::adopt_history_frame(
+                                    &crate::capture::CaptureHost,
+                                    frame,
+                                ) {
+                                    self.show_toast_payload(
+                                        event_loop,
+                                        super::toast::ToastPayload::new(
+                                            error.user_message(),
+                                            super::toast::ToastTone::Warning,
+                                        ),
+                                    );
+                                } else if let Err(error) =
+                                    self.open_window(event_loop, WindowKey::Preview)
+                                {
+                                    log::error!("open preview from silent ocr failed: {error}");
+                                } else {
+                                    crate::ocr::store_document(
+                                        super::ocr::runtime(),
+                                        Some(doc.clone()),
+                                    );
+                                    if let Some(view) = self.preview_view() {
+                                        view.show_ocr();
+                                        view.apply_ocr(Ok(doc));
+                                    }
+                                    self.request_redraw(WindowKey::Preview);
+                                }
+                            }
+                        }
                     }
                 }
                 ViewRequest::RetryCapture(request) => {
@@ -3226,6 +3681,79 @@ impl NativeApp {
                         }
                     });
                 }
+            }
+            SettingsCommand::CleanupHistoryOrphans => {
+                self.run_history_cleanup_orphans();
+            }
+            SettingsCommand::RebuildHistoryOcrIndex => {
+                self.run_history_rebuild_ocr_index();
+            }
+            SettingsCommand::ClearHistoryOcrIndex => {
+                self.run_history_clear_ocr_index();
+            }
+            SettingsCommand::ExportSettings => {
+                let snapshot = self.settings.clone();
+                let slot = Arc::clone(&self.settings_transfer_result);
+                let proxy = self.proxy.clone();
+                crate::host::spawn(async move {
+                    let dialog = rfd::AsyncFileDialog::new()
+                        .add_filter("JSON", &["json"])
+                        .set_file_name("cropmark-settings.json")
+                        .set_title(i18n::t("settings.config.export_dialog_title"));
+                    let Some(file) = dialog.save_file().await else {
+                        return;
+                    };
+                    let path = file.path().to_path_buf();
+                    let result = match crate::settings::export_settings_json(&snapshot)
+                        .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => SettingsTransferResult::Exported(path),
+                        Err(err) => SettingsTransferResult::Error(err),
+                    };
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(result);
+                    }
+                    wake_event_loop(&proxy);
+                });
+            }
+            SettingsCommand::ImportSettings => {
+                let slot = Arc::clone(&self.settings_transfer_result);
+                let proxy = self.proxy.clone();
+                crate::host::spawn(async move {
+                    let dialog = rfd::AsyncFileDialog::new()
+                        .add_filter("JSON", &["json"])
+                        .set_title(i18n::t("settings.config.import_dialog_title"));
+                    let Some(file) = dialog.pick_file().await else {
+                        return;
+                    };
+                    let path = file.path().to_path_buf();
+                    let result = match std::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|raw| crate::settings::import_settings_json(&raw))
+                    {
+                        Ok(imported) => SettingsTransferResult::Imported(Box::new(imported)),
+                        Err(err) => SettingsTransferResult::Error(err),
+                    };
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(result);
+                    }
+                    wake_event_loop(&proxy);
+                });
+            }
+            SettingsCommand::ResetDefaults => {
+                let defaults = crate::settings::StoredSettings {
+                    onboarding_done: true,
+                    chrome_revision: crate::settings::CHROME_REVISION,
+                    ..crate::settings::StoredSettings::default()
+                };
+                self.apply_settings(defaults, true);
+                self.show_toast_payload(
+                    event_loop,
+                    super::toast::ToastPayload::new(
+                        i18n::t("settings.config.reset_done"),
+                        super::toast::ToastTone::Success,
+                    ),
+                );
             }
             SettingsCommand::PickExportDirectory => {
                 let initial = self
@@ -4195,6 +4723,7 @@ impl NativeApp {
     }
 
     fn start_preview_ocr(&mut self) {
+        self.cancel_history_ocr_indexer();
         let Some(view) = self.preview_view() else {
             return;
         };
@@ -5416,6 +5945,7 @@ impl NativeApp {
         state.pin_count = crate::pin::native_pin_count();
         state.pins_hidden = self.effective_pins_hidden();
         state.known_update = self.known_update.clone();
+        state.recent_captures = self.recent_captures.clone();
         menu::set_state(state.clone());
         let outcome = self.tray.as_ref().map(|tray| tray.refresh(&state));
         if let Some(Err(error)) = outcome {
@@ -5488,6 +6018,49 @@ impl NativeApp {
                 self.request_redraw(WindowKey::Hub);
             }
         }
+        let transfer = self
+            .settings_transfer_result
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(transfer) = transfer {
+            match transfer {
+                SettingsTransferResult::Exported(path) => {
+                    if let Some(view) = self.settings_view_mut() {
+                        view.set_saved();
+                    }
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "cropmark-settings.json".to_string());
+                    crate::capture::ui::show_saved_toast(
+                        &crate::capture::CaptureHost,
+                        &name,
+                        path,
+                    );
+                }
+                SettingsTransferResult::Imported(mut imported) => {
+                    imported.onboarding_done = true;
+                    self.apply_settings(*imported, true);
+                    crate::capture::ui::show_toast_with_tone(
+                        &crate::capture::CaptureHost,
+                        &i18n::t("settings.config.import_done"),
+                        super::toast::ToastTone::Success,
+                    );
+                }
+                SettingsTransferResult::Error(message) => {
+                    if let Some(view) = self.settings_view_mut() {
+                        view.set_error(message.clone());
+                    }
+                    crate::capture::ui::show_toast_with_tone(
+                        &crate::capture::CaptureHost,
+                        &message,
+                        super::toast::ToastTone::Danger,
+                    );
+                }
+            }
+            self.redraw_settings_host();
+        }
     }
 
     /// 取回历史后台任务结果并定向重绘主中心/历史窗口。
@@ -5525,6 +6098,7 @@ impl NativeApp {
                     payload,
                     status_key,
                 } => {
+                    self.update_history_pending_deadline(payload.pending_undo.as_ref());
                     if should_apply_history_payload(self.last_history_payload_seq, seq) {
                         self.last_history_payload_seq = seq;
                         if let Some(view) = self.history_view_mut() {
@@ -5534,6 +6108,30 @@ impl NativeApp {
                     if let Some(key) = status_key {
                         self.set_history_status(key);
                     }
+                    self.refresh_history_summary_async();
+                }
+                HistoryJob::Toast {
+                    message,
+                    tone,
+                    action,
+                    reload,
+                } => {
+                    let payload = match action {
+                        Some(act) => super::toast::ToastPayload::with_action(
+                            message.clone(),
+                            tone,
+                            act,
+                        ),
+                        None => super::toast::ToastPayload::new(message.clone(), tone),
+                    };
+                    self.show_toast_payload(event_loop, payload);
+                    self.set_history_status_text(message);
+                    if reload {
+                        if let Some(view) = self.history_view_mut() {
+                            view.request_reload();
+                        }
+                    }
+                    self.refresh_history_summary_async();
                 }
                 HistoryJob::OpenPin {
                     result,
@@ -5794,6 +6392,36 @@ impl NativeApp {
                         Self::push_history_job(&jobs, &proxy, job);
                     });
                 }
+                HistoryCommand::OpenFile { id } => {
+                    crate::host::spawn(async move {
+                        let job = match crate::host::spawn_blocking(move || {
+                            let path = crate::history::entry_file_path(&dir, &id)?;
+                            crate::system::opener::open_path(&path)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => return,
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
+                }
+                HistoryCommand::RevealFile { id } => {
+                    crate::host::spawn(async move {
+                        let job = match crate::host::spawn_blocking(move || {
+                            let path = crate::history::entry_file_path(&dir, &id)?;
+                            crate::system::opener::reveal_file(&path)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => return,
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
+                }
                 HistoryCommand::Pin { id } => {
                     crate::host::spawn(async move {
                         let result = match crate::host::spawn_blocking(move || {
@@ -5814,6 +6442,123 @@ impl NativeApp {
                             },
                         );
                     });
+                }
+                HistoryCommand::PinBatch { ids } => {
+                    let available =
+                        crate::pin::PIN_MAX.saturating_sub(crate::pin::native_pin_count());
+                    if available == 0 {
+                        self.set_history_error(i18n::t("error.pin.limit_reached"));
+                        continue;
+                    }
+                    let total = ids.len();
+                    let take_ids: Vec<String> = ids.into_iter().take(available).collect();
+                    let capped = total > take_ids.len();
+                    let taken_count = take_ids.len();
+                    crate::host::spawn(async move {
+                        let outcome = crate::host::spawn_blocking(move || {
+                            let mut pins = Vec::with_capacity(take_ids.len());
+                            for (idx, id) in take_ids.into_iter().enumerate() {
+                                let Ok((entry, png)) = crate::history::read_entry(&dir, &id) else {
+                                    continue;
+                                };
+                                let offset = (idx as f64) * 24.0;
+                                let shifted = cursor.map(|(x, y)| (x + offset, y + offset));
+                                match crate::pin::native_open_png(png, entry.scale, shifted, work) {
+                                    Ok(pin) => pins.push(pin),
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                            Ok::<Vec<crate::pin::NativePin>, String>(pins)
+                        })
+                        .await;
+                        match outcome {
+                            Ok(Ok(pins)) => {
+                                for pin in pins {
+                                    Self::push_history_job(
+                                        &jobs,
+                                        &proxy,
+                                        HistoryJob::OpenPin {
+                                            result: Ok(pin),
+                                            physical_scale,
+                                        },
+                                    );
+                                }
+                                if capped {
+                                    Self::push_history_job(
+                                        &jobs,
+                                        &proxy,
+                                        HistoryJob::Toast {
+                                            message: i18n::tp(
+                                                "history.batch.pin_capped",
+                                                &[
+                                                    ("pinned", &taken_count.to_string()),
+                                                    ("total", &total.to_string()),
+                                                    ("max", &crate::pin::PIN_MAX.to_string()),
+                                                ],
+                                            ),
+                                            tone: super::toast::ToastTone::Warning,
+                                            action: None,
+                                            reload: false,
+                                        },
+                                    );
+                                }
+                            }
+                            Ok(Err(error)) => {
+                                Self::push_history_job(&jobs, &proxy, HistoryJob::Error(error));
+                            }
+                            Err(()) => {
+                                Self::push_history_job(
+                                    &jobs,
+                                    &proxy,
+                                    HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                                );
+                            }
+                        }
+                    });
+                }
+                HistoryCommand::ExportBatch { ids } => {
+                    let export = export_settings.clone();
+                    crate::host::spawn(async move {
+                        let mut dialog = rfd::AsyncFileDialog::new()
+                            .set_title(i18n::t("history.batch.export_dialog_title"));
+                        if let Some(directory) = export.existing_directory() {
+                            dialog = dialog.set_directory(directory);
+                        }
+                        let Some(folder) = dialog.pick_folder().await else {
+                            return;
+                        };
+                        let target_dir = folder.path().to_path_buf();
+                        let target_for_action = target_dir.clone();
+                        let job = match crate::host::spawn_blocking(move || {
+                            crate::history::batch_export_entries(&dir, &ids, &target_dir, &export)
+                        })
+                        .await
+                        {
+                            Ok(Ok(count)) => HistoryJob::Toast {
+                                message: i18n::tp(
+                                    "history.batch.exported",
+                                    &[("count", &count.to_string())],
+                                ),
+                                tone: super::toast::ToastTone::Success,
+                                action: Some(super::toast::ToastAction::RevealFile(
+                                    target_for_action,
+                                )),
+                                reload: false,
+                            },
+                            Ok(Err(error)) => HistoryJob::Error(error),
+                            Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_history_job(&jobs, &proxy, job);
+                    });
+                }
+                HistoryCommand::CleanupOrphans => {
+                    self.run_history_cleanup_orphans();
+                }
+                HistoryCommand::RebuildOcrIndex => {
+                    self.run_history_rebuild_ocr_index();
+                }
+                HistoryCommand::ClearOcrIndex => {
+                    self.run_history_clear_ocr_index();
                 }
                 HistoryCommand::Reedit { id } => {
                     crate::host::spawn(async move {
@@ -5957,12 +6702,116 @@ impl NativeApp {
         }
     }
 
+    fn run_history_cleanup_orphans(&self) {
+        let Some(context) = crate::context::get() else {
+            return;
+        };
+        let dir = context.paths.history_dir();
+        let jobs = self.history_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let job = match crate::host::spawn_blocking(move || {
+                crate::history::cleanup_orphans(&dir)
+            })
+            .await
+            {
+                Ok(Ok((0, _))) => HistoryJob::Toast {
+                    message: i18n::t("history.cleanup_orphans_none"),
+                    tone: super::toast::ToastTone::Info,
+                    action: None,
+                    reload: false,
+                },
+                Ok(Ok((count, bytes))) => HistoryJob::Toast {
+                    message: i18n::tp(
+                        "history.cleanup_orphans_done",
+                        &[
+                            ("count", &count.to_string()),
+                            ("size", &crate::updates::format_bytes(bytes)),
+                        ],
+                    ),
+                    tone: super::toast::ToastTone::Success,
+                    action: None,
+                    reload: true,
+                },
+                Ok(Err(error)) => HistoryJob::Error(error),
+                Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_history_job(&jobs, &proxy, job);
+        });
+    }
+
+    fn run_history_rebuild_ocr_index(&mut self) {
+        let Some(context) = crate::context::get() else {
+            return;
+        };
+        self.cancel_history_ocr_indexer();
+        self.history_ocr_manual_rebuild = true;
+        let dir = context.paths.history_dir();
+        let jobs = self.history_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let job = match crate::host::spawn_blocking(move || {
+                crate::history::reset_ocr_index_for_rebuild(&dir)
+            })
+            .await
+            {
+                Ok(Ok(count)) => HistoryJob::Toast {
+                    message: i18n::tp(
+                        "history.ocr_index_rebuild_started",
+                        &[("count", &count.to_string())],
+                    ),
+                    tone: super::toast::ToastTone::Info,
+                    action: None,
+                    reload: true,
+                },
+                Ok(Err(error)) => HistoryJob::Error(error),
+                Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_history_job(&jobs, &proxy, job);
+        });
+        self.schedule_history_ocr_idle(Duration::from_millis(400));
+    }
+
+    fn run_history_clear_ocr_index(&mut self) {
+        let Some(context) = crate::context::get() else {
+            return;
+        };
+        self.cancel_history_ocr_indexer();
+        let dir = context.paths.history_dir();
+        let jobs = self.history_jobs.clone();
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let job = match crate::host::spawn_blocking(move || {
+                crate::history::clear_ocr_index(&dir)
+            })
+            .await
+            {
+                Ok(Ok(_)) => HistoryJob::Toast {
+                    message: i18n::t("history.ocr_index_cleared"),
+                    tone: super::toast::ToastTone::Success,
+                    action: None,
+                    reload: true,
+                },
+                Ok(Err(error)) => HistoryJob::Error(error),
+                Err(()) => HistoryJob::Error(i18n::t("error.capture.thread_failed")),
+            };
+            Self::push_history_job(&jobs, &proxy, job);
+        });
+    }
+
     /// 设置写入的单一入口：更新内存/磁盘、i18n 与主题，并同步所有窗口。
     fn apply_settings(&mut self, next: crate::settings::StoredSettings, persist: bool) {
         let next = next.sanitized();
         let language_changed = next.language != self.settings.language;
         let hotkeys_changed = next.hotkeys != self.settings.hotkeys;
+        let ocr_index_enabled = next.history.ocr_index_enabled;
+        let ocr_index_prev = self.settings.history.ocr_index_enabled;
         self.settings = next;
+        if !ocr_index_enabled {
+            self.cancel_history_ocr_indexer();
+        } else if !ocr_index_prev && ocr_index_enabled {
+            self.schedule_history_ocr_idle(Duration::from_secs(2));
+        }
 
         if let Some(context) = crate::context::get() {
             context.replace_settings(self.settings.clone());
@@ -6097,6 +6946,8 @@ impl NativeApp {
             }
             MenuCommand::Quit => event_loop.exit(),
             MenuCommand::Capture { mode, delay } => {
+                self.pending_silent_direct_ocr = false;
+                self.cancel_history_ocr_indexer();
                 self.sync_monitors_if_changed(event_loop);
                 let delay_ms = match delay {
                     crate::system::menu::DelayChoice::Configured => {
@@ -6111,6 +6962,8 @@ impl NativeApp {
                 );
             }
             MenuCommand::LastRegion => {
+                self.pending_silent_direct_ocr = false;
+                self.cancel_history_ocr_indexer();
                 self.sync_monitors_if_changed(event_loop);
                 crate::capture::begin_last_region_core(
                     crate::capture::CaptureHost,
@@ -6118,10 +6971,15 @@ impl NativeApp {
                 );
             }
             MenuCommand::DirectOcr => {
+                self.cancel_history_ocr_indexer();
+                self.pending_silent_direct_ocr = self.settings.capture.direct_ocr_mode
+                    == crate::settings::DirectOcrMode::SilentCopy;
                 self.sync_monitors_if_changed(event_loop);
                 crate::capture::dispatch_direct_ocr(self.settings.capture.delay_ms());
             }
             MenuCommand::Fullscreen(choice) => {
+                self.pending_silent_direct_ocr = false;
+                self.cancel_history_ocr_indexer();
                 self.sync_monitors_if_changed(event_loop);
                 let target = match choice {
                     crate::system::menu::FullscreenMenuChoice::Pointer => {
@@ -6141,6 +6999,8 @@ impl NativeApp {
                 );
             }
             MenuCommand::RecordingStart => {
+                self.pending_silent_direct_ocr = false;
+                self.cancel_history_ocr_indexer();
                 self.sync_monitors_if_changed(event_loop);
                 crate::capture::dispatch_recording_core(crate::capture::CaptureHost);
             }
@@ -6167,17 +7027,78 @@ impl NativeApp {
             MenuCommand::RestoreClosedPin => self.restore_last_closed_pin(event_loop),
             MenuCommand::ToggleAllPins => self.toggle_all_pins_visibility(event_loop),
             MenuCommand::ClipboardPin => self.pin_from_clipboard(event_loop),
+            MenuCommand::RecentCopy(id) => {
+                let Some(context) = crate::context::get() else {
+                    return;
+                };
+                let dir = context.paths.history_dir();
+                crate::host::spawn(async move {
+                    let result = crate::host::spawn_blocking(move || {
+                        let (_, png) = crate::history::read_entry(&dir, &id)?;
+                        let frame = crate::capture::buffer::decode_png(&png)
+                            .map_err(|error| error.user_message())?;
+                        crate::clipboard::copy_frame_with_png(&frame, &png)
+                            .map_err(|error| error.user_message())
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(())) => crate::capture::ui::show_toast_with_tone(
+                            &crate::capture::CaptureHost,
+                            &i18n::t("history.copied"),
+                            super::toast::ToastTone::Success,
+                        ),
+                        Ok(Err(error)) => crate::capture::ui::show_toast_with_tone(
+                            &crate::capture::CaptureHost,
+                            &error,
+                            super::toast::ToastTone::Danger,
+                        ),
+                        Err(()) => {}
+                    }
+                });
+            }
+            MenuCommand::RecentPin(id) => {
+                self.handle_history_commands(event_loop, vec![HistoryCommand::Pin { id }]);
+            }
         }
     }
 
     fn handle_command(&mut self, event_loop: &ActiveEventLoop, command: UiCommand) {
         match command {
             UiCommand::Open(key) => {
+                if key == WindowKey::Preview
+                    && self.pending_silent_direct_ocr
+                    && session::take_pending_preview_ocr(&crate::capture::CaptureHost)
+                {
+                    self.pending_silent_direct_ocr = false;
+                    if let Ok(frame) = session::current_preview_frame(&crate::capture::CaptureHost)
+                    {
+                        self.start_silent_direct_ocr(frame);
+                        return;
+                    }
+                }
+                if key == WindowKey::Preview {
+                    self.pending_silent_direct_ocr = false;
+                    self.refresh_history_summary_async();
+                    self.schedule_history_ocr_idle(Duration::from_secs(3));
+                }
                 if let Err(error) = self.open_window(event_loop, key) {
                     log::error!("open {} failed: {error}", key.label());
                 }
             }
             UiCommand::OpenPreviewOn(monitor) => {
+                if self.pending_silent_direct_ocr
+                    && session::take_pending_preview_ocr(&crate::capture::CaptureHost)
+                {
+                    self.pending_silent_direct_ocr = false;
+                    if let Ok(frame) = session::current_preview_frame(&crate::capture::CaptureHost)
+                    {
+                        self.start_silent_direct_ocr(frame);
+                        return;
+                    }
+                }
+                self.pending_silent_direct_ocr = false;
+                self.refresh_history_summary_async();
+                self.schedule_history_ocr_idle(Duration::from_secs(3));
                 self.pending_preview_monitor = monitor;
                 if let Err(error) = self.open_window(event_loop, WindowKey::Preview) {
                     self.pending_preview_monitor = None;
@@ -6206,6 +7127,8 @@ impl NativeApp {
                 self.poll_record_jobs(event_loop);
                 self.poll_preview_jobs(event_loop);
                 self.poll_history_jobs(event_loop);
+                self.poll_silent_ocr_jobs(event_loop);
+                self.poll_history_ocr_and_summary(event_loop);
                 self.pump_feedback_requests(event_loop);
                 self.sync_update_state(event_loop);
                 if self.sync_tray_recording_state() {
@@ -6213,8 +7136,16 @@ impl NativeApp {
                 }
             }
             UiCommand::Event(event) => self.handle_app_event(event_loop, event),
-            UiCommand::ShowToast(payload) => self.show_toast_payload(event_loop, payload),
-            UiCommand::PushQuickAccess(item) => self.push_quick_access(event_loop, item),
+            UiCommand::ShowToast(payload) => {
+                self.show_toast_payload(event_loop, payload);
+                self.refresh_history_summary_async();
+                self.schedule_history_ocr_idle(Duration::from_secs(2));
+            }
+            UiCommand::PushQuickAccess(item) => {
+                self.push_quick_access(event_loop, item);
+                self.refresh_history_summary_async();
+                self.schedule_history_ocr_idle(Duration::from_secs(2));
+            }
             UiCommand::PinRetained => self.pin_retained(event_loop),
             UiCommand::PinLevel { key, on_top } => {
                 let level = if on_top {
@@ -6806,6 +7737,8 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         crate::dock::install_native();
         self.install_tray(event_loop);
         self.apply_hotkeys();
+        self.refresh_history_summary_async();
+        self.schedule_history_ocr_idle(Duration::from_secs(4));
         if crate::updates::take_relaunch_failure() {
             let message = crate::updates::record_relaunch_failure();
             self.show_toast_payload(
@@ -7327,6 +8260,8 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 self.poll_record_jobs(event_loop);
                 self.poll_preview_jobs(event_loop);
                 self.poll_history_jobs(event_loop);
+                self.poll_silent_ocr_jobs(event_loop);
+                self.poll_history_ocr_and_summary(event_loop);
                 self.request_all_redraw();
             }
         }
@@ -7339,9 +8274,47 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         self.poll_record_jobs(event_loop);
         self.poll_preview_jobs(event_loop);
         self.poll_history_jobs(event_loop);
+        self.poll_silent_ocr_jobs(event_loop);
+        self.poll_history_ocr_and_summary(event_loop);
         self.pump_feedback_requests(event_loop);
         self.sync_update_state(event_loop);
         let now = Instant::now();
+        // R9: 历史限时撤销到期统一由事件循环定时检查终结，替代每次删除派生 8s 睡眠线程。
+        if self
+            .history_pending_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.history_pending_deadline = None;
+            if let Some(context) = crate::context::get() {
+                let dir = context.paths.history_dir();
+                let proxy = self.proxy.clone();
+                let slot = Arc::clone(&self.history_summary_slot);
+                crate::host::spawn(async move {
+                    let _ = crate::host::spawn_blocking(move || {
+                        if crate::history::sweep_expired_pending(&dir) {
+                            let recent = crate::history::recent_entries(
+                                &dir,
+                                crate::system::menu::RECENT_CAPTURES_MAX,
+                            )
+                            .into_iter()
+                            .map(|entry| crate::system::menu::RecentCaptureItem {
+                                label: format_recent_capture_label(&entry),
+                                id: entry.id,
+                            })
+                            .collect::<Vec<_>>();
+                            let stats = crate::history::disk_usage(&dir);
+                            if let Ok(mut guard) = slot.lock() {
+                                *guard = Some((recent, stats));
+                            }
+                        }
+                    })
+                    .await;
+                    wake_event_loop(&proxy);
+                });
+            }
+        }
+        // R6: 空闲低优先级历史库离线 OCR 后台索引。
+        self.maybe_start_history_ocr_step(now);
         if let Some(deadline) = self.gpu_release_deadline {
             if now >= deadline {
                 self.gpu_release_deadline = None;
@@ -7366,11 +8339,19 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
         }
         // R11: 取消无窗口待机期的 2 秒周期显示器轮询；所有定时条件均空时进入
         // 真正的 `ControlFlow::Wait`，托盘常驻静置保持 0% CPU。
-        let next = next_wait_deadline(
+        let base_next = next_wait_deadline(
             self.repaint_deadlines.values().min().copied(),
             self.gpu_release_deadline,
             super::ocr::runtime().next_idle_deadline(OCR_IDLE_TIMEOUT),
         );
+        let next = [
+            base_next,
+            self.history_pending_deadline,
+            self.history_ocr_next_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         event_loop.set_control_flow(match next {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
             None => ControlFlow::Wait,

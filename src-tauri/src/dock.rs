@@ -350,11 +350,16 @@ mod tests {
                 "capture-region",
                 "capture-window",
                 "capture-fullscreen",
+                crate::system::menu::LAST_REGION_ID,
+                crate::system::menu::DIRECT_OCR_ID,
                 crate::i18n::t("tray.delay").as_str(),
                 "---",
-                "settings",
-                "history",
                 crate::system::menu::CLIPBOARD_PIN_ID,
+                "---",
+                crate::system::menu::OPEN_HUB_ID,
+                "history",
+                "settings",
+                crate::system::menu::CHECK_UPDATES_ID,
             ]
         );
     }
@@ -383,9 +388,12 @@ mod tests {
         assert!(nodes
             .iter()
             .any(|id| id == crate::system::menu::RECORDING_STOP_ID));
+        assert!(nodes
+            .iter()
+            .any(|id| id == crate::system::menu::EXIT_CLICK_THROUGH_ID));
         assert_eq!(
             nodes.last().map(String::as_str),
-            Some(crate::system::menu::EXIT_CLICK_THROUGH_ID)
+            Some(crate::system::menu::CHECK_UPDATES_ID)
         );
     }
 

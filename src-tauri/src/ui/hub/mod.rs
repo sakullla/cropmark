@@ -1074,6 +1074,9 @@ mod tests {
             mode: Some("region".to_owned()),
             favorite: false,
             note: String::new(),
+            file_size: Some(42_000),
+            ocr_text: None,
+            ocr_indexed: false,
         };
         let history = HistoryView::from_payload(
             HistoryListPayload {

@@ -793,6 +793,32 @@ impl PreviewView {
         self.dirty = true;
     }
 
+    /// 将勾选的离线敏感信息批量生成为单步可撤销马赛克/模糊标注，并取消已打码项的勾选避免重复叠加。
+    pub fn apply_sensitive_redaction(
+        &mut self,
+        hits: &[crate::ocr::redact::SensitiveHit],
+        style: crate::ocr::redact::RedactStyle,
+    ) -> usize {
+        let annotations = crate::ocr::redact::build_redaction_annotations(
+            hits,
+            style,
+            self.editor.block,
+            self.editor.blur_sigma,
+        );
+        let added = self.editor.push_batch(annotations);
+        if added > 0 {
+            let applied_ids: std::collections::HashSet<usize> =
+                hits.iter().filter(|h| h.selected).map(|h| h.id).collect();
+            for hit in &mut self.ocr.sensitive_hits {
+                if applied_ids.contains(&hit.id) {
+                    hit.selected = false;
+                }
+            }
+            self.dirty = true;
+        }
+        added
+    }
+
     pub fn apply_qr(&mut self, result: Result<crate::qr::QrPayload, String>) {
         match result {
             Ok(payload) => self.qr.set_payload(payload),
@@ -2841,8 +2867,25 @@ fn inspector_panel(
                 }
                 view.dirty = true;
             }
+            OcrOutcome::SelectLine(span_indices) => {
+                let first = span_indices.first().copied();
+                view.ocr.select_line(span_indices);
+                if let Some(point) = first.and_then(|idx| view.ocr.span_focus_point(idx)) {
+                    view.focus_frame_point(point);
+                }
+                view.dirty = true;
+            }
             OcrOutcome::FocusPoint(point) => {
                 view.focus_frame_point(point);
+            }
+            OcrOutcome::ApplyRedaction { hits, style } => {
+                let added = view.apply_sensitive_redaction(&hits, style);
+                if added > 0 {
+                    view.set_note_text(
+                        i18n::tp("preview.redact.applied", &[("count", &added.to_string())]),
+                        false,
+                    );
+                }
             }
             OcrOutcome::Retry => {
                 // 运行时的 start_preview_ocr 自己会在真正派生线程前
@@ -5568,5 +5611,51 @@ fn paint_preview_ruler_hover(
         let pill = Rect::from_center_size(mid, galley.size() + Vec2::new(10.0, 4.0));
         painter.rect_filled(pill, CornerRadius::same(5), accent);
         painter.galley(pill.min + Vec2::new(5.0, 2.0), galley, palette.on_accent);
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+    use crate::ocr::hit::TextSpan;
+    use crate::ocr::redact::RedactStyle;
+    use crate::ocr::OcrDocument;
+
+    #[test]
+    fn apply_sensitive_redaction_is_single_step_undoable_and_individually_deletable() {
+        let mut view = PreviewView::new(&StoredSettings::default());
+        view.editor.set_frame_size(800, 600);
+        let doc = OcrDocument {
+            spans: vec![TextSpan {
+                text: "Mail alice@example.com Tel 13800138000 Key sk-proj-abcdef1234567890XYZ987654"
+                    .into(),
+                x: 20.0,
+                y: 40.0,
+                width: 680.0,
+                height: 24.0,
+            }],
+            full_text:
+                "Mail alice@example.com Tel 13800138000 Key sk-proj-abcdef1234567890XYZ987654"
+                    .into(),
+        };
+        view.ocr.set_document(doc);
+        view.ocr.scan_sensitive();
+        assert_eq!(view.ocr.sensitive_hits.len(), 3);
+
+        let hits = view.ocr.sensitive_hits.clone();
+        let added = view.apply_sensitive_redaction(&hits, RedactStyle::Mosaic);
+        assert_eq!(added, 3);
+        assert_eq!(view.editor.len(), 3);
+        assert_eq!(view.ocr.selected_sensitive_count(), 0);
+
+        // Single undo reverts all 3 redaction annotations at once!
+        assert!(view.editor.undo());
+        assert_eq!(view.editor.len(), 0);
+
+        // Redo restores all 3, and deleting one leaves 2!
+        assert!(view.editor.redo());
+        assert_eq!(view.editor.len(), 3);
+        assert!(view.editor.delete_last());
+        assert_eq!(view.editor.len(), 2);
     }
 }

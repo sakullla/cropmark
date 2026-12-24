@@ -52,6 +52,10 @@ pub const DOWNLOAD_UPDATE_ID: &str = "download-update";
 
 /// 一次性延时档位(秒)。
 pub const FIXED_DELAY_SECONDS: [u64; 3] = [3, 5, 10];
+/// 托盘「最近截图」子菜单展示上限（R8）。
+pub const RECENT_CAPTURES_MAX: usize = 5;
+const RECENT_COPY_PREFIX: &str = "recent-copy-";
+const RECENT_PIN_PREFIX: &str = "recent-pin-";
 
 /// 托盘一次性延时子菜单 id 与档位的解析结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,9 +102,20 @@ pub enum MenuCommand {
     ExitClickThrough,
     RestoreClosedPin,
     ToggleAllPins,
+    /// 托盘「最近截图」子菜单快速复制指定历史条目（R8）。
+    RecentCopy(String),
+    /// 托盘「最近截图」子菜单快速贴图指定历史条目（R8）。
+    RecentPin(String),
     /// macOS 点击 Dock 图标：前置已有产品窗口，没有则打开设置。
     Reopen,
     Quit,
+}
+
+/// 托盘「最近截图」子菜单单条摘要（R8）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentCaptureItem {
+    pub id: String,
+    pub label: String,
 }
 
 /// 一个平台显示器的标识与像素尺寸。`key` 编码进全屏子菜单 id，必须能
@@ -116,6 +131,7 @@ pub struct MenuMonitor {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MenuState {
     pub hotkeys: Hotkeys,
+    pub delay_seconds: u32,
     pub has_last_region: bool,
     pub multi_monitor: bool,
     pub monitors: Vec<MenuMonitor>,
@@ -128,6 +144,7 @@ pub struct MenuState {
     pub pins_hidden: bool,
     pub known_update: Option<String>,
     pub tray_left_click: crate::settings::TrayLeftClickAction,
+    pub recent_captures: Vec<RecentCaptureItem>,
 }
 
 impl MenuState {
@@ -135,6 +152,7 @@ impl MenuState {
     pub fn from_settings(settings: &crate::settings::StoredSettings) -> Self {
         Self {
             hotkeys: settings.hotkeys.clone(),
+            delay_seconds: settings.capture.delay_seconds,
             has_last_region: settings.last_region.is_some(),
             multi_monitor: settings.capture.multi_monitor,
             monitors: Vec::new(),
@@ -147,6 +165,7 @@ impl MenuState {
             pins_hidden: false,
             known_update: None,
             tray_left_click: settings.tray_left_click,
+            recent_captures: Vec::new(),
         }
     }
 
@@ -350,6 +369,16 @@ pub fn parse_command(id: &str) -> Option<MenuCommand> {
         "quit" => return Some(MenuCommand::Quit),
         _ => {}
     }
+    if let Some(id) = id.strip_prefix(RECENT_COPY_PREFIX) {
+        if !id.is_empty() {
+            return Some(MenuCommand::RecentCopy(id.to_string()));
+        }
+    }
+    if let Some(id) = id.strip_prefix(RECENT_PIN_PREFIX) {
+        if !id.is_empty() {
+            return Some(MenuCommand::RecentPin(id.to_string()));
+        }
+    }
     if let Some(choice) = fullscreen_menu_choice(id) {
         return Some(MenuCommand::Fullscreen(choice));
     }
@@ -415,7 +444,10 @@ pub fn tray_menu(state: &MenuState) -> Vec<MenuNode> {
             true,
         ));
     }
-    items.push(delay_submenu());
+    items.push(delay_submenu(state));
+    if let Some(recent) = recent_submenu(state) {
+        items.push(recent);
+    }
 
     items.push(separator());
     items.push(item(
@@ -469,7 +501,7 @@ pub fn tray_menu(state: &MenuState) -> Vec<MenuNode> {
     items
 }
 
-/// macOS Dock 右键菜单：退出交给系统菜单，不重复放入。
+/// macOS Dock 右键菜单（R8 对齐三端托盘高频入口与快捷键文案）：退出交给系统菜单，不重复放入。
 pub fn dock_menu(state: &MenuState) -> Vec<MenuNode> {
     let hotkeys = &state.hotkeys;
     let mut items = vec![
@@ -493,23 +525,41 @@ pub fn dock_menu(state: &MenuState) -> Vec<MenuNode> {
             true,
         ));
     }
-    if state.has_last_region {
-        items.push(item(LAST_REGION_ID, last_region_label(true), true));
-    }
+    items.push(item(
+        LAST_REGION_ID,
+        hotkeys::menu_item_title(
+            &last_region_label(state.has_last_region),
+            hotkeys.repeat_last_region(),
+        ),
+        state.has_last_region,
+    ));
+    items.push(item(
+        DIRECT_OCR_ID,
+        hotkeys::menu_item_title(&i18n::t("tray.direct_ocr"), hotkeys.direct_ocr()),
+        true,
+    ));
     if state.long_capture {
-        items.push(item(LONG_CAPTURE_ID, i18n::t("tray.long_capture"), true));
-    }
-    items.push(delay_submenu());
-    if state.recording_visible() {
         items.push(item(
-            recording_item_id(state.recording_active),
-            recording_item_label(state.recording_active),
+            LONG_CAPTURE_ID,
+            hotkeys::menu_item_title(&i18n::t("tray.long_capture"), hotkeys.long_capture()),
             true,
         ));
     }
+    if state.recording_visible() {
+        items.push(item(
+            recording_item_id(state.recording_active),
+            hotkeys::menu_item_title(
+                &recording_item_label(state.recording_active),
+                hotkeys.recording(),
+            ),
+            true,
+        ));
+    }
+    items.push(delay_submenu(state));
+    if let Some(recent) = recent_submenu(state) {
+        items.push(recent);
+    }
     items.push(separator());
-    items.push(item("settings", i18n::t("tray.settings"), true));
-    items.push(item("history", i18n::t("tray.history"), true));
     items.push(item(
         CLIPBOARD_PIN_ID,
         hotkeys::menu_item_title(&i18n::t("tray.pin_from_clipboard"), &hotkeys.pin_clipboard),
@@ -525,11 +575,14 @@ pub fn dock_menu(state: &MenuState) -> Vec<MenuNode> {
     if state.pin_count > 0 {
         items.push(item(
             TOGGLE_ALL_PINS_ID,
-            i18n::t(if state.pins_hidden {
-                "tray.show_all_pins"
-            } else {
-                "tray.hide_all_pins"
-            }),
+            hotkeys::menu_item_title(
+                &i18n::t(if state.pins_hidden {
+                    "tray.show_all_pins"
+                } else {
+                    "tray.hide_all_pins"
+                }),
+                hotkeys.toggle_pins(),
+            ),
             true,
         ));
     }
@@ -537,6 +590,18 @@ pub fn dock_menu(state: &MenuState) -> Vec<MenuNode> {
         items.push(item(
             EXIT_CLICK_THROUGH_ID,
             i18n::t("tray.exit_click_through"),
+            true,
+        ));
+    }
+    items.push(separator());
+    items.push(item(OPEN_HUB_ID, i18n::t("tray.open_hub"), true));
+    items.push(item("history", i18n::t("tray.history"), true));
+    items.push(item("settings", i18n::t("tray.settings"), true));
+    items.push(item(CHECK_UPDATES_ID, i18n::t("updates.tray_check"), true));
+    if let Some(version) = state.known_update.as_deref() {
+        items.push(item(
+            DOWNLOAD_UPDATE_ID,
+            download_update_label(version),
             true,
         ));
     }
@@ -565,18 +630,83 @@ fn fullscreen_submenu(state: &MenuState) -> MenuNode {
     MenuNode::Submenu(MenuSubmenu::new(i18n::t("tray.fullscreen"), true, items))
 }
 
-fn delay_submenu() -> MenuNode {
-    let items = FIXED_DELAY_SECONDS
-        .into_iter()
-        .map(|seconds| {
+fn delay_seconds_choices(configured: u32) -> Vec<u64> {
+    let mut choices = Vec::with_capacity(FIXED_DELAY_SECONDS.len() + 1);
+    let configured = u64::from(configured);
+    if configured > 0 && !FIXED_DELAY_SECONDS.contains(&configured) {
+        choices.push(configured);
+    }
+    choices.extend(FIXED_DELAY_SECONDS);
+    choices
+}
+
+fn delay_mode_submenu(mode_token: &str, label: String, seconds: &[u64]) -> MenuNode {
+    let items = seconds
+        .iter()
+        .map(|&s| {
             item(
-                format!("capture-region-delay-{seconds}"),
-                delay_once_label(seconds),
+                format!("capture-{mode_token}-delay-{s}"),
+                delay_once_label(s),
                 true,
             )
         })
         .collect();
+    MenuNode::Submenu(MenuSubmenu::new(label, true, items))
+}
+
+fn delay_submenu(state: &MenuState) -> MenuNode {
+    let seconds = delay_seconds_choices(state.delay_seconds);
+    let mut items = vec![
+        delay_mode_submenu("region", i18n::t("tray.region"), &seconds),
+        delay_mode_submenu("window", i18n::t("tray.window"), &seconds),
+        delay_mode_submenu("fullscreen", i18n::t("tray.fullscreen"), &seconds),
+    ];
+    if state.long_capture {
+        items.push(delay_mode_submenu(
+            "long",
+            i18n::t("tray.long_capture"),
+            &seconds,
+        ));
+    }
     MenuNode::Submenu(MenuSubmenu::new(i18n::t("tray.delay"), true, items))
+}
+
+fn recent_submenu(state: &MenuState) -> Option<MenuNode> {
+    if state.recent_captures.is_empty() {
+        return None;
+    }
+    let slice = &state.recent_captures[..state.recent_captures.len().min(RECENT_CAPTURES_MAX)];
+    let mut items: Vec<MenuNode> = slice
+        .iter()
+        .map(|entry| {
+            item(
+                format!("{RECENT_COPY_PREFIX}{}", entry.id),
+                entry.label.clone(),
+                true,
+            )
+        })
+        .collect();
+    items.push(separator());
+    let pin_items: Vec<MenuNode> = slice
+        .iter()
+        .map(|entry| {
+            item(
+                format!("{RECENT_PIN_PREFIX}{}", entry.id),
+                entry.label.clone(),
+                true,
+            )
+        })
+        .collect();
+    items.push(MenuNode::Submenu(MenuSubmenu::new(
+        i18n::t("tray.recent_pin_submenu"),
+        true,
+        pin_items,
+    )));
+    Some(MenuNode::Submenu(MenuSubmenu::new(
+        i18n::t("tray.recent"),
+        true,
+        items,
+    )))
 }
 
 /// R16:托盘构建失败时的用户可见提示。
@@ -786,13 +916,15 @@ mod tests {
     }
 
     #[test]
-    fn dock_menu_keeps_quit_on_the_system_menu() {
+    fn dock_menu_aligns_with_tray_and_keeps_quit_on_the_system_menu() {
         let menu = dock_menu(&MenuState::default());
         let ids = ids(&menu);
         assert!(!ids.contains(&"quit".to_string()));
+        assert!(ids.contains(&DIRECT_OCR_ID.to_string()));
+        assert!(ids.contains(&OPEN_HUB_ID.to_string()));
         assert!(ids.contains(&"settings".to_string()));
         assert!(ids.contains(&"history".to_string()));
-        assert!(!ids.contains(&CHECK_UPDATES_ID.to_string()));
+        assert!(ids.contains(&CHECK_UPDATES_ID.to_string()));
     }
 
     #[test]
@@ -804,23 +936,56 @@ mod tests {
             recording_enabled: true,
             recording_active: true,
             click_through: true,
+            known_update: Some("0.6.0".into()),
             ..MenuState::default()
         };
         let menu = dock_menu(&state);
         assert!(find(&menu, LONG_CAPTURE_ID).is_some());
         assert!(find(&menu, RECORDING_STOP_ID).is_some());
-        assert_eq!(
-            menu.last(),
-            Some(&item(
-                EXIT_CLICK_THROUGH_ID,
-                i18n::t("tray.exit_click_through"),
-                true
-            ))
-        );
+        assert!(find(&menu, EXIT_CLICK_THROUGH_ID).is_some());
+        assert!(find(&menu, DOWNLOAD_UPDATE_ID)
+            .unwrap()
+            .label
+            .contains("0.6.0"));
         let capture_fullscreen = find(&menu, "capture-fullscreen");
         assert!(
             capture_fullscreen.is_some(),
             "pointer entry lives in submenu"
+        );
+    }
+
+    #[test]
+    fn delay_submenu_exposes_region_window_fullscreen_and_recent_captures() {
+        let state = MenuState {
+            delay_seconds: 7,
+            long_capture: true,
+            recent_captures: (0..7)
+                .map(|i| RecentCaptureItem {
+                    id: format!("id-{i}"),
+                    label: format!("Shot {i}"),
+                })
+                .collect(),
+            ..MenuState::default()
+        };
+        let menu = tray_menu(&state);
+        assert!(find(&menu, "capture-region-delay-3").is_some());
+        assert!(find(&menu, "capture-region-delay-7").is_some());
+        assert!(find(&menu, "capture-window-delay-5").is_some());
+        assert!(find(&menu, "capture-fullscreen-delay-10").is_some());
+        assert!(find(&menu, "capture-long-delay-3").is_some());
+
+        // 最近截图最多展示 5 条，同时提供一键复制与贴图子菜单。
+        assert!(find(&menu, "recent-copy-id-0").is_some());
+        assert!(find(&menu, "recent-copy-id-4").is_some());
+        assert!(find(&menu, "recent-copy-id-5").is_none());
+        assert!(find(&menu, "recent-pin-id-0").is_some());
+        assert_eq!(
+            parse_command("recent-copy-id-0"),
+            Some(MenuCommand::RecentCopy("id-0".into()))
+        );
+        assert_eq!(
+            parse_command("recent-pin-id-0"),
+            Some(MenuCommand::RecentPin("id-0".into()))
         );
     }
 

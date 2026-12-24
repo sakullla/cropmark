@@ -448,6 +448,9 @@ fn sample_history_view(
             mode: Some("region".into()),
             favorite: true,
             note: "Cropmark UI".into(),
+            file_size: Some(248_000),
+            ocr_text: None,
+            ocr_indexed: true,
         },
         HistoryEntryView {
             id: "sample-2".into(),
@@ -459,6 +462,9 @@ fn sample_history_view(
             mode: Some("window".into()),
             favorite: false,
             note: "Design review".into(),
+            file_size: Some(184_000),
+            ocr_text: None,
+            ocr_indexed: true,
         },
         HistoryEntryView {
             id: "sample-3".into(),
@@ -470,6 +476,9 @@ fn sample_history_view(
             mode: Some("fullscreen".into()),
             favorite: false,
             note: String::new(),
+            file_size: Some(512_000),
+            ocr_text: None,
+            ocr_indexed: false,
         },
         HistoryEntryView {
             id: "sample-4".into(),
@@ -481,6 +490,9 @@ fn sample_history_view(
             mode: Some("long".into()),
             favorite: true,
             note: "Long capture".into(),
+            file_size: Some(396_000),
+            ocr_text: None,
+            ocr_indexed: true,
         },
     ];
     let mut view = crate::ui::history::HistoryView::from_payload(

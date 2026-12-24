@@ -1226,3 +1226,118 @@ fn capture_annotation_defaults_and_tray_left_click_persist() {
         );
     }
 }
+
+#[test]
+fn direct_ocr_mode_and_number_start_persist_from_capture_section() {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(960.0, 1280.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = settings_ui(ui, &mut state.view);
+                if !outcome.is_empty() {
+                    state.outcomes.push(outcome);
+                }
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        );
+    harness.state_mut().view.section = Section::Capture;
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("settings.capture.direct_ocr_mode.silent_copy"))
+        .click();
+    harness.run();
+    assert_eq!(
+        harness.state().view.settings.capture.direct_ocr_mode,
+        crate::settings::DirectOcrMode::SilentCopy
+    );
+
+    let number_label = i18n::t("settings.annotation_defaults.number_start_label");
+    let input = harness.get_by_label(&number_label);
+    input.click();
+    input.type_text("5");
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    let saved = last_save(harness.state()).expect("capture changes should save");
+    assert_eq!(
+        saved.capture.direct_ocr_mode,
+        crate::settings::DirectOcrMode::SilentCopy
+    );
+    assert!(saved.annotation_defaults.number_start >= 1);
+    harness.check_accessibility();
+}
+
+#[test]
+fn history_storage_governance_and_config_backup_reset_emit_commands() {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(960.0, 1280.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = settings_ui(ui, &mut state.view);
+                if !outcome.is_empty() {
+                    state.outcomes.push(outcome);
+                }
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        );
+    harness.state_mut().view.section = Section::History;
+    harness.state_mut().view.set_history_disk_stats(crate::history::HistoryDiskStats {
+        total_bytes: 2_097_152,
+        entry_count: 10,
+        indexed_count: 6,
+        orphan_files: 2,
+        orphan_bytes: 1024,
+    });
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("settings.history.cleanup_orphans"))
+        .click();
+    harness
+        .get_by_label(&i18n::t("settings.history.rebuild_ocr"))
+        .click();
+    harness
+        .get_by_label(&i18n::t("settings.history.clear_ocr"))
+        .click();
+    harness.run();
+    let cmds = all_commands(harness.state());
+    assert!(cmds.contains(&SettingsCommand::CleanupHistoryOrphans));
+    assert!(cmds.contains(&SettingsCommand::RebuildHistoryOcrIndex));
+    assert!(cmds.contains(&SettingsCommand::ClearHistoryOcrIndex));
+
+    harness.state_mut().outcomes.clear();
+    harness.state_mut().view.section = Section::General;
+    harness.state_mut().view.search = i18n::t("settings.config.title");
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("settings.config.export_button"))
+        .click();
+    harness
+        .get_by_label(&i18n::t("settings.config.import_button"))
+        .click();
+    // 恢复默认需二次确认，首次点击仅展开确认栏不立即重置。
+    harness
+        .get_by_label(&i18n::t("settings.config.reset_button"))
+        .click();
+    harness.run();
+    assert!(harness.state().view.confirming_reset_defaults);
+    assert!(!all_commands(harness.state()).contains(&SettingsCommand::ResetDefaults));
+
+    harness
+        .get_by_label(&i18n::t("settings.config.reset_confirm"))
+        .click();
+    harness.run();
+    let cmds = all_commands(harness.state());
+    assert!(cmds.contains(&SettingsCommand::ExportSettings));
+    assert!(cmds.contains(&SettingsCommand::ImportSettings));
+    assert!(cmds.contains(&SettingsCommand::ResetDefaults));
+}

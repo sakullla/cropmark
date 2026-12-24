@@ -57,6 +57,8 @@ pub enum ToastTone {
 pub enum ToastAction {
     /// 在系统文件管理器中定位并选中刚保存的文件。
     RevealFile(PathBuf),
+    /// 静默直接区域 OCR 完成后，点击进入预览 OCR 检视器微调（R6）。
+    OpenOcrInspector,
 }
 
 /// 由调用方显式构造的提示载荷：不再只依赖文案关键词猜测语气。
@@ -350,6 +352,7 @@ impl ToastView {
                 }
                 let action_label = action_snapshot.as_ref().map(|action| match action {
                     ToastAction::RevealFile(_) => crate::i18n::t("toast.reveal_file"),
+                    ToastAction::OpenOcrInspector => crate::i18n::t("toast.open_ocr_inspector"),
                 });
                 let action_reserve = action_label.as_deref().map_or(0.0, |label| {
                     let galley = ui.painter().layout_no_wrap(

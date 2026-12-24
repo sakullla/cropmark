@@ -12,9 +12,9 @@ use crate::hotkeys::Hotkeys;
 use crate::i18n;
 use crate::record::RecordFormat;
 use crate::settings::{
-    sanitize_language, ExportFormat, ExportQuality, PinDoubleClickAction, PinPixelMode,
-    PinSettings, PinTextSize, PinTextTheme, RegionTools, TrayLeftClickAction, MAX_DELAY_SECONDS,
-    MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT,
+    sanitize_language, DirectOcrMode, ExportFormat, ExportQuality, PinDoubleClickAction,
+    PinPixelMode, PinSettings, PinTextSize, PinTextTheme, RegionTools, TrayLeftClickAction,
+    MAX_DELAY_SECONDS, MAX_HISTORY_LIMIT, MAX_NUMBER_START, MIN_HISTORY_LIMIT, MIN_NUMBER_START,
 };
 use crate::ui::annotation::registry;
 use crate::ui::design::{self, BadgeTone};
@@ -70,6 +70,10 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
                 "settings.capture.window_shadow_hint",
             ),
             (
+                "settings.capture.direct_ocr_mode_label",
+                "settings.capture.direct_ocr_mode_hint",
+            ),
+            (
                 "settings.annotation_defaults.title",
                 "settings.annotation_defaults.hint",
             ),
@@ -84,6 +88,10 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
             (
                 "settings.annotation_defaults.text_size_label",
                 "settings.annotation_defaults.hint",
+            ),
+            (
+                "settings.annotation_defaults.number_start_label",
+                "settings.annotation_defaults.number_start_hint",
             ),
             ("settings.region_tools.title", "settings.region_tools.hint"),
             ("selection.tool.arrow", ""),
@@ -155,6 +163,14 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
             (
                 "settings.history.limit_label",
                 "settings.history.limit_hint",
+            ),
+            (
+                "settings.history.ocr_index_label",
+                "settings.history.ocr_index_hint",
+            ),
+            (
+                "settings.history.storage_label",
+                "settings.history.storage_hint",
             ),
             ("settings.history.open_label", "settings.history.open_hint"),
         ],
@@ -274,6 +290,10 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
             ("settings.tray_left_click.hub", ""),
             ("settings.help.label", "settings.help.hint"),
             ("settings.logs.label", "settings.logs.hint"),
+            ("settings.config.title", "settings.config.hint"),
+            ("settings.config.export_button", "settings.config.hint"),
+            ("settings.config.import_button", "settings.config.hint"),
+            ("settings.config.reset_label", "settings.config.reset_hint"),
             ("settings.appearance.system", ""),
             ("settings.appearance.light", ""),
             ("settings.appearance.dark", ""),
@@ -316,6 +336,8 @@ pub(crate) fn labeled_row(
                 | "capture-window-shadow"
                 | "history-limit"
                 | "history-enabled"
+                | "history-ocr-index"
+                | "annotation-default-number-start"
                 | "recording-enabled"
                 | "general-autostart"
                 | "general-pin-restore"
@@ -325,7 +347,7 @@ pub(crate) fn labeled_row(
                 | "export-apply-beautify"
         );
         let controls = if compact {
-            if id == "history-limit" {
+            if matches!(id, "history-limit" | "annotation-default-number-start") {
                 94.0
             } else {
                 44.0
@@ -374,7 +396,12 @@ pub(crate) fn labeled_row(
                 )
                 .inner;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if compact && !matches!(id, "capture-delay" | "history-limit") {
+                if compact
+                    && !matches!(
+                        id,
+                        "capture-delay" | "history-limit" | "annotation-default-number-start"
+                    )
+                {
                     control(ui, label_id)
                 } else {
                     ui.allocate_ui_with_layout(
@@ -526,7 +553,17 @@ impl SettingsView {
             "settings.capture.window_shadow_label",
             "settings.capture.window_shadow_hint",
         );
-        if !(show_delay || show_cursor || show_multi || show_long || show_window_shadow) {
+        let show_direct_ocr_mode = filter.row(
+            "settings.capture.direct_ocr_mode_label",
+            "settings.capture.direct_ocr_mode_hint",
+        );
+        if !(show_delay
+            || show_cursor
+            || show_multi
+            || show_long
+            || show_window_shadow
+            || show_direct_ocr_mode)
+        {
             return;
         }
         let mut capture = self.settings.capture;
@@ -663,6 +700,7 @@ impl SettingsView {
                 if drew {
                     ui.separator();
                 }
+                drew = true;
                 let mut value = capture.window_shadow;
                 let response = labeled_row(
                     ui,
@@ -677,6 +715,42 @@ impl SettingsView {
                 );
                 if response.changed() {
                     capture.window_shadow = value;
+                }
+            }
+
+            if show_direct_ocr_mode {
+                if drew {
+                    ui.separator();
+                }
+                let mut mode = capture.direct_ocr_mode;
+                let options = [
+                    (
+                        DirectOcrMode::Preview,
+                        i18n::t("settings.capture.direct_ocr_mode.preview"),
+                    ),
+                    (
+                        DirectOcrMode::SilentCopy,
+                        i18n::t("settings.capture.direct_ocr_mode.silent_copy"),
+                    ),
+                ];
+                labeled_row(
+                    ui,
+                    "capture-direct-ocr-mode",
+                    "settings.capture.direct_ocr_mode_label",
+                    "settings.capture.direct_ocr_mode_hint",
+                    |ui, _label| {
+                        radio_group(
+                            ui,
+                            "capture-direct-ocr-mode-group",
+                            &mut mode,
+                            &options,
+                            true,
+                        );
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
+                if mode != capture.direct_ocr_mode {
+                    capture.direct_ocr_mode = mode;
                 }
             }
         });
@@ -708,7 +782,12 @@ impl SettingsView {
                 "settings.annotation_defaults.text_size_label",
                 "settings.annotation_defaults.hint",
             );
-        if !(show_color || show_width || show_text_size) {
+        let show_number_start = show_title
+            || filter.row(
+                "settings.annotation_defaults.number_start_label",
+                "settings.annotation_defaults.number_start_hint",
+            );
+        if !(show_color || show_width || show_text_size || show_number_start) {
             return;
         }
         let palette = Palette::from_ui(ui);
@@ -827,6 +906,7 @@ impl SettingsView {
                 if drew {
                     ui.separator();
                 }
+                drew = true;
                 let mut size_choice = defaults.text_size.map(|s| s.round() as u32);
                 let mut options = vec![(None, i18n::t("settings.annotation_defaults.auto"))];
                 for size in registry::STYLE_TEXT_SIZES {
@@ -852,6 +932,48 @@ impl SettingsView {
                 let next_size = size_choice.map(f64::from);
                 if next_size != defaults.text_size {
                     defaults.text_size = next_size;
+                }
+            }
+
+            if show_number_start {
+                if drew {
+                    ui.separator();
+                }
+                let response = labeled_row(
+                    ui,
+                    "annotation-default-number-start",
+                    "settings.annotation_defaults.number_start_label",
+                    "settings.annotation_defaults.number_start_hint",
+                    |ui, label| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.number_start_draft).desired_width(64.0),
+                        )
+                        .labelled_by(label)
+                    },
+                );
+                if response.lost_focus() {
+                    match self
+                        .number_start_draft
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|v| (MIN_NUMBER_START..=MAX_NUMBER_START).contains(v))
+                    {
+                        Some(v) => {
+                            self.number_start_error = None;
+                            defaults.number_start = v;
+                        }
+                        None => {
+                            self.number_start_error =
+                                Some(i18n::t("settings.annotation_defaults.number_start_error"));
+                        }
+                    }
+                }
+                if !response.has_focus() && self.number_start_error.is_none() {
+                    self.number_start_draft = defaults.number_start.to_string();
+                }
+                if let Some(error) = self.number_start_error.clone() {
+                    error_label(ui, &error);
                 }
             }
         });
@@ -1240,6 +1362,7 @@ impl SettingsView {
     }
 
     fn history_section(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
+        let palette = Palette::from_ui(ui);
         let show_enabled = filter.row(
             "settings.history.enabled_label",
             "settings.history.enabled_hint",
@@ -1248,8 +1371,16 @@ impl SettingsView {
             "settings.history.limit_label",
             "settings.history.limit_hint",
         );
+        let show_ocr_index = filter.row(
+            "settings.history.ocr_index_label",
+            "settings.history.ocr_index_hint",
+        );
+        let show_storage = filter.row(
+            "settings.history.storage_label",
+            "settings.history.storage_hint",
+        );
         let show_open = filter.row("settings.history.open_label", "settings.history.open_hint");
-        if !(show_enabled || show_limit || show_open) {
+        if !(show_enabled || show_limit || show_ocr_index || show_storage || show_open) {
             return;
         }
         let mut history = self.settings.history;
@@ -1324,6 +1455,78 @@ impl SettingsView {
                 if let Some(error) = self.history_error.clone() {
                     error_label(ui, &error);
                 }
+            }
+
+            if show_ocr_index {
+                if drew {
+                    ui.separator();
+                }
+                drew = true;
+                let mut value = history.ocr_index_enabled;
+                let response = labeled_row(
+                    ui,
+                    "history-ocr-index",
+                    "settings.history.ocr_index_label",
+                    "settings.history.ocr_index_hint",
+                    |ui, label| {
+                        let name = i18n::t("settings.history.ocr_index_label");
+                        ui.add(design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label)
+                    },
+                );
+                if response.changed() {
+                    history.ocr_index_enabled = value;
+                }
+            }
+
+            if show_storage {
+                if drew {
+                    ui.separator();
+                }
+                drew = true;
+                let stats = self.history_disk_stats;
+                let summary = i18n::tp(
+                    "settings.history.storage_summary",
+                    &[
+                        ("size", &crate::updates::format_bytes(stats.total_bytes)),
+                        ("count", &stats.entry_count.to_string()),
+                        ("indexed", &stats.indexed_count.to_string()),
+                    ],
+                );
+                labeled_row(
+                    ui,
+                    "history-storage",
+                    "settings.history.storage_label",
+                    "settings.history.storage_hint",
+                    |ui, _label| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.label(RichText::new(&summary).size(12.5).color(palette.ink));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if ui
+                                    .button(i18n::t("settings.history.cleanup_orphans"))
+                                    .clicked()
+                                {
+                                    self.commands.push(SettingsCommand::CleanupHistoryOrphans);
+                                }
+                                if ui
+                                    .button(i18n::t("settings.history.rebuild_ocr"))
+                                    .clicked()
+                                {
+                                    self.commands.push(SettingsCommand::RebuildHistoryOcrIndex);
+                                }
+                                if ui
+                                    .button(i18n::t("settings.history.clear_ocr"))
+                                    .clicked()
+                                {
+                                    self.commands.push(SettingsCommand::ClearHistoryOcrIndex);
+                                }
+                            });
+                        });
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
             }
 
             if show_open {
@@ -3234,6 +3437,103 @@ impl SettingsView {
                         self.mark_dirty();
                     }
                 }
+            });
+            ui.add_space(12.0);
+        }
+
+        let show_config = filter.row_with(&[
+            "settings.config.title",
+            "settings.config.hint",
+            "settings.config.export_button",
+            "settings.config.import_button",
+            "settings.config.reset_label",
+            "settings.config.reset_hint",
+        ]);
+        if show_config {
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new(i18n::t("settings.config.title"))
+                        .size(16.0)
+                        .strong()
+                        .variation("wght", 625.0)
+                        .color(palette.ink),
+                );
+                labeled_row(
+                    ui,
+                    "general-config-transfer",
+                    "settings.config.transfer_label",
+                    "settings.config.hint",
+                    |ui, _label| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            if ui.button(i18n::t("settings.config.export_button")).clicked() {
+                                self.commands.push(SettingsCommand::ExportSettings);
+                            }
+                            if ui.button(i18n::t("settings.config.import_button")).clicked() {
+                                self.commands.push(SettingsCommand::ImportSettings);
+                            }
+                        });
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
+                ui.separator();
+                labeled_row(
+                    ui,
+                    "general-config-reset",
+                    "settings.config.reset_label",
+                    "settings.config.reset_hint",
+                    |ui, _label| {
+                        if self.confirming_reset_defaults {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(i18n::t("settings.config.reset_confirm"))
+                                                .color(Palette::on_accent_for(
+                                                    palette.danger,
+                                                    palette.is_dark,
+                                                ))
+                                                .strong(),
+                                        )
+                                        .fill(palette.danger)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(8),
+                                    )
+                                    .clicked()
+                                {
+                                    self.confirming_reset_defaults = false;
+                                    self.commands.push(SettingsCommand::ResetDefaults);
+                                    self.dirty = true;
+                                }
+                                if secondary_button(ui, palette, &i18n::t("settings.update.cancel"))
+                                    .clicked()
+                                {
+                                    self.confirming_reset_defaults = false;
+                                    self.dirty = true;
+                                }
+                            });
+                        } else if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(i18n::t("settings.config.reset_button"))
+                                        .color(palette.danger)
+                                        .strong(),
+                                )
+                                .fill(palette.danger_soft)
+                                .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.4)))
+                                .corner_radius(8),
+                            )
+                            .clicked()
+                        {
+                            self.confirming_reset_defaults = true;
+                            self.dirty = true;
+                        }
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
             });
             ui.add_space(12.0);
         }

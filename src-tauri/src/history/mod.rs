@@ -18,7 +18,7 @@
 //! 淘汰最旧记录。索引损坏或缩略图缺失时列表降级可用并给出可理解状态,
 //! 数据只保存在本机,不上传。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,8 +32,10 @@ use crate::i18n;
 
 /// 历史窗口标签:与 capabilities 的 windows 清单和隐藏清单保持同源。
 pub const HISTORY_WINDOW: &str = crate::capture::ui::HISTORY;
-/// 索引 schema 版本。低于此版本可读并在下次写入时升级;高于此版本不支持。
-pub const SCHEMA_VERSION: u32 = 2;
+/// 索引 schema 版本。v3 新增 `ocrText`/`ocrIndexed`/`fileSize`；低于此版本可读并在下次写入时升级；高于此版本不支持。
+pub const SCHEMA_VERSION: u32 = 3;
+/// 单条历史 OCR 索引文本字符上限，防止超大长图撑大 `index.json`。
+pub const OCR_TEXT_MAX_CHARS: usize = 4_000;
 /// 缩略图最长边(px)。
 pub const THUMB_MAX_EDGE: u32 = 320;
 /// 备注最大字符数(按 Unicode 标量值,不是字节)。
@@ -53,7 +55,7 @@ const THUMB_SUFFIX: &str = ".thumb.png";
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 /// 记录 id 的同毫秒序号,避免同一毫秒内多条记录互相覆盖。
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
-/// pending-delete 批 id 的同毫秒序号:到期线程据批 id 识别过时定时器。
+/// pending-delete 批 id 的同毫秒序号。
 static PENDING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,6 +75,15 @@ pub struct HistoryEntry {
     pub favorite: bool,
     #[serde(default)]
     pub note: String,
+    /// R6: 离线 OCR 提取的精简全文，供本地全文搜图匹配。
+    #[serde(default)]
+    pub ocr_text: Option<String>,
+    /// R6: 是否已完成离线 OCR 索引（无文字截图也会置 `true` 避免反复重扫）。
+    #[serde(default)]
+    pub ocr_indexed: bool,
+    /// R8/R9: 主图片文件体积（字节），减少列表加载时锁内冗余 stat 调用。
+    #[serde(default)]
+    pub file_size: Option<u64>,
 }
 
 /// 索引加载状态:`Missing` 属正常空状态,其余情况在列表顶部给出说明。
@@ -84,7 +95,18 @@ pub enum IndexState {
     Unsupported,
 }
 
-/// 列表条目视图:预计算文件缺失标记,前端无需再探测文件系统。
+/// 历史目录磁盘占用与索引治理统计（R6/R8）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryDiskStats {
+    pub total_bytes: u64,
+    pub entry_count: usize,
+    pub indexed_count: usize,
+    pub orphan_files: usize,
+    pub orphan_bytes: u64,
+}
+
+/// 列表条目视图:预计算文件缺失标记、文件体积与 OCR 索引文本。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryEntryView {
@@ -98,6 +120,9 @@ pub struct HistoryEntryView {
     pub mode: Option<String>,
     pub favorite: bool,
     pub note: String,
+    pub file_size: Option<u64>,
+    pub ocr_text: Option<String>,
+    pub ocr_indexed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -195,9 +220,40 @@ fn sanitize_note(note: &str) -> String {
     cleaned.trim().to_string()
 }
 
+fn sanitize_ocr_text(text: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    let mut count = 0usize;
+    let mut last_was_space = false;
+    for ch in text.chars() {
+        if count >= OCR_TEXT_MAX_CHARS {
+            break;
+        }
+        let ch = match ch {
+            '\r' | '\t' => ' ',
+            '\n' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if ch.is_whitespace() {
+            if !last_was_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                count += 1;
+                last_was_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            count += 1;
+            last_was_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn normalize_entry(mut entry: HistoryEntry) -> HistoryEntry {
     entry.mode = normalize_mode(entry.mode.as_deref());
     entry.note = sanitize_note(&entry.note);
+    entry.ocr_text = entry.ocr_text.as_deref().and_then(sanitize_ocr_text);
     entry
 }
 
@@ -305,21 +361,27 @@ fn finalize_pending_locked(dir: &Path) {
     let _ = fs::remove_file(dir.join(PENDING_TMP_FILE));
 }
 
-/// 到期/退出/启动共用的兜底清理:终结遗留标记并删除其条目文件。
-/// 到期线程在锁内按批 id 过期时间判定,过时定时器(已被新操作取代)不动作。
-fn schedule_pending_expiry(dir: PathBuf, batch_id: String, deadline: u64) {
-    std::thread::spawn(move || {
-        let now = now_millis();
-        if deadline > now {
-            std::thread::sleep(std::time::Duration::from_millis(deadline - now));
+/// 返回当前待撤销批的过期时间（Unix 毫秒），供主事件循环统一调度清理而无需 8 秒睡眠线程（R9）。
+pub fn next_pending_deadline(dir: &Path) -> Option<u64> {
+    load_pending(dir).map(|pending| pending.deadline)
+}
+
+/// 若存在已过期的待撤销批，则终结并删除其对应文件（返回 `true`）。
+pub fn sweep_expired_pending(dir: &Path) -> bool {
+    let Some(pending) = load_pending(dir) else {
+        return false;
+    };
+    if now_millis() < pending.deadline {
+        return false;
+    }
+    let _guard = lock_store();
+    if let Some(current) = load_pending(dir) {
+        if now_millis() >= current.deadline {
+            finalize_pending_locked(dir);
+            return true;
         }
-        let _guard = lock_store();
-        if let Some(pending) = load_pending(&dir) {
-            if pending.id == batch_id && now_millis() >= pending.deadline {
-                finalize_pending_locked(&dir);
-            }
-        }
-    });
+    }
+    false
 }
 
 /// 在后台清理旧进程残留。若本次运行已经暂存过删除，旧批已被替换，
@@ -389,13 +451,28 @@ fn next_entry_id(dir: &Path, now_millis: u64) -> String {
     }
 }
 
-/// 条目已按新→旧排列,超出上限的尾部即最旧记录。
+/// 条目已按新→旧排列；超出上限时从最旧的非收藏条目开始淘汰，
+/// `favorite == true` 条目受保护豁免自动淘汰（R1/R8）。
 fn trim_entries(entries: &mut Vec<HistoryEntry>, limit: u32) -> Vec<HistoryEntry> {
     let limit = limit.max(1) as usize;
     if entries.len() <= limit {
         return Vec::new();
     }
-    entries.split_off(limit)
+    let mut excess = entries.len() - limit;
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut removed = Vec::new();
+    for entry in entries.drain(..).rev() {
+        if excess > 0 && !entry.favorite {
+            removed.push(entry);
+            excess -= 1;
+        } else {
+            kept.push(entry);
+        }
+    }
+    kept.reverse();
+    removed.reverse();
+    *entries = kept;
+    removed
 }
 
 fn remove_entry_files(dir: &Path, entry: &HistoryEntry) {
@@ -445,6 +522,9 @@ pub fn record_frame(
         mode: normalize_mode(mode),
         favorite: false,
         note: String::new(),
+        ocr_text: None,
+        ocr_indexed: false,
+        file_size: Some(png.len() as u64),
     };
     fs::write(dir.join(&entry.file_name), png).map_err(|error| {
         i18n::tp(
@@ -495,46 +575,305 @@ pub fn prune_to_limit(dir: &Path, limit: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// 单次目录扫描获得文件名与字节大小映射（在 `STORE_LOCK` 之外执行，消除锁内 2*N 次冗余 stat，R9）。
+fn scan_dir_files(dir: &Path) -> HashMap<String, u64> {
+    let mut map = HashMap::new();
+    let Ok(read) = fs::read_dir(dir) else {
+        return map;
+    };
+    for item in read.flatten() {
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Some(name) = item.file_name().to_str() {
+            map.insert(name.to_owned(), meta.len());
+        }
+    }
+    map
+}
+
 pub fn list_views(dir: &Path) -> (Vec<HistoryEntryView>, Option<String>) {
-    let _guard = lock_store();
-    let (entries, state) = load_index(dir);
+    let (entries, state) = {
+        let _guard = lock_store();
+        load_index(dir)
+    };
+    let files = scan_dir_files(dir);
     let views = entries
-        .iter()
-        .map(|entry| HistoryEntryView {
-            id: entry.id.clone(),
-            created_at: entry.created_at,
-            width: entry.width,
-            height: entry.height,
-            thumb_missing: !dir.join(&entry.thumb_name).is_file(),
-            image_missing: !dir.join(&entry.file_name).is_file(),
-            mode: entry.mode.clone(),
-            favorite: entry.favorite,
-            note: entry.note.clone(),
+        .into_iter()
+        .map(|entry| {
+            let thumb_missing = !files.contains_key(&entry.thumb_name);
+            let disk_size = files.get(&entry.file_name).copied();
+            let image_missing = disk_size.is_none();
+            HistoryEntryView {
+                id: entry.id,
+                created_at: entry.created_at,
+                width: entry.width,
+                height: entry.height,
+                thumb_missing,
+                image_missing,
+                mode: entry.mode,
+                favorite: entry.favorite,
+                note: entry.note,
+                file_size: disk_size.or(entry.file_size),
+                ocr_text: entry.ocr_text,
+                ocr_indexed: entry.ocr_indexed,
+            }
         })
         .collect();
     (views, index_notice(state))
 }
 
-/// 一条列表快照:条目、索引降级说明与当前可撤销批。旧 Tauri 命令与 native
-/// 历史窗口共用同一份语义,避免两边各自拼装出不同的撤销窗口判断。
+/// 一条列表快照:条目、索引降级说明与当前可撤销批。顺手终结已过期的待撤销批。
 pub(crate) fn list_payload(dir: &Path) -> HistoryListPayload {
+    let _ = sweep_expired_pending(dir);
     let (entries, notice) = list_views(dir);
-    let pending_undo = {
-        let _guard = lock_store();
-        load_pending(dir)
-            .filter(|pending| now_millis() < pending.deadline)
-            .map(|pending| PendingUndoPayload {
-                kind: pending.kind,
-                count: pending.entries.len(),
-                expires_at: pending.deadline,
-            })
-    };
+    let pending_undo = load_pending(dir)
+        .filter(|pending| now_millis() < pending.deadline)
+        .map(|pending| PendingUndoPayload {
+            kind: pending.kind,
+            count: pending.entries.len(),
+            expires_at: pending.deadline,
+        });
     HistoryListPayload {
         entries,
         notice,
         tools_enabled: true,
         pending_undo,
     }
+}
+
+/// 统计历史目录的总磁盘占用、已索引条目数以及失效/孤立缓存文件数（R8）。
+pub fn disk_usage(dir: &Path) -> HistoryDiskStats {
+    let (entries, pending) = {
+        let _guard = lock_store();
+        let (entries, _) = load_index(dir);
+        let pending = load_pending(dir).filter(|p| now_millis() < p.deadline);
+        (entries, pending)
+    };
+    let mut referenced: HashSet<String> = HashSet::new();
+    referenced.insert(INDEX_FILE.to_string());
+    referenced.insert(PENDING_FILE.to_string());
+    for entry in &entries {
+        referenced.insert(entry.file_name.clone());
+        referenced.insert(entry.thumb_name.clone());
+    }
+    if let Some(pending) = pending {
+        for entry in &pending.entries {
+            referenced.insert(entry.file_name.clone());
+            referenced.insert(entry.thumb_name.clone());
+        }
+    }
+    let files = scan_dir_files(dir);
+    let mut total_bytes = 0u64;
+    let mut orphan_files = 0usize;
+    let mut orphan_bytes = 0u64;
+    for (name, len) in files {
+        total_bytes = total_bytes.saturating_add(len);
+        if !referenced.contains(&name) {
+            orphan_files += 1;
+            orphan_bytes = orphan_bytes.saturating_add(len);
+        }
+    }
+    let indexed_count = entries.iter().filter(|e| e.ocr_indexed).count();
+    HistoryDiskStats {
+        total_bytes,
+        entry_count: entries.len(),
+        indexed_count,
+        orphan_files,
+        orphan_bytes,
+    }
+}
+
+/// 清理历史目录中的失效/孤立文件与已过期撤销残留（绝不触碰有效索引与活跃撤销批文件）。
+pub fn cleanup_orphans(dir: &Path) -> Result<(usize, u64), String> {
+    let _guard = lock_store();
+    if let Some(pending) = load_pending(dir) {
+        if now_millis() >= pending.deadline {
+            finalize_pending_locked(dir);
+        }
+    }
+    let (entries, state) = load_index(dir);
+    if matches!(state, IndexState::Corrupted | IndexState::Unsupported) {
+        return Err(index_notice(state).unwrap_or_else(|| i18n::t("error.history.corrupted")));
+    }
+    let mut referenced: HashSet<String> = HashSet::new();
+    referenced.insert(INDEX_FILE.to_string());
+    referenced.insert(PENDING_FILE.to_string());
+    for entry in &entries {
+        referenced.insert(entry.file_name.clone());
+        referenced.insert(entry.thumb_name.clone());
+    }
+    if let Some(pending) = load_pending(dir) {
+        for entry in &pending.entries {
+            referenced.insert(entry.file_name.clone());
+            referenced.insert(entry.thumb_name.clone());
+        }
+    }
+    let mut removed_count = 0usize;
+    let mut freed_bytes = 0u64;
+    let Ok(read) = fs::read_dir(dir) else {
+        return Ok((0, 0));
+    };
+    for item in read.flatten() {
+        let path = item.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if referenced.contains(name) {
+            continue;
+        }
+        let len = item.metadata().map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(&path).is_ok() {
+            removed_count += 1;
+            freed_bytes = freed_bytes.saturating_add(len);
+        }
+    }
+    Ok((removed_count, freed_bytes))
+}
+
+/// 返回指定条目的本地原图路径；文件缺失时返回可读错误（供打开文件 / 文件管理器显示使用）。
+pub fn entry_file_path(dir: &Path, id: &str) -> Result<PathBuf, String> {
+    let _guard = lock_store();
+    let entry = find_entry(dir, id)?;
+    let path = dir.join(&entry.file_name);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(i18n::t("error.history.image_missing"))
+    }
+}
+
+/// 批量导出选中历史条目到目标目录，遵循当前导出设置并自动避重名编号（R8）。
+pub fn batch_export_entries(
+    dir: &Path,
+    ids: &[String],
+    target_dir: &Path,
+    export: &crate::settings::ExportSettings,
+) -> Result<usize, String> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    fs::create_dir_all(target_dir).map_err(|error| error.to_string())?;
+    let mut exported = 0usize;
+    let format = export.last_format;
+    let quality = export.quality.value();
+    for id in ids {
+        let Ok((entry, png)) = read_entry(dir, id) else {
+            continue;
+        };
+        let Ok(mut frame) = decode_png(&png) else {
+            continue;
+        };
+        frame.scale = entry.scale;
+        let output = crate::export::compose_output(frame, export)?;
+        let mode = match entry.mode.as_deref() {
+            Some("region") => Some(crate::hotkeys::CaptureMode::Region),
+            Some("window") => Some(crate::hotkeys::CaptureMode::Window),
+            Some("fullscreen") => Some(crate::hotkeys::CaptureMode::Fullscreen),
+            Some("long") => Some(crate::hotkeys::CaptureMode::LongCapture),
+            _ => None,
+        };
+        let name = crate::export::suggested_file_name(
+            export,
+            mode,
+            crate::export::FileNaming::Preview,
+            format.extension(),
+        );
+        let candidate = target_dir.join(name);
+        let path = crate::filename_template::unique_path(&candidate);
+        crate::export::write_export(&path, &output, format, quality)?;
+        exported += 1;
+    }
+    if exported == 0 {
+        return Err(i18n::t("error.history.image_missing"));
+    }
+    Ok(exported)
+}
+
+/// 返回最新一条尚未建立离线 OCR 文字索引且原图存在的历史条目（R6 后台空闲索引器用）。
+pub fn next_unindexed_entry(dir: &Path) -> Option<HistoryEntry> {
+    let entries = {
+        let _guard = lock_store();
+        let (entries, state) = load_index(dir);
+        if matches!(state, IndexState::Corrupted | IndexState::Unsupported) {
+            return None;
+        }
+        entries
+    };
+    entries
+        .into_iter()
+        .find(|entry| !entry.ocr_indexed && dir.join(&entry.file_name).is_file())
+}
+
+/// 写入单条历史的离线 OCR 索引文本（无文字时 `text = None`，同时标记 `ocr_indexed = true`）。
+pub fn set_entry_ocr_text(dir: &Path, id: &str, text: Option<&str>) -> Result<(), String> {
+    let cleaned = text.and_then(sanitize_ocr_text);
+    update_entry(dir, id, move |entry| {
+        entry.ocr_text = cleaned;
+        entry.ocr_indexed = true;
+    })
+}
+
+/// 标记全部历史条目待重新建立离线 OCR 索引（手动触发「补建文字索引」）。
+pub fn reset_ocr_index_for_rebuild(dir: &Path) -> Result<usize, String> {
+    let _guard = lock_store();
+    let (mut entries, state) = load_index(dir);
+    match state {
+        IndexState::Corrupted => return Err(i18n::t("error.history.corrupted")),
+        IndexState::Unsupported => return Err(i18n::t("error.history.unsupported")),
+        IndexState::Missing => return Ok(0),
+        IndexState::Ready => {}
+    }
+    let count = entries.len();
+    for entry in &mut entries {
+        entry.ocr_indexed = false;
+    }
+    if count > 0 {
+        write_index(dir, &entries)?;
+    }
+    Ok(count)
+}
+
+/// 清空全部历史条目的离线 OCR 索引文本，并保持 `ocr_indexed = true` 避免清空后立即自动回填。
+pub fn clear_ocr_index(dir: &Path) -> Result<usize, String> {
+    let _guard = lock_store();
+    let (mut entries, state) = load_index(dir);
+    match state {
+        IndexState::Corrupted => return Err(i18n::t("error.history.corrupted")),
+        IndexState::Unsupported => return Err(i18n::t("error.history.unsupported")),
+        IndexState::Missing => return Ok(0),
+        IndexState::Ready => {}
+    }
+    let mut cleared = 0usize;
+    for entry in &mut entries {
+        if entry.ocr_text.take().is_some() || !entry.ocr_indexed {
+            cleared += 1;
+        }
+        entry.ocr_indexed = true;
+    }
+    if cleared > 0 {
+        write_index(dir, &entries)?;
+    }
+    Ok(cleared)
+}
+
+/// 最近 `max_count` 条有效历史摘要（供托盘/Dock「最近截图」子菜单使用，R8）。
+pub fn recent_entries(dir: &Path, max_count: usize) -> Vec<HistoryEntry> {
+    let entries = {
+        let _guard = lock_store();
+        load_index(dir).0
+    };
+    entries
+        .into_iter()
+        .filter(|e| dir.join(&e.file_name).is_file())
+        .take(max_count)
+        .collect()
 }
 
 fn find_entry(dir: &Path, id: &str) -> Result<HistoryEntry, String> {
@@ -590,10 +929,7 @@ pub fn delete_entry(dir: &Path, id: &str) -> Result<(), String> {
     finalize_pending_locked(dir);
     write_index(dir, &entries)?;
     match stage_pending(dir, "delete", vec![entry.clone()]) {
-        Ok(pending) => {
-            schedule_pending_expiry(dir.to_path_buf(), pending.id, pending.deadline);
-            Ok(())
-        }
+        Ok(_pending) => Ok(()),
         // 置标失败退回旧的立即删除语义:索引已不含该条,不能留索引外文件。
         Err(error) => {
             remove_entry_files(dir, &entry);
@@ -677,10 +1013,7 @@ pub fn delete_entries(dir: &Path, ids: &[String]) -> Result<usize, String> {
     finalize_pending_locked(dir);
     write_index(dir, &kept)?;
     match stage_pending(dir, "delete", removed.clone()) {
-        Ok(pending) => {
-            schedule_pending_expiry(dir.to_path_buf(), pending.id, pending.deadline);
-            Ok(count)
-        }
+        Ok(_pending) => Ok(count),
         Err(error) => {
             for entry in &removed {
                 remove_entry_files(dir, entry);
@@ -744,10 +1077,7 @@ pub fn clear_entries(dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     match stage_pending(dir, "clear", entries.clone()) {
-        Ok(pending) => {
-            schedule_pending_expiry(dir.to_path_buf(), pending.id, pending.deadline);
-            Ok(())
-        }
+        Ok(_pending) => Ok(()),
         Err(error) => {
             for entry in &entries {
                 remove_entry_files(dir, entry);
@@ -1286,7 +1616,7 @@ mod tests {
 
         set_favorite(&dir, "old", true).unwrap();
         let stored = index_json(&dir);
-        assert_eq!(stored["schemaVersion"], 2);
+        assert_eq!(stored["schemaVersion"], SCHEMA_VERSION);
         assert_eq!(stored["entries"][0]["favorite"], true);
         assert_eq!(stored["entries"][0]["note"], "");
         assert!(stored["entries"][0]["mode"].is_null());
@@ -1311,7 +1641,7 @@ mod tests {
         assert!(!entries[0].favorite);
         assert_eq!(entries[1].id, "old");
         assert!(entries[1].favorite);
-        assert_eq!(index_json(&dir)["schemaVersion"], 2);
+        assert_eq!(index_json(&dir)["schemaVersion"], SCHEMA_VERSION);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1379,7 +1709,7 @@ mod tests {
     }
 
     #[test]
-    fn favorite_does_not_reorder_storage_or_survive_eviction_and_clear() {
+    fn favorite_is_protected_from_auto_eviction_while_explicit_delete_and_clear_still_apply() {
         let dir = temp_dir("fav-policy");
         let oldest = record(&dir, &solid(4, 4, [1, 0, 0, 255]), 20, 1).unwrap();
         let middle = record(&dir, &solid(4, 4, [0, 1, 0, 255]), 20, 2).unwrap();
@@ -1396,34 +1726,106 @@ mod tests {
         );
         assert!(entries[2].favorite);
 
-        delete_entry(&dir, &oldest.id).unwrap();
+        // R1/R8: 自动裁剪到 2 条时，豁免已收藏的最旧条目 `oldest`，淘汰最旧的非收藏条目 `middle`。
+        prune_to_limit(&dir, 2).unwrap();
         let (entries, _) = load_index(&dir);
         assert_eq!(entries.len(), 2);
-        assert!(entries.iter().all(|entry| !entry.favorite));
-        assert_eq!(
-            entries
-                .iter()
-                .find(|entry| entry.id == middle.id)
-                .unwrap()
-                .note,
-            "kept"
-        );
-
-        set_favorite(&dir, &middle.id, true).unwrap();
-        prune_to_limit(&dir, 1).unwrap();
-        let (entries, _) = load_index(&dir);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].id, newest.id);
+        assert!(entries.iter().any(|e| e.id == oldest.id && e.favorite));
+        assert!(entries.iter().any(|e| e.id == newest.id));
         assert!(!dir.join(&middle.file_name).exists());
+        assert!(dir.join(&oldest.file_name).is_file());
 
+        // 全部条目均已收藏且总数超限时，绝不静默丢弃任何收藏项。
         set_favorite(&dir, &newest.id, true).unwrap();
-        set_note(&dir, &newest.id, "gone").unwrap();
+        prune_to_limit(&dir, 1).unwrap();
+        assert_eq!(load_index(&dir).0.len(), 2);
+
+        // 显式删除与清空仍按用户意图移除收藏条目。
+        delete_entry(&dir, &oldest.id).unwrap();
+        assert_eq!(load_index(&dir).0.len(), 1);
         clear_entries(&dir).unwrap();
         let (entries, state) = load_index(&dir);
         assert!(entries.is_empty());
         assert_eq!(state, IndexState::Missing);
         assert!(!dir.join(INDEX_FILE).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_past_limit_preserves_starred_first_entry() {
+        let dir = temp_dir("fav-evict-r1");
+        let first = record(&dir, &solid(8, 8, [1, 1, 1, 255]), 5, 1_000).unwrap();
+        set_favorite(&dir, &first.id, true).unwrap();
+        for i in 1..=6_u64 {
+            record(&dir, &solid(8, 8, [i as u8, 2, 3, 255]), 5, 1_000 + i).unwrap();
+        }
+        let (entries, _) = load_index(&dir);
+        assert_eq!(entries.len(), 5);
+        assert!(
+            entries.iter().any(|e| e.id == first.id && e.favorite),
+            "starred entry must survive eviction when recording past limit"
+        );
+        assert!(dir.join(&first.file_name).is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_index_upgrades_to_v3_and_ocr_index_disk_stats_and_orphan_cleanup_work() {
+        let dir = temp_dir("v3-governance");
+        fs::create_dir_all(&dir).unwrap();
+        let v2_json = r#"{"schemaVersion":2,"entries":[{"id":"v2-1","createdAt":10,"width":4,"height":4,"scale":1.0,"fileName":"v2-1.png","thumbName":"v2-1.thumb.png","mode":"region","favorite":false,"note":"legacy"}]}"#;
+        fs::write(dir.join(INDEX_FILE), v2_json).unwrap();
+        let png = encode_png(&solid(4, 4, [10, 20, 30, 255])).unwrap();
+        fs::write(dir.join("v2-1.png"), &png).unwrap();
+        fs::write(dir.join("v2-1.thumb.png"), &png).unwrap();
+        fs::write(dir.join("orphan-garbage.png"), b"orphan-bytes").unwrap();
+
+        let (entries, state) = load_index(&dir);
+        assert_eq!(state, IndexState::Ready);
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].ocr_indexed);
+        assert_eq!(entries[0].ocr_text, None);
+
+        let next = next_unindexed_entry(&dir).expect("should pick unindexed v2-1");
+        assert_eq!(next.id, "v2-1");
+        set_entry_ocr_text(&dir, "v2-1", Some("Hello\nCropmark\tSearch")).unwrap();
+        assert_eq!(index_json(&dir)["schemaVersion"], SCHEMA_VERSION);
+        assert!(next_unindexed_entry(&dir).is_none());
+
+        let (views, _) = list_views(&dir);
+        assert_eq!(views[0].ocr_text.as_deref(), Some("Hello Cropmark Search"));
+        assert!(views[0].ocr_indexed);
+        assert_eq!(views[0].file_size, Some(png.len() as u64));
+
+        let stats = disk_usage(&dir);
+        assert_eq!(stats.entry_count, 1);
+        assert_eq!(stats.indexed_count, 1);
+        assert_eq!(stats.orphan_files, 1);
+        assert_eq!(stats.orphan_bytes, 12);
+
+        let (removed, freed) = cleanup_orphans(&dir).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(freed, 12);
+        assert!(!dir.join("orphan-garbage.png").exists());
+        assert!(dir.join("v2-1.png").is_file());
+
+        // Clear and rebuild OCR index
+        assert_eq!(clear_ocr_index(&dir).unwrap(), 1);
+        let (views, _) = list_views(&dir);
+        assert_eq!(views[0].ocr_text, None);
+        assert!(views[0].ocr_indexed);
+        assert_eq!(reset_ocr_index_for_rebuild(&dir).unwrap(), 1);
+        assert!(next_unindexed_entry(&dir).is_some());
+
+        // Batch export to target directory
+        let out_dir = temp_dir("v3-batch-export");
+        let export = crate::settings::ExportSettings::default();
+        let count = batch_export_entries(&dir, &["v2-1".into()], &out_dir, &export).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&out_dir);
     }
 
     #[test]

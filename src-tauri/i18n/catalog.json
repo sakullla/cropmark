@@ -60,8 +60,16 @@
     "en": "Last region (no record)"
   },
   "tray.delay": {
-    "zh-CN": "延时截取（区域）",
-    "en": "Delayed capture (Region)"
+    "zh-CN": "延时截取",
+    "en": "Delayed capture"
+  },
+  "tray.recent": {
+    "zh-CN": "最近截图",
+    "en": "Recent captures"
+  },
+  "tray.recent_pin_submenu": {
+    "zh-CN": "贴图最近截图",
+    "en": "Pin recent capture"
   },
   "tray.delay_once": {
     "zh-CN": "{seconds} 秒",
@@ -5090,5 +5098,337 @@
   "settings.export.watermark_hint": {
     "zh-CN": "在美化画布上叠加可选文字标记，支持位置、字号与透明度。",
     "en": "Overlay optional text watermark with position, size, and opacity controls."
+  },
+  "preview.ocr_panel.keep_lines": {
+    "zh-CN": "保留换行",
+    "en": "Keep lines"
+  },
+  "preview.ocr_panel.merge_paragraphs": {
+    "zh-CN": "合并分段",
+    "en": "Merge paragraphs"
+  },
+  "preview.redact.scan": {
+    "zh-CN": "识别隐私信息",
+    "en": "Detect sensitive info"
+  },
+  "preview.redact.scan_hint": {
+    "zh-CN": "离线检测手机号、Email、账号、Token 与 IP 并批量打码。",
+    "en": "Detect phone numbers, emails, IDs, cards, API keys, and IP addresses offline."
+  },
+  "preview.redact.none": {
+    "zh-CN": "未检测到常见隐私信息。",
+    "en": "No common sensitive information detected."
+  },
+  "preview.redact.found": {
+    "zh-CN": "检测到 {count} 项隐私内容",
+    "en": "Detected {count} sensitive item(s)"
+  },
+  "preview.redact.select_all": {
+    "zh-CN": "全选",
+    "en": "Select all"
+  },
+  "preview.redact.select_none": {
+    "zh-CN": "取消全选",
+    "en": "Select none"
+  },
+  "preview.redact.style_mosaic": {
+    "zh-CN": "马赛克",
+    "en": "Mosaic"
+  },
+  "preview.redact.style_blur": {
+    "zh-CN": "模糊",
+    "en": "Blur"
+  },
+  "preview.redact.apply": {
+    "zh-CN": "一键打码（{count}）",
+    "en": "Redact ({count})"
+  },
+  "preview.redact.applied": {
+    "zh-CN": "已生成 {count} 处隐私打码标注，可按撤销一键还原。",
+    "en": "Added {count} redaction annotation(s); undo reverts them in one step."
+  },
+  "preview.redact.kind.phone": {
+    "zh-CN": "手机号",
+    "en": "Phone"
+  },
+  "preview.redact.kind.email": {
+    "zh-CN": "Email",
+    "en": "Email"
+  },
+  "preview.redact.kind.id_card": {
+    "zh-CN": "ID 号",
+    "en": "ID"
+  },
+  "preview.redact.kind.bank_card": {
+    "zh-CN": "账号",
+    "en": "Card"
+  },
+  "preview.redact.kind.api_key": {
+    "zh-CN": "Token",
+    "en": "API Key"
+  },
+  "preview.redact.kind.ipv4": {
+    "zh-CN": "IP",
+    "en": "IPv4"
+  },
+  "toast.open_ocr_inspector": {
+    "zh-CN": "查看检视器",
+    "en": "Open inspector"
+  },
+  "toast.direct_ocr_copied": {
+    "zh-CN": "已复制识别文字：{excerpt}",
+    "en": "Copied OCR text: {excerpt}"
+  },
+  "preview.qr_panel.kind.wifi": {
+    "zh-CN": "Wi-Fi",
+    "en": "Wi-Fi"
+  },
+  "preview.qr_panel.kind.mailto": {
+    "zh-CN": "Email",
+    "en": "Email"
+  },
+  "preview.qr_panel.kind.tel": {
+    "zh-CN": "号码",
+    "en": "Phone"
+  },
+  "preview.qr_panel.kind.contact": {
+    "zh-CN": "联系",
+    "en": "Contact"
+  },
+  "preview.qr_panel.kind.url": {
+    "zh-CN": "URL",
+    "en": "URL"
+  },
+  "preview.qr_panel.kind.text": {
+    "zh-CN": "文本",
+    "en": "Text"
+  },
+  "preview.qr_panel.field.ssid": {
+    "zh-CN": "Wi-Fi 名",
+    "en": "SSID"
+  },
+  "preview.qr_panel.field.password": {
+    "zh-CN": "接入码",
+    "en": "Password"
+  },
+  "preview.qr_panel.field.auth": {
+    "zh-CN": "类型",
+    "en": "Auth"
+  },
+  "preview.qr_panel.field.email": {
+    "zh-CN": "Email",
+    "en": "Email"
+  },
+  "preview.qr_panel.field.subject": {
+    "zh-CN": "主题",
+    "en": "Subject"
+  },
+  "preview.qr_panel.field.body": {
+    "zh-CN": "内容",
+    "en": "Body"
+  },
+  "preview.qr_panel.field.phone": {
+    "zh-CN": "号码",
+    "en": "Phone"
+  },
+  "preview.qr_panel.field.name": {
+    "zh-CN": "名字",
+    "en": "Name"
+  },
+  "preview.qr_panel.field.org": {
+    "zh-CN": "单位",
+    "en": "Org"
+  },
+  "preview.qr_panel.field.url": {
+    "zh-CN": "URL",
+    "en": "URL"
+  },
+  "history.batch.export": {
+    "zh-CN": "批量导出",
+    "en": "Export selected"
+  },
+  "history.batch.pin": {
+    "zh-CN": "批量贴图",
+    "en": "Pin selected"
+  },
+  "history.batch.export_dialog_title": {
+    "zh-CN": "选择批量导出目录",
+    "en": "Choose export directory"
+  },
+  "history.batch.exported": {
+    "zh-CN": "已导出 {count} 张截图到目标目录。",
+    "en": "Exported {count} capture(s) to the target directory."
+  },
+  "history.batch.pin_capped": {
+    "zh-CN": "受贴图上限（{max}）限制，已贴出 {pinned}/{total} 张。",
+    "en": "Pinned {pinned} of {total} due to the {max}-pin limit."
+  },
+  "history.cleanup_orphans_short": {
+    "zh-CN": "清理无效文件（{count}）",
+    "en": "Clean up ({count})"
+  },
+  "history.cleanup_orphans_none": {
+    "zh-CN": "历史目录没有可清理的无效缓存文件。",
+    "en": "No orphaned cache files to clean up."
+  },
+  "history.cleanup_orphans_done": {
+    "zh-CN": "已清理 {count} 个无效缓存文件，清除 {size}。",
+    "en": "Cleaned {count} orphaned file(s), freed {size}."
+  },
+  "history.detail.open_file": {
+    "zh-CN": "打开文件",
+    "en": "Open file"
+  },
+  "history.detail.reveal_file": {
+    "zh-CN": "显示所在目录",
+    "en": "Reveal in folder"
+  },
+  "history.detail.file_size": {
+    "zh-CN": "文件体积",
+    "en": "File size"
+  },
+  "history.detail.ocr_excerpt": {
+    "zh-CN": "图内文字索引",
+    "en": "Indexed text"
+  },
+  "history.favorite_protected": {
+    "zh-CN": "收藏保留，不会被上限自动清理",
+    "en": "Starred · protected from auto-eviction"
+  },
+  "history.ocr_index_rebuild_started": {
+    "zh-CN": "已开始在后台为 {count} 条历史重建本地文字索引。",
+    "en": "Queued local text indexing for {count} history item(s)."
+  },
+  "history.ocr_index_rebuilt": {
+    "zh-CN": "历史本地文字索引已完成更新。",
+    "en": "Local history text index updated."
+  },
+  "history.ocr_index_cleared": {
+    "zh-CN": "已清空历史本地文字索引。",
+    "en": "Cleared local history text index."
+  },
+  "error.pin.limit_reached": {
+    "zh-CN": "已达到同时贴图数量上限，请先关闭部分贴图。",
+    "en": "Maximum active pin limit reached. Close a pin first."
+  },
+  "settings.capture.direct_ocr_mode_label": {
+    "zh-CN": "直接取字完成后",
+    "en": "After direct OCR"
+  },
+  "settings.capture.direct_ocr_mode_hint": {
+    "zh-CN": "选择直接区域取字是打开预览检视器，还是静默识别并自动复制全文。",
+    "en": "Choose whether direct region OCR opens the preview inspector or silently copies text."
+  },
+  "settings.capture.direct_ocr_mode.preview": {
+    "zh-CN": "打开预览检视器",
+    "en": "Open inspector"
+  },
+  "settings.capture.direct_ocr_mode.silent_copy": {
+    "zh-CN": "静默识别并复制",
+    "en": "Silent copy"
+  },
+  "settings.annotation_defaults.number_start_label": {
+    "zh-CN": "默认序号起点",
+    "en": "Default starting number"
+  },
+  "settings.annotation_defaults.number_start_hint": {
+    "zh-CN": "设置序号标注的默认起始编号（1–999）。",
+    "en": "Starting value for step number badges (1–999)."
+  },
+  "settings.annotation_defaults.number_start_error": {
+    "zh-CN": "请输入 1 到 999 之间的整数。",
+    "en": "Enter a whole number between 1 and 999."
+  },
+  "settings.history.ocr_index_label": {
+    "zh-CN": "建立本地文字索引",
+    "en": "Index text in history"
+  },
+  "settings.history.ocr_index_hint": {
+    "zh-CN": "完全离线在后台提取历史截图文字，支持在历史搜索框直接搜图内文字。",
+    "en": "Extract text offline while idle so history search matches text inside captures."
+  },
+  "settings.history.storage_label": {
+    "zh-CN": "空间与索引管理",
+    "en": "Storage & text index"
+  },
+  "settings.history.storage_hint": {
+    "zh-CN": "查看历史目录占用，清理失效缓存文件或重建本地文字索引。",
+    "en": "Inspect disk usage, clean orphaned files, or rebuild the offline text index."
+  },
+  "settings.history.storage_summary": {
+    "zh-CN": "占用 {size} · {count} 条 · 已索引 {indexed} 条",
+    "en": "{size} used · {count} items · {indexed} indexed"
+  },
+  "settings.history.cleanup_orphans": {
+    "zh-CN": "清理失效缓存",
+    "en": "Clean orphaned files"
+  },
+  "settings.history.rebuild_ocr": {
+    "zh-CN": "补建文字索引",
+    "en": "Rebuild text index"
+  },
+  "settings.history.clear_ocr": {
+    "zh-CN": "清空文字索引",
+    "en": "Clear text index"
+  },
+  "settings.config.title": {
+    "zh-CN": "配置导出与重置",
+    "en": "Configuration backup & reset"
+  },
+  "settings.config.transfer_label": {
+    "zh-CN": "导出与导入设置",
+    "en": "Export & import settings"
+  },
+  "settings.config.hint": {
+    "zh-CN": "导出为 JSON 文件用于跨设备同步，导入时会检查格式与版本。",
+    "en": "Export settings as JSON for migration; imports validate format and version."
+  },
+  "settings.config.export_button": {
+    "zh-CN": "导出设置",
+    "en": "Export settings"
+  },
+  "settings.config.import_button": {
+    "zh-CN": "导入设置",
+    "en": "Import settings"
+  },
+  "settings.config.export_dialog_title": {
+    "zh-CN": "导出 Cropmark 设置",
+    "en": "Export Cropmark settings"
+  },
+  "settings.config.import_dialog_title": {
+    "zh-CN": "导入 Cropmark 设置",
+    "en": "Import Cropmark settings"
+  },
+  "settings.config.import_done": {
+    "zh-CN": "设置已导入并立即生效。",
+    "en": "Settings imported and applied."
+  },
+  "settings.config.import_invalid": {
+    "zh-CN": "配置文件格式无效或已损坏，未覆盖当前设置。",
+    "en": "Invalid or corrupted settings file; current settings were kept."
+  },
+  "settings.config.import_unsupported_version": {
+    "zh-CN": "配置文件版本（v{version}）高于当前支持版本（v{supported}），未覆盖当前设置。",
+    "en": "Settings file version (v{version}) is newer than supported (v{supported}); current settings were kept."
+  },
+  "settings.config.reset_label": {
+    "zh-CN": "恢复默认设置",
+    "en": "Restore default settings"
+  },
+  "settings.config.reset_hint": {
+    "zh-CN": "将全部设置与快捷键恢复为初始默认值，不影响已保存的历史截图。",
+    "en": "Reset all preferences and shortcuts to defaults without deleting history."
+  },
+  "settings.config.reset_button": {
+    "zh-CN": "恢复默认",
+    "en": "Restore defaults"
+  },
+  "settings.config.reset_confirm": {
+    "zh-CN": "确认恢复默认",
+    "en": "Confirm reset"
+  },
+  "settings.config.reset_done": {
+    "zh-CN": "已恢复全部默认设置。",
+    "en": "Restored all settings to defaults."
   }
 }

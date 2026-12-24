@@ -140,7 +140,451 @@ pub fn is_accepted_copy(contents: &[String], requested: &str) -> bool {
     accepted_copy(contents, requested).is_ok()
 }
 
-/// 复制校验(纯逻辑):请求文本必须精确出现在本次识别结果里，或是多条识别结果按 `\n` 拼接的全文；空串拒绝。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrField {
+    pub label_key: &'static str,
+    pub value: String,
+    pub primary_copy: bool,
+}
+
+/// 二维码结构化载荷（纯本地解析，绝不自动跳转或联网）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum QrStructured {
+    Wifi {
+        ssid: String,
+        password: String,
+        auth: String,
+        hidden: bool,
+    },
+    Mailto {
+        address: String,
+        subject: Option<String>,
+        body: Option<String>,
+    },
+    Tel {
+        number: String,
+    },
+    Contact {
+        name: Option<String>,
+        phone: Option<String>,
+        email: Option<String>,
+        org: Option<String>,
+        url: Option<String>,
+    },
+    Url {
+        url: String,
+    },
+    Text,
+}
+
+impl QrStructured {
+    pub fn kind_label_key(&self) -> &'static str {
+        match self {
+            Self::Wifi { .. } => "preview.qr_panel.kind.wifi",
+            Self::Mailto { .. } => "preview.qr_panel.kind.mailto",
+            Self::Tel { .. } => "preview.qr_panel.kind.tel",
+            Self::Contact { .. } => "preview.qr_panel.kind.contact",
+            Self::Url { .. } => "preview.qr_panel.kind.url",
+            Self::Text => "preview.qr_panel.kind.text",
+        }
+    }
+
+    /// 可供用户显式点击一键复制的关键结构化字段列表。
+    pub fn copyable_fields(&self) -> Vec<QrField> {
+        let mut fields = Vec::new();
+        match self {
+            Self::Wifi {
+                ssid,
+                password,
+                auth,
+                ..
+            } => {
+                if !ssid.is_empty() {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.ssid",
+                        value: ssid.clone(),
+                        primary_copy: false,
+                    });
+                }
+                if !password.is_empty() {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.password",
+                        value: password.clone(),
+                        primary_copy: true,
+                    });
+                }
+                if !auth.is_empty() {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.auth",
+                        value: auth.clone(),
+                        primary_copy: false,
+                    });
+                }
+            }
+            Self::Mailto {
+                address,
+                subject,
+                body,
+            } => {
+                if !address.is_empty() {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.email",
+                        value: address.clone(),
+                        primary_copy: true,
+                    });
+                }
+                if let Some(sub) = subject.as_ref().filter(|s| !s.is_empty()) {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.subject",
+                        value: sub.clone(),
+                        primary_copy: false,
+                    });
+                }
+                if let Some(b) = body.as_ref().filter(|s| !s.is_empty()) {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.body",
+                        value: b.clone(),
+                        primary_copy: false,
+                    });
+                }
+            }
+            Self::Tel { number } => {
+                if !number.is_empty() {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.phone",
+                        value: number.clone(),
+                        primary_copy: true,
+                    });
+                }
+            }
+            Self::Contact {
+                name,
+                phone,
+                email,
+                org,
+                url,
+            } => {
+                if let Some(v) = name.as_ref().filter(|s| !s.is_empty()) {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.name",
+                        value: v.clone(),
+                        primary_copy: false,
+                    });
+                }
+                if let Some(v) = phone.as_ref().filter(|s| !s.is_empty()) {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.phone",
+                        value: v.clone(),
+                        primary_copy: true,
+                    });
+                }
+                if let Some(v) = email.as_ref().filter(|s| !s.is_empty()) {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.email",
+                        value: v.clone(),
+                        primary_copy: false,
+                    });
+                }
+                if let Some(v) = org.as_ref().filter(|s| !s.is_empty()) {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.org",
+                        value: v.clone(),
+                        primary_copy: false,
+                    });
+                }
+                if let Some(v) = url.as_ref().filter(|s| !s.is_empty()) {
+                    fields.push(QrField {
+                        label_key: "preview.qr_panel.field.url",
+                        value: v.clone(),
+                        primary_copy: false,
+                    });
+                }
+            }
+            Self::Url { .. } | Self::Text => {}
+        }
+        fields
+    }
+}
+
+/// 纯本地解析二维码结构化载荷（WIFI / mailto / tel / vCard / MECARD / http(s) URL）。
+pub fn parse_structured(raw: &str) -> QrStructured {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return QrStructured::Text;
+    }
+    if let Some(wifi) = parse_wifi(trimmed) {
+        return wifi;
+    }
+    if let Some(mailto) = parse_mailto(trimmed) {
+        return mailto;
+    }
+    if let Some(tel) = parse_tel(trimmed) {
+        return tel;
+    }
+    if let Some(contact) = parse_vcard(trimmed).or_else(|| parse_mecard(trimmed)) {
+        return contact;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return QrStructured::Url {
+            url: trimmed.to_string(),
+        };
+    }
+    QrStructured::Text
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if text.len() >= prefix.len()
+        && text.is_char_boundary(prefix.len())
+        && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// 解析 `WIFI:T:WPA;S:OfficeNet;P:Secret123;H:true;;`，支持 `\;` `\:` `\\` `\,` 转义。
+fn parse_wifi(text: &str) -> Option<QrStructured> {
+    let rest = strip_prefix_ci(text, "WIFI:")?;
+    let mut ssid = String::new();
+    let mut password = String::new();
+    let mut auth = String::new();
+    let mut hidden = false;
+    for part in split_escaped(rest, ';') {
+        if part.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = split_key_value_escaped(&part, ':') else {
+            continue;
+        };
+        match key.to_ascii_uppercase().as_str() {
+            "S" => ssid = val,
+            "P" => password = val,
+            "T" => auth = val,
+            "H" => hidden = val.eq_ignore_ascii_case("true") || val == "1",
+            _ => {}
+        }
+    }
+    if ssid.is_empty() && password.is_empty() && auth.is_empty() {
+        return None;
+    }
+    Some(QrStructured::Wifi {
+        ssid,
+        password,
+        auth,
+        hidden,
+    })
+}
+
+fn parse_mailto(text: &str) -> Option<QrStructured> {
+    let rest = strip_prefix_ci(text, "mailto:")?;
+    let (addr, query) = match rest.split_once('?') {
+        Some((a, q)) => (a.trim(), Some(q)),
+        None => (rest.trim(), None),
+    };
+    if addr.is_empty() {
+        return None;
+    }
+    let mut subject = None;
+    let mut body = None;
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let decoded = percent_decode(v);
+                if k.eq_ignore_ascii_case("subject") && !decoded.is_empty() {
+                    subject = Some(decoded);
+                } else if k.eq_ignore_ascii_case("body") && !decoded.is_empty() {
+                    body = Some(decoded);
+                }
+            }
+        }
+    }
+    Some(QrStructured::Mailto {
+        address: percent_decode(addr),
+        subject,
+        body,
+    })
+}
+
+fn parse_tel(text: &str) -> Option<QrStructured> {
+    let rest = strip_prefix_ci(text, "tel:")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(QrStructured::Tel {
+        number: rest.to_string(),
+    })
+}
+
+fn parse_vcard(text: &str) -> Option<QrStructured> {
+    let upper_head: String = text.chars().take(16).collect::<String>().to_ascii_uppercase();
+    if !upper_head.starts_with("BEGIN:VCARD") {
+        return None;
+    }
+    let mut name = None;
+    let mut fallback_n = None;
+    let mut phone = None;
+    let mut email = None;
+    let mut org = None;
+    let mut url = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        let Some((left, value)) = line.split_once(':') else {
+            continue;
+        };
+        let prop = left.split(';').next().unwrap_or("").to_ascii_uppercase();
+        let val = value.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match prop.as_str() {
+            "FN" if name.is_none() => name = Some(val.to_string()),
+            "N" if fallback_n.is_none() => {
+                let parts: Vec<&str> = val.split(';').filter(|p| !p.trim().is_empty()).collect();
+                if !parts.is_empty() {
+                    fallback_n = Some(parts.join(" "));
+                }
+            }
+            "TEL" if phone.is_none() => phone = Some(val.to_string()),
+            "EMAIL" if email.is_none() => email = Some(val.to_string()),
+            "ORG" if org.is_none() => org = Some(val.replace(';', " ").trim().to_string()),
+            "URL" if url.is_none() => url = Some(val.to_string()),
+            _ => {}
+        }
+    }
+    let name = name.or(fallback_n);
+    if name.is_none() && phone.is_none() && email.is_none() && org.is_none() {
+        return None;
+    }
+    Some(QrStructured::Contact {
+        name,
+        phone,
+        email,
+        org,
+        url,
+    })
+}
+
+fn parse_mecard(text: &str) -> Option<QrStructured> {
+    let rest = strip_prefix_ci(text, "MECARD:")?;
+    let mut name = None;
+    let mut phone = None;
+    let mut email = None;
+    let mut org = None;
+    let mut url = None;
+    for part in split_escaped(rest, ';') {
+        if part.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = split_key_value_escaped(&part, ':') else {
+            continue;
+        };
+        let val = val.trim().to_string();
+        if val.is_empty() {
+            continue;
+        }
+        match key.to_ascii_uppercase().as_str() {
+            "N" if name.is_none() => name = Some(val),
+            "TEL" if phone.is_none() => phone = Some(val),
+            "EMAIL" if email.is_none() => email = Some(val),
+            "ORG" if org.is_none() => org = Some(val),
+            "URL" if url.is_none() => url = Some(val),
+            _ => {}
+        }
+    }
+    if name.is_none() && phone.is_none() && email.is_none() && org.is_none() {
+        return None;
+    }
+    Some(QrStructured::Contact {
+        name,
+        phone,
+        email,
+        org,
+        url,
+    })
+}
+
+fn split_escaped(input: &str, delim: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for ch in input.chars() {
+        if escaped {
+            cur.push('\\');
+            cur.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == delim {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    if escaped {
+        cur.push('\\');
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn split_key_value_escaped(input: &str, sep: char) -> Option<(String, String)> {
+    let (k, v) = input.split_once(sep)?;
+    Some((k.trim().to_string(), unescape_qr_field(v)))
+}
+
+fn unescape_qr_field(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 复制校验(纯逻辑):请求文本必须精确出现在本次识别结果里，或是多条识别结果按 `\n` 拼接的全文，
+/// 或是本次结果中解析出的结构化关键字段值（如 WiFi 密码、邮箱、电话）；空串拒绝。
 fn accepted_copy(contents: &[String], requested: &str) -> Result<String, QrError> {
     if requested.is_empty() || contents.is_empty() {
         return Err(QrError::NoResult);
@@ -157,12 +601,21 @@ fn accepted_copy(contents: &[String], requested: &str) -> Result<String, QrError
             return Ok(joined);
         }
     }
+    for content in contents {
+        let parsed = parse_structured(content);
+        if parsed
+            .copyable_fields()
+            .into_iter()
+            .any(|field| field.value == requested)
+        {
+            return Ok(requested.to_string());
+        }
+    }
     Err(QrError::NoResult)
 }
 
-/// 对整帧做灰度化与二维码检测、解码。检测到码但解码失败不视为整体失败:
-/// 只要有一枚可解码就返回;一枚都没有(含无法解码)按「没有二维码」说明。
-/// 每枚码带上 `Grid::bounds` 的轴对齐外接矩形,供面板避开码身;复制不使用矩形。
+/// 对整帧做灰度化与二维码检测、解码。常规亮度解码为空时自动执行反色（及低对比度拉伸反色）
+/// 回退识别，支持深色背景上的浅色二维码；每枚码带上轴对齐外接矩形。
 pub fn decode_frame(frame: &crate::capture::buffer::Frame) -> Result<Vec<QrCode>, QrError> {
     let width = frame.width as usize;
     let height = frame.height as usize;
@@ -173,10 +626,71 @@ pub fn decode_frame(frame: &crate::capture::buffer::Frame) -> Result<Vec<QrCode>
         return Err(QrError::Failed);
     }
     let rgba = &frame.rgba;
-    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| {
+    // 1) 常规灰度解码
+    let codes = decode_with_luma(width, height, frame.width as i32, frame.height as i32, |x, y| {
         let index = (y * width + x) * 4;
         luma(rgba[index], rgba[index + 1], rgba[index + 2])
     });
+    if !codes.is_empty() {
+        return Ok(codes);
+    }
+
+    // 2) 反色回退解码（支持深底浅码二维码）
+    let inverted = decode_with_luma(
+        width,
+        height,
+        frame.width as i32,
+        frame.height as i32,
+        |x, y| {
+            let index = (y * width + x) * 4;
+            255u8.saturating_sub(luma(rgba[index], rgba[index + 1], rgba[index + 2]))
+        },
+    );
+    if !inverted.is_empty() {
+        return Ok(inverted);
+    }
+
+    // 3) 对比度拉伸反色回退（深灰底淡灰码等低对比度深色场景）
+    let mut min_l = 255u8;
+    let mut max_l = 0u8;
+    let step = (width * height / 16_384).max(1);
+    for px_idx in (0..width * height).step_by(step) {
+        let base = px_idx * 4;
+        let l = luma(rgba[base], rgba[base + 1], rgba[base + 2]);
+        min_l = min_l.min(l);
+        max_l = max_l.max(l);
+    }
+    let span = max_l.saturating_sub(min_l);
+    if (12..220).contains(&span) {
+        let span_u32 = u32::from(span);
+        let stretched = decode_with_luma(
+            width,
+            height,
+            frame.width as i32,
+            frame.height as i32,
+            |x, y| {
+                let index = (y * width + x) * 4;
+                let l = luma(rgba[index], rgba[index + 1], rgba[index + 2]);
+                let norm = (u32::from(l.saturating_sub(min_l)) * 255 / span_u32).min(255) as u8;
+                255u8.saturating_sub(norm)
+            },
+        );
+        if !stretched.is_empty() {
+            return Ok(stretched);
+        }
+    }
+
+    Err(QrError::NoCode)
+}
+
+fn decode_with_luma(
+    width: usize,
+    height: usize,
+    frame_w: i32,
+    frame_h: i32,
+    luma_fn: impl Fn(usize, usize) -> u8,
+) -> Vec<QrCode> {
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(width, height, luma_fn);
     let mut codes = Vec::new();
     let mut grids = prepared.detect_grids();
     for grid in grids.iter_mut() {
@@ -187,7 +701,7 @@ pub fn decode_frame(frame: &crate::capture::buffer::Frame) -> Result<Vec<QrCode>
             continue;
         }
         let (x, y, bounds_width, bounds_height) =
-            axis_aligned_bounds(grid.bounds, frame.width as i32, frame.height as i32);
+            axis_aligned_bounds(grid.bounds, frame_w, frame_h);
         codes.push(QrCode {
             text,
             x,
@@ -196,11 +710,7 @@ pub fn decode_frame(frame: &crate::capture::buffer::Frame) -> Result<Vec<QrCode>
             height: bounds_height,
         });
     }
-    if codes.is_empty() {
-        Err(QrError::NoCode)
-    } else {
-        Ok(codes)
-    }
+    codes
 }
 
 /// 四角点的轴对齐外接矩形,并钳进帧内。点序是 rqrr 的
@@ -392,5 +902,80 @@ mod tests {
         assert!(runtime.lock().last.is_some());
         runtime.clear_last();
         assert!(runtime.lock().last.is_none());
+    }
+
+    #[test]
+    fn decode_inverted_light_on_dark_qr_succeeds() {
+        let mut frame = qr_frame("WIFI:T:WPA;S:OfficeNet;P:Secret123;;", 4);
+        for px in frame.rgba.chunks_exact_mut(4) {
+            px[0] = 255 - px[0];
+            px[1] = 255 - px[1];
+            px[2] = 255 - px[2];
+        }
+        let codes = decode_frame(&frame).expect("inverted light-on-dark qr decodes");
+        assert_eq!(codes.len(), 1);
+        assert_eq!(codes[0].text, "WIFI:T:WPA;S:OfficeNet;P:Secret123;;");
+    }
+
+    #[test]
+    fn structured_qr_parses_wifi_mailto_tel_vcard_and_mecard() {
+        let wifi = parse_structured("WIFI:T:WPA;S:Office\\;Net;P:Secret123;H:true;;");
+        assert_eq!(
+            wifi,
+            QrStructured::Wifi {
+                ssid: "Office;Net".into(),
+                password: "Secret123".into(),
+                auth: "WPA".into(),
+                hidden: true,
+            }
+        );
+        let contents = vec!["WIFI:T:WPA;S:Office\\;Net;P:Secret123;H:true;;".to_string()];
+        assert_eq!(accepted_copy(&contents, "Secret123"), Ok("Secret123".into()));
+        assert_eq!(accepted_copy(&contents, "Office;Net"), Ok("Office;Net".into()));
+        assert_eq!(accepted_copy(&contents, "WrongPass"), Err(QrError::NoResult));
+
+        let mailto = parse_structured("mailto:alice@example.com?subject=Hello%20World&body=Hi");
+        assert_eq!(
+            mailto,
+            QrStructured::Mailto {
+                address: "alice@example.com".into(),
+                subject: Some("Hello World".into()),
+                body: Some("Hi".into()),
+            }
+        );
+
+        let tel = parse_structured("tel:+8613800138000");
+        assert_eq!(
+            tel,
+            QrStructured::Tel {
+                number: "+8613800138000".into(),
+            }
+        );
+
+        let vcard = parse_structured(
+            "BEGIN:VCARD\nVERSION:3.0\nFN:Alice Chen\nTEL;TYPE=CELL:13800138000\nEMAIL:alice@example.com\nORG:Cropmark\nEND:VCARD",
+        );
+        assert_eq!(
+            vcard,
+            QrStructured::Contact {
+                name: Some("Alice Chen".into()),
+                phone: Some("13800138000".into()),
+                email: Some("alice@example.com".into()),
+                org: Some("Cropmark".into()),
+                url: None,
+            }
+        );
+
+        let mecard = parse_structured("MECARD:N:Bob;TEL:555-1234;EMAIL:bob@example.com;;");
+        assert_eq!(
+            mecard,
+            QrStructured::Contact {
+                name: Some("Bob".into()),
+                phone: Some("555-1234".into()),
+                email: Some("bob@example.com".into()),
+                org: None,
+                url: None,
+            }
+        );
     }
 }

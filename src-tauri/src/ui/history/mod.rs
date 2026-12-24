@@ -106,7 +106,11 @@ pub enum HistoryCommand {
     DragOut { id: String },
     Save { id: String },
     QuickSave { id: String },
+    OpenFile { id: String },
+    RevealFile { id: String },
     Pin { id: String },
+    PinBatch { ids: Vec<String> },
+    ExportBatch { ids: Vec<String> },
     Reedit { id: String },
     Ocr { id: String },
     Qr { id: String },
@@ -115,6 +119,9 @@ pub enum HistoryCommand {
     SetNote { id: String, note: String },
     Delete { id: String },
     DeleteBatch { ids: Vec<String> },
+    CleanupOrphans,
+    RebuildOcrIndex,
+    ClearOcrIndex,
     Clear,
     Undo,
 }
@@ -316,7 +323,10 @@ enum IoRequest {
 }
 
 enum IoResponse {
-    Loaded(Box<HistoryListPayload>),
+    Loaded {
+        payload: Box<HistoryListPayload>,
+        stats: history::HistoryDiskStats,
+    },
     Thumb {
         id: String,
         frame: Result<CaptureFrame, String>,
@@ -365,8 +375,12 @@ impl IoService {
                         IoRequest::Load { dir, limit } => {
                             let _ = history::prune_to_limit(&dir, limit);
                             let payload = history::list_payload(&dir);
+                            let stats = history::disk_usage(&dir);
                             if response_tx
-                                .send(IoResponse::Loaded(Box::new(payload)))
+                                .send(IoResponse::Loaded {
+                                    payload: Box::new(payload),
+                                    stats,
+                                })
                                 .is_err()
                             {
                                 break;
@@ -456,7 +470,7 @@ impl IoService {
         let mut responses = Vec::new();
         while let Ok(response) = self.responses.try_recv() {
             match &response {
-                IoResponse::Loaded(_) => self.loading = false,
+                IoResponse::Loaded { .. } => self.loading = false,
                 IoResponse::Thumb { id, .. } => {
                     self.requested_thumbs.remove(id);
                 }
@@ -476,6 +490,7 @@ impl IoService {
 /// 都只存在于视图里，不写回索引。
 pub struct HistoryView {
     pub entries: Vec<HistoryEntryView>,
+    pub disk_stats: history::HistoryDiskStats,
     pub notice: Option<String>,
     pub pending_undo: Option<PendingUndoPayload>,
     pub time_range: TimeRange,
@@ -529,6 +544,7 @@ impl HistoryView {
         let io = IoService::start_with_waker(Arc::clone(&io_waker));
         let mut view = Self {
             entries: Vec::new(),
+            disk_stats: history::HistoryDiskStats::default(),
             notice: None,
             pending_undo: None,
             time_range: TimeRange::All,
@@ -571,7 +587,9 @@ impl HistoryView {
         // 线程创建失败（极端资源不足）时退化为同步加载，窗口仍可用。
         if view.io.is_none() {
             view.loading = true;
+            let stats = history::disk_usage(&view.dir);
             view.apply_payload(history::list_payload(&view.dir));
+            view.disk_stats = stats;
         }
         view
     }
@@ -580,6 +598,7 @@ impl HistoryView {
     pub fn from_payload(payload: HistoryListPayload, limit: u32) -> Self {
         let mut view = Self {
             entries: Vec::new(),
+            disk_stats: history::HistoryDiskStats::default(),
             notice: None,
             pending_undo: None,
             time_range: TimeRange::All,
@@ -649,6 +668,16 @@ impl HistoryView {
     pub fn apply_payload(&mut self, payload: HistoryListPayload) {
         self.entries = payload.entries;
         self.entries_version = self.entries_version.wrapping_add(1);
+        let entry_bytes: u64 = self
+            .entries
+            .iter()
+            .filter_map(|e| e.file_size)
+            .sum();
+        self.disk_stats.entry_count = self.entries.len();
+        self.disk_stats.indexed_count = self.entries.iter().filter(|e| e.ocr_indexed).count();
+        if self.disk_stats.total_bytes == 0 || self.entries.is_empty() {
+            self.disk_stats.total_bytes = entry_bytes;
+        }
         let current: HashSet<_> = self.entries.iter().map(|entry| entry.id.as_str()).collect();
         self.thumbs.retain_ids(&current);
         self.requested_thumb_ids
@@ -693,6 +722,13 @@ impl HistoryView {
             self.dirty = true;
         } else if !self.dir.as_os_str().is_empty() {
             self.apply_payload(history::list_payload(&self.dir));
+        }
+    }
+
+    pub fn set_disk_stats(&mut self, stats: history::HistoryDiskStats) {
+        if self.disk_stats != stats {
+            self.disk_stats = stats;
+            self.dirty = true;
         }
     }
 
@@ -848,7 +884,10 @@ impl HistoryView {
         }
         for response in responses {
             match response {
-                IoResponse::Loaded(payload) => self.apply_payload(*payload),
+                IoResponse::Loaded { payload, stats } => {
+                    self.apply_payload(*payload);
+                    self.disk_stats = stats;
+                }
                 IoResponse::Thumb { id, frame } => {
                     if !self.entries.iter().any(|entry| entry.id == id) {
                         continue;
@@ -1116,12 +1155,17 @@ fn normalize_note(value: &str) -> String {
     cleaned.trim().to_string()
 }
 
-/// R7: 扩展搜索覆盖备注文本、采集模式（中英文/token）、尺寸（WxH）与日期（YYYY-MM-DD/YYYY/MM/DD/本地标签）。
+/// R6/R7: 扩展搜索覆盖备注文本、离线 OCR 全文索引、采集模式（中英文/token）、尺寸（WxH）与日期。
 fn entry_matches(entry: &HistoryEntryView, terms: &[&str], now: u64) -> bool {
     if terms.is_empty() {
         return true;
     }
     let note_lower = entry.note.to_lowercase();
+    let ocr_lower = entry
+        .ocr_text
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
     let mode_token = entry.mode.as_deref().unwrap_or_default().to_lowercase();
     let mode_label = entry
         .mode
@@ -1140,6 +1184,7 @@ fn entry_matches(entry: &HistoryEntryView, terms: &[&str], now: u64) -> bool {
 
     terms.iter().all(|&needle| {
         note_lower.contains(needle)
+            || ocr_lower.contains(needle)
             || mode_token.contains(needle)
             || mode_label.contains(needle)
             || dims_x.contains(needle)
@@ -1149,6 +1194,48 @@ fn entry_matches(entry: &HistoryEntryView, terms: &[&str], now: u64) -> bool {
             || label_lower.contains(needle)
             || title_lower.contains(needle)
     })
+}
+
+/// 在历史条目的离线 OCR 索引文本中提取命中关键词附近的高亮摘要片段（R6）。
+pub fn ocr_match_snippet(ocr_text: &str, query: &str) -> Option<String> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if terms.is_empty() || ocr_text.trim().is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = ocr_text.chars().collect();
+    let lower_chars: Vec<char> = chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let mut best_pos: Option<usize> = None;
+    for term in &terms {
+        let needle: Vec<char> = term.chars().collect();
+        if needle.is_empty() || needle.len() > lower_chars.len() {
+            continue;
+        }
+        if let Some(pos) = lower_chars
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+        {
+            best_pos = Some(best_pos.map_or(pos, |cur| cur.min(pos)));
+        }
+    }
+    let hit_char = best_pos?;
+    let start = hit_char.saturating_sub(14);
+    let end = (hit_char + 36).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    Some(out)
 }
 
 fn mode_label_key(mode: &str) -> Option<&'static str> {
@@ -1464,7 +1551,7 @@ fn content(
 ) {
     let palette = Palette::from_ui(ui);
 
-    toolbar(ui, view, embedded, close);
+    toolbar(ui, view, embedded, commands, close);
     filter_pills(ui, view);
     // 筛选交互可能改动了条件，再次确保缓存同步。
     view.ensure_filtered_cache(now);
@@ -1647,6 +1734,12 @@ fn batch_bar(ui: &mut Ui, view: &mut HistoryView, commands: &mut Vec<HistoryComm
                         favorite: !all_fav,
                     });
                 }
+                if design::action(ui, "export", &i18n::t("history.batch.export"), false).clicked() {
+                    commands.push(HistoryCommand::ExportBatch { ids: ids.clone() });
+                }
+                if design::action(ui, "pin", &i18n::t("history.batch.pin"), false).clicked() {
+                    commands.push(HistoryCommand::PinBatch { ids: ids.clone() });
+                }
                 if ui
                     .add(
                         egui::Button::new(
@@ -1730,7 +1823,13 @@ fn empty_state(ui: &mut Ui, view: &mut HistoryView) {
     });
 }
 
-fn toolbar(ui: &mut Ui, view: &mut HistoryView, embedded: bool, close: &mut bool) {
+fn toolbar(
+    ui: &mut Ui,
+    view: &mut HistoryView,
+    embedded: bool,
+    commands: &mut Vec<HistoryCommand>,
+    close: &mut bool,
+) {
     let palette = Palette::from_ui(ui);
     let visible_count = view.filtered_cache.indices.len();
     let count = if view.tools_enabled && view.filters_active() {
@@ -1775,6 +1874,23 @@ fn toolbar(ui: &mut Ui, view: &mut HistoryView, embedded: bool, close: &mut bool
         );
         ui.add_space(4.0);
         design::status_badge(ui, &count, BadgeTone::Neutral);
+        if view.disk_stats.total_bytes > 0 {
+            design::status_badge(
+                ui,
+                &crate::updates::format_bytes(view.disk_stats.total_bytes),
+                BadgeTone::Neutral,
+            );
+        }
+        if view.disk_stats.orphan_files > 0
+            && ui
+                .small_button(i18n::tp(
+                    "history.cleanup_orphans_short",
+                    &[("count", &view.disk_stats.orphan_files.to_string())],
+                ))
+                .clicked()
+        {
+            commands.push(HistoryCommand::CleanupOrphans);
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !embedded
@@ -2496,6 +2612,14 @@ fn gallery_card(
             egui::pos2(footer_rect.left(), second_y),
             footer_rect.right_bottom(),
         );
+        let ocr_snippet = (!view.note_query.trim().is_empty())
+            .then(|| {
+                entry
+                    .ocr_text
+                    .as_deref()
+                    .and_then(|text| ocr_match_snippet(text, &view.note_query))
+            })
+            .flatten();
         if entry.image_missing {
             ui.scope_builder(
                 egui::UiBuilder::new()
@@ -2513,6 +2637,16 @@ fn gallery_card(
                     );
                 },
             );
+        } else if let Some(snippet) = ocr_snippet {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                snippet,
+                egui::FontId::proportional(11.5),
+                palette.accent,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(footer_rect.width());
+            let galley = ui.painter().layout_job(job);
+            ui.painter()
+                .galley(egui::pos2(footer_rect.left(), second_y), galley, palette.accent);
         } else if !entry.note.trim().is_empty() {
             let mut note_job = egui::text::LayoutJob::simple_singleline(
                 entry.note.clone(),
@@ -2601,6 +2735,70 @@ fn gallery_card(
                 view.dirty = true;
             }
         }
+        card_response.context_menu(|ui| {
+            if !entry.image_missing {
+                if ui.button(i18n::t("history.copy")).clicked() {
+                    commands.push(HistoryCommand::Copy {
+                        id: entry.id.clone(),
+                    });
+                    ui.close();
+                }
+                if ui.button(i18n::t("history.detail.quick_save")).clicked() {
+                    commands.push(HistoryCommand::QuickSave {
+                        id: entry.id.clone(),
+                    });
+                    ui.close();
+                }
+                if ui.button(i18n::t("history.pin")).clicked() {
+                    commands.push(HistoryCommand::Pin {
+                        id: entry.id.clone(),
+                    });
+                    ui.close();
+                }
+                if ui.button(i18n::t("history.reedit")).clicked() {
+                    commands.push(HistoryCommand::Reedit {
+                        id: entry.id.clone(),
+                    });
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(i18n::t("history.detail.open_file")).clicked() {
+                    commands.push(HistoryCommand::OpenFile {
+                        id: entry.id.clone(),
+                    });
+                    ui.close();
+                }
+                if ui.button(i18n::t("history.detail.reveal_file")).clicked() {
+                    commands.push(HistoryCommand::RevealFile {
+                        id: entry.id.clone(),
+                    });
+                    ui.close();
+                }
+                ui.separator();
+            }
+            let fav_key = if entry.favorite {
+                "history.unfavorite"
+            } else {
+                "history.favorite"
+            };
+            if ui.button(i18n::t(fav_key)).clicked() {
+                commands.push(HistoryCommand::SetFavorite {
+                    id: entry.id.clone(),
+                    favorite: !entry.favorite,
+                });
+                ui.close();
+            }
+            if ui.button(i18n::t("history.delete")).clicked() {
+                view.confirm = Some(Confirm {
+                    kind: ConfirmKind::Delete,
+                    id: Some(entry.id.clone()),
+                    ids: Vec::new(),
+                });
+                view.confirm_focus = true;
+                view.dirty = true;
+                ui.close();
+            }
+        });
         card_response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(&formatted.title);
@@ -2744,6 +2942,30 @@ fn detail_drawer(
                         view.dirty = true;
                     }
                     favorite_button(ui, &entry, commands);
+                    if !entry.image_missing {
+                        if design::icon_button(
+                            ui,
+                            "folder",
+                            &i18n::t("history.detail.reveal_file"),
+                        )
+                        .clicked()
+                        {
+                            commands.push(HistoryCommand::RevealFile {
+                                id: entry.id.clone(),
+                            });
+                        }
+                        if design::icon_button(
+                            ui,
+                            "export",
+                            &i18n::t("history.detail.open_file"),
+                        )
+                        .clicked()
+                        {
+                            commands.push(HistoryCommand::OpenFile {
+                                id: entry.id.clone(),
+                            });
+                        }
+                    }
                 });
             });
             ui.add_space(6.0);
@@ -2956,7 +3178,11 @@ fn detail_drawer(
                                     ("height", &entry.height.to_string()),
                                 ],
                             );
-                            meta_row(ui, &i18n::t("history.detail.resolution"), &dims, None);
+                            let dims_value = match entry.file_size {
+                                Some(size) => format!("{dims} · {}", crate::updates::format_bytes(size)),
+                                None => dims,
+                            };
+                            meta_row(ui, &i18n::t("history.detail.resolution"), &dims_value, None);
                             if view.tools_enabled {
                                 if let Some(mode_key) =
                                     entry.mode.as_deref().and_then(mode_label_key)
@@ -2975,7 +3201,48 @@ fn detail_drawer(
                                 &formatted.label,
                                 Some(&formatted.title),
                             );
+                            if entry.favorite {
+                                ui.add_space(2.0);
+                                design::status_badge(
+                                    ui,
+                                    &i18n::t("history.favorite_protected"),
+                                    BadgeTone::Accent,
+                                );
+                            }
                         });
+
+                    if let Some(ocr_text) = entry.ocr_text.as_deref().filter(|t| !t.is_empty()) {
+                        let snippet = ocr_match_snippet(ocr_text, &view.note_query).unwrap_or_else(
+                            || {
+                                let preview: String = ocr_text.chars().take(120).collect();
+                                if ocr_text.chars().count() > 120 {
+                                    format!("{preview}…")
+                                } else {
+                                    preview
+                                }
+                            },
+                        );
+                        Frame::new()
+                            .fill(palette.accent_soft.gamma_multiply(0.5))
+                            .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.3)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(9, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(i18n::t("history.detail.ocr_excerpt"))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(palette.accent),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(snippet).size(12.0).color(palette.ink),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
 
                     // 内联备注编辑
                     if view.tools_enabled {

@@ -508,6 +508,22 @@ impl AnnotationEditor {
         true
     }
 
+    /// 批量追加多个图元并合并为单步可撤销记录（如离线敏感信息一键打码）。
+    pub fn push_batch(&mut self, ops: Vec<Annotation>) -> usize {
+        let valid: Vec<Annotation> = ops.into_iter().filter(Annotation::is_exportable).collect();
+        if valid.is_empty() {
+            return 0;
+        }
+        self.commit_style_draft();
+        self.revert_active_drafts();
+        self.snapshot();
+        let count = valid.len();
+        self.ops.extend(valid);
+        self.selected = None;
+        self.dirty = true;
+        count
+    }
+
     /// 删除最后一个图元（Delete/Backspace）。
     pub fn delete_last(&mut self) -> bool {
         if self.ops.is_empty() {

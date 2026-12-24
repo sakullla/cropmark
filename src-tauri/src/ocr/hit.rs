@@ -269,9 +269,18 @@ pub fn all_indices(spans: &[TextSpan]) -> Vec<usize> {
     hits
 }
 
-pub fn join_spans(spans: &[TextSpan], indices: &[usize]) -> String {
+/// 按阅读顺序归组后的单行/段落文本及其精确归属的 `TextSpan` 下标。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrLine {
+    pub text: String,
+    pub span_indices: Vec<usize>,
+}
+
+/// 将指定下标的文本块按阅读顺序归组为视觉行，并保留每行精确的 `span_indices`。
+pub fn group_lines_for(spans: &[TextSpan], indices: &[usize]) -> Vec<OcrLine> {
     if indices.is_empty() {
-        return String::new();
+        return Vec::new();
     }
     let mut ordered = indices.to_vec();
     ordered.sort_by(|&a, &b| match (spans.get(a), spans.get(b)) {
@@ -281,11 +290,14 @@ pub fn join_spans(spans: &[TextSpan], indices: &[usize]) -> String {
     ordered.dedup();
     let mut lines: Vec<Vec<usize>> = Vec::new();
     for index in ordered {
-        if index >= spans.len() {
+        let Some(span) = spans.get(index) else {
+            continue;
+        };
+        if span.text.trim().is_empty() {
             continue;
         }
         if let Some(line) = lines.last_mut() {
-            if same_line(&spans[*line.last().expect("line not empty")], &spans[index]) {
+            if same_line(&spans[*line.last().expect("line not empty")], span) {
                 line.push(index);
                 continue;
             }
@@ -293,10 +305,277 @@ pub fn join_spans(spans: &[TextSpan], indices: &[usize]) -> String {
         lines.push(vec![index]);
     }
     lines
-        .iter()
-        .map(|line| join_line(spans, line))
+        .into_iter()
+        .filter_map(|line| {
+            let text = join_line(spans, &line);
+            (!text.trim().is_empty()).then_some(OcrLine {
+                text,
+                span_indices: line,
+            })
+        })
+        .collect()
+}
+
+/// 将全部非空文本块按阅读顺序归组为视觉行。
+pub fn group_lines(spans: &[TextSpan]) -> Vec<OcrLine> {
+    group_lines_for(spans, &all_indices(spans))
+}
+
+/// 构造单行拼接文本以及每个 `TextSpan` 在该行中的字符下标区间 `(span_idx, start_char, end_char)`，
+/// 供离线敏感信息子串精确定位到对应像素框。
+pub fn line_span_char_ranges(
+    spans: &[TextSpan],
+    span_indices: &[usize],
+) -> (String, Vec<(usize, usize, usize)>) {
+    let mut out = String::new();
+    let mut ranges = Vec::with_capacity(span_indices.len());
+    let mut char_cursor = 0usize;
+    for (offset, &index) in span_indices.iter().enumerate() {
+        let Some(span) = spans.get(index) else {
+            continue;
+        };
+        let trimmed = span.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if offset > 0 {
+            if let Some(&prev_idx) = span_indices.get(offset - 1) {
+                let prev = &spans[prev_idx];
+                let gap = span.x - (prev.x + prev.width);
+                if needs_space(prev, span, gap) {
+                    out.push(' ');
+                    char_cursor += 1;
+                }
+            }
+        }
+        let start = char_cursor;
+        out.push_str(trimmed);
+        char_cursor += trimmed.chars().count();
+        ranges.push((index, start, char_cursor));
+    }
+    (out, ranges)
+}
+
+pub fn join_spans(spans: &[TextSpan], indices: &[usize]) -> String {
+    group_lines_for(spans, indices)
+        .into_iter()
+        .map(|line| line.text)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// 智能合并硬断行（段落重排）：依据行距、左缩进、列表前缀与句末标点将同一自然段合并，
+/// 并在中英文混排与代码片段中保持合理空格与段落结构。
+pub fn group_paragraphs_for(spans: &[TextSpan], indices: &[usize]) -> Vec<OcrLine> {
+    let lines = group_lines_for(spans, indices);
+    if lines.len() <= 1 {
+        return lines;
+    }
+
+    struct LineGeom {
+        min_x: f64,
+        max_x: f64,
+        top_y: f64,
+        bottom_y: f64,
+        avg_h: f64,
+    }
+
+    let geoms: Vec<LineGeom> = lines
+        .iter()
+        .map(|line| {
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut top_y = f64::INFINITY;
+            let mut bottom_y = f64::NEG_INFINITY;
+            let mut sum_h = 0.0;
+            let mut count = 0usize;
+            for &idx in &line.span_indices {
+                let s = &spans[idx];
+                min_x = min_x.min(s.x);
+                max_x = max_x.max(s.x + s.width);
+                top_y = top_y.min(s.y);
+                bottom_y = bottom_y.max(s.y + s.height);
+                sum_h += s.height.max(1.0);
+                count += 1;
+            }
+            LineGeom {
+                min_x,
+                max_x,
+                top_y,
+                bottom_y,
+                avg_h: if count > 0 {
+                    sum_h / count as f64
+                } else {
+                    16.0
+                },
+            }
+        })
+        .collect();
+
+    let max_width = geoms
+        .iter()
+        .map(|g| (g.max_x - g.min_x).max(0.0))
+        .fold(0.0_f64, f64::max);
+
+    let mut paragraphs: Vec<OcrLine> = Vec::with_capacity(lines.len());
+    for (i, line) in lines.into_iter().enumerate() {
+        if i == 0 {
+            paragraphs.push(line);
+            continue;
+        }
+        let prev_geom = &geoms[i - 1];
+        let curr_geom = &geoms[i];
+        let prev_para = paragraphs.last_mut().expect("non-empty paragraphs");
+        if should_merge_into_paragraph(
+            &prev_para.text,
+            &line.text,
+            prev_geom.min_x,
+            prev_geom.max_x - prev_geom.min_x,
+            prev_geom.bottom_y,
+            prev_geom.avg_h,
+            curr_geom.min_x,
+            curr_geom.top_y,
+            curr_geom.avg_h,
+            max_width,
+        ) {
+            append_merged_line(&mut prev_para.text, &line.text);
+            prev_para.span_indices.extend(line.span_indices);
+        } else {
+            paragraphs.push(line);
+        }
+    }
+    paragraphs
+}
+
+pub fn group_paragraphs(spans: &[TextSpan]) -> Vec<OcrLine> {
+    group_paragraphs_for(spans, &all_indices(spans))
+}
+
+pub fn join_paragraphs(spans: &[TextSpan], indices: &[usize]) -> String {
+    group_paragraphs_for(spans, indices)
+        .into_iter()
+        .map(|para| para.text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_merge_into_paragraph(
+    prev_text: &str,
+    next_text: &str,
+    prev_min_x: f64,
+    prev_width: f64,
+    prev_bottom_y: f64,
+    prev_avg_h: f64,
+    next_min_x: f64,
+    next_top_y: f64,
+    next_avg_h: f64,
+    max_width: f64,
+) -> bool {
+    let base_h = prev_avg_h.max(next_avg_h).max(8.0);
+    let v_gap = next_top_y - prev_bottom_y;
+    // 明显段间距或空行：保留换行。
+    if v_gap > base_h * 0.85 {
+        return false;
+    }
+    // 列表项、编号项或标题前缀：保留独立行。
+    if starts_like_list_or_heading(next_text) {
+        return false;
+    }
+    // 明显新段落首行缩进或代码块缩进突变：保留换行。
+    if (next_min_x - prev_min_x) > base_h * 1.4 {
+        return false;
+    }
+    // 代码/键值对特征行（如以 `{` `}` `;` 结尾或显著缩进）不强行揉合。
+    let prev_trimmed = prev_text.trim_end();
+    if prev_trimmed.ends_with('{') || prev_trimmed.ends_with('}') || prev_trimmed.ends_with(';') {
+        return false;
+    }
+    // 前行明显短于典型行宽且以强句末标点结尾，视为自然段结束。
+    let short_line = max_width > 0.0 && prev_width < max_width * 0.72;
+    !(short_line && ends_with_sentence_break(prev_trimmed))
+}
+
+fn starts_like_list_or_heading(text: &str) -> bool {
+    let t = text.trim_start();
+    if t.starts_with("- ")
+        || t.starts_with("* ")
+        || t.starts_with("• ")
+        || t.starts_with("· ")
+        || t.starts_with("# ")
+        || t.starts_with("## ")
+        || t.starts_with("### ")
+        || t.starts_with("[ ] ")
+        || t.starts_with("[x] ")
+        || t.starts_with("[X] ")
+    {
+        return true;
+    }
+    // 数字编号列表：如 `1. `, `2) `, `1、`
+    let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digits) {
+        let rest = &t[digits..];
+        if rest.starts_with(". ")
+            || rest.starts_with(") ")
+            || rest.starts_with('、')
+            || rest.starts_with('．')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn ends_with_sentence_break(text: &str) -> bool {
+    matches!(
+        text.chars().last(),
+        Some('.' | '!' | '?' | '。' | '！' | '？' | ':' | '：')
+    )
+}
+
+fn append_merged_line(dst: &mut String, next: &str) {
+    let next = next.trim();
+    if next.is_empty() {
+        return;
+    }
+    let dst_trimmed = dst.trim_end();
+    // 英文连字符断词：`hyphen-\nated` -> `hyphenated`
+    if let Some(without_hyphen) = dst_trimmed.strip_suffix('-') {
+        let prev_is_alpha = without_hyphen
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphabetic());
+        let next_is_lower = next
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase());
+        if prev_is_alpha && next_is_lower {
+            dst.truncate(without_hyphen.len());
+            dst.push_str(next);
+            return;
+        }
+    }
+    let prev_last = dst_trimmed.chars().last();
+    let next_first = next.chars().next();
+    let insert_space = match (prev_last, next_first) {
+        (Some(p), Some(n)) => {
+            if p.is_whitespace() {
+                false
+            } else if p.is_ascii() || n.is_ascii() {
+                // 中英混排或英文跨行补一个空格，避免单词黏连；CJK 标点后无需额外空格。
+                !matches!(p, '（' | '【' | '《' | '「' | '『' | '“' | '‘' | '(' | '[')
+                    && !matches!(n, '）' | '】' | '》' | '」' | '』' | '”' | '’' | '，' | '。' | '、' | '；' | '：' | ')' | ']' | ',' | '.' | ';' | ':')
+            } else {
+                // 纯 CJK 连续折行不插空格。
+                false
+            }
+        }
+        _ => false,
+    };
+    if insert_space {
+        dst.push(' ');
+    }
+    dst.push_str(next);
 }
 
 fn join_line(spans: &[TextSpan], line: &[usize]) -> String {
@@ -655,5 +934,52 @@ mod tests {
         assert_eq!(expand_for_selection(&spans), spans);
         let horizontal = vec![span("Hello 中文", 0.0, 0.0, 120.0, 20.0)];
         assert!(expand_for_selection(&horizontal).len() > 1);
+    }
+
+    #[test]
+    fn group_lines_preserves_exact_span_indices_even_with_duplicate_substrings() {
+        let spans = vec![
+            span("a", 10.0, 10.0, 12.0, 18.0),
+            span("alpha", 10.0, 40.0, 50.0, 18.0),
+            span("beta", 10.0, 70.0, 50.0, 18.0),
+        ];
+        let lines = group_lines(&spans);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "a");
+        assert_eq!(lines[0].span_indices, vec![0]);
+        assert_eq!(lines[1].text, "alpha");
+        assert_eq!(lines[1].span_indices, vec![1]);
+        assert_eq!(lines[2].text, "beta");
+        assert_eq!(lines[2].span_indices, vec![2]);
+    }
+
+    #[test]
+    fn join_paragraphs_merges_wrapped_lines_and_keeps_breaks_and_lists() {
+        let spans = vec![
+            span("This is a wrapped English", 10.0, 10.0, 260.0, 18.0),
+            span("paragraph that continues.", 10.0, 32.0, 160.0, 18.0),
+            // Large gap -> new paragraph
+            span("这是一段中文自动", 10.0, 80.0, 240.0, 18.0),
+            span("折行的正文内容。", 10.0, 102.0, 150.0, 18.0),
+            // List items stay separate
+            span("1. First item", 10.0, 124.0, 120.0, 18.0),
+            span("2. Second item", 10.0, 146.0, 130.0, 18.0),
+        ];
+        let merged = join_paragraphs(&spans, &all_indices(&spans));
+        assert_eq!(
+            merged,
+            "This is a wrapped English paragraph that continues.\n这是一段中文自动折行的正文内容。\n1. First item\n2. Second item"
+        );
+    }
+
+    #[test]
+    fn join_paragraphs_dehyphenates_and_preserves_mixed_cjk_ascii_spacing() {
+        let spans = vec![
+            span("auto-", 10.0, 10.0, 120.0, 18.0),
+            span("matic 混合", 10.0, 32.0, 120.0, 18.0),
+            span("English 文本", 10.0, 54.0, 120.0, 18.0),
+        ];
+        let merged = join_paragraphs(&spans, &all_indices(&spans));
+        assert_eq!(merged, "automatic 混合 English 文本");
     }
 }

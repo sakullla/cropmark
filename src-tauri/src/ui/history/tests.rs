@@ -82,6 +82,9 @@ fn entry(
         mode: mode.map(str::to_owned),
         favorite,
         note: note.to_owned(),
+        file_size: Some(64_000),
+        ocr_text: None,
+        ocr_indexed: false,
     }
 }
 
@@ -191,7 +194,7 @@ fn io_service_loads_index_thumbnails_and_applies_retention() {
 
 fn wait_for_load(io: &mut IoService) -> HistoryListPayload {
     for _ in 0..200 {
-        if let Some(IoResponse::Loaded(payload)) = io.poll().into_iter().next() {
+        if let Some(IoResponse::Loaded { payload, .. }) = io.poll().into_iter().next() {
             return *payload;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1269,4 +1272,82 @@ fn extended_search_matches_mode_dimensions_and_date() {
             .collect::<Vec<_>>(),
         vec!["a"]
     );
+}
+
+#[test]
+fn ocr_full_text_search_matches_entries_and_extracts_snippet() {
+    let now = now();
+    let mut e1 = entry("a", now, Some("region"), false, "");
+    e1.ocr_text = Some("Quarterly invoice total USD 4820 for Cropmark Studio".into());
+    e1.ocr_indexed = true;
+    let mut e2 = entry("b", now - 1_000, Some("region"), false, "");
+    e2.ocr_text = Some("本地离线文字索引检索测试".into());
+    e2.ocr_indexed = true;
+    let mut view = HistoryView::from_payload(payload(vec![e1, e2]), 20);
+
+    view.note_query = "invoice".into();
+    assert_eq!(
+        view.visible_entries(now)
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a"]
+    );
+    let snippet = super::ocr_match_snippet(
+        "Quarterly invoice total USD 4820 for Cropmark Studio",
+        "invoice",
+    )
+    .expect("snippet");
+    assert!(snippet.to_lowercase().contains("invoice"));
+
+    view.note_query = "离线文字".into();
+    assert_eq!(
+        view.visible_entries(now)
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b"]
+    );
+}
+
+#[test]
+fn detail_governance_and_batch_export_pin_emit_commands() {
+    let now = now();
+    let mut a = entry("a", now, Some("region"), true, "alpha");
+    a.file_size = Some(128_000);
+    let b = entry("b", now - 1_000, Some("window"), false, "beta");
+    let mut harness = harness(payload(vec![a, b]));
+    harness.state_mut().view.selected = Some("a".into());
+    harness.state_mut().view.selected_ids.insert("a".into());
+    harness.state_mut().view.selected_ids.insert("b".into());
+    harness.state_mut().view.disk_stats.orphan_files = 2;
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("history.detail.open_file"))
+        .click();
+    harness
+        .get_by_label(&i18n::t("history.detail.reveal_file"))
+        .click();
+    harness
+        .get_by_label(&i18n::t("history.batch.export"))
+        .click();
+    harness
+        .get_by_label(&i18n::t("history.batch.pin"))
+        .click();
+    harness
+        .get_by_label(&i18n::tp("history.cleanup_orphans_short", &[("count", "2")]))
+        .click();
+    harness.run();
+
+    let emitted = commands(harness.state());
+    assert!(emitted.contains(&HistoryCommand::OpenFile { id: "a".into() }));
+    assert!(emitted.contains(&HistoryCommand::RevealFile { id: "a".into() }));
+    assert!(emitted.contains(&HistoryCommand::ExportBatch {
+        ids: vec!["a".into(), "b".into()],
+    }));
+    assert!(emitted.contains(&HistoryCommand::PinBatch {
+        ids: vec!["a".into(), "b".into()],
+    }));
+    assert!(emitted.contains(&HistoryCommand::CleanupOrphans));
 }

@@ -373,12 +373,21 @@ pub fn qr_panel_body_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
         let open_tip = i18n::t("preview.qr_panel.open_url");
         for (index, code) in codes.iter().enumerate() {
             let selected = panel.selected == index;
+            let structured = core::parse_structured(&code.text);
+            let fields = structured.copyable_fields();
             let valid_url = crate::system::opener::validate_url(&code.text)
                 .ok()
                 .map(str::to_owned);
             let buttons_w = if valid_url.is_some() { 64.0 } else { 32.0 };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
+                if !matches!(structured, core::QrStructured::Text) {
+                    design::status_badge(
+                        ui,
+                        &i18n::t(structured.kind_label_key()),
+                        BadgeTone::Neutral,
+                    );
+                }
                 let text_w = (ui.available_width() - buttons_w).max(60.0);
                 let response = ui
                     .allocate_ui_with_layout(
@@ -406,6 +415,68 @@ pub fn qr_panel_body_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
                     }
                 });
             });
+            if !fields.is_empty() {
+                EguiFrame::new()
+                    .fill(palette.panel)
+                    .stroke(Stroke::new(1.0, palette.line))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for field in fields {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new(i18n::t(field.label_key))
+                                        .size(11.5)
+                                        .color(palette.muted),
+                                );
+                                let value_w = (ui.available_width() - 68.0).max(50.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(value_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&field.value)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(palette.ink),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if field.primary_copy {
+                                            if ui
+                                                .small_button(i18n::t("preview.qr_panel.copy"))
+                                                .on_hover_text(&field.value)
+                                                .clicked()
+                                            {
+                                                panel.select(index);
+                                                outcome = QrOutcome::Copy(field.value.clone());
+                                            }
+                                        } else if design::icon_button_with_tip(
+                                            ui,
+                                            "copy",
+                                            &copy_tip,
+                                            &copy_tip,
+                                        )
+                                        .clicked()
+                                        {
+                                            panel.select(index);
+                                            outcome = QrOutcome::Copy(field.value.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
+            }
         }
     });
 

@@ -21,9 +21,10 @@ pub use crate::system::menu::{
     fullscreen_menu_choice, fullscreen_monitor_id, fullscreen_screen_label,
     fullscreen_uses_submenu, last_region_label, menu_action, recording_item_id,
     recording_item_label, recording_item_visible, unavailable_message, FullscreenMenuChoice,
-    MenuAction, CHECK_UPDATES_ID, CLIPBOARD_PIN_ID, DIRECT_OCR_ID, DOWNLOAD_UPDATE_ID,
-    EXIT_CLICK_THROUGH_ID, FIXED_DELAY_SECONDS, FULLSCREEN_ALL_ID, LAST_REGION_ID,
-    LONG_CAPTURE_ID, OPEN_HUB_ID, RECORDING_ID, RECORDING_STOP_ID, TRAY_ID,
+    MenuAction, RecentCaptureItem, CHECK_UPDATES_ID, CLIPBOARD_PIN_ID, DIRECT_OCR_ID,
+    DOWNLOAD_UPDATE_ID, EXIT_CLICK_THROUGH_ID, FIXED_DELAY_SECONDS, FULLSCREEN_ALL_ID,
+    LAST_REGION_ID, LONG_CAPTURE_ID, OPEN_HUB_ID, RECENT_CAPTURES_MAX, RECORDING_ID,
+    RECORDING_STOP_ID, TRAY_ID,
 };
 
 #[cfg(test)]
@@ -669,9 +670,16 @@ mod tests {
 
         // 托盘相关设置变化（如左键行为或录屏开关）必须触发重建。
         settings.tray_left_click = TrayLeftClickAction::Hub;
-        let changed = MenuState::from_settings(&settings);
+        let mut changed = MenuState::from_settings(&settings);
         assert!(gate.needs_refresh(&changed, i18n::Language::En));
         gate.commit(&changed, i18n::Language::En);
         assert!(!gate.needs_refresh(&changed, i18n::Language::En));
+
+        // 最近截图列表变化必须触发重建。
+        changed.recent_captures.push(RecentCaptureItem {
+            id: "shot-1".into(),
+            label: "1920×1080".into(),
+        });
+        assert!(gate.needs_refresh(&changed, i18n::Language::En));
     }
 }
