@@ -450,6 +450,17 @@ fn take_capture_hidden_pins_to_restore(
     restored
 }
 
+/// Windows 建窗时可能先排入系统默认尺寸。只接受仍匹配客户区的非零物理尺寸，
+/// 避免把旧事件当成拖拽，再把错误的等比缩放结果写回窗口。
+fn pin_resize_is_current(reported: PhysicalSize<u32>, current: PhysicalSize<u32>) -> bool {
+    reported.width != 0 && reported.height != 0 && reported == current
+}
+
+/// 菜单首次显示和调整高度时可能先失焦又立即获焦，处理失焦通知时以当前焦点为准。
+fn close_pin_menu_on_blur(was_focused: bool, has_focus: bool) -> bool {
+    was_focused && !has_focus
+}
+
 /// 判断贴图窗口当前逻辑尺寸是否偏离核心权威几何（任一轴超过 1.5px 需回正 OS 窗口尺寸）。
 fn pin_size_needs_correction(expected: (f64, f64), actual: (f64, f64)) -> bool {
     (expected.0 - actual.0).abs() > 1.5 || (expected.1 - actual.1).abs() > 1.5
@@ -5512,7 +5523,9 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 self.pin_menu_focused = true;
             }
             WindowEvent::Focused(false) if key == WindowKey::PinMenu => {
-                if self.pin_menu_focused {
+                if self.renderers.get(&key).is_some_and(|renderer| {
+                    close_pin_menu_on_blur(self.pin_menu_focused, renderer.window().has_focus())
+                }) {
                     self.close_window(event_loop, WindowKey::PinMenu);
                 }
             }
@@ -5595,22 +5608,23 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
             }
             WindowEvent::Resized(size) => {
+                let Some(renderer) = self.renderers.get_mut(&key) else {
+                    return;
+                };
+                if matches!(key, WindowKey::Pin(_) | WindowKey::PinMenu)
+                    && !pin_resize_is_current(size, renderer.window().inner_size())
+                {
+                    return;
+                }
                 if let Some(gpu) = self.gpu.as_ref() {
-                    if let Some(renderer) = self.renderers.get_mut(&key) {
-                        renderer.resize(gpu, size);
-                        renderer.window().request_redraw();
-                    }
+                    renderer.resize(gpu, size);
+                    renderer.window().request_redraw();
                 }
                 // 窗口边缘/缩放手柄改变贴图尺寸：严格锁定原始宽高比，偏差超过 1.5px 时回正 OS 窗口尺寸。
                 // 即使折叠态或触及 MIN_ZOOM/MAX_ZOOM 边界令 native_resize_pin 返回 None，也读权威尺寸回正。
                 if let WindowKey::Pin(_) = key {
                     let label = key.label().into_owned();
-                    let scale = self
-                        .renderers
-                        .get(&key)
-                        .map(|renderer| renderer.window().scale_factor())
-                        .unwrap_or(1.0)
-                        .max(f64::EPSILON);
+                    let scale = renderer.window().scale_factor().max(f64::EPSILON);
                     let logical = size.to_logical::<f64>(scale);
                     let updated =
                         crate::pin::native_resize_pin(&label, (logical.width, logical.height));
@@ -7142,6 +7156,25 @@ mod tests {
             take_capture_hidden_pins_to_restore(&mut capture_hidden, hidden_mid_off, |_| true);
         assert_eq!(restored_end, vec![WindowKey::Pin(1), WindowKey::Pin(2)]);
         assert!(capture_hidden.is_empty());
+    }
+
+    #[test]
+    fn pin_resize_ignores_stale_creation_events_but_accepts_live_resizes() {
+        let initial = PhysicalSize::new(591, 177);
+        let default_size = PhysicalSize::new(2880, 1537);
+        assert!(!pin_resize_is_current(default_size, initial));
+        assert!(pin_resize_is_current(initial, initial));
+        assert!(!pin_resize_is_current(initial, default_size));
+        assert!(pin_resize_is_current(default_size, default_size));
+        let minimized = PhysicalSize::new(0, 0);
+        assert!(!pin_resize_is_current(minimized, minimized));
+    }
+
+    #[test]
+    fn pin_menu_ignores_queued_blur_after_refocus_and_closes_on_real_blur() {
+        assert!(!close_pin_menu_on_blur(false, false));
+        assert!(!close_pin_menu_on_blur(true, true));
+        assert!(close_pin_menu_on_blur(true, false));
     }
 
     #[test]
