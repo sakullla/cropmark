@@ -475,9 +475,45 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
+/// 当前平台/会话是否支持全局鼠标点击高亮捕获。
+pub fn clicks_supported() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        !crate::platform::window_effects::wayland_session(
+            std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        ) && crate::platform::window_effects::x11_skip_taskbar_available(
+            std::env::var("DISPLAY").ok().as_deref(),
+        )
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// 当前平台/会话是否支持全局按键提示胶囊捕获。
+pub fn keystrokes_supported() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// 平台级全局键鼠事件监听守卫：录制期间按需把点击坐标与按键标签推送到内存态
 /// [`InputOverlayState`]，Drop 时彻底摘除钩子/退出线程。
+/// 仅在对应开关开启时安装最小必要钩子（关闭按键提示时不安装任何键盘钩子）。
 pub struct InputMonitor {
+    clicks: bool,
+    keys: bool,
     #[cfg(windows)]
     tid: u32,
     #[cfg(target_os = "linux")]
@@ -487,19 +523,45 @@ pub struct InputMonitor {
 }
 
 impl InputMonitor {
-    pub fn start(state: Arc<InputOverlayState>) -> Option<Self> {
+    pub fn start(state: Arc<InputOverlayState>, clicks: bool, keys: bool) -> Option<Self> {
+        let clicks = clicks && clicks_supported();
+        let keys = keys && keystrokes_supported();
+        if !clicks && !keys {
+            return None;
+        }
         #[cfg(windows)]
         {
-            start_windows_monitor(state)
+            start_windows_monitor(state, clicks, keys)
         }
         #[cfg(target_os = "linux")]
         {
+            let _ = keys;
+            if !clicks {
+                return None;
+            }
             start_linux_monitor(state)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            let _ = state;
+            let _ = (state, clicks, keys);
             None
+        }
+    }
+
+    /// 根据当前开关状态按需启停或重建监听钩子：两项均关时立即卸载全局钩子。
+    pub fn sync(monitor: &mut Option<Self>, state: &Arc<InputOverlayState>) {
+        let want_clicks = state.clicks_enabled() && clicks_supported();
+        let want_keys = state.keys_enabled() && keystrokes_supported();
+        if !want_clicks && !want_keys {
+            *monitor = None;
+            return;
+        }
+        let matches = monitor
+            .as_ref()
+            .is_some_and(|active| active.clicks == want_clicks && active.keys == want_keys);
+        if !matches {
+            *monitor = None;
+            *monitor = Self::start(Arc::clone(state), want_clicks, want_keys);
         }
     }
 }
@@ -513,8 +575,18 @@ impl Drop for InputMonitor {
             *WIN_OVERLAY_STATE
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
-            unsafe {
-                let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            for _ in 0..10 {
+                let posted =
+                    unsafe { PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                if posted.is_ok()
+                    || self
+                        .thread
+                        .as_ref()
+                        .is_some_and(std::thread::JoinHandle::is_finished)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
             if let Some(handle) = self.thread.take() {
                 let _ = handle.join();
@@ -534,26 +606,44 @@ impl Drop for InputMonitor {
 static WIN_OVERLAY_STATE: Mutex<Option<Arc<InputOverlayState>>> = Mutex::new(None);
 
 #[cfg(windows)]
-fn start_windows_monitor(state: Arc<InputOverlayState>) -> Option<InputMonitor> {
+fn start_windows_monitor(
+    state: Arc<InputOverlayState>,
+    clicks: bool,
+    keys: bool,
+) -> Option<InputMonitor> {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        MSG, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        DispatchMessageW, GetMessageW, PeekMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
     };
 
     *WIN_OVERLAY_STATE
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = Some(state);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<u32>>(1);
     let thread = std::thread::Builder::new()
         .name("cropmark-record-input".into())
         .spawn(move || unsafe {
             let tid = GetCurrentThreadId();
-            let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(win_mouse_hook), None, 0).ok();
-            let key_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_key_hook), None, 0).ok();
-            let _ = tx.send(tid);
+            // 强制为钩子线程提前创建 Win32 消息队列，消除 Drop 调 PostThreadMessageW 时的死锁竞态。
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let mouse_hook = if clicks {
+                SetWindowsHookExW(WH_MOUSE_LL, Some(win_mouse_hook), None, 0).ok()
+            } else {
+                None
+            };
+            let key_hook = if keys {
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_key_hook), None, 0).ok()
+            } else {
+                None
+            };
+            if mouse_hook.is_none() && key_hook.is_none() {
+                let _ = tx.send(None);
+                return;
+            }
+            let _ = tx.send(Some(tid));
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -565,8 +655,16 @@ fn start_windows_monitor(state: Arc<InputOverlayState>) -> Option<InputMonitor> 
             }
         })
         .ok()?;
-    let tid = rx.recv_timeout(Duration::from_secs(2)).ok()?;
+    let Some(tid) = rx.recv_timeout(Duration::from_secs(2)).ok().flatten() else {
+        *WIN_OVERLAY_STATE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        let _ = thread.join();
+        return None;
+    };
     Some(InputMonitor {
+        clicks,
+        keys,
         tid,
         thread: Some(thread),
     })
@@ -798,6 +896,8 @@ fn start_linux_monitor(state: Arc<InputOverlayState>) -> Option<InputMonitor> {
         })
         .ok()?;
     Some(InputMonitor {
+        clicks: true,
+        keys: false,
         stop,
         thread: Some(thread),
     })
@@ -882,5 +982,39 @@ mod tests {
         let code = source.split("#[cfg(test)]").next().unwrap_or(source);
         assert!(!code.contains("std::fs::"), "input overlay must never write to disk");
         assert!(!code.contains("log::"), "input overlay must never log keystrokes");
+    }
+
+    #[test]
+    fn input_monitor_is_lazy_and_rapid_start_drop_never_deadlocks() {
+        let state = Arc::new(InputOverlayState::new(false, false));
+        assert!(
+            InputMonitor::start(Arc::clone(&state), false, false).is_none(),
+            "disabled overlay must not spawn any global hook"
+        );
+        let mut monitor = None;
+        InputMonitor::sync(&mut monitor, &state);
+        assert!(monitor.is_none());
+
+        // 在支持点击/按键的平台上快速启停多轮，验证 Win32 PeekMessageW 消息队列预建无死锁。
+        if clicks_supported() {
+            for _ in 0..8 {
+                state.set_clicks_enabled(true);
+                state.set_keys_enabled(false);
+                InputMonitor::sync(&mut monitor, &state);
+                assert!(monitor.is_some());
+                assert!(monitor.as_ref().is_some_and(|m| m.clicks && !m.keys));
+
+                if keystrokes_supported() {
+                    state.set_keys_enabled(true);
+                    InputMonitor::sync(&mut monitor, &state);
+                    assert!(monitor.as_ref().is_some_and(|m| m.clicks && m.keys));
+                }
+
+                state.set_clicks_enabled(false);
+                state.set_keys_enabled(false);
+                InputMonitor::sync(&mut monitor, &state);
+                assert!(monitor.is_none(), "disabling both toggles must unload hooks immediately");
+            }
+        }
     }
 }

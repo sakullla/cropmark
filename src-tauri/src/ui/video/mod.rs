@@ -1383,6 +1383,8 @@ pub struct VideoView {
     quality: ExportQuality,
     source_quality: ExportQuality,
     dragging_trim: Option<TrimDragHandle>,
+    #[cfg(test)]
+    test_lang: Option<crate::i18n::Language>,
 }
 
 impl VideoView {
@@ -1401,7 +1403,22 @@ impl VideoView {
             quality: default_quality,
             source_quality: default_quality,
             dragging_trim: None,
+            #[cfg(test)]
+            test_lang: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_language(&mut self, lang: crate::i18n::Language) {
+        self.test_lang = Some(lang);
+    }
+
+    fn t(&self, key: &str) -> String {
+        #[cfg(test)]
+        if let Some(lang) = self.test_lang {
+            return crate::i18n::tr(lang, key);
+        }
+        i18n::t(key)
     }
 
     pub fn playback(&self) -> &VideoPlayback {
@@ -1467,10 +1484,12 @@ impl VideoView {
         }
         let palette = Palette::from_ui(ui);
         let size = ui.available_size();
-        let controls = 112.0;
-        let image_height = (size.y - controls).clamp(84.0, 152.0);
+        // 为裁剪轨（22）+ 播放步进行（32）+ 换行裁剪/缩放/画质/体积读数（最多 3 行 ~96）+ 内边距留足空间。
+        let controls = 168.0;
+        let image_height = (size.y - controls).clamp(84.0, 148.0);
         let mut toggle = false;
 
+        let loading_text = self.t("record.preview.loading");
         EguiFrame::new()
             .fill(palette.bg)
             .stroke(Stroke::new(1.0, palette.line))
@@ -1503,11 +1522,7 @@ impl VideoView {
                         } else if let Some(error) = self.playback.error() {
                             ui.label(RichText::new(error).small().color(palette.danger));
                         } else {
-                            ui.label(
-                                RichText::new(i18n::t("record.preview.loading"))
-                                    .small()
-                                    .color(palette.muted),
-                            );
+                            ui.label(RichText::new(&loading_text).small().color(palette.muted));
                         }
                     });
                 });
@@ -1517,32 +1532,25 @@ impl VideoView {
         self.trim_timeline_ui(ui, palette);
 
         ui.add_space(2.0);
+        let pause_label = self.t("record.bar.pause");
+        let resume_label = self.t("record.bar.resume");
+        let toggle_hint = self.t("record.bar.toggle_title");
+        let prev_hint = self.t("record.trim.prev_frame");
+        let next_hint = self.t("record.trim.next_frame");
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let playing = self.playback.is_playing();
-            let label = if playing {
-                i18n::t("record.bar.pause")
-            } else {
-                i18n::t("record.bar.resume")
-            };
-            if design::action(ui, if playing { "pause" } else { "play" }, &label, true)
-                .on_hover_text(i18n::t("record.bar.toggle_title"))
+            let label = if playing { &pause_label } else { &resume_label };
+            if design::action(ui, if playing { "pause" } else { "play" }, label, true)
+                .on_hover_text(&toggle_hint)
                 .clicked()
             {
                 toggle = true;
             }
-            if ui
-                .small_button("<")
-                .on_hover_text(i18n::t("record.trim.prev_frame"))
-                .clicked()
-            {
+            if ui.small_button("<").on_hover_text(&prev_hint).clicked() {
                 self.playback.step_frame(-1);
             }
-            if ui
-                .small_button(">")
-                .on_hover_text(i18n::t("record.trim.next_frame"))
-                .clicked()
-            {
+            if ui.small_button(">").on_hover_text(&next_hint).clicked() {
                 self.playback.step_frame(1);
             }
             let (trim_s, trim_e) = self.playback.trim_range_ms();
@@ -1571,27 +1579,36 @@ impl VideoView {
         });
 
         ui.add_space(2.0);
+        let set_start_label = self.t("record.trim.set_start");
+        let set_start_hint = self.t("record.trim.set_start_hint");
+        let set_end_label = self.t("record.trim.set_end");
+        let set_end_hint = self.t("record.trim.set_end_hint");
+        let reset_label = self.t("record.trim.reset");
+        let q_labels = [
+            (ExportQuality::High, self.t("settings.export.quality.high")),
+            (
+                ExportQuality::Medium,
+                self.t("settings.export.quality.medium"),
+            ),
+            (ExportQuality::Low, self.t("settings.export.quality.low")),
+        ];
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
             if ui
-                .small_button(i18n::t("record.trim.set_start"))
-                .on_hover_text(i18n::t("record.trim.set_start_hint"))
+                .small_button(&set_start_label)
+                .on_hover_text(&set_start_hint)
                 .clicked()
             {
                 self.playback.set_trim_start_to_current();
             }
             if ui
-                .small_button(i18n::t("record.trim.set_end"))
-                .on_hover_text(i18n::t("record.trim.set_end_hint"))
+                .small_button(&set_end_label)
+                .on_hover_text(&set_end_hint)
                 .clicked()
             {
                 self.playback.set_trim_end_to_current();
             }
-            if self.playback.is_trimmed()
-                && ui
-                    .small_button(i18n::t("record.trim.reset"))
-                    .clicked()
-            {
+            if self.playback.is_trimmed() && ui.small_button(&reset_label).clicked() {
                 self.playback.reset_trim();
             }
             ui.separator();
@@ -1603,13 +1620,9 @@ impl VideoView {
                 }
             }
             ui.separator();
-            for (q, key) in [
-                (ExportQuality::High, "settings.export.quality.high"),
-                (ExportQuality::Medium, "settings.export.quality.medium"),
-                (ExportQuality::Low, "settings.export.quality.low"),
-            ] {
-                if design::pill_filter(ui, &i18n::t(key), self.quality == q, None).clicked() {
-                    self.quality = q;
+            for (q, label) in &q_labels {
+                if design::pill_filter(ui, label, self.quality == *q, None).clicked() {
+                    self.quality = *q;
                 }
             }
             let est = crate::record::save::format_file_size(self.estimated_bytes());

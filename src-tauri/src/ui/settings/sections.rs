@@ -1384,7 +1384,8 @@ impl SettingsView {
                     ui.separator();
                 }
                 drew = true;
-                let mut value = recording.highlight_clicks;
+                let supported = crate::record::input_overlay::clicks_supported();
+                let mut value = supported && recording.highlight_clicks;
                 let response = labeled_row(
                     ui,
                     "recording-clicks",
@@ -1392,12 +1393,25 @@ impl SettingsView {
                     "settings.recording.clicks_hint",
                     |ui, label| {
                         let name = i18n::t("settings.recording.clicks_label");
-                        ui.add_enabled(enabled, design::toggle_labeled(&mut value, &name))
-                            .labelled_by(label)
+                        let resp = ui
+                            .add_enabled(enabled && supported, design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label);
+                        if !supported {
+                            resp.on_disabled_hover_text(i18n::t("record.input_overlay.unsupported"))
+                        } else {
+                            resp
+                        }
                     },
                 );
-                if response.changed() {
+                if supported && response.changed() {
                     recording.highlight_clicks = value;
+                }
+                if !supported {
+                    design::status_badge(
+                        ui,
+                        &i18n::t("record.input_overlay.unsupported"),
+                        BadgeTone::Neutral,
+                    );
                 }
             }
 
@@ -1405,7 +1419,8 @@ impl SettingsView {
                 if drew {
                     ui.separator();
                 }
-                let mut value = recording.show_keystrokes;
+                let supported = crate::record::input_overlay::keystrokes_supported();
+                let mut value = supported && recording.show_keystrokes;
                 let response = labeled_row(
                     ui,
                     "recording-keystrokes",
@@ -1413,12 +1428,25 @@ impl SettingsView {
                     "settings.recording.keystrokes_hint",
                     |ui, label| {
                         let name = i18n::t("settings.recording.keystrokes_label");
-                        ui.add_enabled(enabled, design::toggle_labeled(&mut value, &name))
-                            .labelled_by(label)
+                        let resp = ui
+                            .add_enabled(enabled && supported, design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label);
+                        if !supported {
+                            resp.on_disabled_hover_text(i18n::t("record.input_overlay.unsupported"))
+                        } else {
+                            resp
+                        }
                     },
                 );
-                if response.changed() {
+                if supported && response.changed() {
                     recording.show_keystrokes = value;
+                }
+                if !supported {
+                    design::status_badge(
+                        ui,
+                        &i18n::t("record.input_overlay.unsupported"),
+                        BadgeTone::Neutral,
+                    );
                 }
             }
 

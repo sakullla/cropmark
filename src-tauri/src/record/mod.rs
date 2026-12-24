@@ -1160,6 +1160,10 @@ fn run_worker(
         let (annotations, timestamp_ms) = {
             let state = shared.lock();
             if state.phase == Phase::Paused {
+                drop(state);
+                if input_monitor.is_some() {
+                    input_monitor = None;
+                }
                 continue;
             }
             if encoder.is_none() {
@@ -1200,9 +1204,11 @@ fn run_worker(
                     return;
                 }
             }
-            if source.monitors_live_input() && input_monitor.is_none() {
-                input_monitor = input_overlay::InputMonitor::start(Arc::clone(&input_overlay));
-            }
+        }
+        // ADR-8 / R7：仅在点击高亮或按键提示实际开启时按需安装最小全局钩子，
+        // 两者均关闭（默认态或密码输入前一键关闭）时立即卸载钩子，不常驻键盘监听。
+        if source.monitors_live_input() {
+            input_overlay::InputMonitor::sync(&mut input_monitor, &input_overlay);
         }
         let capture_started = Instant::now();
         let captured = source.capture_region(current);

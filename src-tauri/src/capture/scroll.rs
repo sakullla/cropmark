@@ -609,8 +609,9 @@ impl HorizontalChunk {
 struct Segment {
     amount: u32,
     sticky_end: u32,
-    /// 横向模式下回退前被裁剪的上一块列宽与旧固定右栏，保证 O(1) 精确回滚。
-    horiz_trimmed_prev: u32,
+    /// 横向模式下回退前被裁剪的 `(chunk_index, trimmed_width)` 列表与旧固定右栏，
+    /// 保证当固定右栏跨多个小列块变宽时仍维持总宽度不变量并支持精确回滚。
+    horiz_trimmed: Vec<(usize, u32)>,
     horiz_prev_tail: Option<HorizontalChunk>,
     anchor: Frame,
 }
@@ -812,13 +813,13 @@ impl Stitcher {
             self.segments.remove(0);
         }
         self.strips += 1;
-        let (horiz_trimmed_prev, horiz_prev_tail) = self.append_axis(&next, append, sticky_end);
+        let (horiz_trimmed, horiz_prev_tail) = self.append_axis(&next, append, sticky_end);
         let fast = delta > prev_length / 2;
         // 上一帧此后只供撤销使用,直接转移所有权,不逐段复制整幅选区。
         self.segments.push(Segment {
             amount: append,
             sticky_end,
-            horiz_trimmed_prev,
+            horiz_trimmed,
             horiz_prev_tail,
             anchor: std::mem::replace(&mut self.prev, next),
         });
@@ -836,9 +837,9 @@ impl Stitcher {
         next: &Frame,
         amount: u32,
         sticky_end: u32,
-    ) -> (u32, Option<HorizontalChunk>) {
+    ) -> (Vec<(usize, u32)>, Option<HorizontalChunk>) {
         if amount == 0 {
-            return (0, None);
+            return (Vec::new(), None);
         }
         let result = match self.axis {
             CaptureAxis::Vertical => {
@@ -858,21 +859,31 @@ impl Stitcher {
                         .extend_from_slice(&next.rgba[start..start + amount as usize * stride]);
                 }
                 self.height += amount;
-                (0, None)
+                (Vec::new(), None)
             }
             CaptureAxis::Horizontal => {
+                let sticky_end = sticky_end.min(self.width);
                 let prev_tail = self.horiz_sticky_tail.take();
-                let mut trimmed_prev = 0u32;
+                let mut trimmed = Vec::new();
                 let prev_tail_w = prev_tail.as_ref().map_or(0, |tail| tail.width);
                 if sticky_end > 0 {
-                    // 首次或固定右栏变宽时，从上一个块尾部 O(1) 裁剪差值列。
+                    // 首次出现或固定右栏变宽时，从末尾列块起向前迭代裁剪差值列，
+                    // 严格维持 `sum(horiz_chunks.width) + horiz_sticky_tail.width == self.width`。
                     if sticky_end > prev_tail_w {
-                        let extra = sticky_end - prev_tail_w;
-                        if let Some(last) = self.horiz_chunks.last_mut() {
-                            let trim = extra.min(last.width);
-                            last.width -= trim;
-                            trimmed_prev = trim;
+                        let mut remaining = sticky_end - prev_tail_w;
+                        for (idx, chunk) in self.horiz_chunks.iter_mut().enumerate().rev() {
+                            if remaining == 0 {
+                                break;
+                            }
+                            if chunk.width == 0 {
+                                continue;
+                            }
+                            let trim = remaining.min(chunk.width);
+                            chunk.width -= trim;
+                            remaining -= trim;
+                            trimmed.push((idx, trim));
                         }
+                        debug_assert_eq!(remaining, 0);
                     } else if prev_tail_w > sticky_end {
                         // 固定右栏变窄：把不再固定的前段保留进块序列。
                         if let Some(ref tail) = prev_tail {
@@ -891,15 +902,20 @@ impl Stitcher {
                         sticky_end,
                     ));
                 } else {
-                    if let Some(tail) = prev_tail.clone() {
-                        self.horiz_chunks.push(tail);
+                    if let Some(tail) = prev_tail.as_ref().filter(|t| t.width > 0) {
+                        self.horiz_chunks.push(tail.clone());
                     }
                     let start_x = next.width - amount;
                     self.horiz_chunks
                         .push(HorizontalChunk::from_frame_columns(next, start_x, amount));
                 }
                 self.width += amount;
-                (trimmed_prev, prev_tail)
+                debug_assert_eq!(
+                    self.horiz_chunks.iter().map(|c| c.width).sum::<u32>()
+                        + self.horiz_sticky_tail.as_ref().map_or(0, |t| t.width),
+                    self.width
+                );
+                (trimmed, prev_tail)
             }
         };
         self.appended += amount;
@@ -940,13 +956,18 @@ impl Stitcher {
                 {
                     self.horiz_chunks.pop();
                 }
-                if segment.horiz_trimmed_prev > 0 {
-                    if let Some(last) = self.horiz_chunks.last_mut() {
-                        last.width += segment.horiz_trimmed_prev;
+                for (idx, trimmed_w) in segment.horiz_trimmed {
+                    if let Some(chunk) = self.horiz_chunks.get_mut(idx) {
+                        chunk.width += trimmed_w;
                     }
                 }
                 self.horiz_sticky_tail = segment.horiz_prev_tail;
                 self.width -= segment.amount;
+                debug_assert_eq!(
+                    self.horiz_chunks.iter().map(|c| c.width).sum::<u32>()
+                        + self.horiz_sticky_tail.as_ref().map_or(0, |t| t.width),
+                    self.width
+                );
             }
         }
         self.appended -= segment.amount;
@@ -3477,6 +3498,76 @@ mod tests {
         assert_eq!(stitched.width, expected.width);
         assert_eq!(stitched.height, expected.height);
         assert_eq!(stitched.rgba, expected.rgba);
+    }
+
+    #[test]
+    fn horizontal_sticky_end_wider_than_last_chunk_preserves_width_invariant_and_undo() {
+        let wide = wide_page(320, 48, 29);
+        let f0 = horizontal_viewport(&wide, 0, 100);
+        let f1 = horizontal_viewport(&wide, 10, 100);
+        // 构造含 25px 固定右栏的 f2：右侧 25 列涂固定灰，左侧 75 列为滚过 20px 的内容。
+        let mut f2 = horizontal_viewport(&wide, 20, 100);
+        for y in 0..48usize {
+            for x in 75..100usize {
+                let i = (y * 100 + x) * 4;
+                f2.rgba[i..i + 4].copy_from_slice(&[210, 214, 222, 255]);
+            }
+        }
+
+        let mut stitcher = Stitcher::new(f0.clone(), CaptureAxis::Horizontal, 4000);
+        // 第 1 段：amount=10, sticky_end=0 -> chunks=[100, 10], width=110
+        let (t1, p1) = stitcher.append_axis(&f1, 10, 0);
+        stitcher.segments.push(Segment {
+            amount: 10,
+            sticky_end: 0,
+            horiz_trimmed: t1,
+            horiz_prev_tail: p1,
+            anchor: std::mem::replace(&mut stitcher.prev, f1.clone()),
+        });
+        stitcher.strips += 1;
+        assert_eq!(stitcher.width(), 110);
+
+        // 第 2 段：amount=10, sticky_end=25（大于末块宽度 10！）
+        // 应跨块向前裁剪 10 + 15 = 25 列，维持总宽 120 且 into_frame 不越界。
+        let (t2, p2) = stitcher.append_axis(&f2, 10, 25);
+        assert_eq!(t2, vec![(1, 10), (0, 15)]);
+        stitcher.segments.push(Segment {
+            amount: 10,
+            sticky_end: 25,
+            horiz_trimmed: t2,
+            horiz_prev_tail: p2,
+            anchor: std::mem::replace(&mut stitcher.prev, f2.clone()),
+        });
+        stitcher.strips += 1;
+        assert_eq!(stitcher.width(), 120);
+        let chunk_sum: u32 = stitcher.horiz_chunks.iter().map(|c| c.width).sum::<u32>()
+            + stitcher.horiz_sticky_tail.as_ref().map_or(0, |t| t.width);
+        assert_eq!(chunk_sum, 120);
+
+        // 回退第 2 段后，chunk 宽度与 pixels 精确恢复到第 1 段状态（110px）。
+        assert!(stitcher.undo_last_segment());
+        assert_eq!(stitcher.width(), 110);
+        assert_eq!(
+            stitcher
+                .horiz_chunks
+                .iter()
+                .map(|c| c.width)
+                .collect::<Vec<_>>(),
+            vec![100, 10]
+        );
+        assert!(stitcher.horiz_sticky_tail.is_none());
+
+        // 再次追加含 25px 固定右栏并导出成片，验证不 panic 且右缘 25 列为固定灰栏。
+        let _ = stitcher.append_axis(&f2, 10, 25);
+        let thumb = stitcher.preview_thumbnail(64);
+        assert_eq!(thumb.rgba.len(), (thumb.width * thumb.height * 4) as usize);
+        let stitched = stitcher.into_frame();
+        assert_eq!(stitched.width, 120);
+        assert_eq!(stitched.height, 48);
+        assert_eq!(stitched.rgba.len(), 120 * 48 * 4);
+        // 末行最后一列像素为固定右栏色，且未覆盖错行。
+        let last_px = &stitched.rgba[(47 * 120 + 119) * 4..(47 * 120 + 120) * 4];
+        assert_eq!(last_px, &[210, 214, 222, 255]);
     }
 }
 

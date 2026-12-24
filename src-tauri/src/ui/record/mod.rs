@@ -71,8 +71,24 @@ fn context_lock() -> MutexGuard<'static, Option<HudContext>> {
 }
 
 /// 后台停止线程暂存预览产物；UI 线程随后打开控制条。
+/// 若已有不同路径的旧暂存产物，立即删除其临时文件，避免覆盖引用导致泄漏。
 pub fn park_preview(output: RecordingOutput) {
-    *parked_lock() = Some(output);
+    let replaced = {
+        let mut guard = parked_lock();
+        let prev = guard.take();
+        let same_path = prev
+            .as_ref()
+            .is_some_and(|old| old.temp_path == output.temp_path);
+        *guard = Some(output);
+        if same_path {
+            None
+        } else {
+            prev
+        }
+    };
+    if let Some(prev) = replaced {
+        crate::record::discard_recording(&prev);
+    }
 }
 
 pub fn parked_preview() -> Option<RecordingOutput> {
@@ -357,8 +373,9 @@ fn fallback_control_bounds(
 }
 
 pub const COMPACT_HEIGHT: f32 = 96.0;
-pub const READY_COMPACT_HEIGHT: f32 = 128.0;
-pub const EXPANDED_MAX_HEIGHT: f32 = 500.0;
+pub const RECORDING_COMPACT_HEIGHT: f32 = 140.0;
+pub const READY_COMPACT_HEIGHT: f32 = 160.0;
+pub const EXPANDED_MAX_HEIGHT: f32 = 560.0;
 const CONTROL_WIDTH: f32 = 420.0;
 /// 控制条放置时预留展开高度，避免展开后盖住录制区域。
 const CONTROL_PLACEMENT_HEIGHT: f64 = 248.0;
@@ -434,6 +451,8 @@ pub struct RecordView {
     last_requested_size: Option<Vec2>,
     focused: Option<Id>,
     dirty: bool,
+    #[cfg(test)]
+    test_lang: Option<crate::i18n::Language>,
 }
 
 pub struct PreviewState {
@@ -461,7 +480,45 @@ impl RecordView {
             last_requested_size: None,
             focused: None,
             dirty: true,
+            #[cfg(test)]
+            test_lang: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_language(&mut self, lang: crate::i18n::Language) {
+        self.test_lang = Some(lang);
+        if let Some(video) = self.preview.as_mut().and_then(|p| p.video.as_mut()) {
+            video.set_test_language(lang);
+        }
+    }
+
+    fn t(&self, key: &str) -> String {
+        #[cfg(test)]
+        if let Some(lang) = self.test_lang {
+            return crate::i18n::tr(lang, key);
+        }
+        i18n::t(key)
+    }
+
+    fn tp(&self, key: &str, params: &[(&str, &str)]) -> String {
+        #[cfg(test)]
+        if let Some(lang) = self.test_lang {
+            let mut text = crate::i18n::tr(lang, key);
+            for (k, v) in params {
+                text = text.replace(&format!("{{{k}}}"), v);
+            }
+            return text;
+        }
+        i18n::tp(key, params)
+    }
+
+    fn current_language(&self) -> crate::i18n::Language {
+        #[cfg(test)]
+        if let Some(lang) = self.test_lang {
+            return lang;
+        }
+        crate::i18n::current()
     }
 
     pub fn set_input_overlay(&mut self, clicks: bool, keys: bool) {
@@ -570,7 +627,17 @@ impl RecordView {
         }
         let path = PathBuf::from(&info.temp_path);
         let (video, error) = match VideoView::open(&path, info.format.label()) {
-            Ok(video) => (Some(video), None),
+            Ok(video) => {
+                #[cfg(test)]
+                let video = {
+                    let mut video = video;
+                    if let Some(lang) = self.test_lang {
+                        video.set_test_language(lang);
+                    }
+                    video
+                };
+                (Some(video), None)
+            }
             Err(error) => (None, Some(error.message())),
         };
         self.preview = Some(PreviewState {
@@ -652,7 +719,7 @@ impl RecordView {
     fn phase_label(&self) -> Option<String> {
         let phase = self.phase()?;
         if phase == RecordingPhase::Countdown {
-            let label = i18n::t("record.status.countdown");
+            let label = self.t("record.status.countdown");
             return Some(
                 match self.status.as_ref().and_then(|status| status.countdown_ms) {
                     Some(ms) => format!("{label} {}", countdown_seconds(ms)),
@@ -668,7 +735,7 @@ impl RecordView {
             RecordingPhase::Finished => "record.status.finished",
             RecordingPhase::Failed => "record.status.failed",
         };
-        Some(i18n::t(key))
+        Some(self.t(key))
     }
 
     fn format_and_fps(&self) -> (RecordFormat, u32) {
@@ -699,7 +766,7 @@ impl RecordView {
                 return Some((error, true));
             }
             if preview.info.auto_stopped {
-                return Some((i18n::t("toast.recording_auto_stopped"), false));
+                return Some((self.t("toast.recording_auto_stopped"), false));
             }
         }
         if self.status.as_ref().is_some_and(|status| status.behind)
@@ -708,13 +775,13 @@ impl RecordView {
                 Some(RecordingPhase::Recording) | Some(RecordingPhase::Paused)
             )
         {
-            return Some((i18n::t("record.hud.behind"), false));
+            return Some((self.t("record.hud.behind"), false));
         }
         if self.status.is_none() && !self.pending.is_empty() {
-            return Some((i18n::t("record.pending.kept"), true));
+            return Some((self.t("record.pending.kept"), true));
         }
         if let Some(key) = self.capabilities.notice_key {
-            return Some((i18n::t(key), false));
+            return Some((self.t(key), false));
         }
         if hud_control_inside()
             && !self.capabilities.capture_protection
@@ -725,22 +792,24 @@ impl RecordView {
                     | Some(RecordingPhase::Paused)
             )
         {
-            return Some((i18n::t("record.hud.fullscreen_inside"), false));
+            return Some((self.t("record.hud.fullscreen_inside"), false));
         }
         if matches!(
             self.phase(),
             Some(RecordingPhase::Recording) | Some(RecordingPhase::Paused)
         ) {
-            return Some((i18n::t("record.hud.keys_hint"), false));
+            return Some((self.t("record.hud.keys_hint"), false));
         }
         None
     }
 
     pub fn desired_height(&self) -> f32 {
-        let base = if self.phase() == Some(RecordingPhase::Ready) {
-            READY_COMPACT_HEIGHT
-        } else {
-            COMPACT_HEIGHT
+        let base = match self.phase() {
+            Some(RecordingPhase::Ready) => READY_COMPACT_HEIGHT,
+            Some(RecordingPhase::Recording) | Some(RecordingPhase::Paused) => {
+                RECORDING_COMPACT_HEIGHT
+            }
+            _ => COMPACT_HEIGHT,
         };
         if !self.expanded {
             return base;
@@ -750,10 +819,15 @@ impl RecordView {
             height += 26.0 + self.pending.len() as f32 * 44.0;
         }
         if self.preview.is_some() {
-            height += 268.0;
+            height += 368.0;
         }
-        if self.notice_line().is_some() {
-            height += 36.0;
+        if self.notice_line().is_some()
+            && !matches!(
+                self.phase(),
+                Some(RecordingPhase::Recording) | Some(RecordingPhase::Paused)
+            )
+        {
+            height += 28.0;
         }
         height.clamp(base, EXPANDED_MAX_HEIGHT)
     }
@@ -843,7 +917,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                 if grip_resp.drag_started() {
                     commands.push(RecordCommand::StartDrag);
                 }
-                grip_resp.on_hover_text(i18n::t("record.bar.drag_hint"));
+                grip_resp.on_hover_text(view.t("record.bar.drag_hint"));
 
                 let (indicator, tone, pulse) = match phase {
                     Some(RecordingPhase::Recording) => (palette.danger, BadgeTone::Danger, true),
@@ -879,7 +953,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                         .strong()
                         .color(palette.ink),
                 )
-                .on_hover_text(i18n::t("record.bar.time_title"));
+                .on_hover_text(view.t("record.bar.time_title"));
                 if let Some(label) = view.phase_label() {
                     design::status_badge(ui, &label, tone);
                 }
@@ -887,14 +961,20 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                     RichText::new(format!(
                         "{} · {}",
                         format.label(),
-                        i18n::tp("record.bar.fps", &[("fps", &fps.to_string())])
+                        view.tp("record.bar.fps", &[("fps", &fps.to_string())])
                     ))
                     .small()
                     .color(palette.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let expand = expand_label(view.expanded);
-                    if design::icon_button(ui, if view.expanded { "up" } else { "down" }, &expand)
+                    let zh = matches!(view.current_language(), crate::i18n::Language::ZhCn);
+                    let expand = match (view.expanded, zh) {
+                        (true, true) => "收起",
+                        (true, false) => "Less",
+                        (false, true) => "展开",
+                        (false, false) => "More",
+                    };
+                    if design::icon_button(ui, if view.expanded { "up" } else { "down" }, expand)
                         .clicked()
                     {
                         commands.push(RecordCommand::ToggleExpanded);
@@ -943,31 +1023,31 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if recording
-                    && design::action(ui, "pause", &i18n::t("record.bar.pause"), false)
-                        .on_hover_text(i18n::t("record.bar.pause_title"))
+                    && design::action(ui, "pause", &view.t("record.bar.pause"), false)
+                        .on_hover_text(view.t("record.bar.pause_title"))
                         .clicked()
                 {
                     commands.push(RecordCommand::Pause);
                 }
                 if paused
-                    && design::action(ui, "play", &i18n::t("record.bar.resume"), false)
-                        .on_hover_text(i18n::t("record.bar.resume_title"))
+                    && design::action(ui, "play", &view.t("record.bar.resume"), false)
+                        .on_hover_text(view.t("record.bar.resume_title"))
                         .clicked()
                 {
                     commands.push(RecordCommand::Resume);
                 }
                 if matches!(phase, Some(RecordingPhase::Ready))
                     && ui
-                        .add(design::primary(ui, i18n::t("record.bar.start_ready")))
+                        .add(design::primary(ui, view.t("record.bar.start_ready")))
                         .clicked()
                 {
                     commands.push(RecordCommand::Start);
                 }
                 if !reviewing && !failed && !idle_error {
                     let label = if cancelling {
-                        i18n::t("record.bar.cancel")
+                        view.t("record.bar.cancel")
                     } else {
-                        i18n::t("record.bar.stop")
+                        view.t("record.bar.stop")
                     };
                     let stop = if cancelling {
                         egui::Button::new(RichText::new(label).color(palette.ink))
@@ -991,9 +1071,9 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                     );
                     if button
                         .on_hover_text(if cancelling {
-                            i18n::t("record.bar.cancel_title")
+                            view.t("record.bar.cancel_title")
                         } else {
-                            i18n::t("record.bar.stop_save_title")
+                            view.t("record.bar.stop_save_title")
                         })
                         .clicked()
                     {
@@ -1004,7 +1084,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                     if let Some(progress) = view.exporting_progress {
                         let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
                         ui.label(
-                            RichText::new(i18n::tp(
+                            RichText::new(view.tp(
                                 "record.export.progress",
                                 &[("percent", &pct.to_string())],
                             ))
@@ -1015,7 +1095,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(i18n::t("record.bar.cancel"))
+                                    RichText::new(view.t("record.bar.cancel"))
                                         .color(palette.danger),
                                 )
                                 .fill(palette.danger_soft)
@@ -1029,8 +1109,8 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                         }
                     } else {
                         if ui
-                            .add(design::primary(ui, i18n::t("record.bar.save")))
-                            .on_hover_text(i18n::t("record.bar.save_title"))
+                            .add(design::primary(ui, view.t("record.bar.save")))
+                            .on_hover_text(view.t("record.bar.save_title"))
                             .clicked()
                         {
                             commands.push(RecordCommand::SavePreview);
@@ -1038,7 +1118,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(i18n::t("record.pending.discard"))
+                                    RichText::new(view.t("record.pending.discard"))
                                         .color(palette.danger),
                                 )
                                 .fill(palette.danger_soft)
@@ -1057,14 +1137,14 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                     && ui
                         .add(
                             egui::Button::new(
-                                RichText::new(i18n::t("record.bar.close")).color(palette.ink),
+                                RichText::new(view.t("record.bar.close")).color(palette.ink),
                             )
                             .fill(palette.panel)
                             .stroke(Stroke::new(1.0, palette.line))
                             .corner_radius(CornerRadius::same(9))
                             .min_size(egui::vec2(72.0, 30.0)),
                         )
-                        .on_hover_text(i18n::t("record.bar.failed_close_title"))
+                        .on_hover_text(view.t("record.bar.failed_close_title"))
                         .clicked()
                 {
                     close = true;
@@ -1074,55 +1154,81 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                     Some(RecordingPhase::Recording) | Some(RecordingPhase::Paused)
                 ) {
                     let draw = if view.interactive {
-                        i18n::t("record.bar.draw_done")
+                        view.t("record.bar.draw_done")
                     } else {
-                        i18n::t("record.bar.draw")
+                        view.t("record.bar.draw")
                     };
                     if design::action(ui, "edit", &draw, view.interactive)
                         .on_hover_text(if view.interactive {
-                            i18n::t("record.bar.draw_done_title")
+                            view.t("record.bar.draw_done_title")
                         } else {
-                            i18n::t("record.bar.draw_enter_title")
+                            view.t("record.bar.draw_enter_title")
                         })
                         .clicked()
                     {
                         commands.push(RecordCommand::Annotate(!view.interactive));
                     }
                 }
-                if matches!(
-                    phase,
-                    Some(RecordingPhase::Ready)
-                        | Some(RecordingPhase::Recording)
-                        | Some(RecordingPhase::Paused)
-                ) {
-                    if design::pill_filter(
-                        ui,
-                        &i18n::t("record.bar.clicks"),
-                        view.highlight_clicks,
-                        None,
-                    )
-                    .on_hover_text(i18n::t("record.bar.clicks_title"))
-                    .clicked()
-                    {
-                        view.highlight_clicks = !view.highlight_clicks;
-                        view.dirty = true;
-                        commands.push(RecordCommand::SetHighlightClicks(view.highlight_clicks));
-                    }
-                    if design::pill_filter(
-                        ui,
-                        &i18n::t("record.bar.keys"),
-                        view.show_keystrokes,
-                        None,
-                    )
-                    .on_hover_text(i18n::t("record.bar.keys_title"))
-                    .clicked()
-                    {
-                        view.show_keystrokes = !view.show_keystrokes;
-                        view.dirty = true;
-                        commands.push(RecordCommand::SetShowKeystrokes(view.show_keystrokes));
-                    }
-                }
             });
+
+            if matches!(
+                phase,
+                Some(RecordingPhase::Ready)
+                    | Some(RecordingPhase::Recording)
+                    | Some(RecordingPhase::Paused)
+            ) {
+                let clicks_supported = crate::record::input_overlay::clicks_supported();
+                let keys_supported = crate::record::input_overlay::keystrokes_supported();
+                let clicks_label = view.t("record.bar.clicks");
+                let clicks_title = view.t("record.bar.clicks_title");
+                let keys_label = view.t("record.bar.keys");
+                let keys_title = view.t("record.bar.keys_title");
+                let unsupported_text = view.t("record.input_overlay.unsupported");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_enabled_ui(clicks_supported, |ui| {
+                        let resp = design::pill_filter(
+                            ui,
+                            &clicks_label,
+                            clicks_supported && view.highlight_clicks,
+                            None,
+                        )
+                        .on_hover_text(&clicks_title)
+                        .on_disabled_hover_text(&unsupported_text);
+                        if clicks_supported && resp.clicked() {
+                            view.highlight_clicks = !view.highlight_clicks;
+                            view.dirty = true;
+                            commands.push(RecordCommand::SetHighlightClicks(
+                                view.highlight_clicks,
+                            ));
+                        }
+                    });
+                    ui.add_enabled_ui(keys_supported, |ui| {
+                        let resp = design::pill_filter(
+                            ui,
+                            &keys_label,
+                            keys_supported && view.show_keystrokes,
+                            None,
+                        )
+                        .on_hover_text(&keys_title)
+                        .on_disabled_hover_text(&unsupported_text);
+                        if keys_supported && resp.clicked() {
+                            view.show_keystrokes = !view.show_keystrokes;
+                            view.dirty = true;
+                            commands.push(RecordCommand::SetShowKeystrokes(
+                                view.show_keystrokes,
+                            ));
+                        }
+                    });
+                    if !clicks_supported || !keys_supported {
+                        ui.label(
+                            RichText::new(&unsupported_text)
+                                .small()
+                                .color(palette.muted),
+                        );
+                    }
+                });
+            }
 
             if let Some((text, error)) = view.notice_line() {
                 let duplicated_in_preview = view.expanded
@@ -1141,7 +1247,10 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
             if view.expanded {
                 ui.add_space(2.0);
                 ui.separator();
-                if !view.pending.is_empty() {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if !view.pending.is_empty() {
                     Frame::new()
                         .fill(palette.card)
                         .stroke(Stroke::new(1.0, palette.line))
@@ -1217,6 +1326,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                         });
                 }
 
+                let preview_title = view.t("record.preview.title");
                 if let Some(preview) = view.preview.as_mut() {
                     Frame::new()
                         .fill(palette.card)
@@ -1226,7 +1336,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(i18n::t("record.preview.title"))
+                                    RichText::new(&preview_title)
                                         .strong()
                                         .color(palette.ink),
                                 );
@@ -1255,6 +1365,7 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                             }
                         });
                 }
+                    });
             }
         });
 

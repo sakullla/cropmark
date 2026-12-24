@@ -1397,3 +1397,222 @@ fn ready_and_expanded_control_bounds_preserve_height_and_upward_placement_across
 
     clear_hud_context();
 }
+
+#[test]
+fn park_preview_replaces_and_cleans_old_temp_file_and_clear_removes_active() {
+    let _guard = lock_hud_context();
+    clear_parked_preview();
+    let dir = std::env::temp_dir().join(format!(
+        "cropmark-park-preview-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let path_a = dir.join("a.mp4");
+    let path_b = dir.join("b.mp4");
+    std::fs::write(&path_a, b"first").expect("write a");
+    std::fs::write(&path_b, b"second").expect("write b");
+
+    let make_output = |path: PathBuf| RecordingOutput {
+        format: RecordFormat::Mp4,
+        temp_path: path,
+        width: 160,
+        height: 120,
+        frame_count: 10,
+        duration_ms: 1000,
+        fps: 10,
+        auto_stopped: false,
+        interrupted: None,
+    };
+
+    park_preview(make_output(path_a.clone()));
+    assert!(path_a.exists());
+
+    // 覆盖不同路径的暂存预览必须立即删除旧临时文件。
+    park_preview(make_output(path_b.clone()));
+    assert!(!path_a.exists(), "replaced parked preview temp file must be deleted");
+    assert!(path_b.exists());
+
+    // 同一路径重复 park 不得误删当前文件。
+    park_preview(make_output(path_b.clone()));
+    assert!(path_b.exists());
+
+    // clear_parked_preview 彻底删除活跃暂存文件。
+    clear_parked_preview();
+    assert!(!path_b.exists(), "clear_parked_preview must delete active temp file");
+    assert!(parked_preview().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn record_control_420px_bounds_have_no_horizontal_or_vertical_clipping_in_zh_and_en() {
+    use crate::capture::buffer::{accept_buffer, RawBuffer};
+    use crate::i18n::Language;
+    use crate::record::{RecordConfig, RecordRegion};
+
+    let make_sized_harness = |view: RecordView, height: f32| {
+        Harness::builder()
+            .with_size(egui::vec2(CONTROL_WIDTH, height))
+            .with_context_setup(|context| context.set_fonts(fonts()))
+            .build_ui_state(
+                |ui, state: &mut TestState| match record_ui(ui, &mut state.0) {
+                    RecordOutcome::Commands(commands) => state.1.extend(commands),
+                    RecordOutcome::Close => state.1.push(RecordCommand::Close),
+                    RecordOutcome::None => {}
+                },
+                (view, Vec::new()),
+            )
+    };
+
+    let assert_inside = |label: &str, rect: egui::Rect, height: f32, ctx: &str| {
+        assert!(
+            rect.left() >= 0.0 && rect.right() <= CONTROL_WIDTH + 0.5,
+            "{ctx}: '{label}' horizontally overflows 420px bar: {rect:?}"
+        );
+        assert!(
+            rect.top() >= 0.0 && rect.bottom() <= height + 0.5,
+            "{ctx}: '{label}' vertically clips inside {height}px height: {rect:?}"
+        );
+    };
+
+    // 构造真实短视频用于展开预览裁剪态测试（含 Reset 按钮与全部导出档位）。
+    let region = RecordRegion::new(0, 0, 96, 64);
+    let config = RecordConfig {
+        format: RecordFormat::Gif,
+        fps: 10,
+        quality: 75,
+        max_duration_ms: 2_000,
+        ..RecordConfig::default()
+    };
+    let mut enc = crate::record::encoder::open(&config, region).expect("open gif");
+    let clip_path = enc.temp_path().to_path_buf();
+    let frame = accept_buffer(RawBuffer::ready(
+        96,
+        64,
+        [80u8, 120, 200, 255].repeat(96 * 64),
+    ))
+    .expect("frame");
+    for i in 0..6u64 {
+        enc.push(&frame, i * 100).expect("push");
+    }
+    enc.finish(600).expect("finish");
+
+    let settings = RecordingSettings::default();
+    for lang in [Language::ZhCn, Language::En] {
+        // 0) 就绪态（Ready）：格式/帧率行 + Start/Cancel + Clicks/Keys 均不越界
+        {
+            let mut view = RecordView::new(settings);
+            view.set_test_language(lang);
+            view.sync(
+                Some(status(RecordingPhase::Ready)),
+                Vec::new(),
+                false,
+                settings,
+            );
+            let h = view.desired_height();
+            let mut harness = make_sized_harness(view, h);
+            harness.run();
+            let ctx = format!("{lang:?} ready");
+            for key in [
+                "record.bar.start_ready",
+                "record.bar.cancel",
+                "record.bar.clicks",
+                "record.bar.keys",
+            ] {
+                let label = i18n::tr(lang, key);
+                let rect = harness.get_by_label(&label).rect();
+                assert_inside(&label, rect, h, &ctx);
+            }
+            for pill in ["MP4", "GIF", "WebP", "10fps", "15fps", "30fps"] {
+                let rect = harness.get_by_label(pill).rect();
+                assert_inside(pill, rect, h, &ctx);
+            }
+        }
+
+        // 1) 普通录制 + 2) 实时标注（interactive=true，"Finish annotating" 最宽）
+        for interactive in [false, true] {
+            let mut view = RecordView::new(settings);
+            view.set_test_language(lang);
+            view.sync(
+                Some(status(RecordingPhase::Recording)),
+                Vec::new(),
+                interactive,
+                settings,
+            );
+            let h = view.desired_height();
+            let mut harness = make_sized_harness(view, h);
+            harness.run();
+            let ctx = format!("{lang:?} recording(interactive={interactive})");
+            for key in [
+                "record.bar.pause",
+                "record.bar.stop",
+                if interactive {
+                    "record.bar.draw_done"
+                } else {
+                    "record.bar.draw"
+                },
+                "record.bar.clicks",
+                "record.bar.keys",
+            ] {
+                let label = i18n::tr(lang, key);
+                let rect = harness.get_by_label(&label).rect();
+                assert_inside(&label, rect, h, &ctx);
+            }
+        }
+
+        // 3) 展开预览 + 裁剪态（含 Set start / Set end / Reset / 缩放 / 画质档位）
+        let mut view = RecordView::new(settings);
+        view.set_test_language(lang);
+        view.set_preview(RecordingPreviewInfo {
+            temp_path: clip_path.to_string_lossy().into_owned(),
+            format: RecordFormat::Gif,
+            width: 96,
+            height: 64,
+            duration_ms: 600,
+            fps: 10,
+            auto_stopped: false,
+        });
+        if let Some(video) = view.preview.as_mut().and_then(|p| p.video.as_mut()) {
+            video.playback_mut().set_trim_range_ms(100, 500);
+        }
+        let h = view.desired_height();
+        let mut harness = make_sized_harness(view, h);
+        harness.run();
+        let ctx = format!("{lang:?} expanded trimmed preview");
+        for key in [
+            "record.bar.save",
+            "record.pending.discard",
+            "record.trim.set_start",
+            "record.trim.set_end",
+            "record.trim.reset",
+            "settings.export.quality.high",
+            "settings.export.quality.medium",
+            "settings.export.quality.low",
+        ] {
+            let label = i18n::tr(lang, key);
+            let rect = harness.get_by_label(&label).rect();
+            assert_inside(&label, rect, h, &ctx);
+        }
+        for scale_label in ["100%", "75%", "50%"] {
+            let rect = harness.get_by_label(scale_label).rect();
+            assert_inside(scale_label, rect, h, &ctx);
+        }
+        let est_text = format!(
+            "96×64 · ~{}",
+            crate::record::save::format_file_size(
+                harness
+                    .state()
+                    .0
+                    .preview
+                    .as_ref()
+                    .and_then(|p| p.video.as_ref())
+                    .map(VideoView::estimated_bytes)
+                    .unwrap_or(0)
+            )
+        );
+        let est_rect = harness.get_by_label(&est_text).rect();
+        assert_inside(&est_text, est_rect, h, &ctx);
+    }
+
+    let _ = std::fs::remove_file(&clip_path);
+}

@@ -5558,5 +5558,9 @@
   "settings.recording.keystrokes_hint": {
     "zh-CN": "在画面下方短暂显示组合快捷键，仅本地绘制，绝不记录日志。",
     "en": "Briefly show pressed shortcuts on screen; rendered locally only, never logged."
+  },
+  "record.input_overlay.unsupported": {
+    "zh-CN": "当前平台暂不支持此功能",
+    "en": "Unavailable on this platform"
   }
 }

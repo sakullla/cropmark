@@ -165,6 +165,82 @@ fn intern_atom(conn: &RustConnection, name: &[u8]) -> Option<u32> {
         .filter(|&atom| atom != 0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoScrollStep {
+    Skip,
+    WheelInPlace,
+    WarpWheelAndRestore {
+        target: (i16, i16),
+        restore: (i16, i16),
+    },
+}
+
+/// 规划 Linux X11 自动滚动单步动作：
+/// - 鼠标按键按下或指针悬停在 Cropmark 自身窗口（如长截图控制卡）上方时跳过，绝不与用户抢光标；
+/// - 指针已在捕获区内时原地发滚轮；
+/// - 指针在捕获区外时瞬移到捕获区中心发滚轮，并立即还原至原坐标。
+fn plan_auto_scroll_step(
+    pointer: (i16, i16),
+    buttons_down: bool,
+    over_own_window: bool,
+    region: (i32, i32, i32, i32),
+) -> AutoScrollStep {
+    if buttons_down || over_own_window {
+        return AutoScrollStep::Skip;
+    }
+    let (rx, ry, rw, rh) = region;
+    let px = i32::from(pointer.0);
+    let py = i32::from(pointer.1);
+    let inside =
+        px >= rx && px < rx.saturating_add(rw) && py >= ry && py < ry.saturating_add(rh);
+    if inside {
+        AutoScrollStep::WheelInPlace
+    } else {
+        let center_x = rx
+            .saturating_add(rw / 2)
+            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let center_y = ry
+            .saturating_add(rh / 2)
+            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        AutoScrollStep::WarpWheelAndRestore {
+            target: (center_x, center_y),
+            restore: pointer,
+        }
+    }
+}
+
+fn pointer_window_belongs_to_us(
+    conn: &RustConnection,
+    root: xproto::Window,
+    net_wm_pid: Option<u32>,
+    own_pid: u32,
+) -> bool {
+    let Some(pid_atom) = net_wm_pid else {
+        return false;
+    };
+    let mut win = root;
+    for _ in 0..8 {
+        let Some(reply) = conn.query_pointer(win).ok().and_then(|c| c.reply().ok()) else {
+            break;
+        };
+        let child = reply.child;
+        if child == 0 || child == win {
+            break;
+        }
+        if let Some(prop) = conn
+            .get_property(false, child, pid_atom, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
+            if prop.value32().and_then(|mut v| v.next()) == Some(own_pid) {
+                return true;
+            }
+        }
+        win = child;
+    }
+    false
+}
+
 pub(crate) struct Guard {
     conn: RustConnection,
     windows: Vec<xproto::Window>,
@@ -282,8 +358,6 @@ impl Guard {
             let ry = monitor.physical_y.saturating_add(region.y as i32);
             let rw = region.width as i32;
             let rh = region.height as i32;
-            let center_x = rx.saturating_add(rw / 2).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            let center_y = ry.saturating_add(rh / 2).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
             std::thread::Builder::new()
                 .name("cropmark-scroll-auto".into())
                 .spawn(move || {
@@ -293,6 +367,8 @@ impl Guard {
                     let Some(xroot) = xconn.setup().roots.get(xscreen).map(|s| s.root) else {
                         return;
                     };
+                    let net_wm_pid = intern_atom(&xconn, b"_NET_WM_PID");
+                    let own_pid = std::process::id();
                     while !stop.load(Ordering::SeqCst) {
                         std::thread::sleep(Duration::from_millis(400));
                         if stop.load(Ordering::SeqCst) {
@@ -304,48 +380,88 @@ impl Guard {
                         {
                             continue;
                         }
-                        let inside = xconn
+                        let Some(ptr) = xconn
                             .query_pointer(xroot)
                             .ok()
                             .and_then(|c| c.reply().ok())
-                            .is_some_and(|p| {
-                                let px = i32::from(p.root_x);
-                                let py = i32::from(p.root_y);
-                                px >= rx && px < rx + rw && py >= ry && py < ry + rh
-                            });
-                        if !inside {
-                            let _ = xconn.xtest_fake_input(
-                                xproto::MOTION_NOTIFY_EVENT,
-                                0,
-                                0,
-                                xroot,
-                                center_x,
-                                center_y,
-                                0,
-                            );
-                        }
+                        else {
+                            continue;
+                        };
+                        let buttons_down = u16::from(ptr.mask) & 0x0700 != 0;
+                        let over_own =
+                            pointer_window_belongs_to_us(&xconn, xroot, net_wm_pid, own_pid);
+                        let step = plan_auto_scroll_step(
+                            (ptr.root_x, ptr.root_y),
+                            buttons_down,
+                            over_own,
+                            (rx, ry, rw, rh),
+                        );
                         let button = x11_wheel_button(CaptureAxis::from_u8(
                             AXIS.load(Ordering::SeqCst),
                         ));
-                        let _ = xconn.xtest_fake_input(
-                            xproto::BUTTON_PRESS_EVENT,
-                            button,
-                            0,
-                            xroot,
-                            0,
-                            0,
-                            0,
-                        );
-                        let _ = xconn.xtest_fake_input(
-                            xproto::BUTTON_RELEASE_EVENT,
-                            button,
-                            0,
-                            xroot,
-                            0,
-                            0,
-                            0,
-                        );
-                        let _ = xconn.flush();
+                        match step {
+                            AutoScrollStep::Skip => continue,
+                            AutoScrollStep::WheelInPlace => {
+                                let _ = xconn.xtest_fake_input(
+                                    xproto::BUTTON_PRESS_EVENT,
+                                    button,
+                                    0,
+                                    xroot,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                let _ = xconn.xtest_fake_input(
+                                    xproto::BUTTON_RELEASE_EVENT,
+                                    button,
+                                    0,
+                                    xroot,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                let _ = xconn.flush();
+                            }
+                            AutoScrollStep::WarpWheelAndRestore { target, restore } => {
+                                let _ = xconn.xtest_fake_input(
+                                    xproto::MOTION_NOTIFY_EVENT,
+                                    0,
+                                    0,
+                                    xroot,
+                                    target.0,
+                                    target.1,
+                                    0,
+                                );
+                                let _ = xconn.xtest_fake_input(
+                                    xproto::BUTTON_PRESS_EVENT,
+                                    button,
+                                    0,
+                                    xroot,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                let _ = xconn.xtest_fake_input(
+                                    xproto::BUTTON_RELEASE_EVENT,
+                                    button,
+                                    0,
+                                    xroot,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                let _ = xconn.xtest_fake_input(
+                                    xproto::MOTION_NOTIFY_EVENT,
+                                    0,
+                                    0,
+                                    xroot,
+                                    restore.0,
+                                    restore.1,
+                                    0,
+                                );
+                                let _ = xconn.flush();
+                            }
+                        }
                     }
                 })
                 .ok()
@@ -452,5 +568,29 @@ mod tests {
         };
         let bars = border_bars(&monitor, &region, 3);
         assert!(bars.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn auto_scroll_skips_own_hud_and_restores_pointer_when_outside_region() {
+        let region = (100, 100, 400, 300);
+        assert_eq!(
+            plan_auto_scroll_step((560, 200), false, true, region),
+            AutoScrollStep::Skip
+        );
+        assert_eq!(
+            plan_auto_scroll_step((250, 200), true, false, region),
+            AutoScrollStep::Skip
+        );
+        assert_eq!(
+            plan_auto_scroll_step((250, 200), false, false, region),
+            AutoScrollStep::WheelInPlace
+        );
+        assert_eq!(
+            plan_auto_scroll_step((620, 480), false, false, region),
+            AutoScrollStep::WarpWheelAndRestore {
+                target: (300, 250),
+                restore: (620, 480),
+            }
+        );
     }
 }

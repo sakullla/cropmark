@@ -2744,6 +2744,12 @@ impl NativeApp {
         }
         if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay) {
             self.disarm_record_escape();
+            if key == WindowKey::RecordControl
+                && !session::recording_active(&crate::capture::CaptureHost)
+            {
+                self.record_export_cancel.store(true, Ordering::SeqCst);
+                crate::ui::record::clear_parked_preview();
+            }
             if self.sync_tray_recording_state() && key == WindowKey::RecordOverlay {
                 self.request_redraw(WindowKey::RecordControl);
             }
@@ -3599,6 +3605,8 @@ impl NativeApp {
         if jobs.is_empty() {
             return;
         }
+        let control_open =
+            self.manager.status(WindowKey::RecordControl) == Some(WindowStatus::Created);
         for job in jobs {
             self.record_saving = false;
             self.record_export_progress.store(0, Ordering::Relaxed);
@@ -3620,12 +3628,17 @@ impl NativeApp {
                         self.apply_settings(settings, true);
                     }
                     if let Some(output) = kept_preview {
-                        // 保留原始临时录像供用户二次裁剪与重新导出；直到显式丢弃/关闭才删除。
-                        crate::ui::record::park_preview(output);
-                        self.record_note(
-                            i18n::tp("record.export.saved_keep_hint", &[("name", &name)]),
-                            false,
-                        );
+                        if control_open {
+                            // 保留原始临时录像供用户二次裁剪与重新导出；直到显式丢弃/关闭才删除。
+                            crate::ui::record::park_preview(output);
+                            self.record_note(
+                                i18n::tp("record.export.saved_keep_hint", &[("name", &name)]),
+                                false,
+                            );
+                        } else {
+                            // 导出期间用户已关闭预览控制条，彻底清理临时录像避免落盘泄漏。
+                            crate::record::discard_recording(&output);
+                        }
                     } else {
                         if let Some(view) = self
                             .views
@@ -3640,8 +3653,10 @@ impl NativeApp {
                 RecordJob::Cancelled { output, retry } => {
                     if retry {
                         crate::record::keep_pending_recording(output);
-                    } else {
+                    } else if control_open {
                         crate::ui::record::park_preview(output);
+                    } else {
+                        crate::record::discard_recording(&output);
                     }
                 }
                 RecordJob::Failed {
@@ -3652,15 +3667,21 @@ impl NativeApp {
                     if !output.temp_path.as_os_str().is_empty() {
                         if retry {
                             crate::record::keep_pending_recording(output);
-                        } else {
+                        } else if control_open {
                             crate::ui::record::park_preview(output);
+                        } else {
+                            crate::record::discard_recording(&output);
                         }
                     }
-                    self.record_note(message, true);
+                    if control_open {
+                        self.record_note(message, true);
+                    }
                 }
             }
         }
-        self.request_redraw(WindowKey::RecordControl);
+        if control_open {
+            self.request_redraw(WindowKey::RecordControl);
+        }
     }
 
     fn close_record_if_idle(&mut self, event_loop: &ActiveEventLoop) {

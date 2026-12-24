@@ -464,6 +464,7 @@ impl FrameEncoder for GifEncoder {
 
 impl Drop for GifEncoder {
     fn drop(&mut self) {
+        self.encoder = None;
         if !self.finished {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -547,6 +548,7 @@ impl FrameEncoder for WebpEncoder {
 
 impl Drop for WebpEncoder {
     fn drop(&mut self) {
+        self.writer = None;
         if !self.finished {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -936,6 +938,7 @@ impl FrameEncoder for Mp4Encoder {
 
 impl Drop for Mp4Encoder {
     fn drop(&mut self) {
+        self.writer = None;
         if !self.finished {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -1478,5 +1481,30 @@ mod tests {
         );
         assert!(check_webp_riff_bounds(WEBP_MAX_RIFF_FILE_BYTES, 1).is_err());
         assert!(check_webp_riff_bounds(u64::MAX - 4, 16).is_err());
+    }
+
+    #[test]
+    fn dropping_unfinished_encoders_deletes_temp_files_on_windows() {
+        let region = RecordRegion::new(0, 0, 64, 48);
+        let frame = rich_gradient_frame(64, 48, 0);
+        for format in [RecordFormat::Gif, RecordFormat::Webp, RecordFormat::Mp4] {
+            let config = RecordConfig {
+                format,
+                fps: 10,
+                quality: 75,
+                max_duration_ms: 2_000,
+                ..RecordConfig::default()
+            };
+            let mut encoder = open(&config, region).expect("open encoder");
+            let path = encoder.temp_path().to_path_buf();
+            encoder.push(&frame, 0).expect("push first frame");
+            assert!(path.exists(), "temp file should exist while encoding {format:?}");
+            drop(encoder);
+            assert!(
+                !path.exists(),
+                "unfinished {format:?} temp file must be deleted on drop: {}",
+                path.display()
+            );
+        }
     }
 }
