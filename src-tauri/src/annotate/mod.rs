@@ -1102,16 +1102,19 @@ pub(crate) struct ContrastEdges {
 }
 
 impl ContrastEdges {
+    /// 闭区间 `[left_x, right_x]` 覆盖的水平物理像素数。
     pub fn horizontal_px(self) -> u32 {
-        (self.right_x - self.left_x).max(0) as u32
+        (self.right_x - self.left_x + 1).max(0) as u32
     }
 
+    /// 闭区间 `[top_y, bottom_y]` 覆盖的垂直物理像素数。
     pub fn vertical_px(self) -> u32 {
-        (self.bottom_y - self.top_y).max(0) as u32
+        (self.bottom_y - self.top_y + 1).max(0) as u32
     }
 }
 
 /// 从光标位置向四向扫描高对比边界，自动识别 UI 元素间距（纯离线、无堆分配）。
+/// 返回闭区间 `[left_x, right_x]` 与 `[top_y, bottom_y]`（均包含边界内最后一个同区域像素）。
 pub(crate) fn measure_contrast_edges(
     rgba: &[u8],
     width: u32,
@@ -1156,7 +1159,7 @@ pub(crate) fn measure_contrast_edges(
             }
             let cur = pixel(nx, ny);
             if diff(cur, prev) >= STEP_THRESHOLD || diff(cur, origin_rgb) >= ORIGIN_THRESHOLD {
-                return (nx, ny);
+                return (cx, cy);
             }
             prev = cur;
             cx = nx;
@@ -1909,12 +1912,19 @@ mod tests {
 
     #[test]
     fn contrast_edge_scanner_detects_box_boundaries() {
-        // 40x20 浅灰底，中间 x=10..30, y=5..15 放一块深色按钮
+        // 1. 40x20 浅灰底，中间 x=10..30（宽 20px）, y=5..15（高 10px）放一块深色按钮
         let (w, h) = (40u32, 20u32);
         let mut rgba = vec![240u8; (w * h * 4) as usize];
         for px in rgba.chunks_exact_mut(4) {
             px[3] = 255;
         }
+        // 纯色全画布：边界应精确覆盖 0..=39 (40px) 与 0..=19 (20px)
+        let full = measure_contrast_edges(&rgba, w, h, 20, 10).expect("full edges");
+        assert_eq!((full.left_x, full.right_x), (0, 39));
+        assert_eq!((full.top_y, full.bottom_y), (0, 19));
+        assert_eq!(full.horizontal_px(), 40);
+        assert_eq!(full.vertical_px(), 20);
+
         for y in 5..15 {
             for x in 10..30 {
                 let idx = ((y * w + x) * 4) as usize;
@@ -1922,9 +1932,25 @@ mod tests {
             }
         }
         let edges = measure_contrast_edges(&rgba, w, h, 20, 10).expect("edges");
-        assert_eq!((edges.left_x, edges.right_x), (9, 30));
-        assert_eq!((edges.top_y, edges.bottom_y), (4, 15));
-        assert_eq!(edges.horizontal_px(), 21);
-        assert_eq!(edges.vertical_px(), 11);
+        assert_eq!((edges.left_x, edges.right_x), (10, 29));
+        assert_eq!((edges.top_y, edges.bottom_y), (5, 14));
+        assert_eq!(edges.horizontal_px(), 20);
+        assert_eq!(edges.vertical_px(), 10);
+
+        // 2. 两按钮间距测量：左按钮 x=0..10，右按钮 x=30..40，中间空白 x=10..30 应精确为 20px
+        let mut gap_rgba = vec![240u8; (w * h * 4) as usize];
+        for px in gap_rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        for y in 0..h {
+            for x in (0..10).chain(30..40) {
+                let idx = ((y * w + x) * 4) as usize;
+                gap_rgba[idx..idx + 3].copy_from_slice(&[20, 40, 80]);
+            }
+        }
+        let gap = measure_contrast_edges(&gap_rgba, w, h, 20, 10).expect("gap edges");
+        assert_eq!((gap.left_x, gap.right_x), (10, 29));
+        assert_eq!(gap.horizontal_px(), 20);
+        assert_eq!(gap.vertical_px(), 20);
     }
 }

@@ -3619,7 +3619,16 @@ fn paint_preview_eyedropper(
     const HALF: i32 = 3; // 7x7 像素放大网格
     const CELL: f32 = 12.0;
     let grid_side = (HALF * 2 + 1) as f32 * CELL;
-    let box_size = Vec2::new(grid_side.max(124.0) + 12.0, grid_side + 36.0);
+    let color_galley = painter.layout_no_wrap(
+        color_text,
+        egui::FontId::monospace(11.0),
+        palette.ink,
+    );
+    let min_text_row_w = 26.0 + color_galley.size().x + 10.0;
+    let box_size = Vec2::new(
+        (grid_side + 12.0).max(min_text_row_w).max(136.0),
+        grid_side + 36.0,
+    );
     let desired = Pos2::new(pos.x + 18.0, pos.y + 18.0);
     let card = clamp_rect(
         Rect::from_min_size(desired, box_size),
@@ -3674,11 +3683,12 @@ fn paint_preview_eyedropper(
         Color32::from_rgb(center_px[0], center_px[1], center_px[2]),
     );
     painter.circle_stroke(swatch_center, 6.0, Stroke::new(1.0, palette.line_strong));
-    painter.text(
-        Pos2::new(swatch_center.x + 12.0, swatch_center.y),
-        Align2::LEFT_CENTER,
-        color_text,
-        egui::FontId::monospace(11.0),
+    painter.galley(
+        Pos2::new(
+            swatch_center.x + 12.0,
+            swatch_center.y - color_galley.size().y * 0.5,
+        ),
+        color_galley,
         palette.ink,
     );
 }
@@ -3696,10 +3706,11 @@ fn paint_preview_ruler_hover(
     let accent = palette.accent;
     let stroke = Stroke::new(1.5, accent);
 
-    let hl = view_transform.to_screen(f64::from(edges.left_x), f64::from(edges.origin_y));
-    let hr = view_transform.to_screen(f64::from(edges.right_x), f64::from(edges.origin_y));
-    let vt = view_transform.to_screen(f64::from(edges.origin_x), f64::from(edges.top_y));
-    let vb = view_transform.to_screen(f64::from(edges.origin_x), f64::from(edges.bottom_y));
+    // 闭区间 [left_x, right_x] 对应像素外缘 [left_x, right_x + 1]（垂直同理），与 horizontal_px/vertical_px 严格一致。
+    let hl = view_transform.to_screen(f64::from(edges.left_x), f64::from(edges.origin_y) + 0.5);
+    let hr = view_transform.to_screen(f64::from(edges.right_x + 1), f64::from(edges.origin_y) + 0.5);
+    let vt = view_transform.to_screen(f64::from(edges.origin_x) + 0.5, f64::from(edges.top_y));
+    let vb = view_transform.to_screen(f64::from(edges.origin_x) + 0.5, f64::from(edges.bottom_y + 1));
 
     if edges.horizontal_px() >= 2 {
         painter.line_segment([hl, hr], stroke);

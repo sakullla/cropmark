@@ -1392,6 +1392,12 @@ pub(crate) fn resolve_stroke(scale: f64, width: Option<f64>) -> f32 {
     }
 }
 
+/// 箭头头部长度（物理像素）：按物理线宽同比例缩放并匹配 24px 线宽上限，
+/// 与 `ui/annotation/ui.rs` 共享同一公式，确保任意 DPI 与画布缩放下预览与导出严格一致。
+pub(crate) fn resolve_arrow_head(thickness_phys: f32) -> f32 {
+    (14.0 * (thickness_phys / 3.0)).clamp(10.0, 84.0)
+}
+
 /// 颜色解析非法串回退默认玫红。
 fn resolve_color(input: &str) -> [u8; 4] {
     parse_hex_color(input).unwrap_or(STROKE)
@@ -1770,7 +1776,7 @@ fn draw_arrow(
     if chord_len < 2.0 {
         return;
     }
-    let head = (14.0 * (thickness / 3.0)).clamp(10.0, 28.0);
+    let head = resolve_arrow_head(thickness);
     if let Some(ctrl) = super::arrow_control_point(from, to, curve_offset) {
         let samples = super::sample_arrow_points(from, to, curve_offset, 32);
         let trim = (head - thickness * 0.5).max(0.0);
@@ -3268,5 +3274,32 @@ mod tests {
         };
         let r_ruler = rasterize(&frame, &[ruler]).unwrap();
         assert!(count_matching(&r_ruler, |p| p[1] > 140) > 100);
+    }
+
+    #[test]
+    fn resolve_arrow_head_scales_proportionally_under_hidpi() {
+        // 3x HiDPI 下细/中/粗三档线宽（6/9/15 物理像素）对应的箭头头部严格递增且不再被 28px 截断。
+        let h2 = resolve_arrow_head(resolve_stroke(3.0, Some(2.0)));
+        let h3 = resolve_arrow_head(resolve_stroke(3.0, Some(3.0)));
+        let h5 = resolve_arrow_head(resolve_stroke(3.0, Some(5.0)));
+        assert!((h2 - 28.0).abs() < 0.01);
+        assert!((h3 - 42.0).abs() < 0.01);
+        assert!((h5 - 70.0).abs() < 0.01);
+        assert!(h2 < h3 && h3 < h5);
+
+        // 在 3x HiDPI 画面上实际光栅化粗箭头，确认箭头翅翼纵向跨度超过旧 28px 上限。
+        let frame = solid(240, 160, [0, 0, 0, 255], 3.0);
+        let op = Annotation::Arrow {
+            from: Point { x: 20.0, y: 80.0 },
+            to: Point { x: 200.0, y: 80.0 },
+            color: "#e11d48".into(),
+            stroke_width: Some(5.0),
+            bidirectional: false,
+            curve_offset: None,
+        };
+        let out = rasterize(&frame, &[op]).unwrap();
+        // head = 70, spread = 70 * 0.42 = 29.4 -> 在 x = 200 - 65 = 135 处，y = 80 ± 24 应仍处于箭头三角形内。
+        assert!(pixel_at(&out, 135, 56)[0] > 180);
+        assert!(pixel_at(&out, 135, 104)[0] > 180);
     }
 }

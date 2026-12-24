@@ -4934,13 +4934,6 @@ fn annotation_bounds(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
             height,
             ..
         }
-        | Annotation::Bubble {
-            x,
-            y,
-            width,
-            height,
-            ..
-        }
         | Annotation::Sticker {
             x,
             y,
@@ -4955,7 +4948,40 @@ fn annotation_bounds(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
             height,
             ..
         } => Some(rect_bounds(*x, *y, *width, *height)),
-        Annotation::Arrow { from, to, .. } | Annotation::Line { from, to, .. } => Some((
+        Annotation::Bubble {
+            x,
+            y,
+            width,
+            height,
+            tail,
+            ..
+        } => {
+            let geom = crate::annotate::bubble_geometry(*x, *y, *width, *height, *tail);
+            Some((
+                geom.x.min(geom.apex.0),
+                geom.y.min(geom.apex.1),
+                (geom.x + geom.width).max(geom.apex.0),
+                (geom.y + geom.height).max(geom.apex.1),
+            ))
+        }
+        Annotation::Arrow {
+            from,
+            to,
+            curve_offset,
+            ..
+        } => {
+            let samples = crate::annotate::sample_arrow_points(*from, *to, *curve_offset, 16);
+            let first = samples.first()?;
+            let mut bounds = (first.x, first.y, first.x, first.y);
+            for point in &samples {
+                bounds.0 = bounds.0.min(point.x);
+                bounds.1 = bounds.1.min(point.y);
+                bounds.2 = bounds.2.max(point.x);
+                bounds.3 = bounds.3.max(point.y);
+            }
+            Some(bounds)
+        }
+        Annotation::Line { from, to, .. } => Some((
             from.x.min(to.x),
             from.y.min(to.y),
             from.x.max(to.x),
@@ -4972,12 +4998,9 @@ fn annotation_bounds(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
                 .unwrap_or((0.0, text::line_height(size)));
             Some((*x, *y, x + width as f64, y + height as f64))
         }
-        Annotation::Number {
-            x, y, value, size, ..
-        } => {
-            let size = (*size as f32).max(10.0);
-            let width = text::measure_width(&value.to_string(), size).unwrap_or(0.0) as f64;
-            Some((*x, *y, x + width, y + text::line_height(size) as f64))
+        Annotation::Number { x, y, size, .. } => {
+            let radius = (*size * 0.5).clamp(7.0, 64.0);
+            Some((*x - radius, *y - radius, *x + radius, *y + radius))
         }
         Annotation::Pen { points, .. } | Annotation::Highlighter { points, .. } => {
             let first = points.first()?;
@@ -9277,5 +9300,49 @@ mod tests {
         );
         assert!(!engine.eyedropper_active());
         assert_eq!(engine.state(), &EngineState::Selected);
+    }
+
+    #[test]
+    fn annotation_at_hits_centered_number_badge_top_left_quadrant_and_bubble_tail() {
+        let mut engine = inline_engine(400, 300);
+        drag_selection(&mut engine, (40, 40), (340, 260));
+        // 依次在 (140, 120) 与 (260, 180) 放置两个居中序号徽章
+        engine.select_tool(AnnotationTool::Number);
+        engine.handle_event(InputEvent::LeftDown { x: 140, y: 120 });
+        engine.handle_event(InputEvent::LeftUp { x: 140, y: 120 });
+        engine.handle_event(InputEvent::LeftDown { x: 260, y: 180 });
+        engine.handle_event(InputEvent::LeftUp { x: 260, y: 180 });
+        assert_eq!(engine.annotations().len(), 2);
+
+        // 光标悬停在第一个序号圆形徽章左上象限（圆心偏左上 6px）应直接命中索引 0，
+        // 按 Delete 删除的是第 1 个（序号 1）而非末尾的序号 2。
+        assert_eq!(engine.annotation_at(134, 114), Some(0));
+        engine.handle_event(InputEvent::PointerMove { x: 134, y: 114 });
+        engine.handle_event(InputEvent::Key {
+            key: LogicalKey::Delete,
+            shift: false,
+        });
+        assert_eq!(engine.annotations().len(), 1);
+        assert!(matches!(
+            engine.annotations()[0],
+            Annotation::Number { value: 2, .. }
+        ));
+
+        // 放置带尾尖的气泡并验证包围盒包含尾尖
+        let bubble = Annotation::Bubble {
+            x: 100.0,
+            y: 80.0,
+            width: 80.0,
+            height: 40.0,
+            text: "hi".into(),
+            size: 16.0,
+            color: "#e11d48".into(),
+            tail: Some((140.0, 150.0)),
+        };
+        let bounds = annotation_bounds(&bubble).expect("bubble bounds");
+        assert!(
+            bounds.3 >= 150.0,
+            "bubble bounds should cover tail apex: {bounds:?}"
+        );
     }
 }

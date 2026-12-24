@@ -2035,18 +2035,6 @@
     "zh-CN": "已复制尺寸",
     "en": "Measurement copied"
   },
-  "selection.action.ruler": {
-    "zh-CN": "标尺",
-    "en": "Ruler"
-  },
-  "selection.action.eyedropper": {
-    "zh-CN": "取色",
-    "en": "Color"
-  },
-  "selection.notice.ruler_copied": {
-    "zh-CN": "已复制尺寸",
-    "en": "Size copied"
-  },
   "preview.tool.undo_title": {
     "zh-CN": "撤销 (Ctrl+Z)",
     "en": "Undo (Ctrl+Z)"

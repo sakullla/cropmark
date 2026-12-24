@@ -371,13 +371,17 @@ fn paint_annotation_ex(
             let from_screen = view.to_screen(from.x, from.y);
             let to_screen = view.to_screen(to.x, to.y);
             let tint = faint(color(hex), alpha);
-            let sw = stroke_width(*width, frame_scale, scale);
+            let phys = crate::annotate::raster::resolve_stroke(
+                f64::from(frame_scale.max(1.0)),
+                *width,
+            );
+            let sw = (phys * scale).max(1.0);
             let chord = to_screen - from_screen;
             let chord_len = chord.length();
             if chord_len < 1.5 {
                 return;
             }
-            let head = (14.0 * (sw / 3.0)).clamp(10.0 * scale.min(1.5), 28.0 * scale.max(1.0));
+            let head = crate::annotate::raster::resolve_arrow_head(phys) * scale;
             let trim = (head - sw * 0.5).max(0.0);
             if let Some(ctrl) = crate::annotate::arrow_control_point(*from, *to, *curve_offset) {
                 let ctrl_s = view.to_screen(ctrl.x, ctrl.y);
@@ -2452,4 +2456,68 @@ pub fn note_label(ui: &mut Ui, text: &str, error: bool) -> Response {
     let palette = Palette::from_ui(ui);
     let color = if error { palette.danger } else { palette.muted };
     ui.add(egui::Label::new(RichText::new(text).color(color)).wrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotate::Point;
+
+    #[test]
+    fn preview_arrow_head_matches_raster_scale_under_hidpi_and_zoom() {
+        let ctx = egui::Context::default();
+        let frame_scale = 3.0_f32;
+        let view_scale = 0.5_f32;
+        let width = Some(5.0_f64);
+        let op = Annotation::Arrow {
+            from: Point { x: 20.0, y: 80.0 },
+            to: Point { x: 220.0, y: 80.0 },
+            color: "#e11d48".into(),
+            stroke_width: width,
+            bidirectional: false,
+            curve_offset: None,
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let view = FrameView {
+                origin: Pos2::ZERO,
+                scale: view_scale,
+            };
+            paint_annotations_with_options(
+                ui.painter(),
+                view,
+                std::slice::from_ref(&op),
+                None,
+                None,
+                view_scale,
+                frame_scale,
+                (0, false),
+            );
+        });
+        output.textures_delta.clear();
+
+        // 在渲染形状中找到箭头三角（3 顶点凸多边形），核对屏幕长度 == resolve_arrow_head(phys) * view_scale。
+        let expected_phys = crate::annotate::raster::resolve_arrow_head(
+            crate::annotate::raster::resolve_stroke(f64::from(frame_scale), width),
+        );
+        let expected_screen = expected_phys * view_scale;
+
+        let mut found_head_len = None;
+        for clipped in &output.shapes {
+            if let egui::Shape::Path(path) = &clipped.shape {
+                if path.points.len() == 3 && path.closed {
+                    let tip = path.points[0];
+                    let base_mid = Pos2::new(
+                        (path.points[1].x + path.points[2].x) * 0.5,
+                        (path.points[1].y + path.points[2].y) * 0.5,
+                    );
+                    found_head_len = Some((tip - base_mid).length());
+                }
+            }
+        }
+        let head_len = found_head_len.expect("arrow head triangle shape");
+        assert!(
+            (head_len - expected_screen).abs() < 0.05,
+            "preview arrow head {head_len} != raster-aligned {expected_screen}"
+        );
+    }
 }

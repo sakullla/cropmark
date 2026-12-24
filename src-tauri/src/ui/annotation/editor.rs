@@ -176,6 +176,12 @@ struct MoveDraft {
     before: Annotation,
     grab: (f64, f64),
     moved: bool,
+    /// 是否由 Alt/Option+拖拽临时创建的副本（提交前不入撤销栈，取消或未拖动则回滚移除）。
+    cloned: bool,
+    /// 克隆前的原图元索引（取消或未拖动时恢复选中）。
+    source_index: Option<usize>,
+    /// 克隆序号标注前的 `next_number`（取消或未拖动时恢复）。
+    previous_next_number: Option<u32>,
 }
 
 /// 拖拽缩放手柄的草稿：保留按下前图元，松手时一次性计入单步撤销。
@@ -426,6 +432,7 @@ impl AnnotationEditor {
             return false;
         }
         self.commit_style_draft();
+        self.revert_active_drafts();
         let Some(previous) = self.undo.pop() else {
             return false;
         };
@@ -444,6 +451,7 @@ impl AnnotationEditor {
             return false;
         }
         self.commit_style_draft();
+        self.revert_active_drafts();
         let Some(next) = self.redo.pop() else {
             return false;
         };
@@ -455,6 +463,28 @@ impl AnnotationEditor {
         self.selected = None;
         self.dirty = true;
         true
+    }
+
+    /// 回滚未提交的缩放/拖移（含 Alt 克隆副本）草稿，避免残留幽灵副本或篡改未提交状态。
+    fn revert_active_drafts(&mut self) {
+        if let Some(state) = self.resize_state.take() {
+            if state.index < self.ops.len() {
+                self.ops[state.index] = state.before;
+            }
+        }
+        if let Some(state) = self.move_state.take() {
+            if state.cloned {
+                if state.index < self.ops.len() {
+                    self.ops.remove(state.index);
+                }
+                if let Some(prev) = state.previous_next_number {
+                    self.next_number = prev;
+                }
+                self.selected = state.source_index.filter(|idx| *idx < self.ops.len());
+            } else if state.index < self.ops.len() {
+                self.ops[state.index] = state.before;
+            }
+        }
     }
 
     fn snapshot(&mut self) {
@@ -800,14 +830,13 @@ impl AnnotationEditor {
         // 与旧编辑器一致：切工具先提交进行中的文字并清空选中/拖移。
         self.commit_text();
         self.commit_style_draft();
+        self.revert_active_drafts();
         self.tool = tool;
         if let Some(mode) = tool.default_mode() {
             self.mode = mode;
         }
         self.selected = None;
         self.drag = None;
-        self.move_state = None;
-        self.resize_state = None;
         self.more_open = false;
         self.custom_color_open = false;
         self.dirty = true;
@@ -859,11 +888,10 @@ impl AnnotationEditor {
 
     pub fn clear_selection(&mut self) {
         self.commit_style_draft();
+        self.revert_active_drafts();
         if self.selected.take().is_some() {
             self.dirty = true;
         }
-        self.move_state = None;
-        self.resize_state = None;
     }
 
     /// 命中并选中一个图元；返回是否命中。
@@ -1316,6 +1344,7 @@ impl AnnotationEditor {
             return PointerFlow::Ignored;
         }
         self.commit_style_draft();
+        self.revert_active_drafts();
         self.more_open = false;
         let (x, y) = self.clamp_point(x, y);
         let handle_tol = 10.0 / f64::from(view_scale.max(0.1));
@@ -1336,12 +1365,13 @@ impl AnnotationEditor {
         let begin_move_or_alt_clone = |this: &mut Self, index: usize| -> PointerFlow {
             if alt {
                 let mut copy = this.ops[index].clone();
+                let mut previous_next_number = None;
                 if let Annotation::Number { value, .. } = &mut copy {
                     let next = this.next_number;
+                    previous_next_number = Some(next);
                     this.next_number = next_number(this.next_number);
                     *value = next;
                 }
-                this.snapshot();
                 this.ops.push(copy.clone());
                 let new_idx = this.ops.len() - 1;
                 this.selected = Some(new_idx);
@@ -1352,6 +1382,9 @@ impl AnnotationEditor {
                     before: copy,
                     grab: (x, y),
                     moved: false,
+                    cloned: true,
+                    source_index: Some(index),
+                    previous_next_number,
                 });
                 this.dirty = true;
                 return PointerFlow::Drafting;
@@ -1364,6 +1397,9 @@ impl AnnotationEditor {
                 before: this.ops[index].clone(),
                 grab: (x, y),
                 moved: false,
+                cloned: false,
+                source_index: None,
+                previous_next_number: None,
             });
             this.dirty = true;
             PointerFlow::Drafting
@@ -1539,6 +1575,27 @@ impl AnnotationEditor {
             return false;
         }
         if let Some(state) = self.move_state.take() {
+            if state.cloned {
+                if state.moved && state.index < self.ops.len() {
+                    let cloned_op = self.ops.remove(state.index);
+                    // 仅压入一次克隆前快照，确保单步 Ctrl+Z 即可完整撤销 Alt+拖拽副本。
+                    self.snapshot();
+                    self.ops.push(cloned_op);
+                    self.selected = Some(self.ops.len() - 1);
+                    self.dirty = true;
+                    return true;
+                }
+                // 未发生有效拖动（如 Alt+单击或拖回原点）：回滚临时副本并恢复序号与原选中。
+                if state.index < self.ops.len() {
+                    self.ops.remove(state.index);
+                }
+                if let Some(prev) = state.previous_next_number {
+                    self.next_number = prev;
+                }
+                self.selected = state.source_index.filter(|idx| *idx < self.ops.len());
+                self.dirty = true;
+                return false;
+            }
             if state.moved && state.index < self.ops.len() {
                 let after = self.ops[state.index].clone();
                 // 撤销栈记录按下前状态：先临时还原再快照，随后写回拖移结果。
@@ -1569,16 +1626,7 @@ impl AnnotationEditor {
 
     pub fn cancel_draft(&mut self) {
         self.commit_style_draft();
-        if let Some(state) = self.resize_state.take() {
-            if state.index < self.ops.len() {
-                self.ops[state.index] = state.before;
-            }
-        }
-        if let Some(state) = self.move_state.take() {
-            if state.index < self.ops.len() {
-                self.ops[state.index] = state.before;
-            }
-        }
+        self.revert_active_drafts();
         self.drag = None;
         self.more_open = false;
         self.custom_color_dragging = false;
@@ -1741,9 +1789,8 @@ impl AnnotationEditor {
     /// 开始新建文字输入。
     pub fn begin_text(&mut self, x: f64, y: f64) {
         self.commit_style_draft();
+        self.revert_active_drafts();
         self.selected = None;
-        self.move_state = None;
-        self.resize_state = None;
         self.more_open = false;
         self.text_focus = false;
         self.text = Some(TextDraft {
@@ -1762,6 +1809,7 @@ impl AnnotationEditor {
     /// 双击再编辑已放置的文字/气泡；其它图元返回 `false`。
     pub fn begin_text_target(&mut self, index: usize) -> bool {
         self.commit_style_draft();
+        self.revert_active_drafts();
         let Some(op) = self.ops.get(index) else {
             return false;
         };
@@ -3579,5 +3627,73 @@ mod tests {
         assert!(editor.reorder_selected(ZOrderOp::SendToBack));
         assert_eq!(editor.selected_index(), Some(0));
         assert!(matches!(editor.ops[0], Annotation::Arrow { .. }));
+    }
+
+    #[test]
+    fn alt_drag_clone_uses_single_undo_snapshot_and_reverts_on_cancel_or_click() {
+        let mut editor = editor();
+        // 放置序号 1
+        editor.select_tool(ToolId::Number);
+        assert_eq!(editor.pointer_down(60.0, 60.0), PointerFlow::Placed);
+        assert_eq!(editor.len(), 1);
+        assert_eq!(editor.undo.len(), 1);
+
+        // 1. Alt+单击未移动：不产生幽灵副本、不推进 undo、不消耗 next_number，并选中原图元。
+        editor.select_tool(ToolId::Select);
+        assert_eq!(
+            editor.pointer_down_ex(60.0, 60.0, 1.0, true),
+            PointerFlow::Drafting
+        );
+        assert!(!editor.pointer_up());
+        assert_eq!(editor.len(), 1);
+        assert_eq!(editor.undo.len(), 1);
+        assert_eq!(editor.selected_index(), Some(0));
+        assert_eq!(editor.next_number, 2);
+
+        // 2. Alt+拖拽中途按 Esc 取消：清理临时副本并恢复 next_number 与原选中。
+        assert_eq!(
+            editor.pointer_down_ex(60.0, 60.0, 1.0, true),
+            PointerFlow::Drafting
+        );
+        editor.pointer_move(140.0, 110.0);
+        assert_eq!(editor.len(), 2);
+        editor.cancel_draft();
+        assert_eq!(editor.len(), 1);
+        assert_eq!(editor.undo.len(), 1);
+        assert_eq!(editor.selected_index(), Some(0));
+        assert_eq!(editor.next_number, 2);
+
+        // 3. Alt+拖拽并松手提交：只压入 1 次撤销快照，单步 Undo 即可彻底移除副本，Redo 还原新位置。
+        assert_eq!(
+            editor.pointer_down_ex(60.0, 60.0, 1.0, true),
+            PointerFlow::Drafting
+        );
+        editor.pointer_move(150.0, 100.0);
+        assert!(editor.pointer_up());
+        assert_eq!(editor.len(), 2);
+        assert_eq!(editor.undo.len(), 2);
+        assert_eq!(editor.next_number, 3);
+        assert!(matches!(
+            editor.ops[1],
+            Annotation::Number { value: 2, x, y, .. }
+                if (x - 150.0).abs() < 0.01 && (y - 100.0).abs() < 0.01
+        ));
+
+        assert!(editor.undo());
+        assert_eq!(editor.len(), 1);
+        assert_eq!(editor.undo.len(), 1);
+        assert!(matches!(
+            editor.ops[0],
+            Annotation::Number { value: 1, x, y, .. }
+                if (x - 60.0).abs() < 0.01 && (y - 60.0).abs() < 0.01
+        ));
+
+        assert!(editor.redo());
+        assert_eq!(editor.len(), 2);
+        assert!(matches!(
+            editor.ops[1],
+            Annotation::Number { value: 2, x, y, .. }
+                if (x - 150.0).abs() < 0.01 && (y - 100.0).abs() < 0.01
+        ));
     }
 }
