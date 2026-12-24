@@ -272,6 +272,7 @@ fn format_and_fps_follow_status_then_settings() {
         enabled: true,
         format: RecordFormat::Webp,
         fps: Some(10),
+        ..RecordingSettings::default()
     };
     let mut view = RecordView::new(settings);
     assert_eq!(view.format_and_fps(), (RecordFormat::Webp, 10));
@@ -566,6 +567,58 @@ fn paused_and_idle_states_stop_hundred_ms_polling() {
             "{static_phase:?} must not poll every 100ms"
         );
     }
+}
+
+#[test]
+fn border_view_stops_repaint_polling_when_paused() {
+    let mut border = border_view();
+    border.set_phase(Some(RecordingPhase::Recording));
+    assert_eq!(
+        border::repaint_interval(&border),
+        Some(Duration::from_millis(250))
+    );
+    border.set_phase(Some(RecordingPhase::Countdown));
+    assert_eq!(
+        border::repaint_interval(&border),
+        Some(Duration::from_millis(50))
+    );
+    border.set_phase(Some(RecordingPhase::Paused));
+    assert_eq!(
+        border::repaint_interval(&border),
+        None,
+        "paused border must stop 250ms periodic repaints"
+    );
+    border.set_interactive(true);
+    assert_eq!(
+        border::repaint_interval(&border),
+        Some(Duration::from_millis(100))
+    );
+}
+
+#[test]
+fn recording_bar_toggles_click_highlight_and_keystrokes_mid_session() {
+    let settings = RecordingSettings::default();
+    let mut view = RecordView::new(settings);
+    view.sync(
+        Some(status(RecordingPhase::Recording)),
+        Vec::new(),
+        false,
+        settings,
+    );
+    let mut harness = make_harness(view);
+    harness.run();
+
+    harness.get_by_label(&i18n::t("record.bar.clicks")).click();
+    harness.get_by_label(&i18n::t("record.bar.keys")).click();
+    harness.run();
+    assert!(harness
+        .state()
+        .1
+        .contains(&RecordCommand::SetHighlightClicks(true)));
+    assert!(harness
+        .state()
+        .1
+        .contains(&RecordCommand::SetShowKeystrokes(true)));
 }
 
 fn seeded_annotation() -> crate::annotate::Annotation {

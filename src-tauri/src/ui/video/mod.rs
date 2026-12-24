@@ -9,18 +9,20 @@
 //! [`VideoPlayback`] 不依赖窗口系统，便于用真实编码产物做无头测试。
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use egui::{CornerRadius, FontId, Frame as EguiFrame, Margin, RichText, Stroke};
+use egui::{CornerRadius, CursorIcon, FontId, Frame as EguiFrame, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use image_webp::WebPDecoder;
 use openh264::formats::YUVSource;
 
 use crate::capture::buffer::Frame;
 use crate::i18n;
+use crate::record::{estimate_export_bytes, ExportScale, RecordExportOptions, RecordFormat};
+use crate::settings::ExportQuality;
 
 use super::design::{self, BadgeTone};
 use super::theme::Palette;
@@ -93,7 +95,8 @@ impl VideoFormat {
     }
 }
 
-/// 按文件打开一帧序列。每种格式只在解码当前帧时占用一份 RGBA。
+/// 按文件打开一帧序列。每种格式只在解码当前帧时占用一份 RGBA，
+/// 并维护基于真实容器时间轴（GIF 帧延迟 / WebP ANMF / MP4 stts）的 VFR 帧起止表。
 pub struct VideoClip {
     format: VideoFormat,
     path: PathBuf,
@@ -101,10 +104,13 @@ pub struct VideoClip {
     height: u32,
     frame_count: usize,
     duration_ms: u64,
+    frame_starts: Vec<u64>,
+    frame_durations: Vec<u64>,
     first_frame: Option<Frame>,
     source: Source,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Source {
     Gif(GifSource),
     Webp(WebpSource),
@@ -112,10 +118,6 @@ enum Source {
 }
 
 struct GifSource {
-    /// 预先扫描得到的每帧时长（毫秒）；只解码帧头，不解像素。
-    delays: Vec<u32>,
-    /// 每帧起点（毫秒），二分定位播放帧。
-    starts: Vec<u64>,
     decoder: Option<gif::Decoder<BufReader<File>>>,
     canvas: Vec<u8>,
     /// 下一帧的序号；用于顺序播放和回退时重建解码器。
@@ -135,10 +137,15 @@ struct Mp4Source {
     track_id: u32,
     sps: Vec<u8>,
     pps: Vec<u8>,
+    /// 0-based 升序同步帧（IDR）索引表；`all_sync` 为真时表示容器未写 stss，每帧均为关键帧。
+    sync_frames: Vec<usize>,
+    all_sync: bool,
     decoder: Option<openh264::decoder::Decoder>,
     next: usize,
     /// 解码器输出可能滞后于输入样本；顺序播放时保留最近解出的画面。
     last: Option<Frame>,
+    /// 最近一次解码重建的起始关键帧序号（用于单测验证 IDR 快速寻址，不从第 0 帧重解）。
+    last_reset_frame: usize,
 }
 
 impl VideoClip {
@@ -172,48 +179,61 @@ impl VideoClip {
         self.duration_ms
     }
 
-    /// 第 `index` 帧的起点（毫秒）。时间轴按每帧实际时长累计。
+    /// 第 `index` 帧的起点（毫秒）。GIF/WebP/MP4 均按真实 VFR 帧时长累计。
     pub fn frame_start_ms(&self, index: usize) -> u64 {
-        match &self.source {
-            Source::Gif(gif) => gif.starts.get(index).copied().unwrap_or(0),
-            Source::Webp(_) | Source::Mp4(_) => {
-                let count = self.frame_count() as u64;
-                let per = (self.duration_ms / count.max(1)).max(1);
-                per * index as u64
-            }
+        if let Some(&start) = self.frame_starts.get(index) {
+            return start;
         }
+        let count = self.frame_count() as u64;
+        let per = (self.duration_ms / count.max(1)).max(1);
+        per * index as u64
     }
 
     /// 第 `index` 帧的显示时长（毫秒）。
     pub fn frame_duration_ms(&self, index: usize) -> u64 {
-        match &self.source {
-            Source::Gif(gif) => gif.delays.get(index).copied().map(u64::from).unwrap_or(100),
-            Source::Webp(_) | Source::Mp4(_) => {
-                let count = self.frame_count() as u64;
-                (self.duration_ms / count.max(1)).max(1)
-            }
+        if let Some(&dur) = self.frame_durations.get(index) {
+            return dur;
         }
+        let count = self.frame_count() as u64;
+        (self.duration_ms / count.max(1)).max(1)
     }
 
-    /// 时间轴位置对应的帧序号。
+    /// 时间轴位置对应的帧序号（真实 VFR 二分定位）。
     pub fn index_at(&self, position_ms: u64) -> usize {
         if self.frame_count() <= 1 {
             return 0;
         }
-        if let Source::Gif(gif) = &self.source {
-            // `starts` 已按时间升序：找最后一个 <= position 的帧。
-            let index = gif
-                .starts
+        if !self.frame_starts.is_empty() {
+            let index = self
+                .frame_starts
                 .partition_point(|start| *start <= position_ms)
                 .saturating_sub(1);
-            return index.min(gif.starts.len().saturating_sub(1));
+            return index.min(self.frame_starts.len().saturating_sub(1));
         }
         let count = self.frame_count() as u64;
         let per = (self.duration_ms / count.max(1)).max(1);
         ((position_ms / per) as usize).min(self.frame_count() - 1)
     }
 
-    /// 解码第 `index` 帧。顺序播放只前进；回退/跳转会重建解码器。
+    /// MP4 同步关键帧索引列表（非 MP4 返回空切片；用于单测与诊断）。
+    #[cfg(test)]
+    pub(crate) fn mp4_sync_frames(&self) -> &[usize] {
+        match &self.source {
+            Source::Mp4(mp4) => &mp4.sync_frames,
+            _ => &[],
+        }
+    }
+
+    /// MP4 最近一次寻址重置的起始帧序号（用于验证倒拖从最近 IDR 而不是 0 起解）。
+    #[cfg(test)]
+    pub(crate) fn mp4_last_reset_frame(&self) -> Option<usize> {
+        match &self.source {
+            Source::Mp4(mp4) => Some(mp4.last_reset_frame),
+            _ => None,
+        }
+    }
+
+    /// 解码第 `index` 帧。顺序播放只前进；回退/跳转对 MP4 按最近 IDR 关键帧快速定位。
     pub fn frame(&mut self, index: usize) -> Result<Frame, VideoError> {
         let index = index.min(self.frame_count().saturating_sub(1));
         match &mut self.source {
@@ -228,17 +248,14 @@ impl VideoClip {
     }
 
     fn meta(&self) -> ClipMeta {
-        let gif_starts = match &self.source {
-            Source::Gif(gif) => gif.starts.clone(),
-            Source::Webp(_) | Source::Mp4(_) => Vec::new(),
-        };
         ClipMeta {
             format: self.format,
             width: self.width,
             height: self.height,
             frame_count: self.frame_count(),
             duration_ms: self.duration_ms,
-            gif_starts,
+            frame_starts: self.frame_starts.clone(),
+            frame_durations: self.frame_durations.clone(),
         }
     }
 
@@ -248,15 +265,9 @@ impl VideoClip {
 
     fn open_gif(path: &Path) -> Result<Self, VideoError> {
         let (width, height, delays) = scan_gif(path)?;
-        let mut starts = Vec::with_capacity(delays.len());
-        let mut cursor = 0u64;
-        for delay in &delays {
-            starts.push(cursor);
-            cursor = cursor.saturating_add(u64::from(*delay));
-        }
+        let frame_durations: Vec<u64> = delays.iter().map(|&d| u64::from(d)).collect();
+        let (frame_starts, duration_ms) = build_timeline(&frame_durations);
         let mut source = GifSource {
-            delays,
-            starts,
             decoder: None,
             canvas: vec![0; width as usize * height as usize * 4],
             next: 0,
@@ -264,18 +275,15 @@ impl VideoClip {
         };
         // 打开时先解首帧，既验证像素流可读，也避免第一帧空白。
         let first = source.frame(path, width, height, 0)?;
-        let duration_ms = source
-            .delays
-            .iter()
-            .map(|delay| u64::from(*delay))
-            .sum::<u64>();
         Ok(Self {
             format: VideoFormat::Gif,
             path: path.to_path_buf(),
             width: first.width,
             height: first.height,
-            frame_count: source.delays.len().max(1),
+            frame_count: frame_durations.len().max(1),
             duration_ms: duration_ms.max(1),
+            frame_starts,
+            frame_durations,
             first_frame: Some(first),
             source: Source::Gif(source),
         })
@@ -291,12 +299,24 @@ impl VideoClip {
         let animated = decoder.is_animated();
         let frames = decoder.num_frames().max(1) as usize;
         let loop_duration = decoder.loop_duration();
-        let duration_ms = if loop_duration > 0 {
-            loop_duration
+        let anmf_durations = if animated {
+            scan_webp_anmf_durations(path).unwrap_or_default()
         } else {
-            // 静态 WebP 没有动画时长：给一个可播放的默认时长。
-            (frames as u64) * 1_000
+            Vec::new()
         };
+        let frame_durations: Vec<u64> = if anmf_durations.len() == frames && !anmf_durations.is_empty() {
+            anmf_durations.into_iter().map(|d| u64::from(d.max(1))).collect()
+        } else {
+            let total = if loop_duration > 0 {
+                loop_duration
+            } else {
+                (frames as u64) * 1_000
+            };
+            let per = (total / frames.max(1) as u64).max(1);
+            vec![per; frames]
+        };
+        let (frame_starts, sum_ms) = build_timeline(&frame_durations);
+        let duration_ms = sum_ms.max(1);
         let mut source = WebpSource {
             decoder: Some(decoder),
             animated,
@@ -309,7 +329,9 @@ impl VideoClip {
             width: first.width,
             height: first.height,
             frame_count: frames,
-            duration_ms: duration_ms.max(1),
+            duration_ms,
+            frame_starts,
+            frame_durations,
             first_frame: Some(first),
             source: Source::Webp(source),
         })
@@ -320,7 +342,19 @@ impl VideoClip {
         let length = file.metadata().map_err(VideoError::open)?.len();
         let reader =
             mp4::Mp4Reader::read_header(BufReader::new(file), length).map_err(VideoError::open)?;
-        let (track_id, sample_count, width, height, track_duration, sps, pps) = {
+        let (
+            track_id,
+            sample_count,
+            width,
+            height,
+            track_duration,
+            sps,
+            pps,
+            frame_starts,
+            frame_durations,
+            sync_frames,
+            all_sync,
+        ) = {
             let (id, track) = reader
                 .tracks()
                 .iter()
@@ -332,9 +366,12 @@ impl VideoClip {
                 })
                 .or_else(|| reader.tracks().iter().next())
                 .ok_or_else(|| VideoError::decode("MP4 has no video track"))?;
+            let count = track.sample_count();
+            let (starts, durations) = extract_mp4_vfr_timeline(track, count as usize);
+            let (sync_frames, all_sync) = extract_mp4_sync_frames(track, count as usize);
             (
                 *id,
-                track.sample_count(),
+                count,
                 u32::from(track.width()),
                 u32::from(track.height()),
                 track.duration(),
@@ -346,20 +383,29 @@ impl VideoClip {
                     .picture_parameter_set()
                     .map_err(VideoError::decode)?
                     .to_vec(),
+                starts,
+                durations,
+                sync_frames,
+                all_sync,
             )
         };
         if sample_count == 0 || width == 0 || height == 0 {
             return Err(VideoError::decode("MP4 has no decodable samples"));
         }
-        let duration_ms = (track_duration.as_secs_f64() * 1000.0).round().max(1.0) as u64;
+        let header_ms = (track_duration.as_secs_f64() * 1000.0).round().max(1.0) as u64;
+        let timeline_ms: u64 = frame_durations.iter().copied().sum();
+        let duration_ms = if timeline_ms > 0 { timeline_ms } else { header_ms };
         let source = Mp4Source {
             reader,
             track_id,
             sps,
             pps,
+            sync_frames,
+            all_sync,
             decoder: None,
             next: 0,
             last: None,
+            last_reset_frame: 0,
         };
         let mut clip = Self {
             format: VideoFormat::Mp4,
@@ -368,6 +414,8 @@ impl VideoClip {
             height,
             frame_count: sample_count as usize,
             duration_ms,
+            frame_starts,
+            frame_durations,
             first_frame: None,
             source: Source::Mp4(source),
         };
@@ -378,6 +426,111 @@ impl VideoClip {
         }
         clip.first_frame = Some(first);
         Ok(clip)
+    }
+}
+
+/// 从每帧时长数组累计生成起点表与总时长。
+fn build_timeline(durations: &[u64]) -> (Vec<u64>, u64) {
+    let mut starts = Vec::with_capacity(durations.len());
+    let mut cursor = 0u64;
+    for &dur in durations {
+        starts.push(cursor);
+        cursor = cursor.saturating_add(dur.max(1));
+    }
+    (starts, cursor)
+}
+
+/// 扫描动画 WebP 的 RIFF `ANMF` 块头提取每帧真实 `duration_ms`（不解码像素）。
+fn scan_webp_anmf_durations(path: &Path) -> Result<Vec<u32>, VideoError> {
+    let file = File::open(path).map_err(VideoError::open)?;
+    let mut reader = BufReader::new(file);
+    let mut header = [0u8; 12];
+    reader.read_exact(&mut header).map_err(VideoError::decode)?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WEBP" {
+        return Err(VideoError::decode("not a WebP RIFF container"));
+    }
+    let mut durations = Vec::new();
+    let mut chunk_hdr = [0u8; 8];
+    while reader.read_exact(&mut chunk_hdr).is_ok() {
+        let fourcc = &chunk_hdr[0..4];
+        let size = u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]);
+        let padded = u64::from(size) + u64::from(size & 1);
+        if fourcc == b"ANMF" && size >= 16 {
+            let mut anmf = [0u8; 16];
+            reader.read_exact(&mut anmf).map_err(VideoError::decode)?;
+            let dur = u32::from_le_bytes([anmf[12], anmf[13], anmf[14], 0]);
+            durations.push(dur.max(1));
+            let remaining = padded.saturating_sub(16);
+            if remaining > 0 {
+                reader
+                    .seek(SeekFrom::Current(remaining as i64))
+                    .map_err(VideoError::decode)?;
+            }
+        } else if padded > 0 {
+            reader
+                .seek(SeekFrom::Current(padded as i64))
+                .map_err(VideoError::decode)?;
+        }
+    }
+    Ok(durations)
+}
+
+/// 从 MP4 `stts`（Decoding Time to Sample Box）提取每帧精确 VFR 起点与时长（毫秒）。
+fn extract_mp4_vfr_timeline(track: &mp4::Mp4Track, sample_count: usize) -> (Vec<u64>, Vec<u64>) {
+    let timescale = u64::from(track.timescale().max(1));
+    let mut starts = Vec::with_capacity(sample_count);
+    let mut durations = Vec::with_capacity(sample_count);
+    let mut acc_ticks = 0u64;
+    for entry in &track.trak.mdia.minf.stbl.stts.entries {
+        let delta = u64::from(entry.sample_delta);
+        for _ in 0..entry.sample_count {
+            if starts.len() >= sample_count {
+                break;
+            }
+            let start_ms = acc_ticks.saturating_mul(1000) / timescale;
+            let next_ticks = acc_ticks.saturating_add(delta);
+            let end_ms = next_ticks.saturating_mul(1000) / timescale;
+            starts.push(start_ms);
+            durations.push(end_ms.saturating_sub(start_ms).max(1));
+            acc_ticks = next_ticks;
+        }
+    }
+    if starts.len() < sample_count {
+        let fallback_total = (track.duration().as_secs_f64() * 1000.0).round().max(1.0) as u64;
+        let per = (fallback_total / sample_count.max(1) as u64).max(1);
+        let mut cursor = starts
+            .last()
+            .copied()
+            .zip(durations.last().copied())
+            .map(|(s, d)| s + d)
+            .unwrap_or(0);
+        while starts.len() < sample_count {
+            starts.push(cursor);
+            durations.push(per);
+            cursor = cursor.saturating_add(per);
+        }
+    }
+    (starts, durations)
+}
+
+/// 从 MP4 `stss`（Sync Sample Box）提取 0-based 升序关键帧（IDR）列表。
+fn extract_mp4_sync_frames(track: &mp4::Mp4Track, sample_count: usize) -> (Vec<usize>, bool) {
+    match &track.trak.mdia.minf.stbl.stss {
+        Some(stss) => {
+            let mut frames: Vec<usize> = stss
+                .entries
+                .iter()
+                .filter_map(|&n| n.checked_sub(1).map(|i| i as usize))
+                .filter(|&i| i < sample_count)
+                .collect();
+            frames.sort_unstable();
+            frames.dedup();
+            if frames.is_empty() && sample_count > 0 {
+                frames.push(0);
+            }
+            (frames, false)
+        }
+        None => (Vec::new(), true),
     }
 }
 
@@ -604,17 +757,46 @@ fn read_webp_frame(
 }
 
 impl Mp4Source {
-    fn reset(&mut self) -> Result<(), VideoError> {
+    /// 查找不大于 `index` 的最近 IDR 关键帧序号（0-based）。
+    fn nearest_sync_frame(&self, index: usize) -> usize {
+        if self.all_sync {
+            return index;
+        }
+        if self.sync_frames.is_empty() {
+            return 0;
+        }
+        let pos = self
+            .sync_frames
+            .partition_point(|&sync_idx| sync_idx <= index);
+        if pos == 0 {
+            0
+        } else {
+            self.sync_frames[pos - 1]
+        }
+    }
+
+    fn reset_to(&mut self, keyframe: usize) -> Result<(), VideoError> {
         self.decoder = Some(openh264::decoder::Decoder::new().map_err(VideoError::decode)?);
-        self.next = 0;
+        self.next = keyframe;
         self.last = None;
+        self.last_reset_frame = keyframe;
         Ok(())
     }
 
     fn frame(&mut self, index: usize) -> Result<Frame, VideoError> {
-        if self.decoder.is_none() || index + 1 < self.next {
-            self.reset()?;
+        if self.decoder.is_some() && self.next == index + 1 {
+            if let Some(last) = self.last.clone() {
+                return Ok(last);
+            }
         }
+        let keyframe = self.nearest_sync_frame(index);
+        let need_reset = self.decoder.is_none()
+            || index < self.next
+            || (keyframe > self.next && keyframe <= index);
+        if need_reset {
+            self.reset_to(keyframe)?;
+        }
+        let started_at = self.next;
         let mut last = self.last.take();
         while self.next <= index {
             let sample_number = u32::try_from(self.next)
@@ -627,7 +809,7 @@ impl Mp4Source {
                 .map_err(VideoError::decode)?
                 .ok_or_else(|| VideoError::decode("MP4 sample missing"))?;
             let mut annexb = Vec::new();
-            if sample.is_sync || self.next == 0 {
+            if sample.is_sync || self.next == 0 || (need_reset && self.next == started_at) {
                 for parameter in [&self.sps, &self.pps] {
                     annexb.extend_from_slice(&[0, 0, 0, 1]);
                     annexb.extend_from_slice(parameter);
@@ -705,7 +887,8 @@ struct ClipMeta {
     height: u32,
     frame_count: usize,
     duration_ms: u64,
-    gif_starts: Vec<u64>,
+    frame_starts: Vec<u64>,
+    frame_durations: Vec<u64>,
 }
 
 impl ClipMeta {
@@ -713,16 +896,35 @@ impl ClipMeta {
         if self.frame_count <= 1 {
             return 0;
         }
-        if !self.gif_starts.is_empty() {
+        if !self.frame_starts.is_empty() {
             let index = self
-                .gif_starts
+                .frame_starts
                 .partition_point(|start| *start <= position_ms)
                 .saturating_sub(1);
-            return index.min(self.gif_starts.len().saturating_sub(1));
+            return index.min(self.frame_starts.len().saturating_sub(1));
         }
         let count = self.frame_count as u64;
         let per = (self.duration_ms / count.max(1)).max(1);
         ((position_ms / per) as usize).min(self.frame_count - 1)
+    }
+
+    fn frame_start_ms(&self, index: usize) -> u64 {
+        if let Some(&start) = self.frame_starts.get(index) {
+            return start;
+        }
+        let count = self.frame_count as u64;
+        let per = (self.duration_ms / count.max(1)).max(1);
+        per * index as u64
+    }
+
+    fn frame_end_ms(&self, index: usize) -> u64 {
+        let start = self.frame_start_ms(index);
+        let dur = self
+            .frame_durations
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| (self.duration_ms / self.frame_count.max(1) as u64).max(1));
+        start.saturating_add(dur).min(self.duration_ms)
     }
 }
 
@@ -847,11 +1049,13 @@ enum DecoderBackend {
     Async(AsyncVideoDecoder),
 }
 
-/// 播放状态：时间轴、播放/暂停、当前帧解码。窗口层负责纹理上传。
+/// 播放状态：时间轴、首尾裁剪区间（Trim）、单帧步进、播放/暂停与当前帧解码。
 pub struct VideoPlayback {
     meta: ClipMeta,
     backend: DecoderBackend,
     position_ms: u64,
+    trim_start_ms: u64,
+    trim_end_ms: u64,
     playing: bool,
     frame_index: Option<usize>,
     requested_index: Option<usize>,
@@ -859,7 +1063,7 @@ pub struct VideoPlayback {
     frame: Option<Frame>,
     error: Option<String>,
     last_update: Instant,
-    /// 循环播放：录制预览反复播放直到保存/丢弃。
+    /// 循环播放：录制预览反复在裁剪区间内播放直到保存/丢弃。
     looping: bool,
     #[cfg(test)]
     last_decode_thread: Option<std::thread::ThreadId>,
@@ -870,12 +1074,15 @@ impl VideoPlayback {
     pub fn open(path: &Path) -> Result<Self, VideoError> {
         let mut clip = VideoClip::open(path)?;
         let meta = clip.meta();
+        let trim_end_ms = meta.duration_ms.max(1);
         let first = clip.take_first_frame();
         let has_first = first.is_some();
         let mut playback = Self {
             meta,
             backend: DecoderBackend::Sync(Box::new(clip)),
             position_ms: 0,
+            trim_start_ms: 0,
+            trim_end_ms,
             playing: true,
             frame_index: has_first.then_some(0),
             requested_index: has_first.then_some(0),
@@ -897,6 +1104,7 @@ impl VideoPlayback {
     pub fn open_async(path: &Path) -> Result<Self, VideoError> {
         let mut clip = VideoClip::open(path)?;
         let meta = clip.meta();
+        let trim_end_ms = meta.duration_ms.max(1);
         let first = clip.take_first_frame();
         // MP4 的 OpenH264 解码器在后台线程首次需要时再初始化，避免跨线程转移或重复持有。
         if let Source::Mp4(source) = &mut clip.source {
@@ -909,6 +1117,8 @@ impl VideoPlayback {
             meta,
             backend: DecoderBackend::Async(worker),
             position_ms: 0,
+            trim_start_ms: 0,
+            trim_end_ms,
             playing: true,
             frame_index: has_first.then_some(0),
             requested_index: has_first.then_some(0),
@@ -928,6 +1138,75 @@ impl VideoPlayback {
 
     pub fn duration_ms(&self) -> u64 {
         self.meta.duration_ms
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.meta.frame_count
+    }
+
+    pub fn current_frame_index(&self) -> usize {
+        self.frame_index
+            .unwrap_or_else(|| self.meta.index_at(self.position_ms))
+    }
+
+    pub fn trim_range_ms(&self) -> (u64, u64) {
+        (self.trim_start_ms, self.trim_end_ms)
+    }
+
+    pub fn trimmed_duration_ms(&self) -> u64 {
+        self.trim_end_ms.saturating_sub(self.trim_start_ms).max(1)
+    }
+
+    pub fn is_trimmed(&self) -> bool {
+        self.trim_start_ms > 0 || self.trim_end_ms < self.meta.duration_ms
+    }
+
+    /// 设置裁剪起止毫秒，自动维持 `0 <= start < end <= duration_ms` 并把播放头钳制进有效区间。
+    pub fn set_trim_range_ms(&mut self, start_ms: u64, end_ms: u64) {
+        let total = self.meta.duration_ms.max(1);
+        let min_span = total.clamp(1, 50);
+        let start = start_ms.min(total.saturating_sub(min_span));
+        let end = end_ms.clamp(start.saturating_add(min_span).min(total), total);
+        self.trim_start_ms = start;
+        self.trim_end_ms = end.max(start.saturating_add(1).min(total));
+        if self.position_ms < self.trim_start_ms || self.position_ms >= self.trim_end_ms {
+            self.seek_ms(self.trim_start_ms);
+        }
+    }
+
+    pub fn set_trim_start_to_current(&mut self) {
+        let start = self.position_ms;
+        let end = self.trim_end_ms;
+        self.set_trim_range_ms(start, end);
+    }
+
+    pub fn set_trim_end_to_current(&mut self) {
+        let idx = self.current_frame_index();
+        let end = self.meta.frame_end_ms(idx).max(self.position_ms.saturating_add(1));
+        self.set_trim_range_ms(self.trim_start_ms, end);
+    }
+
+    pub fn reset_trim(&mut self) {
+        self.trim_start_ms = 0;
+        self.trim_end_ms = self.meta.duration_ms.max(1);
+    }
+
+    /// 暂停并单帧前后步进（`delta = -1` 上一帧，`delta = 1` 下一帧）。
+    pub fn step_frame(&mut self, delta: isize) {
+        self.playing = false;
+        let current = self.current_frame_index();
+        let max_idx = self.meta.frame_count.saturating_sub(1);
+        let next_idx = current.saturating_add_signed(delta).min(max_idx);
+        self.position_ms = self.meta.frame_start_ms(next_idx);
+        self.request_frame(next_idx);
+        self.last_update = Instant::now();
+    }
+
+    pub fn seek_ms(&mut self, position_ms: u64) {
+        self.position_ms = position_ms.min(self.meta.duration_ms);
+        let index = self.meta.index_at(self.position_ms);
+        self.request_frame(index);
+        self.last_update = Instant::now();
     }
 
     pub fn position_ms(&self) -> u64 {
@@ -1014,7 +1293,7 @@ impl VideoPlayback {
         true
     }
 
-    /// 推进时间轴；到末尾循环回 0。`now` 由视图传入，便于测试注入。
+    /// 推进时间轴；在裁剪区间 `[trim_start_ms, trim_end_ms)` 内循环回放。
     pub fn advance(&mut self, now: Instant) {
         self.poll_decoded();
         let elapsed = now.saturating_duration_since(self.last_update);
@@ -1022,15 +1301,21 @@ impl VideoPlayback {
         if !self.playing || self.error.is_some() {
             return;
         }
-        let duration = self.meta.duration_ms.max(1);
-        self.position_ms = self.position_ms.saturating_add(elapsed.as_millis() as u64);
-        if self.position_ms >= duration {
+        let start = self.trim_start_ms;
+        let end = self.trim_end_ms.max(start.saturating_add(1));
+        let span = end.saturating_sub(start).max(1);
+        let next_pos = self.position_ms.saturating_add(elapsed.as_millis() as u64);
+        if next_pos < start {
+            self.position_ms = start;
+        } else if next_pos >= end {
             self.position_ms = if self.looping {
-                self.position_ms % duration
+                start + ((next_pos - start) % span)
             } else {
-                duration.saturating_sub(1)
+                end.saturating_sub(1)
             };
             self.playing = self.looping;
+        } else {
+            self.position_ms = next_pos;
         }
         let index = self.meta.index_at(self.position_ms);
         if self.requested_index != Some(index) && self.frame_index != Some(index) {
@@ -1041,10 +1326,8 @@ impl VideoPlayback {
     /// 跳到 0.0–1.0 的进度位置；暂停时只换帧。
     pub fn seek(&mut self, fraction: f32) {
         let fraction = fraction.clamp(0.0, 1.0);
-        self.position_ms = (f64::from(fraction) * self.meta.duration_ms as f64).round() as u64;
-        let index = self.meta.index_at(self.position_ms);
-        self.request_frame(index);
-        self.last_update = Instant::now();
+        let target_ms = (f64::from(fraction) * self.meta.duration_ms as f64).round() as u64;
+        self.seek_ms(target_ms);
     }
 
     fn request_frame(&mut self, index: usize) {
@@ -1081,21 +1364,43 @@ impl VideoPlayback {
     }
 }
 
-/// 预览窗口里的播放面板：后台解码画面、播放/暂停、进度条与时间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrimDragHandle {
+    Start,
+    End,
+    Playhead,
+}
+
+/// 预览窗口里的播放与裁剪导出面板：后台解码画面、播放/暂停、单帧步进、
+/// 可视化首尾裁剪条、分辨率缩放、画质档位与实时预估文件体积。
 pub struct VideoView {
     playback: VideoPlayback,
     texture: Option<egui::TextureHandle>,
     texture_index: Option<usize>,
     label: String,
+    source_bytes: u64,
+    scale: ExportScale,
+    quality: ExportQuality,
+    source_quality: ExportQuality,
+    dragging_trim: Option<TrimDragHandle>,
 }
 
 impl VideoView {
     pub fn open(path: &Path, label: impl Into<String>) -> Result<Self, VideoError> {
+        let source_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let default_quality = crate::context::get()
+            .map(|ctx| ctx.settings().export.quality)
+            .unwrap_or(ExportQuality::High);
         Ok(Self {
             playback: VideoPlayback::open_async(path)?,
             texture: None,
             texture_index: None,
             label: label.into(),
+            source_bytes,
+            scale: ExportScale::Original,
+            quality: default_quality,
+            source_quality: default_quality,
+            dragging_trim: None,
         })
     }
 
@@ -1107,7 +1412,51 @@ impl VideoView {
         &mut self.playback
     }
 
-    /// 播放层每帧调用：收取后台解码帧、推进时间轴、画播放器卡片。返回是否仍需连续重绘。
+    pub fn scale(&self) -> ExportScale {
+        self.scale
+    }
+
+    pub fn set_scale(&mut self, scale: ExportScale) {
+        self.scale = scale;
+    }
+
+    pub fn quality(&self) -> ExportQuality {
+        self.quality
+    }
+
+    pub fn set_quality(&mut self, quality: ExportQuality) {
+        self.quality = quality;
+    }
+
+    fn record_format(&self) -> RecordFormat {
+        match self.playback.format() {
+            VideoFormat::Gif => RecordFormat::Gif,
+            VideoFormat::Webp => RecordFormat::Webp,
+            VideoFormat::Mp4 => RecordFormat::Mp4,
+        }
+    }
+
+    pub fn export_options(&self) -> RecordExportOptions {
+        let (trim_start_ms, trim_end_ms) = self.playback.trim_range_ms();
+        RecordExportOptions {
+            trim_start_ms,
+            trim_end_ms,
+            scale: self.scale,
+            quality: self.quality,
+            source_quality: self.source_quality,
+        }
+    }
+
+    pub fn estimated_bytes(&self) -> u64 {
+        estimate_export_bytes(
+            self.source_bytes,
+            self.playback.duration_ms(),
+            self.record_format(),
+            self.export_options(),
+        )
+    }
+
+    /// 播放层每帧调用：收取后台解码帧、推进时间轴、画播放器与裁剪/导出参数卡片。返回是否仍需连续重绘。
     pub fn ui(&mut self, ui: &mut egui::Ui, now: Instant) -> bool {
         self.playback.advance(now);
         if let Some(index) = self.playback.frame_index {
@@ -1118,8 +1467,8 @@ impl VideoView {
         }
         let palette = Palette::from_ui(ui);
         let size = ui.available_size();
-        let controls = 82.0;
-        let image_height = (size.y - controls).clamp(96.0, 176.0);
+        let controls = 112.0;
+        let image_height = (size.y - controls).clamp(84.0, 152.0);
         let mut toggle = false;
 
         EguiFrame::new()
@@ -1165,22 +1514,11 @@ impl VideoView {
             });
 
         ui.add_space(4.0);
-        let mut progress = self.playback.progress();
-        let slider = egui::Slider::new(&mut progress, 0.0..=1.0).show_value(false);
-        let slider_response = ui
-            .scope(|ui| {
-                ui.spacing_mut().slider_width = ui.available_width();
-                ui.add(slider)
-            })
-            .inner;
-        ui.ctx().accesskit_node_builder(slider_response.id, |node| {
-            node.set_label(i18n::t("record.bar.time_title"));
-        });
-        if slider_response.changed() {
-            self.playback.seek(progress);
-        }
+        self.trim_timeline_ui(ui, palette);
 
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             let playing = self.playback.is_playing();
             let label = if playing {
                 i18n::t("record.bar.pause")
@@ -1193,18 +1531,98 @@ impl VideoView {
             {
                 toggle = true;
             }
-            ui.label(
-                RichText::new(format!(
+            if ui
+                .small_button("<")
+                .on_hover_text(i18n::t("record.trim.prev_frame"))
+                .clicked()
+            {
+                self.playback.step_frame(-1);
+            }
+            if ui
+                .small_button(">")
+                .on_hover_text(i18n::t("record.trim.next_frame"))
+                .clicked()
+            {
+                self.playback.step_frame(1);
+            }
+            let (trim_s, trim_e) = self.playback.trim_range_ms();
+            let time_text = if self.playback.is_trimmed() {
+                format!(
+                    "{} ({}-{})",
+                    format_time(self.playback.trimmed_duration_ms()),
+                    format_time(trim_s),
+                    format_time(trim_e)
+                )
+            } else {
+                format!(
                     "{} / {}",
                     format_time(self.playback.position_ms()),
                     format_time(self.playback.duration_ms())
-                ))
-                .font(FontId::monospace(12.5))
-                .color(palette.ink),
+                )
+            };
+            ui.label(
+                RichText::new(time_text)
+                    .font(FontId::monospace(11.5))
+                    .color(palette.ink),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 design::status_badge(ui, &self.label, BadgeTone::Accent);
             });
+        });
+
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            if ui
+                .small_button(i18n::t("record.trim.set_start"))
+                .on_hover_text(i18n::t("record.trim.set_start_hint"))
+                .clicked()
+            {
+                self.playback.set_trim_start_to_current();
+            }
+            if ui
+                .small_button(i18n::t("record.trim.set_end"))
+                .on_hover_text(i18n::t("record.trim.set_end_hint"))
+                .clicked()
+            {
+                self.playback.set_trim_end_to_current();
+            }
+            if self.playback.is_trimmed()
+                && ui
+                    .small_button(i18n::t("record.trim.reset"))
+                    .clicked()
+            {
+                self.playback.reset_trim();
+            }
+            ui.separator();
+            for candidate in ExportScale::ALL {
+                if design::pill_filter(ui, candidate.label(), self.scale == candidate, None)
+                    .clicked()
+                {
+                    self.scale = candidate;
+                }
+            }
+            ui.separator();
+            for (q, key) in [
+                (ExportQuality::High, "settings.export.quality.high"),
+                (ExportQuality::Medium, "settings.export.quality.medium"),
+                (ExportQuality::Low, "settings.export.quality.low"),
+            ] {
+                if design::pill_filter(ui, &i18n::t(key), self.quality == q, None).clicked() {
+                    self.quality = q;
+                }
+            }
+            let est = crate::record::save::format_file_size(self.estimated_bytes());
+            let (out_w, out_h) = self.scale.scaled_dimensions(
+                self.playback.width(),
+                self.playback.height(),
+                self.record_format(),
+            );
+            ui.label(
+                RichText::new(format!("{out_w}×{out_h} · ~{est}"))
+                    .font(FontId::monospace(10.5))
+                    .color(palette.muted),
+            );
         });
 
         if toggle {
@@ -1214,6 +1632,107 @@ impl VideoView {
             ui.label(RichText::new(error).small().color(palette.danger));
         }
         self.playback.is_playing() || self.playback.is_decoding()
+    }
+
+    /// 可视化首尾裁剪条 + 进度拖动轨。
+    fn trim_timeline_ui(&mut self, ui: &mut egui::Ui, palette: Palette) {
+        let total_ms = self.playback.duration_ms().max(1);
+        let (trim_start_ms, trim_end_ms) = self.playback.trim_range_ms();
+        let start_frac = (trim_start_ms as f32 / total_ms as f32).clamp(0.0, 1.0);
+        let end_frac = (trim_end_ms as f32 / total_ms as f32).clamp(0.0, 1.0);
+        let pos_frac = self.playback.progress();
+
+        let track_w = ui.available_width().max(80.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(track_w, 22.0), Sense::click_and_drag());
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_label(i18n::t("record.bar.time_title"));
+        });
+
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.min.x + 6.0, rect.center().y - 5.0),
+            Pos2::new(rect.max.x - 6.0, rect.center().y + 5.0),
+        );
+        let bw = bar.width().max(1.0);
+        let x_start = bar.min.x + bw * start_frac;
+        let x_end = bar.min.x + bw * end_frac;
+        let x_pos = bar.min.x + bw * pos_frac;
+
+        let frac_from_x = |x: f32| -> f32 { ((x - bar.min.x) / bw).clamp(0.0, 1.0) };
+        let ms_from_x = |x: f32| -> u64 { (f64::from(frac_from_x(x)) * total_ms as f64).round() as u64 };
+
+        if let Some(hover) = resp.hover_pos() {
+            if (hover.x - x_start).abs() <= 8.0 || (hover.x - x_end).abs() <= 8.0 {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+        }
+        if resp.drag_started() {
+            if let Some(pt) = resp.interact_pointer_pos() {
+                let d_start = (pt.x - x_start).abs();
+                let d_end = (pt.x - x_end).abs();
+                self.dragging_trim = if d_start <= 10.0 && d_start <= d_end {
+                    Some(TrimDragHandle::Start)
+                } else if d_end <= 10.0 {
+                    Some(TrimDragHandle::End)
+                } else {
+                    Some(TrimDragHandle::Playhead)
+                };
+            }
+        }
+        if resp.dragged() {
+            if let Some(pt) = resp.interact_pointer_pos() {
+                let target = ms_from_x(pt.x);
+                match self.dragging_trim.unwrap_or(TrimDragHandle::Playhead) {
+                    TrimDragHandle::Start => {
+                        self.playback.set_playing(false);
+                        self.playback.set_trim_range_ms(target, trim_end_ms);
+                        self.playback.seek_ms(self.playback.trim_range_ms().0);
+                    }
+                    TrimDragHandle::End => {
+                        self.playback.set_playing(false);
+                        self.playback.set_trim_range_ms(trim_start_ms, target);
+                        self.playback.seek_ms(self.playback.trim_range_ms().1.saturating_sub(1));
+                    }
+                    TrimDragHandle::Playhead => {
+                        self.playback.seek(frac_from_x(pt.x));
+                    }
+                }
+            }
+        } else if resp.clicked() {
+            if let Some(pt) = resp.interact_pointer_pos() {
+                self.playback.seek(frac_from_x(pt.x));
+            }
+        }
+        if resp.drag_stopped() {
+            self.dragging_trim = None;
+        }
+
+        let painter = ui.painter();
+        // 背景轨道
+        painter.rect_filled(bar, CornerRadius::same(4), palette.panel);
+        // 选中有效裁剪区间
+        let active_rect = Rect::from_min_max(Pos2::new(x_start, bar.min.y), Pos2::new(x_end, bar.max.y));
+        painter.rect_filled(
+            active_rect,
+            CornerRadius::same(3),
+            palette.accent.gamma_multiply(0.32),
+        );
+        painter.rect_stroke(
+            active_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.5, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+        // 起止手柄
+        for hx in [x_start, x_end] {
+            let handle = Rect::from_center_size(Pos2::new(hx, bar.center().y), Vec2::new(6.0, 16.0));
+            painter.rect_filled(handle, CornerRadius::same(2), palette.accent);
+        }
+        // 播放头
+        painter.line_segment(
+            [Pos2::new(x_pos, rect.min.y + 1.0), Pos2::new(x_pos, rect.max.y - 1.0)],
+            Stroke::new(2.0, palette.ink),
+        );
+        painter.circle_filled(Pos2::new(x_pos, bar.center().y), 4.0, palette.ink);
     }
 
     fn upload(&mut self, ctx: &egui::Context, index: usize) {

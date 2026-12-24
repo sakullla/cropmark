@@ -54,11 +54,9 @@ pub(crate) const CAPTURE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// 自动滚动宽限:控制窗就绪后留给用户选方向的时间;超时按当前(默认纵向)
 /// 方向开始自动滚动,保持纵向默认体验。
-#[cfg(any(windows, test))]
 pub(crate) const AUTO_SCROLL_GRACE: Duration = Duration::from_millis(2_000);
 /// 前端就绪信号迟迟不到时的兜底:超过该时限按控制窗已就绪处理,避免自动
 /// 滚动永久停摆(无前端交互时仍沿用旧的自动滚动行为)。
-#[cfg(any(windows, test))]
 pub(crate) const AUTO_SCROLL_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 对齐模板沿滚动轴的最大长度。取区域沿轴长度的 1/3,保证单帧还能识别
@@ -81,6 +79,12 @@ const RESYNC_AFTER: u32 = 3;
 const MIN_APPEND_DELTA: u32 = 4;
 /// 内容未变化连续达到该次数后给出提示(提示不终止会话)。
 pub(crate) const UNCHANGED_HINT_AFTER: u32 = 12;
+/// 开启「触底自动完成」时，连续无变化达到该次数自动收尾（约 2.5 秒）。
+pub(crate) const AUTO_FINISH_UNCHANGED_AFTER: u32 = 25;
+/// 连续两帧中判定固定顶/底栏的单线平均亮度差上限。
+const STICKY_LINE_TOLERANCE: u64 = 3;
+/// 固定栏最小有效厚度（物理像素），避免 1–3px 巧合重合触发误判。
+const MIN_STICKY_MARGIN: u32 = 4;
 /// 沿滚动轴的拼接长度上限(物理像素):达到后自动完成并提示。
 pub(crate) const MAX_STITCH_LENGTH: u32 = 12_000;
 /// R2:可回退段数上限。每段多存一帧全选区尺寸锚点(2560×1400 选区约
@@ -105,6 +109,34 @@ const STATE_RUNNING: u8 = 1;
 const STATE_FINISH: u8 = 2;
 const STATE_FINISHING: u8 = 3;
 const STATE_CANCEL: u8 = 4;
+const STATE_PAUSED: u8 = 5;
+
+/// 长截图完成出口（R7）：默认进入预览，也支持卡片直出复制或一键快速保存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollFinishAction {
+    #[default]
+    Preview,
+    Copy,
+    QuickSave,
+}
+
+impl ScrollFinishAction {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Preview => 0,
+            Self::Copy => 1,
+            Self::QuickSave => 2,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Copy,
+            2 => Self::QuickSave,
+            _ => Self::Preview,
+        }
+    }
+}
 
 /// 实时拼接预览缩略图的长边上限（物理像素）：轻量降采样，不拖慢拼接主循环。
 pub const PREVIEW_MAX_EDGE: u32 = 240;
@@ -140,6 +172,14 @@ pub(crate) static SCROLL_SESSION_STARTED: AtomicBool = AtomicBool::new(false);
 /// R2:控制窗排队的回退次数。命令线程只计数,会话线程在下一轮循环串行
 /// 执行 `Stitcher::undo_last_segment`,避免跨线程触碰拼接器。
 static SCROLL_UNDO_REQUESTS: AtomicU64 = AtomicU64::new(0);
+/// 暂停后继续时请求会话线程用下一帧重置对齐锚点，避免暂停期间手动滚过广告导致错拼。
+static SCROLL_RESET_ANCHOR: AtomicBool = AtomicBool::new(false);
+/// 自动滚动用户开关（R7）：默认开启（在受限平台自动回退手动滚动）。
+static SCROLL_AUTO_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 触底自动完成开关（R7）：默认关闭。
+static SCROLL_AUTO_FINISH: AtomicBool = AtomicBool::new(false);
+/// 本次长截图完成出口（预览 / 直接复制 / 一键快存）。
+static SCROLL_FINISH_ACTION: AtomicU8 = AtomicU8::new(0);
 
 /// R5:长截图滚动轴。默认纵向;控制窗在首个内容变化前可切换为横向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -233,11 +273,6 @@ fn axis_length(frame: &Frame, axis: CaptureAxis) -> u32 {
         CaptureAxis::Vertical => frame.height,
         CaptureAxis::Horizontal => frame.width,
     }
-}
-
-/// 模板条带在一帧中的起点(对齐模板取沿轴末尾)。
-fn strip_start_offset(frame_length: u32) -> u32 {
-    frame_length.saturating_sub(strip_length(frame_length))
 }
 
 /// 按另一条轴收紧后的拼接长度上限:纵向由宽度收紧,横向由高度收紧,
@@ -369,6 +404,155 @@ fn match_is_distinct(costs: &[u64], best_at: usize) -> bool {
     gap >= MATCH_AMBIGUITY_GAP || (second > best && gap.saturating_mul(4) >= best.max(1))
 }
 
+/// 单线平均绝对亮度差（用于连续帧差分识别固定顶/底栏）。
+fn line_mean_diff(prev: &AxisSamples, next: &AxisSamples, line: u32) -> u64 {
+    let n = prev.n;
+    let offset = line as usize * n;
+    let mut sum = 0u64;
+    for i in 0..n {
+        sum += u64::from(prev.lines[offset + i].abs_diff(next.lines[offset + i]));
+    }
+    sum / (n as u64).max(1)
+}
+
+/// 连续帧差分自适应识别沿滚动轴两端的固定悬浮栏（Sticky Header / Footer，
+/// 横向为固定左/右侧边栏）。
+///
+/// - 若整帧静止（全部行差均在容差内），返回 `(0, 0)` 交给常规静止判定；
+/// - 仅当中间动态区存在明显滚动变化且保留足够对齐宽度时，返回 `(sticky_start, sticky_end)`。
+fn detect_sticky_margins(
+    prev: &AxisSamples,
+    next: &AxisSamples,
+    length: u32,
+) -> (u32, u32) {
+    if length < 16 || prev.n == 0 || prev.n != next.n {
+        return (0, 0);
+    }
+    let mut diffs = Vec::with_capacity(length as usize);
+    for line in 0..length {
+        diffs.push(line_mean_diff(prev, next, line));
+    }
+    let mut start = 0u32;
+    while start < length && diffs[start as usize] <= STICKY_LINE_TOLERANCE {
+        start += 1;
+    }
+    if start == length {
+        return (0, 0);
+    }
+    let mut end = 0u32;
+    while end < length.saturating_sub(start)
+        && diffs[(length - 1 - end) as usize] <= STICKY_LINE_TOLERANCE
+    {
+        end += 1;
+    }
+    let sticky_start = if start >= MIN_STICKY_MARGIN { start } else { 0 };
+    let sticky_end = if end >= MIN_STICKY_MARGIN { end } else { 0 };
+    if sticky_start == 0 && sticky_end == 0 {
+        return (0, 0);
+    }
+    let max_combined = (length * 65) / 100;
+    let min_dynamic = (length / 4).max(16).min(length);
+    if sticky_start.saturating_add(sticky_end) > max_combined
+        || length.saturating_sub(sticky_start + sticky_end) < min_dynamic
+    {
+        return (0, 0);
+    }
+    let dyn_start = sticky_start as usize;
+    let dyn_end = (length - sticky_end) as usize;
+    let dyn_sum: u64 = diffs[dyn_start..dyn_end].iter().copied().sum();
+    let dyn_mean = dyn_sum / (dyn_end - dyn_start).max(1) as u64;
+    if dyn_mean <= STICKY_LINE_TOLERANCE {
+        return (0, 0);
+    }
+    (sticky_start, sticky_end)
+}
+
+/// 在指定动态区 `[range_start, range_end)` 内匹配模板条带，返回沿轴位移 `delta`。
+fn match_delta_in_range(
+    prev_samples: &AxisSamples,
+    next_samples: &AxisSamples,
+    range_start: u32,
+    range_end: u32,
+) -> Option<u32> {
+    let span = range_end.saturating_sub(range_start);
+    if span < 2 {
+        return None;
+    }
+    let template = strip_length(span);
+    let strip_start = range_end - template;
+    let search_count = strip_start.saturating_sub(range_start) as usize + 1;
+    let mut costs = Vec::with_capacity(search_count);
+    for candidate in range_start..=strip_start {
+        costs.push(band_mean(
+            prev_samples,
+            next_samples,
+            strip_start,
+            candidate,
+            template,
+        ));
+    }
+    let zero_at = costs.len() - 1;
+    let zero = costs[zero_at];
+    let mut best_at = 0usize;
+    let mut best = u64::MAX;
+    for (index, cost) in costs.iter().enumerate() {
+        if *cost < best {
+            best = *cost;
+            best_at = index;
+        }
+    }
+    if zero <= MATCH_MAX_MEAN_DIFF && best + MATCH_AMBIGUITY_GAP >= zero {
+        return Some(0);
+    }
+    if best > MATCH_MAX_MEAN_DIFF || !match_is_distinct(&costs, best_at) {
+        return None;
+    }
+    let matched_pos = range_start + best_at as u32;
+    Some(strip_start.saturating_sub(matched_pos))
+}
+
+/// 自适应条带匹配结果：位移与检测到的尾部固定栏厚度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StripMatch {
+    pub delta: u32,
+    pub sticky_end: u32,
+}
+
+/// 带固定顶/底栏抗干扰能力的条带匹配（R7）。
+pub(crate) fn match_strip_adaptive(
+    prev: &Frame,
+    next: &Frame,
+    axis: CaptureAxis,
+) -> Option<StripMatch> {
+    if prev.width == 0 || prev.height == 0 || next.width != prev.width || next.height != prev.height
+    {
+        return None;
+    }
+    let prev_length = axis_length(prev, axis);
+    if prev_length < 2 {
+        return None;
+    }
+    let prev_samples = axis_samples(prev, axis);
+    let next_samples = axis_samples(next, axis);
+    let (sticky_start, sticky_end) = detect_sticky_margins(&prev_samples, &next_samples, prev_length);
+    if sticky_start > 0 || sticky_end > 0 {
+        if let Some(delta) = match_delta_in_range(
+            &prev_samples,
+            &next_samples,
+            sticky_start,
+            prev_length - sticky_end,
+        ) {
+            if delta > 0 {
+                return Some(StripMatch { delta, sticky_end });
+            }
+        }
+    }
+    match_delta_in_range(&prev_samples, &next_samples, 0, prev_length).map(|delta| StripMatch {
+        delta,
+        sticky_end: 0,
+    })
+}
+
 /// 在 `next` 中寻找 `prev` 末尾模板(纵向为底部条带、横向为右侧条带)的
 /// 位置(只允许向滚动方向移动,即只支持向右/向下滚动):返回模板沿滚动轴
 /// 的起点。没有足够好、且唯一的候选时返回 None,调用方不得按猜测的位移
@@ -376,6 +560,7 @@ fn match_is_distinct(costs: &[u64], best_at: usize) -> bool {
 ///
 /// 纯色或静止画面的零位移已经够好、又没有明显更优的别的位移时,直接判为
 /// 没滚动。相似文本行会在多个位移上得到接近的分数,这种情况拒绝拼接。
+#[cfg(test)]
 pub(crate) fn match_strip_offset(prev: &Frame, next: &Frame, axis: CaptureAxis) -> Option<u32> {
     if prev.width == 0 || prev.height == 0 || next.width != prev.width || next.height != prev.height
     {
@@ -387,51 +572,59 @@ pub(crate) fn match_strip_offset(prev: &Frame, next: &Frame, axis: CaptureAxis) 
     }
     let template = strip_length(prev_length);
     let strip_start = prev_length - template;
-    let prev_samples = axis_samples(prev, axis);
-    let next_samples = axis_samples(next, axis);
-    let mut costs = Vec::with_capacity(strip_start as usize + 1);
-    for candidate in 0..=strip_start {
-        costs.push(band_mean(
-            &prev_samples,
-            &next_samples,
-            strip_start,
-            candidate,
-            template,
-        ));
-    }
-    let zero_at = strip_start as usize;
-    let zero = costs[zero_at];
-    let mut best_at = 0usize;
-    let mut best = u64::MAX;
-    for (index, cost) in costs.iter().enumerate() {
-        if *cost < best {
-            best = *cost;
-            best_at = index;
-        }
-    }
-    if zero <= MATCH_MAX_MEAN_DIFF && best + MATCH_AMBIGUITY_GAP >= zero {
-        return Some(strip_start);
-    }
-    if best > MATCH_MAX_MEAN_DIFF || !match_is_distinct(&costs, best_at) {
-        return None;
-    }
-    Some(best_at as u32)
+    let matched = match_strip_adaptive(prev, next, axis)?;
+    Some(strip_start.saturating_sub(matched.delta))
 }
 
-/// R2 回退段:一次 append 的像素量与追加前的锚帧。回退时恢复锚帧,
-/// 让 RESYNC 换锚后的 prev 也一致回拨到该段追加前的状态。
+/// 横向 O(1) 分段列块（R7）：每段只存自身宽度列，追加与回退均不拷贝已拼接整图；
+/// `width` 为有效列宽（`<= stride_width`），支持 O(1) 裁剪固定右栏尾宽。
+#[derive(Debug, Clone)]
+struct HorizontalChunk {
+    width: u32,
+    stride_width: u32,
+    rgba: Vec<u8>,
+}
+
+impl HorizontalChunk {
+    fn from_frame_columns(frame: &Frame, start_x: u32, width: u32) -> Self {
+        let height = frame.height as usize;
+        let frame_stride = frame.width as usize * 4;
+        let chunk_stride = width as usize * 4;
+        let mut rgba = vec![0u8; chunk_stride * height];
+        for y in 0..height {
+            let src = y * frame_stride + start_x as usize * 4;
+            let dst = y * chunk_stride;
+            rgba[dst..dst + chunk_stride].copy_from_slice(&frame.rgba[src..src + chunk_stride]);
+        }
+        Self {
+            width,
+            stride_width: width,
+            rgba,
+        }
+    }
+}
+
+/// R2 回退段:一次 append 的像素量、固定尾栏元数据与追加前的锚帧。
 #[derive(Debug)]
 struct Segment {
     amount: u32,
+    sticky_end: u32,
+    /// 横向模式下回退前被裁剪的上一块列宽与旧固定右栏，保证 O(1) 精确回滚。
+    horiz_trimmed_prev: u32,
+    horiz_prev_tail: Option<HorizontalChunk>,
     anchor: Frame,
 }
 
-/// 垂直拼接器:持有初始区域与最近一帧,按位移追加新内容。
+/// 垂直/横向拼接器:持有初始区域与最近一帧,按位移追加新内容。
+/// - 纵向直接向 `rgba` 尾部追加新行（O(amount * W)）；
+/// - 横向以列块序列 `horiz_chunks` O(1) 追加/回退，最终 `into_frame` 单遍组装。
 pub(crate) struct Stitcher {
     axis: CaptureAxis,
     width: u32,
     scale: f64,
     rgba: Vec<u8>,
+    horiz_chunks: Vec<HorizontalChunk>,
+    horiz_sticky_tail: Option<HorizontalChunk>,
     height: u32,
     prev: Frame,
     /// per-append 回退栈(锚帧按追加前快照入栈;上限 `MAX_UNDO_SEGMENTS`)。
@@ -454,12 +647,24 @@ impl Stitcher {
         let width = initial.width;
         let scale = initial.scale;
         let height = initial.height;
-        let rgba = initial.rgba.clone();
+        let (rgba, horiz_chunks) = match axis {
+            CaptureAxis::Vertical => (initial.rgba.clone(), Vec::new()),
+            CaptureAxis::Horizontal => (
+                Vec::new(),
+                vec![HorizontalChunk {
+                    width,
+                    stride_width: width,
+                    rgba: initial.rgba.clone(),
+                }],
+            ),
+        };
         Self {
             axis,
             width,
             scale,
             rgba,
+            horiz_chunks,
+            horiz_sticky_tail: None,
             height,
             prev: initial,
             cap_length: cap_length.max(1),
@@ -505,7 +710,37 @@ impl Stitcher {
         }
         self.axis = axis;
         self.cap_length = stitch_cap(axis, &self.prev);
+        match axis {
+            CaptureAxis::Vertical => {
+                self.rgba = self.prev.rgba.clone();
+                self.horiz_chunks.clear();
+                self.horiz_sticky_tail = None;
+            }
+            CaptureAxis::Horizontal => {
+                self.rgba.clear();
+                self.horiz_chunks = vec![HorizontalChunk {
+                    width: self.prev.width,
+                    stride_width: self.prev.width,
+                    rgba: self.prev.rgba.clone(),
+                }];
+                self.horiz_sticky_tail = None;
+            }
+        }
         true
+    }
+
+    /// 暂停恢复时重置对齐锚点（R7）：以恢复瞬间的新帧作为下一轮拼接起点，
+    /// 不追加像素、不破坏既有回退栈，确保暂停期间滚过弹窗或广告后无缝续接。
+    pub(crate) fn reset_anchor(&mut self, frame: Frame) {
+        if frame.width == self.prev.width && frame.height == self.prev.height {
+            self.prev = frame;
+        }
+        self.unchanged_ticks = 0;
+        self.no_match_ticks = 0;
+    }
+
+    pub(crate) fn unchanged_ticks(&self) -> u32 {
+        self.unchanged_ticks
     }
 
     pub(crate) fn appended(&self) -> u32 {
@@ -543,8 +778,7 @@ impl Stitcher {
             return ScrollTick::LimitReached;
         }
         let prev_length = axis_length(&self.prev, self.axis);
-        let strip_start = strip_start_offset(prev_length);
-        let Some(position) = match_strip_offset(&self.prev, &next, self.axis) else {
+        let Some(matched) = match_strip_adaptive(&self.prev, &next, self.axis) else {
             // 对不齐时先留着上一帧。用户放慢后仍能接上;连续失败才改锚点,不把错行写进去。
             self.no_match_ticks += 1;
             if self.no_match_ticks >= RESYNC_AFTER {
@@ -554,7 +788,7 @@ impl Stitcher {
             return ScrollTick::NoMatch;
         };
         self.no_match_ticks = 0;
-        let delta = strip_start.saturating_sub(position);
+        let delta = matched.delta;
         // 1–3px 多半是光标闪烁或抓屏抖动。记成一段会把「段数」打到几百，图也会错行。
         if delta < MIN_APPEND_DELTA {
             self.unchanged_ticks += 1;
@@ -569,16 +803,23 @@ impl Stitcher {
         self.scrolled = true;
         let remaining = self.cap_length.saturating_sub(self.axis_length());
         let append = delta.min(remaining);
+        let sticky_end = matched
+            .sticky_end
+            .min(prev_length.saturating_sub(append))
+            .min(self.axis_length());
         if self.segments.len() >= MAX_UNDO_SEGMENTS {
             // 栈满丢弃最旧段:回退深度受限,更早已拼接的内容留在图里。
             self.segments.remove(0);
         }
         self.strips += 1;
-        self.append_axis(&next, append);
+        let (horiz_trimmed_prev, horiz_prev_tail) = self.append_axis(&next, append, sticky_end);
         let fast = delta > prev_length / 2;
         // 上一帧此后只供撤销使用,直接转移所有权,不逐段复制整幅选区。
         self.segments.push(Segment {
             amount: append,
+            sticky_end,
+            horiz_trimmed_prev,
+            horiz_prev_tail,
             anchor: std::mem::replace(&mut self.prev, next),
         });
         if append < delta || self.axis_length() >= self.cap_length {
@@ -588,46 +829,85 @@ impl Stitcher {
         ScrollTick::Appended { fast }
     }
 
-    /// 沿滚动轴追加 `next` 的末尾 `amount` 像素(滚动 `amount` 像素后新增
-    /// 的内容):纵向追加底部若干行,横向追加右侧若干列。
-    fn append_axis(&mut self, next: &Frame, amount: u32) {
+    /// 沿滚动轴追加 `next` 新增的 `amount` 像素（若检测到尾部固定栏 `sticky_end`，
+    /// 则覆盖替换尾部固定栏并把新内容插在固定栏之前，避免重复拼接固定底/右栏）。
+    fn append_axis(
+        &mut self,
+        next: &Frame,
+        amount: u32,
+        sticky_end: u32,
+    ) -> (u32, Option<HorizontalChunk>) {
         if amount == 0 {
-            return;
+            return (0, None);
         }
-        match self.axis {
+        let result = match self.axis {
             CaptureAxis::Vertical => {
                 let stride = self.width as usize * 4;
-                let start = (next.height - amount) as usize * stride;
-                self.rgba
-                    .extend_from_slice(&next.rgba[start..start + amount as usize * stride]);
+                if sticky_end > 0 {
+                    let drop_bytes = sticky_end as usize * stride;
+                    if self.rgba.len() >= drop_bytes {
+                        self.rgba.truncate(self.rgba.len() - drop_bytes);
+                    }
+                    let take_rows = (amount + sticky_end) as usize;
+                    let start = (next.height as usize - take_rows) * stride;
+                    self.rgba
+                        .extend_from_slice(&next.rgba[start..start + take_rows * stride]);
+                } else {
+                    let start = (next.height - amount) as usize * stride;
+                    self.rgba
+                        .extend_from_slice(&next.rgba[start..start + amount as usize * stride]);
+                }
                 self.height += amount;
+                (0, None)
             }
             CaptureAxis::Horizontal => {
-                let old_stride = self.width as usize * 4;
-                let new_width = self.width + amount;
-                let new_stride = new_width as usize * 4;
-                let frame_stride = next.width as usize * 4;
-                let take = amount as usize * 4;
-                let mut rgba = vec![0u8; new_stride * self.height as usize];
-                for y in 0..self.height as usize {
-                    let dest = y * new_stride;
-                    rgba[dest..dest + old_stride]
-                        .copy_from_slice(&self.rgba[y * old_stride..(y + 1) * old_stride]);
-                    let src = y * frame_stride + (next.width - amount) as usize * 4;
-                    rgba[dest + old_stride..dest + new_stride]
-                        .copy_from_slice(&next.rgba[src..src + take]);
+                let prev_tail = self.horiz_sticky_tail.take();
+                let mut trimmed_prev = 0u32;
+                let prev_tail_w = prev_tail.as_ref().map_or(0, |tail| tail.width);
+                if sticky_end > 0 {
+                    // 首次或固定右栏变宽时，从上一个块尾部 O(1) 裁剪差值列。
+                    if sticky_end > prev_tail_w {
+                        let extra = sticky_end - prev_tail_w;
+                        if let Some(last) = self.horiz_chunks.last_mut() {
+                            let trim = extra.min(last.width);
+                            last.width -= trim;
+                            trimmed_prev = trim;
+                        }
+                    } else if prev_tail_w > sticky_end {
+                        // 固定右栏变窄：把不再固定的前段保留进块序列。
+                        if let Some(ref tail) = prev_tail {
+                            let keep = prev_tail_w - sticky_end;
+                            let mut kept = tail.clone();
+                            kept.width = keep;
+                            self.horiz_chunks.push(kept);
+                        }
+                    }
+                    let start_x = next.width - sticky_end - amount;
+                    self.horiz_chunks
+                        .push(HorizontalChunk::from_frame_columns(next, start_x, amount));
+                    self.horiz_sticky_tail = Some(HorizontalChunk::from_frame_columns(
+                        next,
+                        next.width - sticky_end,
+                        sticky_end,
+                    ));
+                } else {
+                    if let Some(tail) = prev_tail.clone() {
+                        self.horiz_chunks.push(tail);
+                    }
+                    let start_x = next.width - amount;
+                    self.horiz_chunks
+                        .push(HorizontalChunk::from_frame_columns(next, start_x, amount));
                 }
-                self.rgba = rgba;
-                self.width = new_width;
+                self.width += amount;
+                (trimmed_prev, prev_tail)
             }
-        }
+        };
         self.appended += amount;
+        result
     }
 
-    /// 回退最近一次追加:纵向截断尾部行、横向重建去掉末尾列,并同步回拨
-    /// `appended`、锚帧 `prev`(恢复到该段追加前的帧,RESYNC 换锚也一致回拨)
-    /// 与 `limit_reached`。栈空(只剩首帧)返回 false。回退后下一次拼接从
-    /// 恢复的锚帧重新估计位移,段内已回退的内容按新位移正常续接。
+    /// 回退最近一次追加:纵向截断尾部行、横向 O(1) 弹出末段列块并恢复固定尾栏,
+    /// 同步回拨 `appended`、锚帧 `prev` 与 `limit_reached`。
     pub(crate) fn undo_last_segment(&mut self) -> bool {
         let Some(segment) = self.segments.pop() else {
             return false;
@@ -636,21 +916,37 @@ impl Stitcher {
         match self.axis {
             CaptureAxis::Vertical => {
                 let stride = self.width as usize * 4;
-                let remove = segment.amount as usize * stride;
-                self.rgba.truncate(self.rgba.len() - remove);
+                if segment.sticky_end > 0 {
+                    let remove = (segment.amount + segment.sticky_end) as usize * stride;
+                    self.rgba.truncate(self.rgba.len().saturating_sub(remove));
+                    let tail_start =
+                        (segment.anchor.height - segment.sticky_end) as usize * stride;
+                    let tail_len = segment.sticky_end as usize * stride;
+                    self.rgba.extend_from_slice(
+                        &segment.anchor.rgba[tail_start..tail_start + tail_len],
+                    );
+                } else {
+                    let remove = segment.amount as usize * stride;
+                    self.rgba.truncate(self.rgba.len() - remove);
+                }
                 self.height -= segment.amount;
             }
             CaptureAxis::Horizontal => {
-                let old_stride = self.width as usize * 4;
-                let new_width = self.width - segment.amount;
-                let new_stride = new_width as usize * 4;
-                let mut rgba = vec![0u8; new_stride * self.height as usize];
-                for y in 0..self.height as usize {
-                    rgba[y * new_stride..y * new_stride + new_stride]
-                        .copy_from_slice(&self.rgba[y * old_stride..y * old_stride + new_stride]);
+                // 弹出本次新增列块；若曾把旧尾栏并回块序列，同时弹出。
+                self.horiz_chunks.pop();
+                let prev_tail_w = segment.horiz_prev_tail.as_ref().map_or(0, |t| t.width);
+                if (segment.sticky_end == 0 && prev_tail_w > 0)
+                    || (segment.sticky_end > 0 && prev_tail_w > segment.sticky_end)
+                {
+                    self.horiz_chunks.pop();
                 }
-                self.rgba = rgba;
-                self.width = new_width;
+                if segment.horiz_trimmed_prev > 0 {
+                    if let Some(last) = self.horiz_chunks.last_mut() {
+                        last.width += segment.horiz_trimmed_prev;
+                    }
+                }
+                self.horiz_sticky_tail = segment.horiz_prev_tail;
+                self.width -= segment.amount;
             }
         }
         self.appended -= segment.amount;
@@ -662,17 +958,108 @@ impl Stitcher {
     }
 
     pub(crate) fn into_frame(self) -> Frame {
-        Frame {
-            width: self.width,
-            height: self.height,
-            rgba: self.rgba,
-            scale: self.scale,
+        match self.axis {
+            CaptureAxis::Vertical => Frame {
+                width: self.width,
+                height: self.height,
+                rgba: self.rgba,
+                scale: self.scale,
+            },
+            CaptureAxis::Horizontal => {
+                let total_w = self.width as usize;
+                let height = self.height as usize;
+                let dst_stride = total_w * 4;
+                let mut rgba = vec![0u8; dst_stride * height];
+                let mut x_offset = 0usize;
+                for chunk in self
+                    .horiz_chunks
+                    .iter()
+                    .chain(self.horiz_sticky_tail.iter())
+                {
+                    if chunk.width == 0 {
+                        continue;
+                    }
+                    let copy_bytes = chunk.width as usize * 4;
+                    let src_stride = chunk.stride_width as usize * 4;
+                    for y in 0..height {
+                        let dst = y * dst_stride + x_offset * 4;
+                        let src = y * src_stride;
+                        rgba[dst..dst + copy_bytes]
+                            .copy_from_slice(&chunk.rgba[src..src + copy_bytes]);
+                    }
+                    x_offset += chunk.width as usize;
+                }
+                Frame {
+                    width: self.width,
+                    height: self.height,
+                    rgba,
+                    scale: self.scale,
+                }
+            }
         }
     }
 
-    /// 增量产出降采样实时拼接缩略图（长边不超过 `max_edge`），保持原始宽高比。
+    /// 增量产出降采样实时拼接缩略图（长边不超过 `max_edge`），保持原始宽高比；
+    /// 横向模式直接跨列块采样，不拼装整幅原图。
     pub(crate) fn preview_thumbnail(&self, max_edge: u32) -> ScrollPreviewThumbnail {
-        downsample_rgba_preview(&self.rgba, self.width, self.height, max_edge, 0)
+        match self.axis {
+            CaptureAxis::Vertical => {
+                downsample_rgba_preview(&self.rgba, self.width, self.height, max_edge, 0)
+            }
+            CaptureAxis::Horizontal => {
+                let max_edge = max_edge.max(1);
+                let sw = self.width.max(1);
+                let sh = self.height.max(1);
+                let longest = sw.max(sh);
+                let (dst_w, dst_h) = if longest <= max_edge {
+                    (sw, sh)
+                } else {
+                    let scale = f64::from(max_edge) / f64::from(longest);
+                    (
+                        ((f64::from(sw) * scale).round() as u32).clamp(1, max_edge),
+                        ((f64::from(sh) * scale).round() as u32).clamp(1, max_edge),
+                    )
+                };
+                let chunks: Vec<&HorizontalChunk> = self
+                    .horiz_chunks
+                    .iter()
+                    .chain(self.horiz_sticky_tail.iter())
+                    .filter(|c| c.width > 0)
+                    .collect();
+                let mut offsets = Vec::with_capacity(chunks.len());
+                let mut acc = 0u32;
+                for chunk in &chunks {
+                    offsets.push(acc);
+                    acc = acc.saturating_add(chunk.width);
+                }
+                let mut out = vec![0u8; dst_w as usize * dst_h as usize * 4];
+                if !chunks.is_empty() {
+                    for x in 0..dst_w {
+                        let sx = ((u64::from(x) * u64::from(sw)) / u64::from(dst_w))
+                            .min(u64::from(sw - 1)) as u32;
+                        let ci = offsets.partition_point(|&off| off <= sx).saturating_sub(1);
+                        let chunk = chunks[ci.min(chunks.len() - 1)];
+                        let local_x = sx.saturating_sub(offsets[ci]).min(chunk.width - 1) as usize;
+                        let chunk_stride = chunk.stride_width as usize * 4;
+                        for y in 0..dst_h {
+                            let sy = ((u64::from(y) * u64::from(sh)) / u64::from(dst_h))
+                                .min(u64::from(sh - 1)) as usize;
+                            let s = sy * chunk_stride + local_x * 4;
+                            let d = (y as usize * dst_w as usize + x as usize) * 4;
+                            if s + 4 <= chunk.rgba.len() {
+                                out[d..d + 4].copy_from_slice(&chunk.rgba[s..s + 4]);
+                            }
+                        }
+                    }
+                }
+                ScrollPreviewThumbnail {
+                    revision: 0,
+                    width: dst_w,
+                    height: dst_h,
+                    rgba: out,
+                }
+            }
+        }
     }
 }
 
@@ -1017,7 +1404,6 @@ fn clear_status() {
 ///
 /// 由此首个 append 不再可能发生在控制窗可交互之前,横向在自动滚动锁定前
 /// 可达;用户不点方向时宽限到期仍按默认纵向自动滚动。
-#[cfg(any(windows, test))]
 pub(crate) fn auto_scroll_start_allowed(
     started: bool,
     axis_chosen: bool,
@@ -1034,6 +1420,52 @@ pub(crate) fn auto_scroll_start_allowed(
         Some(elapsed) => elapsed >= AUTO_SCROLL_GRACE,
         None => since_start >= AUTO_SCROLL_READY_TIMEOUT,
     }
+}
+
+/// 当前自动滚动开关状态（R7）。
+pub fn auto_scroll_enabled() -> bool {
+    SCROLL_AUTO_ENABLED.load(Ordering::SeqCst)
+}
+
+/// 切换自动滚动开关（会话中随时生效）。
+pub fn set_auto_scroll_enabled(enabled: bool) {
+    SCROLL_AUTO_ENABLED.store(enabled, Ordering::SeqCst);
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    highlight::set_auto_scroll_enabled(enabled);
+}
+
+/// 当前平台是否支持自动滚动。
+pub fn auto_scroll_supported() -> bool {
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        highlight::auto_scroll_supported()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// 自动滚动受限时的降级提示词条键（支持平台返回 `None`）。
+pub fn auto_scroll_fallback_notice() -> Option<&'static str> {
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        highlight::auto_scroll_fallback_notice()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        Some("scroll.auto_scroll.linux_unavailable")
+    }
+}
+
+/// 触底自动完成开关（默认关闭）。
+pub fn auto_finish_enabled() -> bool {
+    SCROLL_AUTO_FINISH.load(Ordering::SeqCst)
+}
+
+/// 切换触底自动完成开关。
+pub fn set_auto_finish_enabled(enabled: bool) {
+    SCROLL_AUTO_FINISH.store(enabled, Ordering::SeqCst);
 }
 
 /// R1:开始一次滚动会话。冻结帧与显示器几何从会话槽位读取;`axis` 为初始
@@ -1070,6 +1502,13 @@ pub(crate) fn start(
     SCROLL_CONTROL_READY.store(false, Ordering::SeqCst);
     SCROLL_SESSION_STARTED.store(false, Ordering::SeqCst);
     SCROLL_UNDO_REQUESTS.store(0, Ordering::SeqCst);
+    SCROLL_RESET_ANCHOR.store(false, Ordering::SeqCst);
+    SCROLL_FINISH_ACTION.store(ScrollFinishAction::Preview.as_u8(), Ordering::SeqCst);
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        highlight::set_auto_scroll_enabled(SCROLL_AUTO_ENABLED.load(Ordering::SeqCst));
+        highlight::set_paused(false);
+    }
     let (freeze, monitor) = match session::scroll_source(app, generation) {
         Ok(source) => source,
         Err(error) => {
@@ -1178,7 +1617,10 @@ fn dismiss_control_window(app: &CaptureHost, generation: u64) {
 pub(crate) fn interrupt(host: &impl HostArg) {
     let app = host.capture_host();
     let state = SCROLL_STATE.load(Ordering::SeqCst);
-    if !matches!(state, STATE_RUNNING | STATE_FINISH | STATE_FINISHING) {
+    if !matches!(
+        state,
+        STATE_RUNNING | STATE_PAUSED | STATE_FINISH | STATE_FINISHING
+    ) {
         return;
     }
     SCROLL_STATE.store(STATE_CANCEL, Ordering::SeqCst);
@@ -1190,7 +1632,10 @@ pub(crate) fn interrupt(host: &impl HostArg) {
 
 /// 控制窗被外部销毁(Alt+F4 等):按取消处理,不产出。
 pub(crate) fn handle_window_destroyed(host: &impl HostArg) {
-    if SCROLL_STATE.load(Ordering::SeqCst) == STATE_RUNNING {
+    if matches!(
+        SCROLL_STATE.load(Ordering::SeqCst),
+        STATE_RUNNING | STATE_PAUSED
+    ) {
         interrupt(host);
     }
 }
@@ -1219,16 +1664,15 @@ fn run_session(
     crate::capture::native_overlay::raise_scroll_control();
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     let mut painted_length = stitcher.axis_length();
-    // Windows 自动滚动的开闸状态:控制窗就绪且方向选择落定后,本循环才允许
-    // 范围框定时器发送首个滚轮消息(见 `auto_scroll_start_allowed`)。
-    #[cfg(windows)]
+    // 跨平台自动滚动开闸状态:控制窗就绪且方向选择落定后,本循环才允许
+    // 自动滚动发送首个滚轮事件(见 `auto_scroll_start_allowed`)。
     let session_started = std::time::Instant::now();
-    #[cfg(windows)]
     let mut control_ready_at: Option<std::time::Instant> = None;
-    #[cfg(windows)]
     let mut auto_scroll_armed = false;
+    let mut capture_session = platform::CaptureSession::new();
     loop {
-        match SCROLL_STATE.load(Ordering::SeqCst) {
+        let state = SCROLL_STATE.load(Ordering::SeqCst);
+        match state {
             STATE_FINISH => break,
             STATE_CANCEL | STATE_IDLE => {
                 dismiss_control_window(&app, generation);
@@ -1253,19 +1697,27 @@ fn run_session(
             }
             if undone {
                 update_preview(&stitcher);
-                let state = if SCROLL_SESSION_STARTED.load(Ordering::SeqCst) {
+                let label = if state == STATE_PAUSED {
+                    "paused"
+                } else if SCROLL_SESSION_STARTED.load(Ordering::SeqCst) {
                     "running"
                 } else {
                     "ready"
                 };
-                emit_status(&app, status_from(&stitcher, state));
+                emit_status(&app, status_from(&stitcher, label));
             }
+        }
+        if state == STATE_PAUSED {
+            // 暂停期间忽略所有画面滚动，让用户可手动滚过广告、弹窗或调整位置。
+            emit_status(&app, status_from(&stitcher, "paused"));
+            std::thread::sleep(CAPTURE_INTERVAL);
+            continue;
         }
         // R5:控制窗的方向选择在显式开始前自由切换;开始后锁定并把请求
         // 回退到实际方向,用状态事件把控制窗的选择回正。
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if !SCROLL_SESSION_STARTED.load(Ordering::SeqCst) {
-            // 就绪期框内滚轮(低级钩子观察,不拦截):按滚轮方向推导轴向
+            // 就绪期框内滚轮(Windows 低级钩子观察,不拦截):按滚轮方向推导轴向
             // 并开始;真实滚动由内容窗自己处理,本轮帧稍后兜底/拼接接管。
             if let Some(axis) = highlight::take_wheel_start_request() {
                 mark_session_started(&CaptureHost, axis);
@@ -1281,14 +1733,13 @@ fn run_session(
             } else {
                 SCROLL_AXIS_REQUEST.store(stitcher.axis().as_u8(), Ordering::SeqCst);
             }
-            let state = if SCROLL_SESSION_STARTED.load(Ordering::SeqCst) {
+            let label = if SCROLL_SESSION_STARTED.load(Ordering::SeqCst) {
                 "running"
             } else {
                 "ready"
             };
-            emit_status(&app, status_from(&stitcher, state));
+            emit_status(&app, status_from(&stitcher, label));
         }
-        #[cfg(windows)]
         if !auto_scroll_armed {
             // 方向请求先于开闸应用(上一段):用户点选后立即按新方向开闸,
             // 首个自动 nudge 不会用旧方向抢跑。
@@ -1299,6 +1750,7 @@ fn run_session(
             let since_ready = control_ready_at.map(|ready| ready.elapsed());
             let started = SCROLL_SESSION_STARTED.load(Ordering::SeqCst);
             if auto_scroll_start_allowed(started, chosen, session_started.elapsed(), since_ready) {
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 if highlight.is_some() {
                     highlight::arm_auto_scroll();
                 }
@@ -1309,30 +1761,33 @@ fn run_session(
         if SCROLL_STATE.load(Ordering::SeqCst) != STATE_RUNNING {
             continue;
         }
-        let full = match platform::capture_monitor(&monitor) {
-            Ok(frame) => frame,
+        let next = match capture_session.capture_region(
+            &monitor,
+            region.x,
+            region.y,
+            region.width,
+            region.height,
+            platform::CursorMode::Off,
+        ) {
+            Ok((frame, _)) => frame,
             Err(_) => {
                 emit_status(&app, status_from(&stitcher, "failed"));
                 continue;
             }
         };
-        let next = match crop_rgba(&full, region.x, region.y, region.width, region.height) {
-            Ok(frame) => frame,
-            Err(_) => {
-                emit_status(&app, status_from(&stitcher, "failed"));
-                continue;
-            }
-        };
+        if SCROLL_RESET_ANCHOR.swap(false, Ordering::SeqCst) {
+            // 暂停后恢复：以当前画面重置对齐锚点，跳过本次差分拼接，无缝衔接后续滚动。
+            stitcher.reset_anchor(next);
+            emit_status(&app, status_from(&stitcher, "running"));
+            continue;
+        }
         if !SCROLL_SESSION_STARTED.load(Ordering::SeqCst) {
             // 就绪期兜底:内容已变化(用户在框内滚了轮而钩子/范围框没接到,
             // 或非 Windows 平台直接手动滚动)即置 started 并锁方向,沿用
             // 当前方向开始拼接;未变化时保持 ready 提示,不拼接不滚动。
-            if match_strip_offset(stitcher.anchor(), &next, stitcher.axis()).is_some_and(
-                |position| {
-                    let length = axis_length(stitcher.anchor(), stitcher.axis());
-                    strip_start_offset(length).saturating_sub(position) >= MIN_APPEND_DELTA
-                },
-            ) {
+            if match_strip_adaptive(stitcher.anchor(), &next, stitcher.axis())
+                .is_some_and(|matched| matched.delta >= MIN_APPEND_DELTA)
+            {
                 mark_session_started(&app, stitcher.axis());
             } else {
                 emit_status(&app, status_from(&stitcher, "ready"));
@@ -1340,10 +1795,24 @@ fn run_session(
             }
         }
         match stitcher.tick(next) {
-            ScrollTick::Unchanged { hint } => emit_status(
-                &app,
-                status_from(&stitcher, if hint { "unchanged" } else { "running" }),
-            ),
+            ScrollTick::Unchanged { hint } => {
+                if hint
+                    && stitcher.scrolled()
+                    && SCROLL_AUTO_FINISH.load(Ordering::SeqCst)
+                    && stitcher.unchanged_ticks() >= AUTO_FINISH_UNCHANGED_AFTER
+                {
+                    emit_status(&app, status_from(&stitcher, "bottom_reached"));
+                    break;
+                }
+                let state_name = if hint && stitcher.scrolled() {
+                    "bottom_reached"
+                } else if hint {
+                    "unchanged"
+                } else {
+                    "running"
+                };
+                emit_status(&app, status_from(&stitcher, state_name));
+            }
             ScrollTick::Appended { fast } => {
                 update_preview(&stitcher);
                 emit_status(
@@ -1418,7 +1887,23 @@ fn finish_session(
         );
         return;
     }
-    match session::finish_scroll_frame(app, frame, annotations.to_vec(), region, generation) {
+    let finish_action = ScrollFinishAction::from_u8(SCROLL_FINISH_ACTION.load(Ordering::SeqCst));
+    let outcome = match finish_action {
+        ScrollFinishAction::Preview => {
+            session::finish_scroll_frame(app, frame, annotations.to_vec(), region, generation)
+        }
+        ScrollFinishAction::Copy | ScrollFinishAction::QuickSave => {
+            session::finish_scroll_frame_direct(
+                app,
+                frame,
+                annotations.to_vec(),
+                region,
+                generation,
+                finish_action,
+            )
+        }
+    };
+    match outcome {
         Ok(()) => {
             if limit {
                 let key = match axis {
@@ -1435,6 +1920,65 @@ fn finish_session(
     }
 }
 
+/// 控制窗前端消息:暂停滚动拼接（R7）；暂停期间忽略屏幕滚动并停止自动滚动。
+pub fn pause_scroll_capture() -> Result<(), CaptureError> {
+    if !SCROLL_SESSION_STARTED.load(Ordering::SeqCst) {
+        return Err(CaptureError::api("error.capture.scroll_missing"));
+    }
+    match SCROLL_STATE.compare_exchange(
+        STATE_RUNNING,
+        STATE_PAUSED,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    ) {
+        Ok(_) => {
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            highlight::set_paused(true);
+            if let Some(last) = get_scroll_status() {
+                emit_status(
+                    &CaptureHost,
+                    ScrollStatus {
+                        state: "paused".into(),
+                        ..last
+                    },
+                );
+            }
+            Ok(())
+        }
+        Err(STATE_PAUSED) => Ok(()),
+        Err(_) => Err(CaptureError::api("error.capture.scroll_missing")),
+    }
+}
+
+/// 控制窗前端消息:从暂停恢复滚动拼接（R7）；恢复瞬间重置对齐锚点，无缝续接。
+pub fn resume_scroll_capture() -> Result<(), CaptureError> {
+    match SCROLL_STATE.compare_exchange(
+        STATE_PAUSED,
+        STATE_RUNNING,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    ) {
+        Ok(_) => {
+            SCROLL_RESET_ANCHOR.store(true, Ordering::SeqCst);
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            highlight::set_paused(false);
+            if let Some(last) = get_scroll_status() {
+                emit_status(
+                    &CaptureHost,
+                    ScrollStatus {
+                        state: "running".into(),
+                        ..last
+                    },
+                );
+            }
+            hand_scroll_focus_back();
+            Ok(())
+        }
+        Err(STATE_RUNNING) => Ok(()),
+        Err(_) => Err(CaptureError::api("error.capture.scroll_missing")),
+    }
+}
+
 /// 控制窗前端消息:显式开始。就绪态下置 started(方向随之锁定、拼接与
 /// 自动 nudge 开始生效);已开始后是幂等 no-op。
 pub fn start_scroll_capture() -> Result<(), CaptureError> {
@@ -1447,36 +1991,50 @@ pub fn start_scroll_capture() -> Result<(), CaptureError> {
     Ok(())
 }
 
-/// 控制窗前端消息确认:请求完成(合成期间界面会显示进行中)。
-pub fn finish_scroll_capture() -> Result<(), CaptureError> {
-    match SCROLL_STATE.compare_exchange(
-        STATE_RUNNING,
-        STATE_FINISH,
-        Ordering::SeqCst,
-        Ordering::SeqCst,
-    ) {
-        Ok(_) => {
-            let last = get_scroll_status().unwrap_or_else(|| {
-                ScrollStatus::new("running", CaptureAxis::default(), 0, 0, 0, false, 1)
-            });
-            emit_status(
-                &CaptureHost,
-                ScrollStatus {
-                    state: "finishing".into(),
-                    ..last
-                },
-            );
-            Ok(())
+/// 控制窗前端消息确认:按指定出口（预览 / 直接复制 / 一键快存）完成拼接。
+pub fn finish_scroll_capture_with(action: ScrollFinishAction) -> Result<(), CaptureError> {
+    SCROLL_FINISH_ACTION.store(action.as_u8(), Ordering::SeqCst);
+    loop {
+        let current = SCROLL_STATE.load(Ordering::SeqCst);
+        match current {
+            STATE_RUNNING | STATE_PAUSED => {
+                if SCROLL_STATE
+                    .compare_exchange(current, STATE_FINISH, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                    highlight::set_paused(false);
+                    let last = get_scroll_status().unwrap_or_else(|| {
+                        ScrollStatus::new("running", CaptureAxis::default(), 0, 0, 0, false, 1)
+                    });
+                    emit_status(
+                        &CaptureHost,
+                        ScrollStatus {
+                            state: "finishing".into(),
+                            ..last
+                        },
+                    );
+                    return Ok(());
+                }
+            }
+            STATE_FINISH | STATE_FINISHING => return Ok(()),
+            _ => return Err(CaptureError::api("error.capture.scroll_missing")),
         }
-        Err(STATE_FINISH) | Err(STATE_FINISHING) => Ok(()),
-        Err(_) => Err(CaptureError::api("error.capture.scroll_missing")),
     }
 }
 
-/// 控制窗前端消息:回退最近一段拼接(仅运行中且未进入完成流程可调;
+/// 控制窗前端消息确认:请求完成(默认进入预览;合成期间界面会显示进行中)。
+pub fn finish_scroll_capture() -> Result<(), CaptureError> {
+    finish_scroll_capture_with(ScrollFinishAction::Preview)
+}
+
+/// 控制窗前端消息:回退最近一段拼接(仅运行中或暂停态且未进入完成流程可调;
 /// 就绪态栈为空时为 no-op)。实际回退由会话线程在下一轮循环执行。
 pub fn undo_scroll_segment() -> Result<(), CaptureError> {
-    if SCROLL_STATE.load(Ordering::SeqCst) != STATE_RUNNING {
+    if !matches!(
+        SCROLL_STATE.load(Ordering::SeqCst),
+        STATE_RUNNING | STATE_PAUSED
+    ) {
         return Err(CaptureError::api("error.capture.scroll_missing"));
     }
     SCROLL_UNDO_REQUESTS.fetch_add(1, Ordering::SeqCst);
@@ -2778,6 +3336,147 @@ mod tests {
         });
         assert_eq!(next, vec!["ScrollStatusChanged".to_string()]);
         clear_status();
+    }
+
+    /// 构造带固定顶栏与固定底栏的滚动视口（模拟带固定导航栏与底部输入框的聊天/网页）。
+    fn sticky_viewport(
+        content: &Frame,
+        scroll_y: u32,
+        viewport_h: u32,
+        header_h: u32,
+        footer_h: u32,
+    ) -> Frame {
+        let w = content.width as usize;
+        let stride = w * 4;
+        let dyn_h = viewport_h - header_h - footer_h;
+        let mut rgba = vec![0u8; viewport_h as usize * stride];
+        // 顶部固定导航栏
+        for y in 0..header_h as usize {
+            for x in 0..w {
+                let i = y * stride + x * 4;
+                rgba[i..i + 4].copy_from_slice(&[28, 36, 52, 255]);
+            }
+        }
+        // 中间动态滚动内容
+        for y in 0..dyn_h as usize {
+            let src_y = scroll_y as usize + y;
+            let src = src_y * stride;
+            let dst = (header_h as usize + y) * stride;
+            rgba[dst..dst + stride].copy_from_slice(&content.rgba[src..src + stride]);
+        }
+        // 底部固定输入框
+        for y in (header_h + dyn_h) as usize..viewport_h as usize {
+            for x in 0..w {
+                let i = y * stride + x * 4;
+                rgba[i..i + 4].copy_from_slice(&[240, 242, 246, 255]);
+            }
+        }
+        Frame {
+            width: content.width,
+            height: viewport_h,
+            rgba,
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn sticky_header_and_footer_stitch_smoothly_without_duplicating_footer_and_undo_restores() {
+        let content = page(96, 400, 13);
+        let header_h = 24;
+        let footer_h = 28;
+        let viewport_h = 160;
+        let dyn_h = viewport_h - header_h - footer_h;
+
+        let f0 = sticky_viewport(&content, 0, viewport_h, header_h, footer_h);
+        let f1 = sticky_viewport(&content, 30, viewport_h, header_h, footer_h);
+        let f2 = sticky_viewport(&content, 65, viewport_h, header_h, footer_h);
+
+        let m1 = match_strip_adaptive(&f0, &f1, CaptureAxis::Vertical).expect("sticky match 1");
+        assert_eq!(m1.delta, 30);
+        assert_eq!(m1.sticky_end, footer_h);
+
+        let mut stitcher = Stitcher::new(f0.clone(), CaptureAxis::Vertical, 4000);
+        assert_eq!(stitcher.tick(f1.clone()), ScrollTick::Appended { fast: false });
+        assert_eq!(stitcher.height(), viewport_h + 30);
+        assert_eq!(stitcher.tick(f2), ScrollTick::Appended { fast: false });
+        assert_eq!(stitcher.height(), viewport_h + 65);
+
+        // 回退一段应恢复到 f1 拼接态且尾部仍保留底栏
+        assert!(stitcher.undo_last_segment());
+        assert_eq!(stitcher.height(), viewport_h + 30);
+        let stitched = stitcher.into_frame();
+        // 校验中间动态区域为连续内容 0..(dyn_h + 30)，无重复底栏混入
+        let stride = stitched.width as usize * 4;
+        for row in 0..(dyn_h + 30) as usize {
+            let actual = &stitched.rgba[(header_h as usize + row) * stride
+                ..(header_h as usize + row + 1) * stride];
+            let expected = &content.rgba[row * stride..(row + 1) * stride];
+            assert_eq!(actual, expected, "content row {row} mismatch");
+        }
+        // 底部最后 footer_h 行仍为固定底栏
+        let footer_row = &stitched.rgba[(stitched.height as usize - 1) * stride
+            ..stitched.height as usize * stride];
+        assert_eq!(&footer_row[0..4], &[240, 242, 246, 255]);
+    }
+
+    #[test]
+    fn pause_reset_anchor_ignores_skipped_content_and_resumes_stitching() {
+        let full = page(80, 500, 7);
+        let mut stitcher = Stitcher::new(viewport(&full, 0, 120), CaptureAxis::Vertical, 4000);
+        assert_eq!(
+            stitcher.tick(viewport(&full, 30, 120)),
+            ScrollTick::Appended { fast: false }
+        );
+        assert_eq!(stitcher.height(), 150);
+        // 模拟暂停期间用户手动滚过一段 120px 广告（跳到 y=180），恢复时重置锚点
+        stitcher.reset_anchor(viewport(&full, 180, 120));
+        assert_eq!(stitcher.height(), 150, "reset_anchor must not append");
+        assert_eq!(stitcher.unchanged_ticks(), 0);
+        // 恢复后继续向下滚 25px（到 y=205），应以新锚点无缝追加 25px
+        assert_eq!(
+            stitcher.tick(viewport(&full, 205, 120)),
+            ScrollTick::Appended { fast: false }
+        );
+        assert_eq!(stitcher.height(), 175);
+    }
+
+    #[test]
+    fn horizontal_chunked_stitcher_handles_many_segments_undo_and_preview_thumbnail() {
+        let wide = wide_page(1200, 64, 19);
+        let mut stitcher = Stitcher::new(
+            horizontal_viewport(&wide, 0, 100),
+            CaptureAxis::Horizontal,
+            8000,
+        );
+        let mut left = 0u32;
+        for step in [25u32, 30, 18, 40, 22, 35, 20, 28, 32, 16] {
+            left += step;
+            assert_eq!(
+                stitcher.tick(horizontal_viewport(&wide, left, 100)),
+                ScrollTick::Appended { fast: false }
+            );
+        }
+        assert_eq!(stitcher.width(), 100 + left);
+        let thumb = stitcher.preview_thumbnail(PREVIEW_MAX_EDGE);
+        assert_eq!(thumb.width, PREVIEW_MAX_EDGE);
+        assert!(thumb.width > thumb.height);
+        assert_eq!(thumb.rgba.len(), (thumb.width * thumb.height * 4) as usize);
+
+        // 回退两段后继续拼接并校验逐像素精确
+        assert!(stitcher.undo_last_segment());
+        assert!(stitcher.undo_last_segment());
+        left -= 16 + 32;
+        assert_eq!(stitcher.width(), 100 + left);
+        left += 24;
+        assert_eq!(
+            stitcher.tick(horizontal_viewport(&wide, left, 100)),
+            ScrollTick::Appended { fast: false }
+        );
+        let stitched = stitcher.into_frame();
+        let expected = crop_rgba(&wide, 0, 0, 100 + left, 64).unwrap();
+        assert_eq!(stitched.width, expected.width);
+        assert_eq!(stitched.height, expected.height);
+        assert_eq!(stitched.rgba, expected.rgba);
     }
 }
 

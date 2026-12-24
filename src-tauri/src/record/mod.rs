@@ -14,7 +14,8 @@
 
 pub(crate) mod encoder;
 pub mod hud;
-mod save;
+pub mod input_overlay;
+pub mod save;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,9 +35,10 @@ use crate::settings;
 
 pub use encoder::RecordFormat;
 pub use save::{
-    discard_recording, keep_pending_recording, move_output_atomic, pending_recordings,
-    remove_pending_recording, resolve_recording_target, sweep_stale_temp_files_on_startup,
-    take_pending_recordings, RecordSaveResult,
+    discard_recording, estimate_export_bytes, export_trimmed_recording, keep_pending_recording,
+    move_output_atomic, pending_recordings, remove_pending_recording, resolve_recording_target,
+    sweep_stale_temp_files_on_startup, take_pending_recordings, ExportScale, RecordExportError,
+    RecordExportOptions, RecordExportOutcome, RecordSaveResult,
 };
 
 /// 默认目标帧率:固定帧率抓帧,与现有平台单帧抓取 API 的能力一致。
@@ -250,12 +252,16 @@ pub mod native_chrome {
 }
 
 /// 录制配置。`quality` 复用现有导出质量档位的编码值(1–100)。
+/// R7：`capture_cursor` 默认开启，`highlight_clicks` / `show_keystrokes` 默认关闭。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordConfig {
     pub format: RecordFormat,
     pub fps: u32,
     pub quality: u8,
     pub max_duration_ms: u64,
+    pub capture_cursor: bool,
+    pub highlight_clicks: bool,
+    pub show_keystrokes: bool,
 }
 
 impl Default for RecordConfig {
@@ -265,28 +271,34 @@ impl Default for RecordConfig {
             fps: DEFAULT_FPS,
             quality: crate::settings::ExportQuality::High.value(),
             max_duration_ms: MAX_RECORDING_MS,
+            capture_cursor: true,
+            highlight_clicks: false,
+            show_keystrokes: false,
         }
     }
 }
 
 impl RecordConfig {
-    /// 从当前设置快照读取质量记忆和帧率。没选过帧率时按格式取默认档。
+    /// 从当前设置快照读取质量记忆、帧率与键鼠可视化开关。没选过帧率时按格式取默认档。
     ///
     /// `_host` 保留旧调用点的 `&AppHandle` 形状;设置值来自进程上下文,
     /// native 宿主与旧 Tauri 壳共用同一份持久化快照。
     pub fn from_settings<H: ?Sized>(_host: &H, format: RecordFormat) -> Self {
-        let (quality, fps) = match crate::context::get() {
+        let (quality, recording) = match crate::context::get() {
             Some(ctx) => {
                 let stored = ctx.settings();
-                (stored.export.quality, stored.recording.fps)
+                (stored.export.quality, stored.recording)
             }
-            None => (settings::ExportQuality::High, None),
+            None => (settings::ExportQuality::High, settings::RecordingSettings::default()),
         };
         Self {
             format,
-            fps: resolve_recording_fps(format, fps),
+            fps: resolve_recording_fps(format, recording.fps),
             quality: quality.value(),
             max_duration_ms: MAX_RECORDING_MS,
+            capture_cursor: recording.capture_cursor,
+            highlight_clicks: recording.highlight_clicks,
+            show_keystrokes: recording.show_keystrokes,
         }
     }
 
@@ -301,34 +313,87 @@ impl RecordConfig {
     }
 }
 
-/// 帧源:录制会话从它按目标帧率取源画面(显示器整屏物理像素)。
+/// 帧源:录制会话从它按目标帧率取源画面(显示器整屏物理像素或直接区域采集)。
 pub trait FrameSource: Send {
     fn capture(&mut self) -> Result<Frame, CaptureError>;
+
+    /// 直接抓取指定区域；默认回退整屏抓取并裁剪，生产帧源复用会话级采集缓冲直抓目标区。
+    fn capture_region(&mut self, region: RecordRegion) -> Result<Frame, CaptureError> {
+        self.capture()
+            .and_then(|full| crop_rgba(&full, region.x, region.y, region.width, region.height))
+    }
 
     /// 生产帧源所在的显示器。有几何信息时,会话会把边框和控制条让出捕获矩形。
     fn monitor_geometry(&self) -> Option<MonitorGeom> {
         None
     }
+
+    /// 是否需要启用系统级键鼠监听（生产屏幕采集为 true，合成测试帧源为 false）。
+    fn monitors_live_input(&self) -> bool {
+        false
+    }
 }
 
-/// 生产用帧源:现有平台单帧抓取 API 按显示器抓整屏,由会话裁剪区域。
+/// 生产用帧源:通过会话级 [`platform::CaptureSession`] 复用 GDI 缓冲或 X11 持久连接
+/// 直接抓取目标录制区域，并按 `capture_cursor`（默认开启）合入真实鼠标指针。
 pub struct MonitorSource {
     monitor: MonitorGeom,
+    capture_cursor: bool,
+    session: platform::CaptureSession,
 }
 
 impl MonitorSource {
     pub fn new(monitor: MonitorGeom) -> Self {
-        Self { monitor }
+        Self::with_cursor(monitor, true)
+    }
+
+    pub fn with_cursor(monitor: MonitorGeom, capture_cursor: bool) -> Self {
+        Self {
+            monitor,
+            capture_cursor,
+            session: platform::CaptureSession::new(),
+        }
+    }
+
+    pub fn capture_cursor(&self) -> bool {
+        self.capture_cursor
     }
 }
 
 impl FrameSource for MonitorSource {
     fn capture(&mut self) -> Result<Frame, CaptureError> {
-        platform::capture_monitor(&self.monitor)
+        let mode = if self.capture_cursor {
+            platform::CursorMode::WhenInside
+        } else {
+            platform::CursorMode::Off
+        };
+        platform::capture_monitor_with_cursor(&self.monitor, mode).map(|(frame, _)| frame)
+    }
+
+    fn capture_region(&mut self, region: RecordRegion) -> Result<Frame, CaptureError> {
+        let mode = if self.capture_cursor {
+            platform::CursorMode::WhenInside
+        } else {
+            platform::CursorMode::Off
+        };
+        self.session
+            .capture_region(
+                &self.monitor,
+                region.x,
+                region.y,
+                region.width,
+                region.height,
+                mode,
+            )
+            .map(|(frame, _)| frame)
     }
 
     fn monitor_geometry(&self) -> Option<MonitorGeom> {
         Some(self.monitor.clone())
+    }
+
+    fn monitors_live_input(&self) -> bool {
+        true
     }
 }
 
@@ -446,16 +511,10 @@ fn unpack_pair(packed: u64) -> (u32, u32) {
     (packed as u32, (packed >> 32) as u32)
 }
 
-/// 就绪/录制中区域槽位:控制层(HUD 拖框)写,worker 每 tick 读。
+/// 就绪态区域槽位:控制层(HUD 拖框)写,worker 在倒计时结束打开编码器前读。
 /// 存两份矩形:确认矩形(用户看到/拖动的框,标注坐标系)与捕获矩形
 /// (chrome 让位后的实际裁剪框,worker 的 crop 目标)。标注 inset 由两者
-/// 原点差值在每 tick 现算,就绪态改尺寸时无需维护额外同步路径。
-///
-/// 写序与读序相反,极端撕裂(新原点配旧尺寸)至多影响一帧,由 `crop_rgba`
-/// 越界错误沿既有跳帧路径吸收,下一 tick 自洽。
-///
-/// 尺寸语义:编码器在建构期定死宽高——录制中槽位的宽高被忽略、只取原点;
-/// 就绪/倒计时中编码器尚未打开,槽位捕获宽高就是将要录制的尺寸。
+/// 原点差值在开录首帧现算；开录后捕获区域锁死，不再支持录制中移动。
 #[derive(Debug, Default)]
 pub struct RegionSlot {
     display_xy: AtomicU64,
@@ -493,28 +552,6 @@ impl RegionSlot {
             RecordRegion::new(display_xy.0, display_xy.1, display_wh.0, display_wh.1),
             RecordRegion::new(capture_xy.0, capture_xy.1, capture_wh.0, capture_wh.1),
         )
-    }
-}
-
-/// 区域移动应用决策:worker 每 tick 与上次裁剪原点比较。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegionMove {
-    /// 原点没变:帧数据沿用同一矩形。
-    Steady,
-    /// 原点变了:用新 origin crop;标注平移差由调用方另行计算。
-    Moved { x: u32, y: u32 },
-}
-
-/// 纯函数:比较槽位原点与当前 crop 原点,给出是否移动与新的原点。
-/// 尺寸不变(录制中宽高定死),所以判定只需比较 x/y。
-pub fn region_move(slot: RecordRegion, current: RecordRegion) -> RegionMove {
-    if (slot.x, slot.y) == (current.x, current.y) {
-        RegionMove::Steady
-    } else {
-        RegionMove::Moved {
-            x: slot.x,
-            y: slot.y,
-        }
     }
 }
 
@@ -634,9 +671,10 @@ enum ChromeMode {
 /// 录制会话:后台线程按固定帧率抓帧编码,主线程可查询状态、暂停/继续/停止。
 pub struct RecordingSession {
     shared: Arc<Shared>,
-    /// R4/R5 区域原点槽位:worker 每 tick 读位,边框/overlay 就绪期可随拖动
-    /// 更新;录制中沿 [`Self::commit_move`] 递交,位值继续被 worker 消费。
+    /// R4/R5 就绪态区域槽位:就绪期拖框可更新，开始录制后捕获区域锁定不变。
     region_slot: Arc<RegionSlot>,
+    /// R7 键鼠可视化内存态（点击波纹高亮 + 按键提示胶囊，可录制中一键开关）。
+    input_overlay: Arc<input_overlay::InputOverlayState>,
     region: RecordRegion,
     /// 确认矩形的物理像素(未让出边框/控制条):就绪态 HUD 边框与 overlay
     /// 按它摆放。`region` 字段则是实际捕获矩形。
@@ -712,20 +750,50 @@ impl RecordingSession {
             shared.lock().phase = Phase::Ready;
         }
         let region_slot = Arc::new(RegionSlot::new(confirmed, region));
+        let input_overlay = Arc::new(input_overlay::InputOverlayState::new(
+            config.highlight_clicks,
+            config.show_keystrokes,
+        ));
         let worker_shared = Arc::clone(&shared);
         let worker_slot = Arc::clone(&region_slot);
+        let worker_overlay = Arc::clone(&input_overlay);
         let worker = std::thread::Builder::new()
             .name("cropmark-record".into())
-            .spawn(move || run_worker(worker_shared, worker_slot, source))
+            .spawn(move || run_worker(worker_shared, worker_slot, worker_overlay, source))
             .map_err(|_| RecordError::Thread)?;
         Ok(Self {
             shared,
             region_slot,
+            input_overlay,
             region,
             confirmed,
             annotation_inset,
             worker: Mutex::new(Some(worker)),
         })
+    }
+
+    /// 录制期间一键切换点击波纹高亮开关。
+    pub fn set_highlight_clicks(&self, enabled: bool) {
+        self.input_overlay.set_clicks_enabled(enabled);
+        self.shared.lock().config.highlight_clicks = enabled;
+    }
+
+    /// 录制期间一键切换按键提示胶囊开关（关闭立即清空缓冲，保护密码输入）。
+    pub fn set_show_keystrokes(&self, enabled: bool) {
+        self.input_overlay.set_keys_enabled(enabled);
+        self.shared.lock().config.show_keystrokes = enabled;
+    }
+
+    pub fn highlight_clicks(&self) -> bool {
+        self.input_overlay.clicks_enabled()
+    }
+
+    pub fn show_keystrokes(&self) -> bool {
+        self.input_overlay.keys_enabled()
+    }
+
+    pub fn input_overlay(&self) -> Arc<input_overlay::InputOverlayState> {
+        Arc::clone(&self.input_overlay)
     }
 
     /// 选区确认的原始矩形:就绪态 HUD 边框/overlay 仍按它显示。
@@ -743,11 +811,11 @@ impl RecordingSession {
         self.region_slot.load().0
     }
 
-    /// 更新槽位区域:就绪态宽高可变(编码器在倒计时结束首帧才打开,成片与
-    /// 最终框一致);录制中槽位只取新原点,宽高锁死不回改编码器。调用方负责
-    /// 钳制到合法范围与 chrome(边框/overlay/控制条)重放。
+    /// 更新就绪态槽位区域:仅在 `Ready` 阶段允许修改，进入倒计时/录制后区域锁死。
     pub fn update_region(&self, display: RecordRegion, capture: RecordRegion) {
-        self.region_slot.store(display, capture);
+        if self.shared.lock().phase == Phase::Ready {
+            self.region_slot.store(display, capture);
+        }
     }
 
     /// 就绪态动态切换输出格式与帧率；进入倒计时或录制后拒绝修改。
@@ -1062,13 +1130,19 @@ fn wait_for_slot(shared: &Shared, deadline: Instant) -> bool {
 fn run_worker(
     shared: Arc<Shared>,
     slot: Arc<RegionSlot>,
+    input_overlay: Arc<input_overlay::InputOverlayState>,
     mut source: impl FrameSource,
 ) {
-    // R4/R5/R6:编码器延迟到第一张帧才打开——就绪/倒计时中拖框改的宽高
-    // 以及就绪态切换的格式/帧率才能生效；编码器打开后配置与宽高锁死，
-    // 槽位只取原点移动。
+    // R4/R5/R6:编码器延迟到第一张帧才打开——就绪态拖框改的宽高以及切换的格式/帧率
+    // 在开录首帧锁死；录制期间区域严格锁定，不再执行未接线的录制中移动逻辑。
     let mut encoder: Option<Box<dyn encoder::FrameEncoder>> = None;
     let mut current = slot.load().1;
+    let mut locked_inset = (0i32, 0i32);
+    let monitor_origin = source
+        .monitor_geometry()
+        .map(|m| (m.physical_x, m.physical_y, m.scale))
+        .unwrap_or((0, 0, 1.0));
+    let mut input_monitor: Option<input_overlay::InputMonitor> = None;
     let mut active_config = shared.lock().config;
     let mut interval = Duration::from_micros(1_000_000 / u64::from(active_config.fps.max(1)));
     let mut max_duration = Duration::from_millis(active_config.max_duration_ms);
@@ -1103,22 +1177,13 @@ fn run_worker(
             }
             (state.annotations.clone(), millis(elapsed))
         };
-        // R4/R5 调框:每个 tick 读原子位。
-        // - 编码器未打开(倒计时结束首帧):按槽位捕获矩形全量(含宽高)裁剪,
-        //   开始后的成片与最终框一致。
-        // - 编码器已打开(录制中):只取原点移动,宽高锁死不回改编码器;
-        //   `crop_rgba` 越界返回错误计入连续失败,由既有跳帧路径吸收。
-        let (display, capture) = slot.load();
-        let annotation_inset = (
-            capture.x as i32 - display.x as i32,
-            capture.y as i32 - display.y as i32,
-        );
         if encoder.is_none() {
+            let (display, capture) = slot.load();
+            locked_inset = (
+                capture.x as i32 - display.x as i32,
+                capture.y as i32 - display.y as i32,
+            );
             current = capture;
-        } else if let RegionMove::Moved { x, y } = region_move(capture, current) {
-            current = RecordRegion::new(x, y, current.width, current.height);
-        }
-        if encoder.is_none() {
             // 槽位宽高绕过 spawn 的 for_format 校验(就绪期拖框可写入任意尺寸),
             // 打开编码器前补一次:MP4 向下收成偶数并校验格式上限。
             match current.for_format(active_config.format) {
@@ -1135,11 +1200,12 @@ fn run_worker(
                     return;
                 }
             }
+            if source.monitors_live_input() && input_monitor.is_none() {
+                input_monitor = input_overlay::InputMonitor::start(Arc::clone(&input_overlay));
+            }
         }
         let capture_started = Instant::now();
-        let captured = source
-            .capture()
-            .and_then(|full| crop_rgba(&full, current.x, current.y, current.width, current.height));
+        let captured = source.capture_region(current);
         if capture_started.elapsed() > interval {
             // 慢于间隔:拉长上一帧补上这段时间,并让控制条说明跟不上。
             shared.lock().behind = true;
@@ -1158,16 +1224,29 @@ fn run_worker(
             }
         };
         consecutive_failures = 0;
-        let annotations = if annotation_inset == (0, 0) {
+        let annotations = if locked_inset == (0, 0) {
             annotations
         } else {
             crate::annotate::translated_all(
                 &annotations,
-                -f64::from(annotation_inset.0),
-                -f64::from(annotation_inset.1),
+                -f64::from(locked_inset.0),
+                -f64::from(locked_inset.1),
             )
         };
-        let merged = rasterize_lenient(&frame, &annotations);
+        let mut merged = rasterize_lenient(&frame, &annotations);
+        let region_screen_x = monitor_origin.0.saturating_add(current.x as i32);
+        let region_screen_y = monitor_origin.1.saturating_add(current.y as i32);
+        input_overlay.render_onto(
+            &mut merged,
+            region_screen_x,
+            region_screen_y,
+            if frame.scale.is_finite() && frame.scale > 0.0 {
+                frame.scale
+            } else {
+                monitor_origin.2
+            },
+            Instant::now(),
+        );
         let Some(active) = encoder.as_mut() else {
             finish_failed(&shared, RecordError::Thread);
             return;
@@ -1179,6 +1258,7 @@ fn run_worker(
         shared.lock().frame_count += 1;
         next_at = Instant::now() + interval;
     }
+    drop(input_monitor);
 
     // 停止/上限/失败都先冻结墙钟时长再收尾编码,状态与产物时长保持一致。
     let (frame_count, duration_ms) = {
@@ -1315,6 +1395,7 @@ mod tests {
             fps: 50,
             quality: 75,
             max_duration_ms,
+            ..RecordConfig::default()
         }
     }
 
@@ -1635,6 +1716,7 @@ mod tests {
             fps: 10,
             quality: 70,
             max_duration_ms: 60_000,
+            ..RecordConfig::default()
         };
         let plan = hud::plan_recording_chrome(
             region,
@@ -1707,6 +1789,7 @@ mod tests {
             fps: 500,
             quality: 0,
             max_duration_ms: u64::MAX,
+            ..RecordConfig::default()
         }
         .sanitized();
         assert_eq!(config.fps, 60);
@@ -1911,26 +1994,49 @@ mod tests {
     }
 
     #[test]
-    fn update_region_moves_capture_origin_during_recording() {
-        // R4/R5 录制中移动:槽位原点更新后,后续帧从新位置裁剪;
-        // 宽高锁死(编码器不变),成片尺寸仍是原框。
+    fn update_region_is_locked_once_recording_starts() {
+        // R7:录制区域仅在就绪态可调整，进入录制后严格锁定，不执行录制中移动。
         let source = SyntheticSource::new(120, 80);
         let region = RecordRegion::new(4, 4, 48, 32);
         let session =
             RecordingSession::start(region, test_config(RecordFormat::Gif, 60_000), source)
                 .expect("start");
         run_until_frames(&session, 1);
-        let display = RecordRegion::new(40, 30, 48, 32);
-        let capture = RecordRegion::new(40, 30, 48, 32);
-        session.update_region(display, capture);
-        let before = session.status().frame_count;
-        assert!(wait_until(Duration::from_secs(5), || session
-            .status()
-            .frame_count
-            >= before + 2));
+        let moved = RecordRegion::new(40, 30, 48, 32);
+        session.update_region(moved, moved);
+        assert_eq!(
+            session.display_region(),
+            region,
+            "region must stay locked while recording"
+        );
         let output = session.stop().expect("stop");
         assert_eq!((output.width, output.height), (48, 32));
         let _ = std::fs::remove_file(&output.temp_path);
+    }
+
+    #[test]
+    fn default_record_config_captures_cursor_and_toggles_input_overlays() {
+        let defaults = RecordConfig::default();
+        assert!(defaults.capture_cursor);
+        assert!(!defaults.highlight_clicks);
+        assert!(!defaults.show_keystrokes);
+
+        let source = SyntheticSource::new(64, 48);
+        let session = RecordingSession::start_ready(
+            RecordRegion::new(0, 0, 64, 48),
+            defaults,
+            source,
+        )
+        .expect("start_ready");
+        assert!(!session.highlight_clicks());
+        assert!(!session.show_keystrokes());
+        session.set_highlight_clicks(true);
+        session.set_show_keystrokes(true);
+        assert!(session.highlight_clicks());
+        assert!(session.show_keystrokes());
+        session.set_show_keystrokes(false);
+        assert!(!session.show_keystrokes());
+        session.cancel();
     }
 
     #[test]
@@ -2028,6 +2134,7 @@ mod tests {
                 fps: 15,
                 quality: 75,
                 max_duration_ms: 60_000,
+                ..RecordConfig::default()
             },
             source,
         )

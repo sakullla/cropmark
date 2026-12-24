@@ -6,11 +6,16 @@
 //! - 四条边全部落在捕获矩形外侧，不污染屏幕抓取与长图拼接成片；
 //! - Wayland 会话或无 `$DISPLAY` 时安全降级为 no-op 返回 `None`。
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     self, AtomEnum, ConfigureWindowAux, ConnectionExt as XprotoExt, CreateWindowAux, PropMode,
     StackMode, WindowClass,
 };
+use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT};
@@ -18,6 +23,47 @@ use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT};
 use super::CaptureAxis;
 use crate::capture::geometry::MonitorGeom;
 use crate::capture::session::RegionSelection;
+
+static AXIS: AtomicU8 = AtomicU8::new(0);
+static AUTO_SCROLL_ARMED: AtomicBool = AtomicBool::new(false);
+static AUTO_SCROLL_ENABLED: AtomicBool = AtomicBool::new(true);
+static SCROLL_PAUSED: AtomicBool = AtomicBool::new(false);
+static XTEST_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn arm_auto_scroll() {
+    AUTO_SCROLL_ARMED.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn set_auto_scroll_enabled(enabled: bool) {
+    AUTO_SCROLL_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+pub(crate) fn set_paused(paused: bool) {
+    SCROLL_PAUSED.store(paused, Ordering::SeqCst);
+}
+
+pub(crate) fn auto_scroll_supported() -> bool {
+    XTEST_AVAILABLE.load(Ordering::SeqCst)
+}
+
+pub(crate) fn auto_scroll_fallback_notice() -> Option<&'static str> {
+    if auto_scroll_supported() {
+        None
+    } else {
+        Some("scroll.auto_scroll.linux_unavailable")
+    }
+}
+
+pub(crate) fn take_wheel_start_request() -> Option<CaptureAxis> {
+    None
+}
+
+fn x11_wheel_button(axis: CaptureAxis) -> u8 {
+    match axis {
+        CaptureAxis::Vertical => 5,
+        CaptureAxis::Horizontal => 7,
+    }
+}
 
 /// 边框厚度（物理像素），与 Windows / macOS 范围框视觉一致。
 const BORDER_PX: i32 = 3;
@@ -122,14 +168,20 @@ fn intern_atom(conn: &RustConnection, name: &[u8]) -> Option<u32> {
 pub(crate) struct Guard {
     conn: RustConnection,
     windows: Vec<xproto::Window>,
+    closed: Arc<AtomicBool>,
+    auto_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Guard {
     pub(crate) fn open(
         monitor: &MonitorGeom,
         region: &RegionSelection,
-        _axis: CaptureAxis,
+        axis: CaptureAxis,
     ) -> Option<Self> {
+        AXIS.store(axis.as_u8(), Ordering::SeqCst);
+        AUTO_SCROLL_ARMED.store(false, Ordering::SeqCst);
+        SCROLL_PAUSED.store(false, Ordering::SeqCst);
+        XTEST_AVAILABLE.store(false, Ordering::SeqCst);
         // Wayland 会话不走 X11 覆盖层（XWayland 下 override-redirect 无法定位到真实顶层坐标）。
         if crate::platform::window_effects::wayland_session(
             std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
@@ -144,6 +196,12 @@ impl Guard {
         }
         let (conn, screen_num) = x11rb::connect(None).ok()?;
         let root = conn.setup().roots.get(screen_num)?.root;
+        let xtest_ok = conn
+            .query_extension(b"XTEST")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|ext| ext.present);
+        XTEST_AVAILABLE.store(xtest_ok, Ordering::SeqCst);
         let pixel = pack_accent_pixel(&conn, screen_num);
         let net_wm_state = intern_atom(&conn, b"_NET_WM_STATE");
         let state_atoms: Vec<u32> = [
@@ -217,10 +275,94 @@ impl Guard {
             return None;
         }
         let _ = conn.flush();
-        Some(Self { conn, windows })
+        let closed = Arc::new(AtomicBool::new(false));
+        let auto_thread = if xtest_ok {
+            let stop = Arc::clone(&closed);
+            let rx = monitor.physical_x.saturating_add(region.x as i32);
+            let ry = monitor.physical_y.saturating_add(region.y as i32);
+            let rw = region.width as i32;
+            let rh = region.height as i32;
+            let center_x = rx.saturating_add(rw / 2).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let center_y = ry.saturating_add(rh / 2).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            std::thread::Builder::new()
+                .name("cropmark-scroll-auto".into())
+                .spawn(move || {
+                    let Ok((xconn, xscreen)) = x11rb::connect(None) else {
+                        return;
+                    };
+                    let Some(xroot) = xconn.setup().roots.get(xscreen).map(|s| s.root) else {
+                        return;
+                    };
+                    while !stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(400));
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if !(AUTO_SCROLL_ARMED.load(Ordering::SeqCst)
+                            && AUTO_SCROLL_ENABLED.load(Ordering::SeqCst)
+                            && !SCROLL_PAUSED.load(Ordering::SeqCst))
+                        {
+                            continue;
+                        }
+                        let inside = xconn
+                            .query_pointer(xroot)
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .is_some_and(|p| {
+                                let px = i32::from(p.root_x);
+                                let py = i32::from(p.root_y);
+                                px >= rx && px < rx + rw && py >= ry && py < ry + rh
+                            });
+                        if !inside {
+                            let _ = xconn.xtest_fake_input(
+                                xproto::MOTION_NOTIFY_EVENT,
+                                0,
+                                0,
+                                xroot,
+                                center_x,
+                                center_y,
+                                0,
+                            );
+                        }
+                        let button = x11_wheel_button(CaptureAxis::from_u8(
+                            AXIS.load(Ordering::SeqCst),
+                        ));
+                        let _ = xconn.xtest_fake_input(
+                            xproto::BUTTON_PRESS_EVENT,
+                            button,
+                            0,
+                            xroot,
+                            0,
+                            0,
+                            0,
+                        );
+                        let _ = xconn.xtest_fake_input(
+                            xproto::BUTTON_RELEASE_EVENT,
+                            button,
+                            0,
+                            xroot,
+                            0,
+                            0,
+                            0,
+                        );
+                        let _ = xconn.flush();
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+        Some(Self {
+            conn,
+            windows,
+            closed,
+            auto_thread,
+        })
     }
 
-    pub(crate) fn set_axis(&self, _axis: CaptureAxis) {}
+    pub(crate) fn set_axis(&self, axis: CaptureAxis) {
+        AXIS.store(axis.as_u8(), Ordering::SeqCst);
+    }
 
     pub(crate) fn update(&self, _stitched_length: u32) {
         let raise = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
@@ -233,6 +375,10 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.auto_thread.take() {
+            let _ = handle.join();
+        }
         for win in self.windows.drain(..) {
             let _ = self.conn.destroy_window(win);
         }

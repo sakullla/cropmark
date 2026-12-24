@@ -3,7 +3,7 @@
 //! 选区壳关闭后如果没有可见的框,用户不知道正在截哪一块。这层面板点击穿透、
 //! 不成为键盘焦点,失活也不隐藏。抓取侧已经排除本进程,框和压暗不会进拼接结果。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +15,10 @@ use objc2_app_kit::{
     NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_foundation::{kCFRunLoopCommonModes, CFRunLoop, CFType, CGPoint};
-use objc2_core_graphics::kCGScreenSaverWindowLevel;
+use objc2_core_graphics::{
+    kCGScreenSaverWindowLevel, CGEvent, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGPreflightPostEventAccess, CGScrollEventUnit,
+};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 use super::CaptureAxis;
@@ -47,11 +50,70 @@ struct PaintState {
 
 static PAINT: Mutex<Option<PaintState>> = Mutex::new(None);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static AXIS: AtomicU8 = AtomicU8::new(0);
+static AUTO_SCROLL_ARMED: AtomicBool = AtomicBool::new(false);
+static AUTO_SCROLL_ENABLED: AtomicBool = AtomicBool::new(true);
+static SCROLL_PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn arm_auto_scroll() {
+    AUTO_SCROLL_ARMED.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn set_auto_scroll_enabled(enabled: bool) {
+    AUTO_SCROLL_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+pub(crate) fn set_paused(paused: bool) {
+    SCROLL_PAUSED.store(paused, Ordering::SeqCst);
+}
+
+pub(crate) fn auto_scroll_supported() -> bool {
+    CGPreflightPostEventAccess()
+}
+
+pub(crate) fn auto_scroll_fallback_notice() -> Option<&'static str> {
+    if auto_scroll_supported() {
+        None
+    } else {
+        Some("scroll.auto_scroll.macos_permission")
+    }
+}
+
+pub(crate) fn take_wheel_start_request() -> Option<CaptureAxis> {
+    None
+}
+
+fn nudge_wheel_deltas(axis: CaptureAxis) -> (u32, i32, i32) {
+    match axis {
+        CaptureAxis::Vertical => (1, -3, 0),
+        CaptureAxis::Horizontal => (2, 0, -3),
+    }
+}
+
+fn post_auto_scroll_nudge(location: CGPoint, axis: CaptureAxis) {
+    if !CGPreflightPostEventAccess() {
+        return;
+    }
+    let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState);
+    let (wheel_count, wheel1, wheel2) = nudge_wheel_deltas(axis);
+    if let Some(event) = CGEvent::new_scroll_wheel_event2(
+        source.as_deref(),
+        CGScrollEventUnit::Line,
+        wheel_count,
+        wheel1,
+        wheel2,
+        0,
+    ) {
+        CGEvent::set_location(Some(&event), location);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+    }
+}
 
 pub(crate) struct Guard {
     panel: usize,
     id: u64,
     closed: Arc<AtomicBool>,
+    auto_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 struct OpenRequest {
@@ -73,6 +135,19 @@ impl Guard {
         region: &RegionSelection,
         axis: CaptureAxis,
     ) -> Option<Self> {
+        AXIS.store(axis.as_u8(), Ordering::SeqCst);
+        AUTO_SCROLL_ARMED.store(false, Ordering::SeqCst);
+        SCROLL_PAUSED.store(false, Ordering::SeqCst);
+        let scale = if monitor.scale.is_finite() && monitor.scale > 0.0 {
+            monitor.scale
+        } else {
+            1.0
+        };
+        let cg = monitor.top_origin_logical_rect();
+        let center = CGPoint {
+            x: cg.x + (region.x as f64 + region.width as f64 * 0.5) / scale,
+            y: cg.y + (region.y as f64 + region.height as f64 * 0.5) / scale,
+        };
         let request = OpenRequest {
             logical_x: monitor.logical_x,
             logical_y: monitor.logical_y,
@@ -88,20 +163,42 @@ impl Guard {
                 CaptureAxis::Horizontal => region.width,
             },
         };
-        if MainThreadMarker::new().is_some() {
-            return open_on_main(request);
-        }
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let queued = enqueue(move || {
-            let _ = tx.send(open_on_main(request));
-        });
-        if !queued {
-            return None;
-        }
-        rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        let mut guard = if MainThreadMarker::new().is_some() {
+            open_on_main(request)?
+        } else {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let queued = enqueue(move || {
+                let _ = tx.send(open_on_main(request));
+            });
+            if !queued {
+                return None;
+            }
+            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()?
+        };
+        let closed = Arc::clone(&guard.closed);
+        guard.auto_thread = std::thread::Builder::new()
+            .name("cropmark-scroll-auto".into())
+            .spawn(move || {
+                while !closed.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(400));
+                    if closed.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if AUTO_SCROLL_ARMED.load(Ordering::SeqCst)
+                        && AUTO_SCROLL_ENABLED.load(Ordering::SeqCst)
+                        && !SCROLL_PAUSED.load(Ordering::SeqCst)
+                    {
+                        let current_axis = CaptureAxis::from_u8(AXIS.load(Ordering::SeqCst));
+                        post_auto_scroll_nudge(center, current_axis);
+                    }
+                }
+            })
+            .ok();
+        Some(guard)
     }
 
     pub(crate) fn set_axis(&self, axis: CaptureAxis) {
+        AXIS.store(axis.as_u8(), Ordering::SeqCst);
         let base_is_height = matches!(axis, CaptureAxis::Vertical);
         self.retouch(move |paint| {
             paint.base = if base_is_height {
@@ -147,6 +244,9 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.auto_thread.take() {
+            let _ = handle.join();
+        }
         let panel = self.panel;
         let id = self.id;
         let _ = enqueue(move || {
@@ -208,6 +308,7 @@ fn open_on_main(request: OpenRequest) -> Option<Guard> {
         panel: Retained::into_raw(panel) as usize,
         id,
         closed,
+        auto_thread: None,
     })
 }
 

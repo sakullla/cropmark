@@ -23,10 +23,16 @@ mod tests;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollCommand {
     Start,
+    Pause,
+    Resume,
     Undo,
     Finish,
+    FinishCopy,
+    FinishQuickSave,
     Cancel,
     SetAxis(CaptureAxis),
+    SetAutoScroll(bool),
+    SetAutoFinish(bool),
     /// 用户拖动长截图控制卡标题区移动窗口位置。
     StartDrag,
 }
@@ -74,6 +80,10 @@ pub struct ScrollNotice {
 pub struct ScrollView {
     status: Option<ScrollStatus>,
     axis: CaptureAxis,
+    auto_scroll: bool,
+    auto_scroll_supported: bool,
+    auto_scroll_notice: Option<&'static str>,
+    auto_finish: bool,
     notice: Option<ScrollNotice>,
     /// 实时降采样拼接缩略图快照。
     preview: Option<ScrollPreviewThumbnail>,
@@ -92,6 +102,10 @@ impl Default for ScrollView {
         Self {
             status: None,
             axis: CaptureAxis::Vertical,
+            auto_scroll: scroll::auto_scroll_enabled(),
+            auto_scroll_supported: scroll::auto_scroll_supported(),
+            auto_scroll_notice: scroll::auto_scroll_fallback_notice(),
+            auto_finish: scroll::auto_finish_enabled(),
             notice: None,
             preview: None,
             preview_texture: None,
@@ -134,6 +148,10 @@ impl ScrollView {
     pub fn apply_status(&mut self, status: Option<ScrollStatus>) {
         if let Some(status) = status.as_ref() {
             self.axis = status.axis;
+            self.auto_scroll = scroll::auto_scroll_enabled();
+            self.auto_scroll_supported = scroll::auto_scroll_supported();
+            self.auto_scroll_notice = scroll::auto_scroll_fallback_notice();
+            self.auto_finish = scroll::auto_finish_enabled();
             // 首次拿到状态即说明控制窗已经能显示方向与动作，允许核心开始计时。
             if self.status.is_none() {
                 self.ready_signal = true;
@@ -146,6 +164,31 @@ impl ScrollView {
             self.status = status;
             self.dirty = true;
         }
+    }
+
+    pub fn set_auto_scroll(&mut self, enabled: bool) {
+        if self.auto_scroll != enabled {
+            self.auto_scroll = enabled;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_auto_finish(&mut self, enabled: bool) {
+        if self.auto_finish != enabled {
+            self.auto_finish = enabled;
+            self.dirty = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_auto_scroll_support_for_test(
+        &mut self,
+        supported: bool,
+        notice: Option<&'static str>,
+    ) {
+        self.auto_scroll_supported = supported;
+        self.auto_scroll_notice = notice;
+        self.dirty = true;
     }
 
     /// 应用新的实时拼接缩略图（仅版本号变化时更新并触发重绘）。
@@ -223,6 +266,7 @@ impl ScrollView {
         };
         let text = match status.state.as_str() {
             "ready" => self.t("scroll.status.ready"),
+            "paused" => self.t("scroll.status.paused"),
             "running" if status.axis == CaptureAxis::Horizontal => {
                 self.t("scroll.status.running.horizontal")
             }
@@ -231,6 +275,7 @@ impl ScrollView {
                 self.t("scroll.status.unchanged.horizontal")
             }
             "unchanged" => self.t("scroll.status.unchanged"),
+            "bottom_reached" => self.t("scroll.status.bottom_reached"),
             "fast" => self.t("scroll.status.fast"),
             "no_match" => self.t("scroll.status.no_match"),
             "limit" if status.axis == CaptureAxis::Horizontal => {
@@ -246,7 +291,7 @@ impl ScrollView {
         };
         let attention = matches!(
             status.state.as_str(),
-            "unchanged" | "fast" | "no_match" | "failed"
+            "unchanged" | "bottom_reached" | "paused" | "fast" | "no_match" | "failed"
         );
         (text, attention)
     }
@@ -286,6 +331,14 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
         .status
         .as_ref()
         .is_some_and(|status| status.state == "ready");
+    let paused = view
+        .status
+        .as_ref()
+        .is_some_and(|status| status.state == "paused");
+    let has_content = view
+        .status
+        .as_ref()
+        .is_some_and(|status| status.appended > 0);
     let can_undo = view.status.as_ref().is_some_and(|status| status.can_undo);
 
     ui.spacing_mut().item_spacing.y = 6.0;
@@ -315,8 +368,9 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
         grip_resp.on_hover_text(view.t("scroll.drag_hint"));
 
         design::panel_title(ui, "long", view.t("scroll.title"));
-        if let Some(status) = &view.status {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if let Some(status) = &view.status {
                 if status.appended > 0 {
                     let key = if status.axis == CaptureAxis::Horizontal {
                         "scroll.appended.horizontal"
@@ -335,8 +389,11 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                         BadgeTone::Neutral,
                     );
                 }
-            });
-        }
+            }
+            if locked {
+                design::status_badge(ui, &view.t("scroll.axis.locked"), BadgeTone::Neutral);
+            }
+        });
     });
 
     let height = (ui.available_height() - 36.0).max(40.0);
@@ -346,7 +403,7 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                 for (axis, key) in [
                     (CaptureAxis::Vertical, "scroll.axis.vertical"),
                     (CaptureAxis::Horizontal, "scroll.axis.horizontal"),
@@ -362,8 +419,46 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                         commands.push(ScrollCommand::SetAxis(axis));
                     }
                 }
-                if locked {
-                    design::status_badge(ui, &view.t("scroll.axis.locked"), BadgeTone::Neutral);
+                let auto_resp = ui
+                    .add_enabled_ui(!finishing && view.auto_scroll_supported, |ui| {
+                        design::pill_filter(
+                            ui,
+                            &view.t("scroll.auto_scroll"),
+                            view.auto_scroll && view.auto_scroll_supported,
+                            None,
+                        )
+                    })
+                    .inner;
+                let auto_tip = view
+                    .auto_scroll_notice
+                    .map(|key| view.t(key))
+                    .unwrap_or_else(|| view.t("scroll.auto_scroll_hint"));
+                if auto_resp
+                    .on_hover_text(&auto_tip)
+                    .on_disabled_hover_text(&auto_tip)
+                    .clicked()
+                {
+                    view.auto_scroll = !view.auto_scroll;
+                    view.dirty = true;
+                    commands.push(ScrollCommand::SetAutoScroll(view.auto_scroll));
+                }
+                let auto_finish_resp = ui
+                    .add_enabled_ui(!finishing, |ui| {
+                        design::pill_filter(
+                            ui,
+                            &view.t("scroll.auto_finish"),
+                            view.auto_finish,
+                            None,
+                        )
+                    })
+                    .inner;
+                if auto_finish_resp
+                    .on_hover_text(view.t("scroll.auto_finish_hint"))
+                    .clicked()
+                {
+                    view.auto_finish = !view.auto_finish;
+                    view.dirty = true;
+                    commands.push(ScrollCommand::SetAutoFinish(view.auto_finish));
                 }
             });
 
@@ -537,6 +632,17 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                             egui::Label::new(RichText::new(&notice.text).small().color(color))
                                 .wrap(),
                         );
+                    } else if let Some(notice_key) = view.auto_scroll_notice {
+                        if !attention && !finishing {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(view.t(notice_key))
+                                        .small()
+                                        .color(palette.warning),
+                                )
+                                .wrap(),
+                            );
+                        }
                     } else if let Some(status) = &view.status {
                         if !attention && !finishing {
                             let hint = if view.axis == CaptureAxis::Horizontal {
@@ -567,7 +673,7 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
         });
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = 4.0;
         let undo = ui
             .add_enabled_ui(can_undo && !finishing, |ui| {
                 design::icon_button(ui, "undo", &view.t("scroll.undo"))
@@ -579,7 +685,26 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
         {
             commands.push(ScrollCommand::Undo);
         }
+        if locked && !finishing {
+            let (icon, label, cmd) = if paused {
+                ("play", view.t("scroll.resume"), ScrollCommand::Resume)
+            } else {
+                ("pause", view.t("scroll.pause"), ScrollCommand::Pause)
+            };
+            if design::icon_button(ui, icon, &label).clicked() {
+                commands.push(cmd);
+            }
+        }
+        if has_content && !finishing {
+            if design::icon_button(ui, "copy", &view.t("scroll.copy_direct")).clicked() {
+                commands.push(ScrollCommand::FinishCopy);
+            }
+            if design::icon_button(ui, "save", &view.t("scroll.quick_save_direct")).clicked() {
+                commands.push(ScrollCommand::FinishQuickSave);
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             if ready && design::action(ui, "play", &view.t("scroll.start"), true).clicked() {
                 commands.push(ScrollCommand::Start);
             }
@@ -597,7 +722,7 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                     .fill(palette.panel)
                     .stroke(Stroke::new(1.0, palette.line))
                     .corner_radius(CornerRadius::same(9))
-                    .min_size(Vec2::new(56.0, 30.0)),
+                    .min_size(Vec2::new(50.0, 30.0)),
             );
             if cancel
                 .on_hover_text(view.t("scroll.cancel_title"))

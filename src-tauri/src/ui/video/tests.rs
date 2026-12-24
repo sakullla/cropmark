@@ -25,6 +25,7 @@ fn encode_clip(format: RecordFormat) -> PathBuf {
         fps: 10,
         quality: 80,
         max_duration_ms: 1_000,
+        ..RecordConfig::default()
     };
     let region = RecordRegion::new(0, 0, WIDTH, HEIGHT);
     let mut encoder = open(&config, region).expect("test encoder");
@@ -267,5 +268,119 @@ fn async_seek_and_return_ignores_stale_decode_and_stops_decoding_state() {
             "subsequent seek to frame 1 should still decode green, got ({red1},{green1})"
         );
     }
+    cleanup(&path);
+}
+
+#[test]
+fn mp4_and_webp_vfr_timelines_align_to_real_variable_frame_timestamps() {
+    for format in [RecordFormat::Mp4, RecordFormat::Webp] {
+        let config = RecordConfig {
+            format,
+            fps: 10,
+            quality: 80,
+            max_duration_ms: 2_000,
+            ..RecordConfig::default()
+        };
+        let region = RecordRegion::new(0, 0, WIDTH, HEIGHT);
+        let mut encoder = open(&config, region).expect("vfr encoder");
+        let path = encoder.temp_path().to_path_buf();
+        // 非均匀 VFR 时间戳：0ms (dur 100), 100ms (dur 500), 600ms (dur 200) -> 总计 800ms
+        let colors = [
+            [220u8, 30, 30, 255],
+            [30, 210, 30, 255],
+            [30, 30, 220, 255],
+        ];
+        let timestamps = [0u64, 100, 600];
+        for (color, ts) in colors.into_iter().zip(timestamps) {
+            encoder.push(&solid(color), ts).expect("push vfr");
+        }
+        encoder.finish(800).expect("finish vfr");
+
+        let clip = VideoClip::open(&path).expect("open vfr clip");
+        assert_eq!(clip.frame_count(), 3);
+        assert_eq!(clip.duration_ms(), 800);
+        assert_eq!(clip.frame_start_ms(0), 0);
+        assert_eq!(clip.frame_start_ms(1), 100);
+        assert_eq!(clip.frame_start_ms(2), 600);
+        assert_eq!(clip.frame_duration_ms(0), 100);
+        assert_eq!(clip.frame_duration_ms(1), 500);
+        assert_eq!(clip.frame_duration_ms(2), 200);
+        // 550ms 仍在第 1 帧（若按均分 266ms/帧会错判为第 2 帧）
+        assert_eq!(clip.index_at(550), 1);
+        assert_eq!(clip.index_at(650), 2);
+        cleanup(&path);
+    }
+}
+
+#[test]
+fn mp4_backward_seek_jumps_to_nearest_idr_keyframe_instead_of_frame_zero() {
+    // fps = 1 -> intra_frame_period = 1 * 5 = 5 帧一个 IDR（第 0、5、10 帧为 IDR）
+    let config = RecordConfig {
+        format: RecordFormat::Mp4,
+        fps: 1,
+        quality: 80,
+        max_duration_ms: 30_000,
+        ..RecordConfig::default()
+    };
+    let region = RecordRegion::new(0, 0, WIDTH, HEIGHT);
+    let mut encoder = open(&config, region).expect("mp4 idr encoder");
+    let path = encoder.temp_path().to_path_buf();
+    for i in 0..14u32 {
+        let color = [((i * 18 + 20) % 240) as u8, 80, 180, 255];
+        encoder
+            .push(&solid(color), u64::from(i) * 1000)
+            .expect("push");
+    }
+    encoder.finish(14_000).expect("finish");
+
+    let mut clip = VideoClip::open(&path).expect("open mp4");
+    let syncs = clip.mp4_sync_frames().to_vec();
+    assert!(
+        syncs.len() >= 2 && syncs.iter().any(|&idx| idx > 0),
+        "expected multiple IDR keyframes in stss, got {syncs:?}"
+    );
+    let second_idr = *syncs.iter().find(|&&idx| idx > 0).unwrap();
+    // 先解码到末尾帧，再倒拖回 second_idr + 1：应从 second_idr 起解而非从 0 起解！
+    let _ = clip.frame(clip.frame_count() - 1).expect("decode tail");
+    let target = (second_idr + 1).min(clip.frame_count() - 1);
+    let _ = clip.frame(target).expect("backward seek to target");
+    assert_eq!(
+        clip.mp4_last_reset_frame(),
+        Some(second_idr),
+        "backward seek must reset to nearest IDR {second_idr}, not frame 0"
+    );
+    cleanup(&path);
+}
+
+#[test]
+fn playback_trim_bounds_and_frame_stepping_stay_consistent() {
+    let path = encode_clip(RecordFormat::Gif);
+    let mut playback = VideoPlayback::open(&path).expect("playback");
+    playback.set_trim_range_ms(100, 250);
+    assert_eq!(playback.trim_range_ms(), (100, 250));
+    assert_eq!(playback.trimmed_duration_ms(), 150);
+    assert!(playback.is_trimmed());
+    assert!(playback.position_ms() >= 100 && playback.position_ms() < 250);
+
+    // 推进超过 trim_end 时循环回 trim_start
+    let t0 = playback.last_update;
+    playback.set_playing(true);
+    playback.advance(t0 + Duration::from_millis(200));
+    assert!(
+        playback.position_ms() >= 100 && playback.position_ms() < 250,
+        "trimmed playback must loop inside [100, 250), got {}",
+        playback.position_ms()
+    );
+
+    // 单帧前后步进自动暂停并准确切换帧索引
+    playback.seek_ms(0);
+    assert_eq!(playback.current_frame_index(), 0);
+    playback.step_frame(1);
+    assert!(!playback.is_playing());
+    assert_eq!(playback.current_frame_index(), 1);
+    playback.step_frame(1);
+    assert_eq!(playback.current_frame_index(), 2);
+    playback.step_frame(-1);
+    assert_eq!(playback.current_frame_index(), 1);
     cleanup(&path);
 }

@@ -279,6 +279,8 @@ enum RecordJob {
         name: String,
         path: std::path::PathBuf,
         last_dir: Option<String>,
+        /// 预览裁剪导出成功后保留原始临时录像供二次裁剪。
+        kept_preview: Option<crate::record::RecordingOutput>,
     },
     Cancelled {
         output: crate::record::RecordingOutput,
@@ -287,6 +289,7 @@ enum RecordJob {
     Failed {
         output: crate::record::RecordingOutput,
         message: String,
+        retry: bool,
     },
 }
 
@@ -1003,6 +1006,9 @@ struct NativeApp {
     record_jobs: Arc<Mutex<Vec<RecordJob>>>,
     /// 是否正在等待异步保存文件对话框/落盘完成。
     record_saving: bool,
+    /// 当前裁剪重编码导出取消令牌与实时进度（0..=1000 映射到 0.0..=1.0）。
+    record_export_cancel: Arc<AtomicBool>,
+    record_export_progress: Arc<std::sync::atomic::AtomicU32>,
     /// 降级平台在标注绘制期间自动暂停录制；退出标注时只恢复这次暂停。
     record_paused_for_draw: bool,
     /// 托盘菜单的录屏状态镜像：会话开始/结束时即时刷新。
@@ -1090,6 +1096,8 @@ impl NativeApp {
             record_control_user_moved: false,
             record_jobs: Arc::new(Mutex::new(Vec::new())),
             record_saving: false,
+            record_export_cancel: Arc::new(AtomicBool::new(false)),
+            record_export_progress: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             record_paused_for_draw: false,
             record_active: false,
             startup_started,
@@ -2888,10 +2896,17 @@ impl NativeApp {
         // 自动停止/抓帧持续失败由 worker 自己收尾；控制条轮询到这里时把
         // 已完成产物转成预览并提示，失败则取出会话显示错误，避免窗口悬挂。
         self.collect_finished_recording();
-        let status = crate::capture::session::with_recording(
+        let (status, input_overlay_flags) = crate::capture::session::with_recording(
             &crate::capture::CaptureHost,
-            |recording| recording.status(),
-        );
+            |recording| {
+                (
+                    recording.status(),
+                    (recording.highlight_clicks(), recording.show_keystrokes()),
+                )
+            },
+        )
+        .map(|(s, f)| (Some(s), Some(f)))
+        .unwrap_or((None, None));
         let phase = status.as_ref().map(|item| item.phase);
         self.sync_record_escape(phase);
         self.sync_record_overlay_hittest(phase);
@@ -2901,10 +2916,17 @@ impl NativeApp {
         let interactive = self.record_interactive;
         let parked = crate::ui::record::parked_preview();
         let capabilities = crate::ui::record::native_capabilities();
+        let export_progress = self.record_saving.then(|| {
+            self.record_export_progress.load(Ordering::Relaxed) as f32 / 1000.0
+        });
         let Some(view) = self.views.get_mut(&key).and_then(WindowView::record) else {
             return;
         };
         view.set_capabilities(capabilities);
+        if let Some((clicks, keys)) = input_overlay_flags {
+            view.set_input_overlay(clicks, keys);
+        }
+        view.set_exporting_progress(export_progress);
         view.sync(status, pending, interactive, settings);
         if let Some(output) = parked {
             view.set_preview(crate::ui::record::preview_info(&output));
@@ -3042,13 +3064,31 @@ impl NativeApp {
         for command in commands {
             let result = match command {
                 ScrollCommand::Start => crate::capture::scroll::start_scroll_capture(),
+                ScrollCommand::Pause => crate::capture::scroll::pause_scroll_capture(),
+                ScrollCommand::Resume => crate::capture::scroll::resume_scroll_capture(),
                 ScrollCommand::Undo => crate::capture::scroll::undo_scroll_segment(),
                 ScrollCommand::Finish => crate::capture::scroll::finish_scroll_capture(),
+                ScrollCommand::FinishCopy => crate::capture::scroll::finish_scroll_capture_with(
+                    crate::capture::scroll::ScrollFinishAction::Copy,
+                ),
+                ScrollCommand::FinishQuickSave => {
+                    crate::capture::scroll::finish_scroll_capture_with(
+                        crate::capture::scroll::ScrollFinishAction::QuickSave,
+                    )
+                }
                 ScrollCommand::Cancel => {
                     crate::capture::scroll::cancel_scroll_capture();
                     Ok(())
                 }
                 ScrollCommand::SetAxis(axis) => crate::capture::scroll::set_scroll_axis(axis),
+                ScrollCommand::SetAutoScroll(enabled) => {
+                    crate::capture::scroll::set_auto_scroll_enabled(enabled);
+                    Ok(())
+                }
+                ScrollCommand::SetAutoFinish(enabled) => {
+                    crate::capture::scroll::set_auto_finish_enabled(enabled);
+                    Ok(())
+                }
                 ScrollCommand::StartDrag => {
                     if let Some(renderer) = self.renderers.get(&WindowKey::Scroll) {
                         let _ = renderer.window().drag_window();
@@ -3059,12 +3099,18 @@ impl NativeApp {
             if let Err(error) = result {
                 if !error.is_cancelled() {
                     let fallback = match command {
-                        ScrollCommand::Start => "scroll.action.start_failed",
+                        ScrollCommand::Start
+                        | ScrollCommand::Pause
+                        | ScrollCommand::Resume
+                        | ScrollCommand::StartDrag
+                        | ScrollCommand::SetAutoScroll(_)
+                        | ScrollCommand::SetAutoFinish(_) => "scroll.action.start_failed",
                         ScrollCommand::Undo => "scroll.action.undo_failed",
-                        ScrollCommand::Finish => "scroll.action.finish_failed",
+                        ScrollCommand::Finish
+                        | ScrollCommand::FinishCopy
+                        | ScrollCommand::FinishQuickSave => "scroll.action.finish_failed",
                         ScrollCommand::Cancel => "scroll.action.cancel_failed",
                         ScrollCommand::SetAxis(_) => "scroll.action.axis_failed",
-                        ScrollCommand::StartDrag => "scroll.action.start_failed",
                     };
                     let message = error.user_message();
                     let message = if message.trim().is_empty() {
@@ -3125,6 +3171,20 @@ impl NativeApp {
                 RecordCommand::UpdateRegion(region) => {
                     self.update_record_region(region);
                 }
+                RecordCommand::SetHighlightClicks(enabled) => {
+                    let _ = crate::capture::session::with_recording(
+                        &crate::capture::CaptureHost,
+                        |recording| recording.set_highlight_clicks(enabled),
+                    );
+                    self.request_redraw(WindowKey::RecordControl);
+                }
+                RecordCommand::SetShowKeystrokes(enabled) => {
+                    let _ = crate::capture::session::with_recording(
+                        &crate::capture::CaptureHost,
+                        |recording| recording.set_show_keystrokes(enabled),
+                    );
+                    self.request_redraw(WindowKey::RecordControl);
+                }
                 RecordCommand::Annotate(interactive) => {
                     self.set_record_annotating(interactive);
                 }
@@ -3134,18 +3194,29 @@ impl NativeApp {
                         |recording| recording.set_annotations(annotations),
                     );
                 }
+                RecordCommand::CancelExport => {
+                    self.record_export_cancel.store(true, Ordering::SeqCst);
+                    self.request_redraw(WindowKey::RecordControl);
+                }
                 RecordCommand::SavePreview => {
                     if self.record_saving {
                         continue;
                     }
+                    let export_opts = self
+                        .views
+                        .get(&WindowKey::RecordControl)
+                        .and_then(|view| match view {
+                            WindowView::Record(record) => record.preview_export_options(),
+                            _ => None,
+                        });
                     if let Some(output) = crate::ui::record::take_parked_preview() {
-                        self.save_record_output(output, false);
+                        self.save_record_output(output, false, export_opts);
                     } else if let Some(recording) =
                         crate::capture::session::take_recording_session(&crate::capture::CaptureHost)
                     {
                         // 自动停止后状态已是 Finished：stop() 立即取回产物。
                         match recording.stop() {
-                            Ok(output) => self.save_record_output(output, false),
+                            Ok(output) => self.save_record_output(output, false, export_opts),
                             Err(error) => self.record_note(error.user_message(), true),
                         }
                     } else {
@@ -3154,6 +3225,7 @@ impl NativeApp {
                     self.sync_tray_recording_state();
                 }
                 RecordCommand::DiscardPreview => {
+                    self.record_export_cancel.store(true, Ordering::SeqCst);
                     let parked = crate::ui::record::take_parked_preview().or_else(|| {
                         // 自动停止刚完成、控制条还没轮询到预览时，丢弃也要能
                         // 取到会话里的产物并删除临时文件。
@@ -3183,7 +3255,7 @@ impl NativeApp {
                     if let Some(output) =
                         crate::record::remove_pending_recording(std::path::Path::new(&path))
                     {
-                        self.save_record_output(output, true);
+                        self.save_record_output(output, true, None);
                     }
                 }
                 RecordCommand::DiscardPending(path) => {
@@ -3379,10 +3451,18 @@ impl NativeApp {
         self.request_redraw(WindowKey::RecordOverlay);
     }
 
-    /// 异步原生保存对话框（R6）：打开文件对话框与原子移动全部在后台执行，
-    /// 不阻塞预览播放器与主应用交互；完成后经 `RecordJob` 发射带 `RevealFile` 的 Toast。
-    fn save_record_output(&mut self, output: crate::record::RecordingOutput, retry: bool) {
+    /// 异步原生保存对话框与流式裁剪重编码导出（R6/R7）：
+    /// - 预览导出走 `export_trimmed_recording`，支持取消并保留原始临时录像供二次裁剪；
+    /// - 失败待保存重试走 `move_output_atomic`。
+    fn save_record_output(
+        &mut self,
+        output: crate::record::RecordingOutput,
+        retry: bool,
+        export_opts: Option<crate::record::RecordExportOptions>,
+    ) {
         self.record_saving = true;
+        self.record_export_cancel.store(false, Ordering::SeqCst);
+        self.record_export_progress.store(0, Ordering::Relaxed);
         let filter_label = i18n::t("dialog.recordings_filter");
         let title = i18n::t("dialog.save_recording_title");
         let default_name = crate::export::default_capture_file_name(output.format.extension());
@@ -3391,7 +3471,10 @@ impl NativeApp {
             .export
             .existing_directory()
             .map(std::path::Path::to_path_buf);
+        let default_quality = self.settings.export.quality;
         let jobs = Arc::clone(&self.record_jobs);
+        let cancel = Arc::clone(&self.record_export_cancel);
+        let progress_slot = Arc::clone(&self.record_export_progress);
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
             let mut dialog = rfd::AsyncFileDialog::new()
@@ -3405,31 +3488,83 @@ impl NativeApp {
                 None => RecordJob::Cancelled { output, retry },
                 Some(file) => {
                     let chosen = file.path().to_path_buf();
+                    let progress_proxy = proxy.clone();
                     let outcome = crate::host::spawn_blocking(move || {
                         let target = crate::record::resolve_recording_target(chosen, output.format);
-                        match crate::record::move_output_atomic(&output, &target) {
-                            Ok(()) => {
-                                let name = target
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .unwrap_or("cropmark")
-                                    .to_owned();
-                                let last_dir = target
-                                    .parent()
-                                    .map(|dir| dir.to_string_lossy().into_owned());
-                                Ok((name, target, last_dir))
+                        if retry {
+                            match crate::record::move_output_atomic(&output, &target) {
+                                Ok(()) => {
+                                    let name = target
+                                        .file_name()
+                                        .and_then(|name| name.to_str())
+                                        .unwrap_or("cropmark")
+                                        .to_owned();
+                                    let last_dir = target
+                                        .parent()
+                                        .map(|dir| dir.to_string_lossy().into_owned());
+                                    Ok(RecordJob::Saved {
+                                        name,
+                                        path: target,
+                                        last_dir,
+                                        kept_preview: None,
+                                    })
+                                }
+                                Err(message) => Err((output, message)),
                             }
-                            Err(message) => Err((output, message)),
+                        } else {
+                            let opts = export_opts.unwrap_or_else(|| {
+                                crate::record::RecordExportOptions::untrimmed(
+                                    output.duration_ms,
+                                    default_quality,
+                                )
+                            });
+                            match crate::record::export_trimmed_recording(
+                                &output,
+                                &target,
+                                opts,
+                                &cancel,
+                                |p| {
+                                    let scaled = (p.clamp(0.0, 1.0) * 1000.0).round() as u32;
+                                    progress_slot.store(scaled, Ordering::Relaxed);
+                                    wake_event_loop(&progress_proxy);
+                                },
+                            ) {
+                                Ok(_) => {
+                                    let name = target
+                                        .file_name()
+                                        .and_then(|name| name.to_str())
+                                        .unwrap_or("cropmark")
+                                        .to_owned();
+                                    let last_dir = target
+                                        .parent()
+                                        .map(|dir| dir.to_string_lossy().into_owned());
+                                    Ok(RecordJob::Saved {
+                                        name,
+                                        path: target,
+                                        last_dir,
+                                        kept_preview: Some(output),
+                                    })
+                                }
+                                Err(crate::record::RecordExportError::Cancelled) => {
+                                    Ok(RecordJob::Cancelled {
+                                        output,
+                                        retry: false,
+                                    })
+                                }
+                                Err(crate::record::RecordExportError::Failed(message)) => {
+                                    Err((output, message))
+                                }
+                            }
                         }
                     })
                     .await;
                     match outcome {
-                        Ok(Ok((name, path, last_dir))) => RecordJob::Saved {
-                            name,
-                            path,
-                            last_dir,
+                        Ok(Ok(job)) => job,
+                        Ok(Err((output, message))) => RecordJob::Failed {
+                            output,
+                            message,
+                            retry,
                         },
-                        Ok(Err((output, message))) => RecordJob::Failed { output, message },
                         Err(()) => RecordJob::Failed {
                             output: crate::record::RecordingOutput {
                                 format: crate::record::RecordFormat::Mp4,
@@ -3443,6 +3578,7 @@ impl NativeApp {
                                 interrupted: None,
                             },
                             message: i18n::t("error.capture.export"),
+                            retry,
                         },
                     }
                 }
@@ -3465,11 +3601,13 @@ impl NativeApp {
         }
         for job in jobs {
             self.record_saving = false;
+            self.record_export_progress.store(0, Ordering::Relaxed);
             match job {
                 RecordJob::Saved {
                     name,
                     path,
                     last_dir,
+                    kept_preview,
                 } => {
                     crate::capture::ui::show_saved_toast(
                         &crate::capture::CaptureHost,
@@ -3481,14 +3619,23 @@ impl NativeApp {
                         settings.export.last_dir = Some(dir);
                         self.apply_settings(settings, true);
                     }
-                    if let Some(view) = self
-                        .views
-                        .get_mut(&WindowKey::RecordControl)
-                        .and_then(WindowView::record)
-                    {
-                        view.clear_preview();
+                    if let Some(output) = kept_preview {
+                        // 保留原始临时录像供用户二次裁剪与重新导出；直到显式丢弃/关闭才删除。
+                        crate::ui::record::park_preview(output);
+                        self.record_note(
+                            i18n::tp("record.export.saved_keep_hint", &[("name", &name)]),
+                            false,
+                        );
+                    } else {
+                        if let Some(view) = self
+                            .views
+                            .get_mut(&WindowKey::RecordControl)
+                            .and_then(WindowView::record)
+                        {
+                            view.clear_preview();
+                        }
+                        self.close_record_if_idle(event_loop);
                     }
-                    self.close_record_if_idle(event_loop);
                 }
                 RecordJob::Cancelled { output, retry } => {
                     if retry {
@@ -3497,16 +3644,17 @@ impl NativeApp {
                         crate::ui::record::park_preview(output);
                     }
                 }
-                RecordJob::Failed { output, message } => {
+                RecordJob::Failed {
+                    output,
+                    message,
+                    retry,
+                } => {
                     if !output.temp_path.as_os_str().is_empty() {
-                        crate::record::keep_pending_recording(output);
-                    }
-                    if let Some(view) = self
-                        .views
-                        .get_mut(&WindowKey::RecordControl)
-                        .and_then(WindowView::record)
-                    {
-                        view.clear_preview();
+                        if retry {
+                            crate::record::keep_pending_recording(output);
+                        } else {
+                            crate::ui::record::park_preview(output);
+                        }
                     }
                     self.record_note(message, true);
                 }

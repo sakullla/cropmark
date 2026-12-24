@@ -1448,7 +1448,7 @@ fn start_recording_from_selection(
     let recording = match crate::record::RecordingSession::start_ready_native(
         display,
         config,
-        crate::record::MonitorSource::new(monitor.clone()),
+        crate::record::MonitorSource::with_cursor(monitor.clone(), config.capture_cursor),
     ) {
         Ok(recording) => recording,
         Err(error) => {
@@ -3339,6 +3339,73 @@ pub(crate) fn finish_scroll_frame(
     with_session_mut(app, |session| mark_scroll_capture_mode(session, expected));
     deliver_fixed_frame(app, frame, translated, None, Some(expected))?;
     remember_selection_region(app, selection);
+    Ok(())
+}
+
+/// R7:长截图控制卡直出（直接复制或一键快速保存），不经预览窗即可完成导出，
+/// 仍遵循历史、自动美化、「上次区域」与角落快捷浮窗规则，完成后恢复产品窗口。
+pub(crate) fn finish_scroll_frame_direct(
+    app: &CaptureHost,
+    frame: Frame,
+    annotations: Vec<Annotation>,
+    selection: &RegionSelection,
+    expected: u64,
+    action: super::scroll::ScrollFinishAction,
+) -> Result<(), CaptureError> {
+    if !session_matches_generation(app, expected) {
+        return Err(CaptureError::cancelled());
+    }
+    let translated =
+        crate::annotate::translated_all(&annotations, -(selection.x as f64), -(selection.y as f64));
+    with_session_mut(app, |session| mark_scroll_capture_mode(session, expected));
+    let export_cfg = super::export_settings();
+    let is_copy = action == super::scroll::ScrollFinishAction::Copy;
+    let is_quick_save = action == super::scroll::ScrollFinishAction::QuickSave;
+    let quick_save_source = is_quick_save.then(|| {
+        if translated.is_empty() {
+            frame.clone()
+        } else {
+            rasterize_lenient(&frame, &translated)
+        }
+    });
+    let outcome = finish_with_ttl_opts(
+        app,
+        frame,
+        translated,
+        FinishDisposition::Quiet,
+        DEFAULT_FRAME_TTL,
+        is_copy || export_cfg.auto_copy,
+        is_quick_save,
+        None,
+        Some(expected),
+    )?;
+    remember_selection_region(app, selection);
+    if is_copy {
+        if outcome.clipboard_written {
+            ui::show_toast_key(app, "toast.copied");
+            if let Ok(preview) = current_preview_frame(app) {
+                host::push_quick_access(preview, Some(CaptureMode::LongCapture), None);
+            }
+        } else {
+            ui::show_toast_key(app, "toast.copy_failed");
+        }
+    } else if let Some(to_save) = quick_save_source {
+        match crate::export::quick_save_frame(
+            to_save.clone(),
+            &export_cfg,
+            Some(CaptureMode::LongCapture),
+            export_cfg.apply_beautify,
+        ) {
+            Ok(saved) => {
+                ui::show_saved_toast(app, &saved.name, saved.path.clone());
+                host::push_quick_access(to_save, Some(CaptureMode::LongCapture), Some(saved.path));
+            }
+            Err(message) => {
+                ui::show_toast_with_tone(app, &message, ui::ToastTone::Danger);
+            }
+        }
+    }
+    restore_product_surfaces(app);
     Ok(())
 }
 

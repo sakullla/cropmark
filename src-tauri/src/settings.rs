@@ -426,9 +426,10 @@ impl Default for UpdateSettings {
     }
 }
 
-/// 录屏开关:默认关闭。关闭时托盘与选区不出现录屏入口。
+/// 录屏开关:默认开启。关闭时托盘与选区不出现录屏入口。
 /// 新安装格式默认 MP4。`fps` 只接受 10/15/30;没选过时为 None,
 /// 由录制侧按格式取默认档。旧文件缺格式字段时仍按 GIF 读入,再由修订号迁移。
+/// R7:默认开启录制鼠标指针(`capture_cursor = true`),点击波纹高亮与按键提示胶囊默认关闭。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RecordingSettings {
@@ -438,6 +439,15 @@ pub struct RecordingSettings {
     /// 用户选定的帧率。缺省或非法值按「未选过」处理,不另开第四档。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<u32>,
+    /// 录屏是否录制真实鼠标指针（默认开启）。
+    #[serde(default = "default_true")]
+    pub capture_cursor: bool,
+    /// 录屏是否显示鼠标点击波纹高亮（默认关闭）。
+    #[serde(default)]
+    pub highlight_clicks: bool,
+    /// 录屏是否显示按键提示胶囊（默认关闭，录制中可一键切换以保护密码隐私）。
+    #[serde(default)]
+    pub show_keystrokes: bool,
 }
 
 fn legacy_recording_format() -> crate::record::RecordFormat {
@@ -450,6 +460,9 @@ impl Default for RecordingSettings {
             enabled: true,
             format: crate::record::RecordFormat::Mp4,
             fps: None,
+            capture_cursor: true,
+            highlight_clicks: false,
+            show_keystrokes: false,
         }
     }
 }
@@ -1018,6 +1031,7 @@ mod tests {
                 enabled: true,
                 format: crate::record::RecordFormat::Mp4,
                 fps: None,
+                ..RecordingSettings::default()
             },
             region_tools: RegionTools::default(),
             last_region: Some(LastRegion {
@@ -1293,7 +1307,9 @@ mod tests {
         );
         let text = serde_json::to_string(&rewritten).unwrap();
         assert!(
-            text.contains("\"recording\":{\"enabled\":true,\"format\":\"webp\"}"),
+            text.contains(
+                "\"recording\":{\"enabled\":true,\"format\":\"webp\",\"captureCursor\":true,\"highlightClicks\":false,\"showKeystrokes\":false}"
+            ),
             "{text}"
         );
     }
@@ -2006,6 +2022,7 @@ mod tests {
                 enabled: true,
                 format: crate::record::RecordFormat::Mp4,
                 fps: Some(60),
+                ..RecordingSettings::default()
             }
             .sanitized()
             .fps,
@@ -2016,11 +2033,21 @@ mod tests {
                 enabled: false,
                 format: crate::record::RecordFormat::Gif,
                 fps: Some(15),
+                ..RecordingSettings::default()
             }
             .sanitized()
             .fps,
             Some(15)
         );
+    }
+
+    #[test]
+    fn legacy_recording_json_defaults_cursor_on_and_input_overlays_off() {
+        let parsed: RecordingSettings =
+            serde_json::from_str(r#"{"enabled":true,"format":"mp4"}"#).unwrap();
+        assert!(parsed.capture_cursor);
+        assert!(!parsed.highlight_clicks);
+        assert!(!parsed.show_keystrokes);
     }
 
     #[test]

@@ -167,11 +167,197 @@ fn frame_rgb(frame: &Frame) -> Result<Vec<u8>, RecordError> {
 // GIF
 // ---------------------------------------------------------------------------
 
+/// GIF 质量档位对应的量化参数（R7）：
+/// - High (>= 80): 全 256 色 NeuQuant，最高还原度；
+/// - Medium (65..80): 64 色中位切分自适应调色板（6-bit LZW + 192B 局部色表）；
+/// - Low (< 65): 20 色中位切分自适应调色板（5-bit LZW + 60B 局部色表）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GifQualityMode {
+    High,
+    Medium,
+    Low,
+}
+
+impl GifQualityMode {
+    fn from_quality(quality: u8) -> Self {
+        match quality.clamp(1, 100) {
+            80..=100 => Self::High,
+            65..=79 => Self::Medium,
+            _ => Self::Low,
+        }
+    }
+
+    fn max_colors(self) -> usize {
+        match self {
+            Self::High => 256,
+            Self::Medium => 64,
+            Self::Low => 20,
+        }
+    }
+
+    fn channel_shift(self) -> u8 {
+        match self {
+            Self::High => 3,
+            Self::Medium => 4, // 4-bit per channel (16 levels) -> 更佳 LZW 行程压缩
+            Self::Low => 5,    // 3-bit per channel (8 levels) -> 极致小体积
+        }
+    }
+}
+
+/// 纯 Rust 中位切分调色板量化器：按质量档位缩减色表与 LZW 位宽，
+/// 保证中/低画质 GIF 文件体积严格且可观察地小于高画质。
+fn quantize_rgb_median_cut(rgb: &[u8], mode: GifQualityMode) -> (Vec<u8>, Vec<u8>) {
+    let shift = mode.channel_shift();
+    let levels = 1usize << (8 - shift);
+    let total_bins = levels * levels * levels;
+    let mut counts = vec![0u32; total_bins];
+    let mut sum_r = vec![0u64; total_bins];
+    let mut sum_g = vec![0u64; total_bins];
+    let mut sum_b = vec![0u64; total_bins];
+
+    for px in rgb.chunks_exact(3) {
+        let r = (px[0] >> shift) as usize;
+        let g = (px[1] >> shift) as usize;
+        let b = (px[2] >> shift) as usize;
+        let bin = (r * levels + g) * levels + b;
+        counts[bin] += 1;
+        sum_r[bin] += u64::from(px[0]);
+        sum_g[bin] += u64::from(px[1]);
+        sum_b[bin] += u64::from(px[2]);
+    }
+
+    #[derive(Clone, Copy)]
+    struct Bin {
+        id: usize,
+        r: u8,
+        g: u8,
+        b: u8,
+        count: u32,
+    }
+
+    let mut active: Vec<Bin> = Vec::new();
+    for (id, &count) in counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let c = u64::from(count);
+        active.push(Bin {
+            id,
+            r: (sum_r[id] / c) as u8,
+            g: (sum_g[id] / c) as u8,
+            b: (sum_b[id] / c) as u8,
+            count,
+        });
+    }
+
+    if active.is_empty() {
+        return (vec![0u8; rgb.len() / 3], vec![0, 0, 0]);
+    }
+
+    let max_colors = mode.max_colors().clamp(2, 256);
+    let mut boxes: Vec<Vec<Bin>> = vec![active];
+    while boxes.len() < max_colors {
+        let split_idx = boxes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.len() > 1)
+            .max_by_key(|(_, b)| {
+                let (mut r0, mut r1) = (255u8, 0u8);
+                let (mut g0, mut g1) = (255u8, 0u8);
+                let (mut b0, mut b1) = (255u8, 0u8);
+                let mut total = 0u64;
+                for item in b.iter() {
+                    r0 = r0.min(item.r);
+                    r1 = r1.max(item.r);
+                    g0 = g0.min(item.g);
+                    g1 = g1.max(item.g);
+                    b0 = b0.min(item.b);
+                    b1 = b1.max(item.b);
+                    total += u64::from(item.count);
+                }
+                let span = u64::from((r1 - r0).max(g1 - g0).max(b1 - b0));
+                span.saturating_mul(total.max(1))
+            })
+            .map(|(idx, _)| idx);
+        let Some(idx) = split_idx else {
+            break;
+        };
+        let mut bucket = boxes.swap_remove(idx);
+        let (mut r0, mut r1) = (255u8, 0u8);
+        let (mut g0, mut g1) = (255u8, 0u8);
+        let (mut b0, mut b1) = (255u8, 0u8);
+        for item in &bucket {
+            r0 = r0.min(item.r);
+            r1 = r1.max(item.r);
+            g0 = g0.min(item.g);
+            g1 = g1.max(item.g);
+            b0 = b0.min(item.b);
+            b1 = b1.max(item.b);
+        }
+        let dr = r1 - r0;
+        let dg = g1 - g0;
+        let db = b1 - b0;
+        if dr >= dg && dr >= db {
+            bucket.sort_unstable_by_key(|item| item.r);
+        } else if dg >= db {
+            bucket.sort_unstable_by_key(|item| item.g);
+        } else {
+            bucket.sort_unstable_by_key(|item| item.b);
+        }
+        let total: u64 = bucket.iter().map(|item| u64::from(item.count)).sum();
+        let half = total / 2;
+        let mut acc = 0u64;
+        let mut mid = 1usize;
+        for (i, item) in bucket.iter().enumerate() {
+            acc += u64::from(item.count);
+            if acc >= half {
+                mid = (i + 1).clamp(1, bucket.len() - 1);
+                break;
+            }
+        }
+        let right = bucket.split_off(mid);
+        boxes.push(bucket);
+        boxes.push(right);
+    }
+
+    let mut palette = Vec::with_capacity(boxes.len() * 3);
+    let mut bin_to_index = vec![0u8; total_bins];
+    for (color_idx, bucket) in boxes.iter().enumerate() {
+        let mut tr = 0u64;
+        let mut tg = 0u64;
+        let mut tb = 0u64;
+        let mut total = 0u64;
+        for item in bucket {
+            let c = u64::from(item.count);
+            tr += u64::from(item.r) * c;
+            tg += u64::from(item.g) * c;
+            tb += u64::from(item.b) * c;
+            total += c;
+            bin_to_index[item.id] = color_idx as u8;
+        }
+        let denom = total.max(1);
+        palette.push((tr / denom) as u8);
+        palette.push((tg / denom) as u8);
+        palette.push((tb / denom) as u8);
+    }
+
+    let mut indices = Vec::with_capacity(rgb.len() / 3);
+    for px in rgb.chunks_exact(3) {
+        let r = (px[0] >> shift) as usize;
+        let g = (px[1] >> shift) as usize;
+        let b = (px[2] >> shift) as usize;
+        let bin = (r * levels + g) * levels + b;
+        indices.push(bin_to_index[bin]);
+    }
+    (indices, palette)
+}
+
 struct GifEncoder {
     encoder: Option<gif::Encoder<BufWriter<File>>>,
     path: PathBuf,
     width: u16,
     height: u16,
+    quality_mode: GifQualityMode,
     /// 上一帧的 RGB 与它开始覆盖的录制时刻。持续时间要等下一帧才知道。
     pending: Option<Vec<u8>>,
     /// 已经写进文件的厘秒终点,用来把各帧对齐到同一条墙钟网格。
@@ -180,7 +366,7 @@ struct GifEncoder {
 }
 
 impl GifEncoder {
-    fn new(_config: &RecordConfig, region: RecordRegion) -> Result<Self, RecordError> {
+    fn new(config: &RecordConfig, region: RecordRegion) -> Result<Self, RecordError> {
         let path = temp_path(RecordFormat::Gif);
         let file = create_file(&path)?;
         let width = region.width as u16;
@@ -195,6 +381,7 @@ impl GifEncoder {
             path,
             width,
             height,
+            quality_mode: GifQualityMode::from_quality(config.quality),
             pending: None,
             written_cs: 0,
             finished: false,
@@ -202,7 +389,15 @@ impl GifEncoder {
     }
 
     fn write_rgb(&mut self, rgb: &[u8], delay_cs: u16) -> Result<(), RecordError> {
-        let mut gif_frame = gif::Frame::from_rgb_speed(self.width, self.height, rgb, GIF_SPEED);
+        let mut gif_frame = match self.quality_mode {
+            GifQualityMode::High => {
+                gif::Frame::from_rgb_speed(self.width, self.height, rgb, GIF_SPEED)
+            }
+            GifQualityMode::Medium | GifQualityMode::Low => {
+                let (indices, palette) = quantize_rgb_median_cut(rgb, self.quality_mode);
+                gif::Frame::from_palette_pixels(self.width, self.height, indices, palette, None)
+            }
+        };
         gif_frame.delay = delay_cs.max(1);
         self.encoder
             .as_mut()
@@ -358,11 +553,27 @@ impl Drop for WebpEncoder {
     }
 }
 
+/// WebP RIFF 容器最大字节数（4 字节文件头长度字段限制：`u32::MAX + 8`）。
+const WEBP_MAX_RIFF_FILE_BYTES: u64 = u32::MAX as u64 + 8;
+
+/// 校验 WebP RIFF 容器累计字节数是否溢出 4GB 上限（防止收尾回填截断损坏容器）。
+pub(crate) fn check_webp_riff_bounds(
+    current_bytes: u64,
+    addition: u64,
+) -> Result<u64, RecordError> {
+    let next = current_bytes
+        .checked_add(addition)
+        .filter(|&total| total <= WEBP_MAX_RIFF_FILE_BYTES)
+        .ok_or_else(|| encode_error("webp RIFF 4GB size limit exceeded"))?;
+    Ok(next)
+}
+
 /// 动画 WebP 容器写出:RIFF/WEBP + VP8X/ANIM 头 + 每帧 ANMF。
 /// 帧数据来自 `webp::Encoder` 逐帧编码的 VP8 块。
 struct AnimatedWebpWriter {
     file: BufWriter<File>,
     path: PathBuf,
+    written_bytes: u64,
 }
 
 impl AnimatedWebpWriter {
@@ -395,6 +606,7 @@ impl AnimatedWebpWriter {
         Ok(Self {
             file,
             path: path.to_path_buf(),
+            written_bytes: header.len() as u64,
         })
     }
 
@@ -410,10 +622,15 @@ impl AnimatedWebpWriter {
         let encoded: &[u8] = &memory;
         let payload = webp_vp8_payload(encoded)?;
         let pad = payload.len() % 2;
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| encode_error("webp frame payload exceeds 4GB"))?;
         let chunk_size = 16u32
-            .saturating_add(8)
-            .saturating_add(payload.len() as u32)
-            .saturating_add(pad as u32);
+            .checked_add(8)
+            .and_then(|v| v.checked_add(payload_len))
+            .and_then(|v| v.checked_add(pad as u32))
+            .ok_or_else(|| encode_error("webp ANMF chunk overflow"))?;
+        let frame_total_bytes = 8u64 + u64::from(chunk_size);
+        let next_total = check_webp_riff_bounds(self.written_bytes, frame_total_bytes)?;
         let mut header = Vec::with_capacity(24);
         header.extend_from_slice(b"ANMF");
         header.extend_from_slice(&chunk_size.to_le_bytes());
@@ -424,7 +641,7 @@ impl AnimatedWebpWriter {
         write_u24(&mut header, duration_ms & 0x00FF_FFFF);
         header.push(0x02); // B=1(不混合)、D=0(不处置):整帧覆盖画布
         header.extend_from_slice(b"VP8 ");
-        header.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        header.extend_from_slice(&payload_len.to_le_bytes());
         self.file
             .write_all(&header)
             .and_then(|_| self.file.write_all(payload))
@@ -434,6 +651,7 @@ impl AnimatedWebpWriter {
                 .write_all(&[0])
                 .map_err(|error| RecordError::TempIo(error.to_string()))?;
         }
+        self.written_bytes = next_total;
         Ok(())
     }
 
@@ -445,7 +663,8 @@ impl AnimatedWebpWriter {
             .file
             .stream_position()
             .map_err(|error| RecordError::TempIo(error.to_string()))?;
-        let riff_size = (total - 8) as u32;
+        let riff_size = u32::try_from(total.saturating_sub(8))
+            .map_err(|_| encode_error("webp RIFF 4GB size limit exceeded"))?;
         self.file
             .seek(SeekFrom::Start(4))
             .map_err(|error| RecordError::TempIo(error.to_string()))?;
@@ -781,6 +1000,7 @@ mod tests {
             fps: 10,
             quality: 80,
             max_duration_ms: 1_000,
+            ..RecordConfig::default()
         };
         let region = RecordRegion {
             x: 0,
@@ -810,6 +1030,7 @@ mod tests {
             fps: 10,
             quality: 80,
             max_duration_ms: 1_000,
+            ..RecordConfig::default()
         };
         let region = RecordRegion {
             x: 0,
@@ -851,6 +1072,7 @@ mod tests {
             fps: 10,
             quality: 80,
             max_duration_ms: 1_000,
+            ..RecordConfig::default()
         };
         let region = RecordRegion {
             x: 0,
@@ -933,6 +1155,7 @@ mod tests {
             fps: 10,
             quality: 90,
             max_duration_ms: 1_000,
+            ..RecordConfig::default()
         };
         let region = RecordRegion {
             x: 0,
@@ -1040,6 +1263,7 @@ mod tests {
             fps: 10,
             quality: 80,
             max_duration_ms: 1_000,
+            ..RecordConfig::default()
         };
         assert!(open(
             &config,
@@ -1059,6 +1283,7 @@ mod tests {
             fps: 10,
             quality: 80,
             max_duration_ms: 1_000,
+            ..RecordConfig::default()
         };
         let region = RecordRegion {
             x: 0,
@@ -1093,6 +1318,7 @@ mod tests {
                 fps: 10,
                 quality: 80,
                 max_duration_ms: 1_000,
+                ..RecordConfig::default()
             };
             let region = RecordRegion {
                 x: 0,
@@ -1163,6 +1389,7 @@ mod tests {
             fps: 15,
             quality: 80,
             max_duration_ms: 1_000,
+            ..RecordConfig::default()
         };
         let region = RecordRegion {
             x: 0,
@@ -1191,5 +1418,65 @@ mod tests {
         assert_dark([12, 18, 24, 255]);
         // alpha 为 0 时只动这个像素,不能把整帧铺白。
         assert_dark([0, 0, 0, 0]);
+    }
+
+    /// 丰富渐变纹理帧：覆盖大量色阶，验证 GIF 高/中/低三档质量产生严格可区分的文件体积。
+    fn rich_gradient_frame(width: u32, height: u32, shift: u32) -> Frame {
+        let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x * 3 + y * 5 + shift * 7) % 256) as u8;
+                let g = ((x * 7 + y * 2 + shift * 11) % 256) as u8;
+                let b = ((x * 5 + y * 9 + shift * 13) % 256) as u8;
+                bytes.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        accept_buffer(RawBuffer::ready(width, height, bytes)).expect("gradient frame")
+    }
+
+    #[test]
+    fn gif_quality_tiers_produce_observably_smaller_files() {
+        let region = RecordRegion::new(0, 0, 96, 72);
+        let encode_size = |quality: u8| -> u64 {
+            let config = RecordConfig {
+                format: RecordFormat::Gif,
+                fps: 10,
+                quality,
+                max_duration_ms: 2_000,
+                ..RecordConfig::default()
+            };
+            let mut encoder = open(&config, region).expect("gif encoder");
+            let path = encoder.temp_path().to_path_buf();
+            for i in 0..5u32 {
+                encoder
+                    .push(&rich_gradient_frame(96, 72, i), u64::from(i) * 100)
+                    .expect("push");
+            }
+            encoder.finish(500).expect("finish");
+            let bytes = std::fs::read(&path).expect("read gif");
+            assert_eq!(decode_gif(&bytes).len(), 5, "all frames must decode cleanly");
+            let len = bytes.len() as u64;
+            let _ = std::fs::remove_file(&path);
+            len
+        };
+
+        let high = encode_size(90);
+        let medium = encode_size(75);
+        let low = encode_size(55);
+        assert!(
+            high > medium && medium > low,
+            "GIF quality tiers must strictly reduce file size: high={high}, medium={medium}, low={low}"
+        );
+    }
+
+    #[test]
+    fn webp_riff_overflow_guard_rejects_sizes_beyond_4gb() {
+        assert_eq!(check_webp_riff_bounds(30, 1024).unwrap(), 1054);
+        assert_eq!(
+            check_webp_riff_bounds(WEBP_MAX_RIFF_FILE_BYTES - 10, 10).unwrap(),
+            WEBP_MAX_RIFF_FILE_BYTES
+        );
+        assert!(check_webp_riff_bounds(WEBP_MAX_RIFF_FILE_BYTES, 1).is_err());
+        assert!(check_webp_riff_bounds(u64::MAX - 4, 16).is_err());
     }
 }

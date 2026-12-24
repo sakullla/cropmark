@@ -41,6 +41,10 @@ static AXIS: AtomicU8 = AtomicU8::new(0);
 /// (见 `scroll::auto_scroll_start_allowed`)。关闸时定时器不发送任何滚轮
 /// 消息,首个内容变化不会在用户能选方向之前发生。
 static AUTO_SCROLL_ARMED: AtomicBool = AtomicBool::new(false);
+/// 用户可控的自动滚动总开关（R7）：支持在会话期间随时切换自动/手动滚动。
+static AUTO_SCROLL_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 长截图暂停态：暂停期间停止发送自动滚轮事件。
+static SCROLL_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// 就绪期框内滚轮推导开始:`value` 记录方向(同 `CaptureAxis`),
 /// 255 = 无请求。就绪期低级鼠标钩子只观察不拦截:滚轮事件照进内容窗
@@ -88,6 +92,26 @@ pub(crate) fn arm_auto_scroll() {
     AUTO_SCROLL_ARMED.store(true, Ordering::SeqCst);
 }
 
+/// 切换自动滚动总开关（R7）。
+pub(crate) fn set_auto_scroll_enabled(enabled: bool) {
+    AUTO_SCROLL_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+/// 同步长截图暂停态：暂停期间禁止自动滚动。
+pub(crate) fn set_paused(paused: bool) {
+    SCROLL_PAUSED.store(paused, Ordering::SeqCst);
+}
+
+/// Windows 始终支持自动滚动（PostMessage 滚轮，无需额外权限）。
+pub(crate) fn auto_scroll_supported() -> bool {
+    true
+}
+
+/// 自动滚动受限时的降级提示词条键；Windows 完整支持返回 `None`。
+pub(crate) fn auto_scroll_fallback_notice() -> Option<&'static str> {
+    None
+}
+
 /// 自动滚动是否已开闸(仅测试与闸门实现使用)。
 #[cfg(test)]
 fn auto_scroll_armed() -> bool {
@@ -124,8 +148,9 @@ impl Guard {
     ) -> Option<Self> {
         AXIS.store(axis.as_u8(), Ordering::SeqCst);
         // 新会话先关闸:首个 nudge 由会话线程在方向选择落定后开闸;
-        // 就绪期滚轮请求一并清掉,防上一次会话残留。
+        // 就绪期滚轮请求与暂停态一并清掉,防上一次会话残留。
         AUTO_SCROLL_ARMED.store(false, Ordering::SeqCst);
+        SCROLL_PAUSED.store(false, Ordering::SeqCst);
         WHEEL_START_REQUEST.store(0xFF, Ordering::SeqCst);
         let width = monitor.physical_width.max(1);
         let height = monitor.physical_height.max(1);
@@ -626,10 +651,18 @@ fn nudge_message(axis: CaptureAxis) -> (u32, i32) {
     }
 }
 
+fn nudge_scroll_allowed(armed: bool, enabled: bool, paused: bool) -> bool {
+    armed && enabled && !paused
+}
+
 /// 给框中心下面的窗口发一格滚动指令。不移动鼠标，也不抢焦点。
-/// 只有会话线程开闸后才发送:首个内容变化前必须留给用户选方向的机会。
+/// 只有会话线程开闸、自动滚动开启且未暂停时才发送。
 fn nudge_scroll() {
-    if !AUTO_SCROLL_ARMED.load(Ordering::SeqCst) {
+    if !nudge_scroll_allowed(
+        AUTO_SCROLL_ARMED.load(Ordering::SeqCst),
+        AUTO_SCROLL_ENABLED.load(Ordering::SeqCst),
+        SCROLL_PAUSED.load(Ordering::SeqCst),
+    ) {
         return;
     }
     let x = SCROLL_X.load(Ordering::SeqCst);

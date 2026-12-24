@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::xproto::{self, ConnectionExt as XprotoExt, ImageFormat};
+use x11rb::rust_connection::RustConnection;
 
 use crate::capture::buffer::{
     accept_buffer, apply_window_shadow, crop_desktop_to_monitor, decode_png, Frame, RawBuffer,
@@ -272,6 +273,135 @@ fn x11_monitors(
         .into_iter()
         .map(|(geom, _)| geom)
         .collect())
+}
+
+/// 会话级持久 X11 采集连接（R9）：录屏与长截图共享同一条持久 X11/XFixes
+/// 连接，彻底消除每帧 `x11rb::connect` 新建与握手开销。
+pub struct X11CaptureSession {
+    conn: RustConnection,
+    root: xproto::Window,
+    xfixes_opcode: Option<u8>,
+}
+
+impl X11CaptureSession {
+    pub fn connect() -> Result<Self, CaptureError> {
+        let (conn, screen_num) = x11rb::connect(None).map_err(|_| x11_unavailable())?;
+        let root = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .ok_or_else(x11_unavailable)?
+            .root;
+        let xfixes_opcode = negotiate_xfixes_opcode(&conn);
+        Ok(Self {
+            conn,
+            root,
+            xfixes_opcode,
+        })
+    }
+
+    pub fn capture_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        scale: f64,
+        mode: CursorMode,
+    ) -> Result<(Frame, CursorOutcome), CaptureError> {
+        if width == 0 || height == 0 {
+            return Err(classify_platform_failure(PlatformFailure::BufferZeroSize));
+        }
+        let image = self
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                self.root,
+                x as i16,
+                y as i16,
+                width as u16,
+                height as u16,
+                !0,
+            )
+            .map_err(|_| classify_platform_failure(PlatformFailure::Api("XGetImage".into())))?
+            .reply()
+            .map_err(|_| classify_platform_failure(PlatformFailure::Api("XGetImage".into())))?;
+        let rgba = zpixmap_to_rgba(&image.data, image.depth, width, height)?;
+        let mut frame = accept_buffer(RawBuffer::ready(width, height, rgba))?;
+        frame.scale = scale;
+        if mode == CursorMode::Off {
+            return Ok((frame, CursorOutcome::NotRequested));
+        }
+        let cursor_result = match self.xfixes_opcode {
+            Some(opcode) => read_xfixes_cursor_on(&self.conn, opcode),
+            None => Err(()),
+        };
+        Ok(composite_x11_cursor(frame, x, y, cursor_result))
+    }
+}
+
+fn negotiate_xfixes_opcode(conn: &RustConnection) -> Option<u8> {
+    let ext = conn.query_extension(b"XFIXES").ok()?.reply().ok()?;
+    if !ext.present {
+        return None;
+    }
+    let requests = xfixes_cursor_requests(ext.major_opcode);
+    let version = xfixes_roundtrip::<XFixesVersionReply>(conn, &requests.query_version).ok()?;
+    version
+        .allows_get_cursor_image()
+        .then_some(ext.major_opcode)
+}
+
+fn read_xfixes_cursor_on(
+    conn: &RustConnection,
+    major_opcode: u8,
+) -> Result<Option<crate::capture::geometry::XFixesCursorImage>, ()> {
+    let req = xfixes_get_cursor_image_request(major_opcode);
+    let reply = xfixes_roundtrip::<XFixesCursorReply>(conn, &req)?;
+    if reply.0.width == 0 || reply.0.height == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(reply.0))
+    }
+}
+
+fn composite_x11_cursor(
+    mut frame: Frame,
+    origin_x: i32,
+    origin_y: i32,
+    cursor_result: Result<Option<crate::capture::geometry::XFixesCursorImage>, ()>,
+) -> (Frame, CursorOutcome) {
+    let image = match cursor_result {
+        Ok(Some(image)) => image,
+        Ok(None) => return (frame, CursorOutcome::Outside),
+        Err(()) => return (frame, CursorOutcome::Unavailable),
+    };
+    let hot_x = i32::from(image.x);
+    let hot_y = i32::from(image.y);
+    if !cursor_anchor_inside(origin_x, origin_y, frame.width, frame.height, hot_x, hot_y) {
+        return (frame, CursorOutcome::Outside);
+    }
+    let drew = composite_premul_cursor(
+        frame.width,
+        frame.height,
+        &mut frame.rgba,
+        origin_x,
+        origin_y,
+        CursorBlit {
+            hot_x,
+            hot_y,
+            sprite_x: hot_x - i32::from(image.x_hot),
+            sprite_y: hot_y - i32::from(image.y_hot),
+            width: u32::from(image.width),
+            height: u32::from(image.height),
+            argb: &image.argb,
+        },
+    );
+    if drew {
+        (frame, CursorOutcome::Included)
+    } else {
+        (frame, CursorOutcome::Unavailable)
+    }
 }
 
 fn x11_capture_rect(

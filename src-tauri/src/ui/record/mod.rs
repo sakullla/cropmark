@@ -358,7 +358,7 @@ fn fallback_control_bounds(
 
 pub const COMPACT_HEIGHT: f32 = 96.0;
 pub const READY_COMPACT_HEIGHT: f32 = 128.0;
-pub const EXPANDED_MAX_HEIGHT: f32 = 440.0;
+pub const EXPANDED_MAX_HEIGHT: f32 = 500.0;
 const CONTROL_WIDTH: f32 = 420.0;
 /// 控制条放置时预留展开高度，避免展开后盖住录制区域。
 const CONTROL_PLACEMENT_HEIGHT: f64 = 248.0;
@@ -380,10 +380,16 @@ pub enum RecordCommand {
     },
     /// 就绪态拖移或缩放录制框（显示器物理像素坐标）。
     UpdateRegion(crate::record::RecordRegion),
+    /// 录制期间一键切换鼠标点击波纹高亮（R7）。
+    SetHighlightClicks(bool),
+    /// 录制期间一键切换按键提示胶囊（R7，密码输入前可一键关闭）。
+    SetShowKeystrokes(bool),
     Annotate(bool),
     /// 录制中再标注的完整图元（物理像素，相对录制区域）。
     SetAnnotations(Vec<crate::annotate::Annotation>),
     SavePreview,
+    /// 取消正在进行的裁剪重编码导出（保留原始临时录像）。
+    CancelExport,
     DiscardPreview,
     RetrySave(String),
     DiscardPending(String),
@@ -417,6 +423,9 @@ pub struct RecordView {
     pending: Vec<PendingRecordingInfo>,
     capabilities: HudCapabilities,
     interactive: bool,
+    highlight_clicks: bool,
+    show_keystrokes: bool,
+    exporting_progress: Option<f32>,
     expanded: bool,
     notice: Option<RecordNotice>,
     confirm: Option<DiscardTarget>,
@@ -441,6 +450,9 @@ impl RecordView {
             pending: Vec::new(),
             capabilities: native_capabilities(),
             interactive: false,
+            highlight_clicks: settings.highlight_clicks,
+            show_keystrokes: settings.show_keystrokes,
+            exporting_progress: None,
             expanded: false,
             notice: None,
             confirm: None,
@@ -450,6 +462,28 @@ impl RecordView {
             focused: None,
             dirty: true,
         }
+    }
+
+    pub fn set_input_overlay(&mut self, clicks: bool, keys: bool) {
+        if self.highlight_clicks != clicks || self.show_keystrokes != keys {
+            self.highlight_clicks = clicks;
+            self.show_keystrokes = keys;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_exporting_progress(&mut self, progress: Option<f32>) {
+        if self.exporting_progress != progress {
+            self.exporting_progress = progress;
+            self.dirty = true;
+        }
+    }
+
+    pub fn preview_export_options(&self) -> Option<crate::record::RecordExportOptions> {
+        self.preview
+            .as_ref()
+            .and_then(|preview| preview.video.as_ref())
+            .map(VideoView::export_options)
     }
 
     pub fn sync(
@@ -716,7 +750,7 @@ impl RecordView {
             height += 26.0 + self.pending.len() as f32 * 44.0;
         }
         if self.preview.is_some() {
-            height += 222.0;
+            height += 268.0;
         }
         if self.notice_line().is_some() {
             height += 36.0;
@@ -744,6 +778,9 @@ pub fn expand_label(expanded: bool) -> String {
 /// 控制条的重绘调度周期：仅在活跃录制/倒计时或预览播放/后台解码时轮询，
 /// 暂停态与静态待机态返回 `None`，彻底停止 100ms 空转轮询。
 pub(crate) fn repaint_interval(view: &RecordView) -> Option<Duration> {
+    if view.exporting_progress.is_some() {
+        return Some(Duration::from_millis(60));
+    }
     if let Some(video) = view
         .preview
         .as_ref()
@@ -964,28 +1001,56 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                     }
                 }
                 if reviewing {
-                    if ui
-                        .add(design::primary(ui, i18n::t("record.bar.save")))
-                        .on_hover_text(i18n::t("record.bar.save_title"))
-                        .clicked()
-                    {
-                        commands.push(RecordCommand::SavePreview);
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(i18n::t("record.pending.discard"))
-                                    .color(palette.danger),
+                    if let Some(progress) = view.exporting_progress {
+                        let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                        ui.label(
+                            RichText::new(i18n::tp(
+                                "record.export.progress",
+                                &[("percent", &pct.to_string())],
+                            ))
+                            .small()
+                            .strong()
+                            .color(palette.accent),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(i18n::t("record.bar.cancel"))
+                                        .color(palette.danger),
+                                )
+                                .fill(palette.danger_soft)
+                                .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
+                                .corner_radius(CornerRadius::same(9))
+                                .min_size(egui::vec2(64.0, 30.0)),
                             )
-                            .fill(palette.danger_soft)
-                            .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
-                            .corner_radius(CornerRadius::same(9))
-                            .min_size(egui::vec2(72.0, 32.0)),
-                        )
-                        .clicked()
-                    {
-                        view.confirm = Some(DiscardTarget::Preview);
-                        view.dirty = true;
+                            .clicked()
+                        {
+                            commands.push(RecordCommand::CancelExport);
+                        }
+                    } else {
+                        if ui
+                            .add(design::primary(ui, i18n::t("record.bar.save")))
+                            .on_hover_text(i18n::t("record.bar.save_title"))
+                            .clicked()
+                        {
+                            commands.push(RecordCommand::SavePreview);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(i18n::t("record.pending.discard"))
+                                        .color(palette.danger),
+                                )
+                                .fill(palette.danger_soft)
+                                .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
+                                .corner_radius(CornerRadius::same(9))
+                                .min_size(egui::vec2(72.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            view.confirm = Some(DiscardTarget::Preview);
+                            view.dirty = true;
+                        }
                     }
                 }
                 if (failed || idle_error)
@@ -1022,6 +1087,39 @@ pub fn record_ui(ui: &mut Ui, view: &mut RecordView) -> RecordOutcome {
                         .clicked()
                     {
                         commands.push(RecordCommand::Annotate(!view.interactive));
+                    }
+                }
+                if matches!(
+                    phase,
+                    Some(RecordingPhase::Ready)
+                        | Some(RecordingPhase::Recording)
+                        | Some(RecordingPhase::Paused)
+                ) {
+                    if design::pill_filter(
+                        ui,
+                        &i18n::t("record.bar.clicks"),
+                        view.highlight_clicks,
+                        None,
+                    )
+                    .on_hover_text(i18n::t("record.bar.clicks_title"))
+                    .clicked()
+                    {
+                        view.highlight_clicks = !view.highlight_clicks;
+                        view.dirty = true;
+                        commands.push(RecordCommand::SetHighlightClicks(view.highlight_clicks));
+                    }
+                    if design::pill_filter(
+                        ui,
+                        &i18n::t("record.bar.keys"),
+                        view.show_keystrokes,
+                        None,
+                    )
+                    .on_hover_text(i18n::t("record.bar.keys_title"))
+                    .clicked()
+                    {
+                        view.show_keystrokes = !view.show_keystrokes;
+                        view.dirty = true;
+                        commands.push(RecordCommand::SetShowKeystrokes(view.show_keystrokes));
                     }
                 }
             });

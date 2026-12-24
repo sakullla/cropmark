@@ -1254,7 +1254,19 @@ impl SettingsView {
             "settings.recording.fps_label",
             "settings.recording.fps_hint",
         );
-        if !(show_enabled || show_format || show_fps) {
+        let show_cursor = filter.row(
+            "settings.recording.cursor_label",
+            "settings.recording.cursor_hint",
+        );
+        let show_clicks = filter.row(
+            "settings.recording.clicks_label",
+            "settings.recording.clicks_hint",
+        );
+        let show_keys = filter.row(
+            "settings.recording.keystrokes_label",
+            "settings.recording.keystrokes_hint",
+        );
+        if !(show_enabled || show_format || show_fps || show_cursor || show_clicks || show_keys) {
             return;
         }
         let mut recording = self.settings.recording;
@@ -1342,6 +1354,71 @@ impl SettingsView {
                 );
                 if fps != crate::record::resolve_recording_fps(recording.format, recording.fps) {
                     recording.fps = Some(fps);
+                }
+            }
+
+            if show_cursor {
+                if drew {
+                    ui.separator();
+                }
+                drew = true;
+                let mut value = recording.capture_cursor;
+                let response = labeled_row(
+                    ui,
+                    "recording-cursor",
+                    "settings.recording.cursor_label",
+                    "settings.recording.cursor_hint",
+                    |ui, label| {
+                        let name = i18n::t("settings.recording.cursor_label");
+                        ui.add_enabled(enabled, design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label)
+                    },
+                );
+                if response.changed() {
+                    recording.capture_cursor = value;
+                }
+            }
+
+            if show_clicks {
+                if drew {
+                    ui.separator();
+                }
+                drew = true;
+                let mut value = recording.highlight_clicks;
+                let response = labeled_row(
+                    ui,
+                    "recording-clicks",
+                    "settings.recording.clicks_label",
+                    "settings.recording.clicks_hint",
+                    |ui, label| {
+                        let name = i18n::t("settings.recording.clicks_label");
+                        ui.add_enabled(enabled, design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label)
+                    },
+                );
+                if response.changed() {
+                    recording.highlight_clicks = value;
+                }
+            }
+
+            if show_keys {
+                if drew {
+                    ui.separator();
+                }
+                let mut value = recording.show_keystrokes;
+                let response = labeled_row(
+                    ui,
+                    "recording-keystrokes",
+                    "settings.recording.keystrokes_label",
+                    "settings.recording.keystrokes_hint",
+                    |ui, label| {
+                        let name = i18n::t("settings.recording.keystrokes_label");
+                        ui.add_enabled(enabled, design::toggle_labeled(&mut value, &name))
+                            .labelled_by(label)
+                    },
+                );
+                if response.changed() {
+                    recording.show_keystrokes = value;
                 }
             }
 

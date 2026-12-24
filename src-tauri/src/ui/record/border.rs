@@ -455,7 +455,8 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
         allow_edge_fallback,
     );
 
-    // 1. 全量绘制已提交标注 + 草稿（复用 preview 同源 paint_annotations，覆盖全部 15 种变体）。
+    // 1. 全量绘制已提交标注 + 草稿（复用 preview 同源 paint_annotations_with_options，
+    // 传入真实 frame_scale 保证高 DPI 下箭头头部与线宽与导出一致）。
     let frame_view = FrameView {
         origin: capture_rect.min,
         scale: (1.0 / scale) as f32,
@@ -466,13 +467,15 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
         .and_then(|draft| draft_annotation(view, draft, capture_rect.min, scale));
     {
         let painter = ui.painter().with_clip_rect(capture_rect);
-        annotation_ui::paint_annotations(
+        annotation_ui::paint_annotations_with_options(
             &painter,
             frame_view,
             &view.annotations,
             draft_op.as_ref(),
             None,
             frame_view.scale,
+            scale as f32,
+            (0, false),
         );
     }
 
@@ -562,8 +565,6 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
             palette,
             view.countdown_ms.unwrap_or(crate::record::COUNTDOWN_MS),
         );
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(50));
     }
 
     // 4. 录制期标注模式：浮动工具条 + 捕获区手绘/图元绘制交互。
@@ -761,15 +762,9 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
             crate::i18n::t("record.overlay.hint"),
             hint_height,
         );
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(100));
-    } else if !matches!(
-        view.phase,
-        Some(RecordingPhase::Ready) | Some(RecordingPhase::Countdown)
-    ) {
-        // 录制/暂停态定期同步边框阶段色与标注更新。
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    if let Some(interval) = repaint_interval(view) {
+        ui.ctx().request_repaint_after(interval);
     }
 
     let mut emitted = commands;
@@ -780,6 +775,20 @@ pub fn border_ui(ui: &mut Ui, view: &mut BorderView) -> Option<Vec<RecordCommand
         None
     } else {
         Some(emitted)
+    }
+}
+
+/// 录制边框窗口的重绘周期（R9）：
+/// - `Paused` / `Ready` / `Finished` / `Failed` 非交互态返回 `None`，彻底停止 250ms 空转；
+/// - `Countdown` 返回 50ms，交互标注态返回 100ms，活跃 `Recording` 返回 250ms。
+pub(crate) fn repaint_interval(view: &BorderView) -> Option<std::time::Duration> {
+    if view.interactive {
+        return Some(std::time::Duration::from_millis(100));
+    }
+    match view.phase {
+        Some(RecordingPhase::Countdown) => Some(std::time::Duration::from_millis(50)),
+        Some(RecordingPhase::Recording) => Some(std::time::Duration::from_millis(250)),
+        _ => None,
     }
 }
 

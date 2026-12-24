@@ -5434,5 +5434,129 @@
   "settings.config.reset_done": {
     "zh-CN": "已恢复全部默认设置。",
     "en": "Restored all settings to defaults."
+  },
+  "scroll.pause": {
+    "zh-CN": "暂停",
+    "en": "Pause"
+  },
+  "scroll.resume": {
+    "zh-CN": "继续",
+    "en": "Resume"
+  },
+  "scroll.status.paused": {
+    "zh-CN": "已暂停，可手动滚动后点继续。",
+    "en": "Paused. Scroll freely, then resume."
+  },
+  "scroll.status.bottom_reached": {
+    "zh-CN": "已无更多内容，可直接完成。",
+    "en": "Reached the bottom. Ready to finish."
+  },
+  "scroll.auto_scroll": {
+    "zh-CN": "自动",
+    "en": "Auto"
+  },
+  "scroll.auto_scroll_hint": {
+    "zh-CN": "开启或关闭自动滚动，可随时切回手动滚动。",
+    "en": "Toggle automatic scrolling; switch to manual anytime."
+  },
+  "scroll.auto_scroll.macos_permission": {
+    "zh-CN": "未授权系统控制权限，已切回手动滚动。",
+    "en": "Accessibility permission required; fell back to manual scroll."
+  },
+  "scroll.auto_scroll.linux_unavailable": {
+    "zh-CN": "当前环境不支持自动滚动，请手动滚动。",
+    "en": "Auto-scroll is unavailable here; scroll manually."
+  },
+  "scroll.auto_finish": {
+    "zh-CN": "自动停",
+    "en": "Auto-stop"
+  },
+  "scroll.auto_finish_hint": {
+    "zh-CN": "检测到连续无新内容时自动完成拼接。",
+    "en": "Automatically finish when no new content appears."
+  },
+  "scroll.copy_direct": {
+    "zh-CN": "直接复制",
+    "en": "Copy directly"
+  },
+  "scroll.quick_save_direct": {
+    "zh-CN": "直接快存",
+    "en": "Quick save"
+  },
+  "record.bar.clicks": {
+    "zh-CN": "点击",
+    "en": "Clicks"
+  },
+  "record.bar.clicks_title": {
+    "zh-CN": "开关鼠标点击高亮效果",
+    "en": "Toggle mouse click highlight ripple"
+  },
+  "record.bar.keys": {
+    "zh-CN": "按键",
+    "en": "Keys"
+  },
+  "record.bar.keys_title": {
+    "zh-CN": "开关按键提示显示（输入内容前可一键关闭）",
+    "en": "Toggle on-screen keystrokes (turn off before typing passwords)"
+  },
+  "record.export.progress": {
+    "zh-CN": "导出中 {percent}%",
+    "en": "Exporting {percent}%"
+  },
+  "record.export.saved_keep_hint": {
+    "zh-CN": "已导出 {name}，原录像仍保留供再次裁剪。",
+    "en": "Exported {name}. Original recording kept for re-trimming."
+  },
+  "record.trim.prev_frame": {
+    "zh-CN": "上一帧",
+    "en": "Previous frame"
+  },
+  "record.trim.next_frame": {
+    "zh-CN": "下一帧",
+    "en": "Next frame"
+  },
+  "record.trim.set_start": {
+    "zh-CN": "设起点",
+    "en": "Set In"
+  },
+  "record.trim.set_start_hint": {
+    "zh-CN": "以当前时间作为裁剪起点",
+    "en": "Set current position as trim start"
+  },
+  "record.trim.set_end": {
+    "zh-CN": "设终点",
+    "en": "Set Out"
+  },
+  "record.trim.set_end_hint": {
+    "zh-CN": "以当前时间作为裁剪终点",
+    "en": "Set current position as trim end"
+  },
+  "record.trim.reset": {
+    "zh-CN": "重置",
+    "en": "Reset"
+  },
+  "settings.recording.cursor_label": {
+    "zh-CN": "录制鼠标指针",
+    "en": "Record mouse cursor"
+  },
+  "settings.recording.cursor_hint": {
+    "zh-CN": "在录屏画面中保留鼠标指针形态（默认开启）。",
+    "en": "Include the real mouse cursor in recordings (enabled by default)."
+  },
+  "settings.recording.clicks_label": {
+    "zh-CN": "点击高亮效果",
+    "en": "Click highlight"
+  },
+  "settings.recording.clicks_hint": {
+    "zh-CN": "鼠标点击时在成片中显示清晰高亮效果。",
+    "en": "Show a clean ripple highlight on mouse clicks in recordings."
+  },
+  "settings.recording.keystrokes_label": {
+    "zh-CN": "按键提示显示",
+    "en": "Keystrokes display"
+  },
+  "settings.recording.keystrokes_hint": {
+    "zh-CN": "在画面下方短暂显示组合快捷键，仅本地绘制，绝不记录日志。",
+    "en": "Briefly show pressed shortcuts on screen; rendered locally only, never logged."
   }
 }

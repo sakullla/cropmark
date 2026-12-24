@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, MONITORINFO, MONITORINFOEXW,
+    BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITORINFOEXW,
     MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::Threading::{
@@ -172,6 +172,174 @@ unsafe fn monitor_from_handle(
     Ok(MonitorGeom::from_physical(
         id, rect.left, rect.top, width, height, scale,
     ))
+}
+
+/// 会话级可复用 GDI 采集器（R9）：在录屏与长截图会话内持久复用屏幕 DC、
+/// 内存 DC、兼容位图与像素缓冲，消除每帧重复 `GetDC`/`CreateCompatibleDC`/
+/// `CreateCompatibleBitmap`/`DeleteObject` 与全屏 4K 分配拷贝开销。
+pub struct ReusableGdiCapture {
+    hdc_screen: HDC,
+    hdc_mem: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    width: u32,
+    height: u32,
+    buf: Vec<u8>,
+}
+
+// 仅由单条采集工作线程独占所有权，不跨线程并发共享。
+unsafe impl Send for ReusableGdiCapture {}
+
+impl ReusableGdiCapture {
+    pub fn new(width: u32, height: u32) -> Result<Self, CaptureError> {
+        if width == 0 || height == 0 {
+            return Err(classify_platform_failure(PlatformFailure::BufferZeroSize));
+        }
+        unsafe {
+            let hdc_screen = screen_dc()?;
+            let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+            if hdc_mem.is_invalid() {
+                ReleaseDC(None, hdc_screen);
+                return Err(classify_platform_failure(PlatformFailure::Api(
+                    "CreateCompatibleDC".into(),
+                )));
+            }
+            let bitmap = CreateCompatibleBitmap(hdc_screen, width as i32, height as i32);
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(hdc_mem);
+                ReleaseDC(None, hdc_screen);
+                return Err(classify_platform_failure(
+                    PlatformFailure::BufferUninitialized,
+                ));
+            }
+            let old_obj = SelectObject(hdc_mem, bitmap.into());
+            let buf_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| classify_platform_failure(PlatformFailure::BufferUninitialized))?;
+            Ok(Self {
+                hdc_screen,
+                hdc_mem,
+                bitmap,
+                old_obj,
+                width,
+                height,
+                buf: vec![0u8; buf_len],
+            })
+        }
+    }
+
+    #[cfg(test)]
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn ensure_size(&mut self, width: u32, height: u32) -> Result<(), CaptureError> {
+        if width == 0 || height == 0 {
+            return Err(classify_platform_failure(PlatformFailure::BufferZeroSize));
+        }
+        if self.width == width && self.height == height {
+            return Ok(());
+        }
+        let buf_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| classify_platform_failure(PlatformFailure::BufferUninitialized))?;
+        unsafe {
+            let next_bitmap = CreateCompatibleBitmap(self.hdc_screen, width as i32, height as i32);
+            if next_bitmap.is_invalid() {
+                return Err(classify_platform_failure(
+                    PlatformFailure::BufferUninitialized,
+                ));
+            }
+            let prev = SelectObject(self.hdc_mem, next_bitmap.into());
+            if prev == self.bitmap.into() {
+                let _ = DeleteObject(self.bitmap.into());
+            } else if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(self.bitmap.into());
+            }
+            self.bitmap = next_bitmap;
+            self.width = width;
+            self.height = height;
+            self.buf.resize(buf_len, 0);
+        }
+        Ok(())
+    }
+
+    pub fn capture_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        scale: f64,
+        mode: CursorMode,
+    ) -> Result<(Frame, CursorOutcome), CaptureError> {
+        self.ensure_size(width, height)?;
+        unsafe {
+            bitblt_capture(
+                self.hdc_mem,
+                width as i32,
+                height as i32,
+                self.hdc_screen,
+                x,
+                y,
+            )?;
+            let cursor_outcome = match mode {
+                CursorMode::Off => CursorOutcome::NotRequested,
+                CursorMode::WhenInside => paint_cursor(self.hdc_mem, x, y, width, height),
+            };
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                bmiColors: [Default::default(); 1],
+            };
+            let copied = GetDIBits(
+                self.hdc_mem,
+                self.bitmap,
+                0,
+                height,
+                Some(self.buf.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            if copied == 0 {
+                return Err(classify_platform_failure(
+                    PlatformFailure::BufferUninitialized,
+                ));
+            }
+            bgra_to_opaque_rgba(&mut self.buf);
+            let mut frame = accept_buffer(RawBuffer::ready(width, height, self.buf.clone()))?;
+            frame.scale = scale;
+            Ok((frame, cursor_outcome))
+        }
+    }
+}
+
+impl Drop for ReusableGdiCapture {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hdc_mem.is_invalid() {
+                if !self.old_obj.is_invalid() {
+                    SelectObject(self.hdc_mem, self.old_obj);
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(self.bitmap.into());
+                }
+                let _ = DeleteDC(self.hdc_mem);
+            }
+            if !self.hdc_screen.is_invalid() {
+                ReleaseDC(None, self.hdc_screen);
+            }
+        }
+    }
 }
 
 unsafe fn capture_rect(
@@ -933,5 +1101,31 @@ mod tests {
         let error = unsafe { capture_hwnd(HWND::default(), CursorMode::Off) }.unwrap_err();
         assert_eq!(error.kind, CaptureErrorKind::Api);
         assert_eq!(error.message, crate::i18n::t("error.capture.window_gone"));
+    }
+
+    #[test]
+    fn reusable_gdi_capture_rejects_zero_size_and_reuses_buffers_across_resizes() {
+        assert!(ReusableGdiCapture::new(0, 16).is_err());
+        assert!(ReusableGdiCapture::new(16, 0).is_err());
+        let mut cap = ReusableGdiCapture::new(32, 24).expect("create reusable gdi capture");
+        assert_eq!(cap.dimensions(), (32, 24));
+        let first_ptr = cap.buf.as_ptr();
+        let (frame1, outcome1) = cap
+            .capture_rect(0, 0, 32, 24, 1.0, CursorMode::Off)
+            .expect("first capture");
+        assert_eq!((frame1.width, frame1.height), (32, 24));
+        assert_eq!(outcome1, CursorOutcome::NotRequested);
+        assert_eq!(
+            cap.buf.as_ptr(),
+            first_ptr,
+            "same-size repeated capture must reuse pixel buffer without reallocating"
+        );
+        // 尺寸变化时安全重建位图并输出新尺寸帧。
+        let (frame2, _) = cap
+            .capture_rect(0, 0, 48, 36, 1.5, CursorMode::WhenInside)
+            .expect("resized capture");
+        assert_eq!((frame2.width, frame2.height), (48, 36));
+        assert_eq!(frame2.scale, 1.5);
+        assert_eq!(cap.dimensions(), (48, 36));
     }
 }

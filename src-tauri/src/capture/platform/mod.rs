@@ -1,4 +1,4 @@
-use super::buffer::Frame;
+use super::buffer::{crop_rgba, Frame};
 use super::error::CaptureError;
 use super::geometry::MonitorGeom;
 use super::windows_list::ListedWindow;
@@ -137,6 +137,94 @@ mod backend {
 
 pub fn pointer_monitor() -> Result<MonitorGeom, CaptureError> {
     backend::pointer_monitor()
+}
+
+/// 会话级连续采集上下文（R9）：供录屏与长截图复用底层连接/缓冲。
+/// - Windows：复用 `ReusableGdiCapture` 的 HDC/HBITMAP/像素缓冲并直接裁剪目标矩形；
+/// - Linux X11：复用 `X11CaptureSession` 持久连接与 XFixes 协商，零每帧重连开销；
+/// - macOS / Linux Wayland Portal：回退单帧抓取并裁剪。
+#[derive(Default)]
+pub struct CaptureSession {
+    #[cfg(windows)]
+    gdi: Option<win::ReusableGdiCapture>,
+    #[cfg(target_os = "linux")]
+    x11: Option<linux::X11CaptureSession>,
+}
+
+impl CaptureSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 抓取指定显示器内 `(x, y, width, height)` 物理像素矩形。
+    pub fn capture_region(
+        &mut self,
+        monitor: &MonitorGeom,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        mode: CursorMode,
+    ) -> Result<(Frame, CursorOutcome), CaptureError> {
+        if width == 0 || height == 0 {
+            return Err(CaptureError::invalid_buffer("error.capture.buffer_empty"));
+        }
+        if x.saturating_add(width) > monitor.physical_width
+            || y.saturating_add(height) > monitor.physical_height
+        {
+            return Err(CaptureError::api("error.capture.region_out_of_bounds"));
+        }
+        #[cfg(windows)]
+        {
+            let screen_x = monitor.physical_x.saturating_add(x as i32);
+            let screen_y = monitor.physical_y.saturating_add(y as i32);
+            let gdi = match self.gdi.as_mut() {
+                Some(existing) => existing,
+                None => {
+                    let created = win::ReusableGdiCapture::new(width, height)?;
+                    self.gdi.insert(created)
+                }
+            };
+            let result = gdi.capture_rect(screen_x, screen_y, width, height, monitor.scale, mode);
+            if result.is_err() {
+                // 失败时丢弃旧 DC/位图句柄，下一帧自动重建（兼容显示模式切换/锁屏恢复）。
+                self.gdi = None;
+            }
+            return result;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if linux_capture_backend(
+                std::env::var("WAYLAND_DISPLAY")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .as_deref(),
+            ) == LinuxCaptureBackend::X11
+            {
+                let screen_x = monitor.physical_x.saturating_add(x as i32);
+                let screen_y = monitor.physical_y.saturating_add(y as i32);
+                let session = match self.x11.as_mut() {
+                    Some(existing) => existing,
+                    None => {
+                        let created = linux::X11CaptureSession::connect()?;
+                        self.x11.insert(created)
+                    }
+                };
+                let result =
+                    session.capture_rect(screen_x, screen_y, width, height, monitor.scale, mode);
+                if result.is_err() {
+                    self.x11 = None;
+                }
+                return result;
+            }
+        }
+        #[allow(unreachable_code)]
+        {
+            let (full, outcome) = capture_monitor_with_cursor(monitor, mode)?;
+            let cropped = crop_rgba(&full, x, y, width, height)?;
+            Ok((cropped, outcome))
+        }
+    }
 }
 
 pub fn capture_monitor(monitor: &MonitorGeom) -> Result<Frame, CaptureError> {

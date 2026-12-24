@@ -407,3 +407,71 @@ fn scroll_horizontal_preview_thumbnail_hugs_height_and_keeps_hint_visible() {
         "horizontal preview must hug draw_h so hint {hint_rect:?} stays visible above footer {finish_rect:?}"
     );
 }
+
+#[test]
+fn scroll_hud_supports_pause_resume_direct_copy_quick_save_and_toggles() {
+    let mut view = ScrollView::new();
+    view.set_auto_scroll_support_for_test(true, None);
+    view.apply_status(Some(status(
+        "running",
+        CaptureAxis::Vertical,
+        800,
+        1400,
+        600,
+        true,
+    )));
+    let mut harness = harness(view);
+    harness.run();
+
+    harness.get_by_label(&i18n::t("scroll.pause")).click();
+    harness.get_by_label(&i18n::t("scroll.copy_direct")).click();
+    harness
+        .get_by_label(&i18n::t("scroll.quick_save_direct"))
+        .click();
+    harness.get_by_label(&i18n::t("scroll.auto_scroll")).click();
+    harness.get_by_label(&i18n::t("scroll.auto_finish")).click();
+    harness.run();
+    assert!(harness.state().1.contains(&ScrollCommand::Pause));
+    assert!(harness.state().1.contains(&ScrollCommand::FinishCopy));
+    assert!(harness.state().1.contains(&ScrollCommand::FinishQuickSave));
+    assert!(harness
+        .state()
+        .1
+        .iter()
+        .any(|c| matches!(c, ScrollCommand::SetAutoScroll(_))));
+    assert!(harness
+        .state()
+        .1
+        .iter()
+        .any(|c| matches!(c, ScrollCommand::SetAutoFinish(_))));
+
+    // 暂停态切换为「继续」并展示暂停提示；触底态展示温和提示。
+    harness.state_mut().0.apply_status(Some(status(
+        "paused",
+        CaptureAxis::Vertical,
+        800,
+        1400,
+        600,
+        true,
+    )));
+    harness.run();
+    assert!(harness
+        .query_by_label(&i18n::t("scroll.status.paused"))
+        .is_some());
+    harness.get_by_label(&i18n::t("scroll.resume")).click();
+    harness.run();
+    assert_eq!(harness.state().1.last(), Some(&ScrollCommand::Resume));
+
+    harness.state_mut().0.apply_status(Some(status(
+        "bottom_reached",
+        CaptureAxis::Vertical,
+        800,
+        1400,
+        600,
+        true,
+    )));
+    harness.run();
+    assert!(harness
+        .query_by_label(&i18n::t("scroll.status.bottom_reached"))
+        .is_some());
+}
