@@ -543,7 +543,11 @@ fn sample(
                 "hub-guide" => HubTab::Guide,
                 _ => HubTab::History,
             };
-            let history = sample_history_view(ctx, settings);
+            let mut history = sample_history_view(ctx, settings);
+            if label == "hub-list" {
+                history.list_view = true;
+                history.selected = None;
+            }
             let mut hub = HubView::with_history(
                 tab,
                 settings.clone(),
@@ -800,6 +804,7 @@ fn resolve_render_key(label: &str) -> Option<(WindowKey, bool)> {
     let key = match label {
         "hub"
         | "hub-history"
+        | "hub-list"
         | "hub-settings"
         | "hub-guide"
         | "hub-update-available"
@@ -973,6 +978,10 @@ mod tests {
         }
         assert_eq!(parse_accent("invalid"), None);
         assert_eq!(resolve_render_key("hub"), Some((WindowKey::Hub, false)));
+        assert_eq!(
+            resolve_render_key("hub-list"),
+            Some((WindowKey::Hub, false))
+        );
         assert_eq!(
             resolve_render_key("hub-history"),
             Some((WindowKey::Hub, false))

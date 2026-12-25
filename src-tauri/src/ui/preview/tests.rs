@@ -1388,6 +1388,8 @@ fn minimum_window_with_inspector_keeps_island_hud_and_zoom_inside_canvas_without
             InspectorTab::Qr => view.show_qr(),
         }
         view.set_note_key("preview.note.ocr_running");
+        // 这里只验证布局。高负载下加载字体或渲染多帧可能超过提示的自动隐藏时间。
+        view.note.as_mut().unwrap().until = None;
 
         let mut harness = harness(view);
         harness.set_size(Vec2::new(640.0, 480.0));
@@ -2821,4 +2823,53 @@ fn beautify_panning_and_focus_clamp_to_beautify_output_size() {
         target.x.abs() <= beautify_max_x + 0.5,
         "focus_frame_point target {target:?} must respect beautify bounds ({beautify_max_x})"
     );
+}
+
+#[test]
+fn preview_image_and_file_controls_fit_on_one_row() {
+    let mut settings = StoredSettings::default();
+    settings.region_tools.ocr = true;
+    settings.region_tools.qr = true;
+    let mut harness = harness(PreviewView::with_frame(&settings, frame(200, 120), vec![]));
+    for width in [640.0, 720.0, 788.0, 878.0, 960.0, 1048.0] {
+        harness.set_size(Vec2::new(width, 520.0));
+        harness.run();
+        let mut right = 0.0;
+        for key in [
+            "preview.action.crop",
+            "preview.action.rotate_left",
+            "preview.action.rotate_right",
+            "preview.beautify.toggle",
+            "preview.action.ocr",
+            "preview.action.qr",
+            "preview.quality.high",
+            "preview.action.pin",
+            "preview.action.copy_file",
+            "preview.action.quick_save",
+            "preview.action.save",
+            "preview.action.copy",
+            "preview.close",
+        ] {
+            let rect = harness.get_by_label(&i18n::t(key)).rect();
+            assert!(
+                rect.left() >= right && rect.right() <= width,
+                "{width}: {key} at {rect:?}, previous right edge {right}"
+            );
+            right = rect.right();
+        }
+    }
+
+    harness.state_mut().0.mode = CaptureMode::LongCapture;
+    harness.state_mut().0.long_capture = true;
+    harness.state_mut().0.export.quality = ExportQuality::Medium;
+    harness.set_size(Vec2::new(640.0, 480.0));
+    harness.run();
+    let qr = harness.get_by_label(&i18n::t("preview.action.qr")).rect();
+    let quality = harness
+        .get_by_label(&i18n::t("preview.quality.medium"))
+        .rect();
+    let again = harness
+        .get_by_label(&i18n::t("preview.action.again"))
+        .rect();
+    assert!(qr.right() <= quality.left() && quality.right() <= again.left());
 }

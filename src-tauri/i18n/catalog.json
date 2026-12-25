@@ -3391,6 +3391,14 @@
     "zh-CN": "无法进入再标注。",
     "en": "Could not start re-annotation."
   },
+  "history.show_list": {
+    "zh-CN": "切换到列表视图",
+    "en": "Switch to list view"
+  },
+  "history.show_grid": {
+    "zh-CN": "切换到网格视图",
+    "en": "Switch to grid view"
+  },
   "history.title": {
     "zh-CN": "历史记录",
     "en": "History"
@@ -3556,8 +3564,8 @@
     "en": "Search notes"
   },
   "history.filter.note_placeholder": {
-    "zh-CN": "搜索备注、模式、尺寸或日期",
-    "en": "Search notes, mode, size, or date"
+    "zh-CN": "搜索备注、文字、模式、尺寸或日期",
+    "en": "Search notes, text, mode, size or date"
   },
   "history.filter.clear": {
     "zh-CN": "清除筛选",
@@ -3772,8 +3780,8 @@
     "en": "Welcome to Cropmark"
   },
   "guide.lead": {
-    "zh-CN": "关闭窗口后，Cropmark 会继续在托盘运行。随时按热键即可截图。",
-    "en": "Close this window and Cropmark stays in the tray. Press a hotkey to capture anytime."
+    "zh-CN": "拖动选择一片区域，松开后即可标注、取字或复制。",
+    "en": "Drag to select an area, then annotate, extract text or copy."
   },
   "guide.quickstart.title": {
     "zh-CN": "三步开始",
@@ -3784,15 +3792,15 @@
     "en": "Press a hotkey"
   },
   "guide.quickstart.step1.body": {
-    "zh-CN": "区域、窗口或全屏，随取随截。",
-    "en": "Grab a region, window, or the whole screen."
+    "zh-CN": "关闭窗口后，快捷键仍然有效。",
+    "en": "Shortcuts work even when this window is closed."
   },
   "guide.quickstart.step2.title": {
     "zh-CN": "标注与取字",
     "en": "Annotate & extract"
   },
   "guide.quickstart.step2.body": {
-    "zh-CN": "箭头、高亮、马赛克，或直接识别文字。",
+    "zh-CN": "用箭头标出重点，或框选取字。",
     "en": "Arrows, highlights, redaction, or text recognition."
   },
   "guide.quickstart.step3.title": {
@@ -3800,7 +3808,7 @@
     "en": "Copy or pin"
   },
   "guide.quickstart.step3.body": {
-    "zh-CN": "一键复制，或把截图钉在屏幕上对照。",
+    "zh-CN": "复制图片，或钉在屏幕上对照。",
     "en": "Copy in one click, or pin it on screen for reference."
   },
   "guide.offline_badge": {
@@ -3834,6 +3842,10 @@
   "settings.search.placeholder": {
     "zh-CN": "搜索设置",
     "en": "Search settings"
+  },
+  "settings.search.open_section": {
+    "zh-CN": "打开「{section}」",
+    "en": "Open {section}"
   },
   "settings.search.empty": {
     "zh-CN": "没有匹配的设置",
@@ -4093,7 +4105,7 @@
   },
   "history.detail.title": {
     "zh-CN": "截图信息",
-    "en": "Capture details"
+    "en": "Details"
   },
   "history.detail.save": {
     "zh-CN": "保存",
@@ -4142,6 +4154,10 @@
   "settings.hotkeys.reset": {
     "zh-CN": "恢复默认",
     "en": "Reset defaults"
+  },
+  "guide.extract": {
+    "zh-CN": "框选取字",
+    "en": "Extract text"
   },
   "guide.start_capture": {
     "zh-CN": "开始截取",
@@ -4510,6 +4526,10 @@
   "settings.tray_left_click.linux_note": {
     "zh-CN": "Linux 托盘由桌面环境托管，左键固定展开托盘菜单。",
     "en": "On Linux, the desktop panel controls tray activation and opens the menu."
+  },
+  "hub.capture_region": {
+    "zh-CN": "区域截图",
+    "en": "Capture"
   },
   "hub.quick.title": {
     "zh-CN": "快捷启动",
@@ -5348,7 +5368,7 @@
     "en": "After direct OCR"
   },
   "settings.capture.direct_ocr_mode_hint": {
-    "zh-CN": "选择直接区域取字是打开预览检视器，还是静默识别并自动复制全文。",
+    "zh-CN": "框选取字后，选择预览结果或自动复制全文。",
     "en": "Choose whether direct region OCR opens the preview inspector or silently copies text."
   },
   "settings.capture.direct_ocr_mode.preview": {

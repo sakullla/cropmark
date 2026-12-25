@@ -49,7 +49,7 @@ cropmark — Cropmark 截图工具
 
 用法:
   cropmark [--window <label>]... [--demo] [--no-windows] [--exit-when-empty]
-  cropmark --render-ui <hub|hub-history|hub-settings|hub-guide|settings|guide|history|preview|preview-beautify|record-control|record-preview|region|region-pick|region-drag|region-style|region-menu|window-hover|window-locked|window-picker|pin|pin-hover|pin-menu|ocr|qr|scroll|capture-delay|capture-error|toast> <文件.png>
+  cropmark --render-ui <hub|hub-history|hub-list|hub-settings|hub-guide|settings|guide|history|preview|preview-beautify|record-control|record-preview|region|region-pick|region-drag|region-style|region-menu|window-hover|window-locked|window-picker|pin|pin-hover|pin-menu|ocr|qr|scroll|capture-delay|capture-error|toast> <文件.png>
            [--theme light|dark] [--accent cobalt|iris|amber|jade|graphite] [--language zh-CN|en] [--scale 1.5] [--size 960x640]
            [--section capture|shortcuts|recording|history|export|general|about]
 

@@ -2386,19 +2386,49 @@ fn top_bar(
     close: &mut bool,
 ) {
     let avail = ui.available_width();
-    let wide = avail >= 900.0;
-    let medium = avail >= 740.0;
+    // Measure translated labels using the same font and padding as design::action.
+    // The base row includes 11 icon slots, a drag handle, dividers and spacing.
+    let text_width = |label: &str| {
+        ui.painter()
+            .layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::proportional(13.5),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+    };
+    let label_cost = |key: &str| text_width(&i18n::t(key)) + 42.0 - 30.0;
+    let quality = quality_label(view.export.quality);
+    let extra =
+        view.writeback.is_some() || (view.mode == CaptureMode::LongCapture && view.long_capture);
+    let fixed =
+        460.0 + 55.0 + text_width(&i18n::t("preview.action.copy")) + 42.0 + text_width(&quality);
+    let hidden_tools = usize::from(!view.tools.qr) + usize::from(!view.tools.ocr);
+    let room = avail - fixed + hidden_tools as f32 * 34.0 - if extra { 116.0 } else { 0.0 };
+    let files = label_cost("preview.action.pin")
+        + label_cost("preview.action.quick_save")
+        + label_cost("preview.action.save");
+    let tools = label_cost("preview.beautify.toggle")
+        + if view.tools.ocr {
+            label_cost("preview.action.ocr")
+        } else {
+            0.0
+        };
+    let medium = room >= 42.0 + files;
+    let wide = room >= 42.0 + files + tools;
     let recording = view.mode == CaptureMode::Recording;
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if wide {
+        ui.spacing_mut().item_spacing.x = if room >= 0.0 { 4.0 } else { 1.0 };
+        if room >= 150.0 + files + tools {
             design::brand(ui);
-        } else {
+            bar_divider(ui);
+        } else if room >= 42.0 {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
             design::paint(ui, "brand", r.center(), r.size(), Color32::WHITE);
+            bar_divider(ui);
         }
-        bar_divider(ui);
 
         // 几何变换操作（裁剪 / 旋转），录制模式或忙碌时禁用。
         let crop_tip = if recording {
@@ -2463,8 +2493,76 @@ fn top_bar(
             commands.push(PreviewCommand::RotateRight);
         }
 
+        bar_divider(ui);
+        // Image tools stay with crop and rotation. File actions stay beside Copy.
+        let beautify_open = view.inspector == Some(InspectorTab::Beautify);
+        let beautify_active = beautify_open || view.export.apply_beautify;
+        let beautify_label = i18n::t("preview.beautify.toggle");
+        let beautify_tip = i18n::t("preview.beautify.toggle_title");
+        let beautify_clicked = if wide {
+            design::action(ui, "magic", &beautify_label, beautify_active)
+                .on_hover_text(beautify_tip)
+                .clicked()
+        } else {
+            top_icon_button(ui, "magic", &beautify_label, &beautify_tip, beautify_active).clicked()
+        };
+        if beautify_clicked {
+            if beautify_open {
+                view.close_inspector();
+            } else {
+                view.show_beautify();
+                if !view.export.apply_beautify {
+                    view.export.apply_beautify = true;
+                    view.beautify_options_dirty = true;
+                }
+            }
+        }
+        if view.tools.ocr
+            && ui
+                .add_enabled(!view.busy, |ui: &mut Ui| {
+                    let active = view.inspector == Some(InspectorTab::Ocr);
+                    let label = i18n::t("preview.action.ocr");
+                    let tip = i18n::t("preview.action.ocr_title");
+                    if wide {
+                        design::action(ui, "ocr", &label, active).on_hover_text(tip)
+                    } else {
+                        top_icon_button(ui, "ocr", &label, &tip, active)
+                    }
+                })
+                .clicked()
+        {
+            if view.inspector == Some(InspectorTab::Ocr) {
+                view.close_inspector();
+            } else {
+                view.show_ocr();
+                view.ocr.start();
+                commands.push(PreviewCommand::RecognizeOcr);
+            }
+        }
+        if view.tools.qr
+            && ui
+                .add_enabled(!view.busy, |ui: &mut Ui| {
+                    top_icon_button(
+                        ui,
+                        "qr",
+                        &i18n::t("preview.action.qr"),
+                        &i18n::t("preview.action.qr_title"),
+                        view.inspector == Some(InspectorTab::Qr),
+                    )
+                })
+                .clicked()
+        {
+            if view.inspector == Some(InspectorTab::Qr) {
+                view.close_inspector();
+            } else {
+                view.show_qr();
+                view.qr.start();
+                commands.push(PreviewCommand::RecognizeQr);
+            }
+        }
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.x = if room >= 0.0 { 5.0 } else { 1.0 };
             if design::icon_button(ui, "close", &i18n::t("preview.close")).clicked() {
                 *close = true;
             }
@@ -2496,42 +2594,11 @@ fn top_bar(
                 .add_enabled(!view.busy, |ui: &mut Ui| {
                     let label = i18n::t("preview.action.quick_save");
                     let tip = i18n::t("preview.action.quick_save_title");
-                    let resp = if medium {
-                        design::action(ui, "save", &label, false).on_hover_text(tip)
+                    if medium {
+                        design::action(ui, "quick-save", &label, false).on_hover_text(tip)
                     } else {
-                        top_icon_button(ui, "save", &label, &tip, false)
-                    };
-                    // 叠加醒目闪电徽标，在窄宽纯图标栏下与「另存为」一眼区分。
-                    let palette = Palette::from_ui(ui);
-                    let badge_origin = if medium {
-                        Pos2::new(resp.rect.left() + 18.0, resp.rect.top() + 7.0)
-                    } else {
-                        Pos2::new(resp.rect.right() - 7.5, resp.rect.top() + 5.5)
-                    };
-                    let bolt = [
-                        badge_origin + Vec2::new(1.5, -3.5),
-                        badge_origin + Vec2::new(-2.0, 0.5),
-                        badge_origin + Vec2::new(0.2, 0.5),
-                        badge_origin + Vec2::new(-1.2, 4.0),
-                        badge_origin + Vec2::new(2.5, -0.3),
-                        badge_origin + Vec2::new(0.3, -0.3),
-                    ];
-                    let bolt_color = if ui.is_enabled() {
-                        palette.accent
-                    } else {
-                        palette.muted.gamma_multiply(0.5)
-                    };
-                    ui.painter().add(egui::Shape::convex_polygon(
-                        vec![bolt[0], bolt[1], bolt[2]],
-                        bolt_color,
-                        Stroke::NONE,
-                    ));
-                    ui.painter().add(egui::Shape::convex_polygon(
-                        vec![bolt[2], bolt[3], bolt[4], bolt[5]],
-                        bolt_color,
-                        Stroke::NONE,
-                    ));
-                    resp
+                        top_icon_button(ui, "quick-save", &label, &tip, false)
+                    }
                 })
                 .clicked()
             {
@@ -2639,85 +2706,16 @@ fn top_bar(
                 commands.push(PreviewCommand::CaptureAgain);
             }
             bar_divider(ui);
-            if design::action(
-                ui,
-                "down",
-                &quality_label(view.export.quality),
-                view.quality_open,
-            )
-            .on_hover_text(i18n::t("preview.quality.group"))
-            .clicked()
-            {
+            let quality_button = if room < -52.0 {
+                let tip = i18n::tp("preview.quality.current", &[("quality", &quality)]);
+                top_icon_button(ui, "down", &quality, &tip, view.quality_open)
+            } else {
+                design::action(ui, "down", &quality, view.quality_open)
+                    .on_hover_text(i18n::t("preview.quality.group"))
+            };
+            if quality_button.clicked() {
                 view.quality_open = !view.quality_open;
                 view.dirty = true;
-            }
-            bar_divider(ui);
-
-            // 右侧统一检视器快捷入口（二维码 / 取字 / 美化）
-            if view.tools.qr
-                && ui
-                    .add_enabled(!view.busy, |ui: &mut Ui| {
-                        top_icon_button(
-                            ui,
-                            "qr",
-                            &i18n::t("preview.action.qr"),
-                            &i18n::t("preview.action.qr_title"),
-                            view.inspector == Some(InspectorTab::Qr),
-                        )
-                    })
-                    .clicked()
-            {
-                if view.inspector == Some(InspectorTab::Qr) {
-                    view.close_inspector();
-                } else {
-                    view.show_qr();
-                    view.qr.start();
-                    commands.push(PreviewCommand::RecognizeQr);
-                }
-            }
-            if view.tools.ocr
-                && ui
-                    .add_enabled(!view.busy, |ui: &mut Ui| {
-                        top_icon_button(
-                            ui,
-                            "ocr",
-                            &i18n::t("preview.action.ocr"),
-                            &i18n::t("preview.action.ocr_title"),
-                            view.inspector == Some(InspectorTab::Ocr),
-                        )
-                    })
-                    .clicked()
-            {
-                if view.inspector == Some(InspectorTab::Ocr) {
-                    view.close_inspector();
-                } else {
-                    view.show_ocr();
-                    view.ocr.start();
-                    commands.push(PreviewCommand::RecognizeOcr);
-                }
-            }
-            let beautify_open = view.inspector == Some(InspectorTab::Beautify);
-            let beautify_active = beautify_open || view.export.apply_beautify;
-            let beautify_label = i18n::t("preview.beautify.toggle");
-            let beautify_tip = i18n::t("preview.beautify.toggle_title");
-            let beautify_clicked = if wide {
-                design::action(ui, "magic", &beautify_label, beautify_active)
-                    .on_hover_text(beautify_tip)
-                    .clicked()
-            } else {
-                top_icon_button(ui, "magic", &beautify_label, &beautify_tip, beautify_active)
-                    .clicked()
-            };
-            if beautify_clicked {
-                if beautify_open {
-                    view.close_inspector();
-                } else {
-                    view.show_beautify();
-                    if !view.export.apply_beautify {
-                        view.export.apply_beautify = true;
-                        view.beautify_options_dirty = true;
-                    }
-                }
             }
         });
     });
@@ -4078,6 +4076,18 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let painter = ui.painter().with_clip_rect(rect);
 
+    // The workspace texture is outside the image pipeline and never enters an export.
+    let base = palette.bg;
+    design::wash(
+        ui,
+        rect,
+        [
+            base.lerp_to_gamma(palette.accent, 0.045),
+            base,
+            base.lerp_to_gamma(palette.accent, 0.025),
+            base,
+        ],
+    );
     if view.load_error.is_some() || !view.loaded {
         painter.text(
             rect.center(),

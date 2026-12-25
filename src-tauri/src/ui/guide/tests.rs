@@ -187,3 +187,76 @@ fn embedded_guide_wash_stays_within_allocated_region_below_parent_header() {
     output.textures_delta.clear();
     assert!(mesh_count > 0, "expected guide wash mesh to be painted");
 }
+
+#[test]
+fn guide_launches_the_selected_mode_and_direct_ocr() {
+    use crate::hotkeys::CaptureMode;
+    let mut harness = build_harness();
+    harness.run();
+    for (key, expected) in [
+        (
+            "guide.start_capture",
+            GuideOutcome::Capture(CaptureMode::Region),
+        ),
+        ("guide.extract", GuideOutcome::DirectOcr),
+        (
+            "settings.mode.window",
+            GuideOutcome::Capture(CaptureMode::Window),
+        ),
+        (
+            "settings.mode.fullscreen",
+            GuideOutcome::Capture(CaptureMode::Fullscreen),
+        ),
+    ] {
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, &i18n::t(key))
+            .click();
+        harness.run();
+        assert_eq!(harness.state_mut().outcomes.pop(), Some(expected), "{key}");
+    }
+}
+
+#[test]
+fn shortcut_cards_stay_below_the_welcome_panel() {
+    let mut harness = build_harness();
+    for width in [520.0, 720.0, 920.0] {
+        harness.set_size(egui::vec2(width, 640.0));
+        harness.run();
+        let start = harness.get_by_label(&i18n::t("guide.start_capture")).rect();
+        let card = harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::Button,
+                &i18n::t("settings.mode.region"),
+            )
+            .rect();
+        assert!(
+            card.top() > start.bottom() + 18.0,
+            "{width}: {card:?} {start:?}"
+        );
+    }
+}
+
+#[test]
+fn embedded_guide_keeps_footer_and_cards_inside_a_narrow_column() {
+    let mut harness = Harness::builder()
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, view: &mut GuideView| {
+                guide_content_ui(ui, view, true);
+            },
+            GuideView::new(StoredSettings::default()),
+        );
+    for width in [540.0, 556.0, 564.0, 632.0] {
+        harness.set_size(egui::vec2(width, 484.0));
+        harness.run();
+        let done = harness.get_by_label(&i18n::t("guide.done")).rect();
+        let last_card = harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::Button,
+                &i18n::t("settings.mode.fullscreen"),
+            )
+            .rect();
+        assert!(last_card.right() <= width + 1.0, "{width}: {last_card:?}");
+        assert!(done.right() <= width, "{width}: {done:?}");
+    }
+}

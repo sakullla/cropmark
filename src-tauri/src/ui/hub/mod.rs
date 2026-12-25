@@ -1,7 +1,7 @@
 //! 整合式「Cropmark 主中心」窗口（R2）。
 //!
 //! 将「历史记录」「设置」「使用引导」整合到单一主窗 `WindowKey::Hub` 中，
-//! 左侧 200px 极简导航栏在窗口宽度低于 820px 时自动收起为顶部紧凑分段条；
+//! 左侧 216px 极简导航栏在窗口宽度低于 820px 时自动收起为顶部紧凑分段条；
 //! 内部按需初始化历史视图并在切离历史页或关窗时及时释放缩略图 GPU 纹理，
 //! 保留系统原生标题栏与明暗标题栏同步。
 
@@ -21,7 +21,7 @@ use crate::ui::window::WindowKey;
 
 /// 左侧导航自动收起为顶部紧凑分段条的逻辑宽度阈值。
 pub const COMPACT_BREAKPOINT: f32 = 820.0;
-const SIDEBAR_WIDTH: f32 = 200.0;
+const SIDEBAR_WIDTH: f32 = 216.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HubTab {
@@ -369,6 +369,9 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
                     let history = view.ensure_history_mut();
                     match history::history_content_ui(ui, history, true) {
                         HistoryOutcome::None => {}
+                        HistoryOutcome::Capture => {
+                            outcome = HubOutcome::Capture(crate::hotkeys::CaptureMode::Region)
+                        }
                         HistoryOutcome::Commands(commands) => {
                             outcome = HubOutcome::History(commands);
                         }
@@ -388,6 +391,8 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
                 },
                 HubTab::Guide => match guide::guide_content_ui(ui, &mut view.guide, true) {
                     GuideOutcome::None => {}
+                    GuideOutcome::Capture(mode) => outcome = HubOutcome::Capture(mode),
+                    GuideOutcome::DirectOcr => outcome = HubOutcome::DirectOcr,
                     GuideOutcome::Close => {
                         outcome = HubOutcome::FinishOnboarding;
                     }
@@ -680,15 +685,58 @@ fn sidebar_navigation(
 
     let palette = Palette::from_ui(ui);
     let hotkey = &view.settings_snapshot.hotkeys.region;
-    if design::action_sized(
+    let shortcut = settings::display_accelerator(hotkey);
+    let label = i18n::t("tray.capture");
+    let (rect, button) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), if short { 36.0 } else { 44.0 }),
+        egui::Sense::click(),
+    );
+    button.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), &label)
+    });
+    let fill = if button.is_pointer_button_down_on() {
+        palette.accent_active()
+    } else if button.hovered() {
+        palette.accent_hover()
+    } else {
+        palette.accent
+    };
+    ui.painter().rect_filled(rect, 11, fill);
+    if button.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            12,
+            Stroke::new(1.5, palette.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+    design::paint(
         ui,
         "capture",
-        &i18n::t("tray.capture"),
-        true,
-        egui::vec2(ui.available_width(), 38.0),
-    )
-    .on_hover_text(quick_tip(&i18n::t("settings.mode.region"), hotkey))
-    .clicked()
+        rect.left_center() + egui::vec2(21.0, 0.0),
+        Vec2::splat(18.0),
+        palette.on_accent,
+    );
+    let bounds = ui.painter().text(
+        rect.left_center() + egui::vec2(40.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        i18n::t("hub.capture_region"),
+        egui::FontId::proportional(14.0),
+        palette.on_accent,
+    );
+    let hint = ui.painter().layout_no_wrap(
+        shortcut,
+        egui::FontId::proportional(11.5),
+        palette.on_accent,
+    );
+    let pos = rect.right_center() - egui::vec2(hint.size().x + 10.0, hint.size().y / 2.0);
+    if pos.x >= bounds.right() + 5.0 {
+        ui.painter().galley(pos, hint, palette.on_accent);
+    }
+    if button
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(quick_tip(&i18n::t("settings.mode.region"), hotkey))
+        .clicked()
     {
         *launch = HubOutcome::Capture(crate::hotkeys::CaptureMode::Region);
     }

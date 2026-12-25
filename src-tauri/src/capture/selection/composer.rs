@@ -30,7 +30,7 @@ const ACCENT: [u8; 4] = [0x09, 0x74, 0xE6, 255];
 #[cfg(test)]
 const CHROME_BG: [u8; 4] = [255; 4];
 #[cfg(test)]
-const CHROME_TEXT: [u8; 4] = [0x22, 0x23, 0x29, 255];
+const CHROME_TEXT: [u8; 4] = [0x17, 0x23, 0x37, 255];
 /// 暗幕保留 52% 亮度(柔和 48% 遮罩,并对齐 Windows 壳测试契约)。
 const DIM_KEEP: u16 = 52;
 
@@ -42,7 +42,7 @@ pub const EDGE_HIT_RADIUS: i32 = 6;
 const HANDLE_RADIUS: f32 = 5.0;
 
 // 徽标不参与命中,尺寸随 frame.scale 等比放大(150% 下字号约 22.5 物理 px)。
-const BADGE_FONT: f32 = 13.0;
+const BADGE_FONT: f32 = 15.0;
 const BADGE_PAD_X: i32 = 9;
 const BADGE_PAD_Y: i32 = 5;
 const BADGE_MARGIN: i32 = 6;
@@ -2487,7 +2487,7 @@ impl Composer {
             .to_array();
             if primary {
                 let fill = if hover {
-                    self.palette.accent.gamma_multiply(0.90)
+                    self.palette.accent_hover()
                 } else {
                     self.palette.accent
                 };
@@ -2522,7 +2522,7 @@ impl Composer {
             let icon = match button {
                 WindowBarButton::Copy => IconName::Copy,
                 WindowBarButton::Save => IconName::Save,
-                WindowBarButton::QuickSave => IconName::Down,
+                WindowBarButton::QuickSave => IconName::QuickSave,
                 WindowBarButton::Pin => IconName::Pin,
                 WindowBarButton::Preview => IconName::Edit,
                 WindowBarButton::Ocr => IconName::Ocr,
@@ -3126,7 +3126,7 @@ impl Composer {
             let disabled = !has_selection && action != WindowPickerAction::ShadowToggle;
             if primary {
                 let fill = if hover {
-                    self.palette.accent.gamma_multiply(0.90)
+                    self.palette.accent_hover()
                 } else {
                     self.palette.accent
                 };
@@ -4435,7 +4435,7 @@ impl Composer {
             let pill = inset(*rect, btn_inset);
             if primary {
                 let fill = if hover {
-                    self.palette.accent.gamma_multiply(0.90)
+                    self.palette.accent_hover()
                 } else {
                     self.palette.accent
                 };
@@ -4465,8 +4465,22 @@ impl Composer {
                 };
                 fill_round(rgba, w, h, pill, radius, fill.to_array());
                 if active {
-                    let accent = self.palette.accent.to_array();
-                    stroke_round_blend(rgba, w, h, pill, radius, [accent[0], accent[1], accent[2], 96]);
+                    // A short underline keeps the current tool distinct from hover at every scale.
+                    let half = (7.0 * metrics.scale).round() as i32;
+                    let marker = IntRect {
+                        x: rect.center().0 - half,
+                        y: pill.bottom() - (3.0 * metrics.scale).round() as i32,
+                        width: half * 2,
+                        height: (2.0 * metrics.scale).round().max(1.0) as i32,
+                    };
+                    fill_round(
+                        rgba,
+                        w,
+                        h,
+                        marker,
+                        marker.height / 2,
+                        self.palette.accent.to_array(),
+                    );
                 }
             }
             self.draw_action_icon(rgba, w, h, *action, icon_cx, icon_cy, metrics.bar_icon, ink);

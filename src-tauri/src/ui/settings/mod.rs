@@ -1026,9 +1026,32 @@ fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool, embedded: bool) 
             }
         }
         if hits == 0 {
-            ui.add_space(18.0);
+            ui.add_space(34.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(i18n::t("settings.search.empty")).color(palette.muted));
+                let (icon, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(42.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(icon.center(), 21.0, palette.accent_soft);
+                design::paint(
+                    ui,
+                    "search",
+                    icon.center(),
+                    egui::Vec2::splat(21.0),
+                    palette.accent,
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(i18n::t("settings.search.empty"))
+                        .strong()
+                        .size(16.0),
+                );
+                ui.add_space(6.0);
+                let label = i18n::tp(
+                    "settings.search.open_section",
+                    &[("section", &view.section.label())],
+                );
+                let open = design::action(ui, "left", &label, false);
+                select_section(view, view.section, &open);
             });
         }
     });

@@ -19,7 +19,7 @@ impl IconName {
         match action {
             SelectionAction::Copy => Self::Copy,
             SelectionAction::Save => Self::Save,
-            SelectionAction::QuickSave => Self::Down,
+            SelectionAction::QuickSave => Self::QuickSave,
             SelectionAction::Pin => Self::Pin,
             SelectionAction::Annotate => Self::Edit,
             SelectionAction::Ocr => Self::Ocr,
@@ -271,6 +271,7 @@ mod tests {
                 IconName::More => SelectionAction::More,
                 IconName::Copy => SelectionAction::Copy,
                 IconName::Save => SelectionAction::Save,
+                IconName::QuickSave => SelectionAction::QuickSave,
                 IconName::Close => SelectionAction::Cancel,
                 IconName::Pin => SelectionAction::Pin,
                 IconName::Ocr => SelectionAction::Ocr,

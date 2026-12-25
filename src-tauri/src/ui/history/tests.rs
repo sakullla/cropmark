@@ -1382,3 +1382,71 @@ fn toolbar_ocr_index_menu_emits_rebuild_and_clear_commands() {
     assert!(emitted.contains(&HistoryCommand::RebuildOcrIndex));
     assert!(emitted.contains(&HistoryCommand::ClearOcrIndex));
 }
+
+#[test]
+fn empty_history_offers_capture_and_filtered_history_does_not() {
+    let mut empty = harness(payload(Vec::new()));
+    empty.run();
+    let capture = i18n::t("guide.start_capture");
+    empty.get_by_label(&capture).click();
+    empty.run();
+    assert!(empty.state().outcomes.contains(&HistoryOutcome::Capture));
+
+    let mut filtered = harness(payload(vec![entry("a", now(), Some("region"), false, "")]));
+    filtered.state_mut().view.note_query = "unmatched".into();
+    filtered.run();
+    assert!(filtered.query_by_label(&capture).is_none());
+}
+
+#[test]
+fn list_mode_keeps_keyboard_selection_and_exposes_row_actions() {
+    let now = now();
+    let mut harness = harness(payload(vec![
+        entry("a", now, Some("region"), false, "alpha"),
+        entry("b", now - 1_000, Some("window"), false, "beta"),
+    ]));
+    harness.run();
+    harness.get_by_label(&i18n::t("history.show_list")).click();
+    harness.run();
+    harness.check_accessibility();
+    assert_eq!(harness.state().view.last_columns, 1);
+    let first = harness.get_by_label_contains("alpha").rect();
+    let second = harness.get_by_label_contains("beta").rect();
+    assert!(first.bottom() <= second.top());
+    harness
+        .get_all_by_label(&i18n::t("history.copy"))
+        .next()
+        .unwrap()
+        .click();
+    harness.run();
+    assert!(commands(harness.state()).contains(&HistoryCommand::Copy { id: "a".into() }));
+    let row = egui_kittest::kittest::by()
+        .role(egui::accesskit::Role::Button)
+        .label_contains("alpha");
+    harness.get(row).click();
+    harness.run();
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    assert_eq!(harness.state().view.selected.as_deref(), Some("b"));
+    harness.get_by_label(&i18n::t("history.show_grid")).click();
+    harness.run();
+    assert!(!harness.state().view.list_view);
+    assert_eq!(harness.state().view.selected.as_deref(), Some("b"));
+}
+
+#[test]
+fn narrow_drawer_keeps_file_actions_clear_of_the_title() {
+    let mut harness = harness(payload(vec![entry("a", now(), Some("window"), false, "")]));
+    harness.state_mut().view.selected = Some("a".into());
+    for width in [560.0, 720.0, 960.0] {
+        harness.set_size(egui::vec2(width, 520.0));
+        harness.run();
+        let title = harness
+            .get_by_label(&i18n::t("history.detail.title"))
+            .rect();
+        let open = harness
+            .get_by_label(&i18n::t("history.detail.open_file"))
+            .rect();
+        assert!(title.right() < open.left(), "{width}: {title:?} {open:?}");
+    }
+}

@@ -43,7 +43,7 @@ const REGION_TOOL_FIELDS: [(&str, &str, &str); 15] = [
     ("erase", "erase", "selection.tool.erase"),
     ("ocr", "ocr", "selection.action.ocr"),
     ("qr", "qr", "selection.action.qr"),
-    ("quick_save", "down", "selection.action.quick_save"),
+    ("quick_save", "quick-save", "selection.action.quick_save"),
 ];
 
 /// 搜索面板需要知道每个分类包含哪些行；与渲染时的判定共用同一组词条。
@@ -513,13 +513,32 @@ impl SettingsView {
     pub(crate) fn render_section(&mut self, ui: &mut Ui, section: Section, filter: &Filter<'_>) {
         let palette = Palette::from_ui(ui);
         if !filter.query.is_empty() {
-            ui.label(
-                RichText::new(section.label())
-                    .size(17.5)
-                    .strong()
-                    .variation("wght", 625.0)
-                    .color(palette.ink),
-            );
+            ui.horizontal(|ui| {
+                let (icon, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
+                design::paint(
+                    ui,
+                    section.icon(),
+                    icon.center(),
+                    icon.size(),
+                    palette.accent,
+                );
+                ui.label(
+                    RichText::new(section.label())
+                        .size(17.5)
+                        .strong()
+                        .variation("wght", 625.0)
+                        .color(palette.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = i18n::tp(
+                        "settings.search.open_section",
+                        &[("section", &section.label())],
+                    );
+                    let open = design::action(ui, "right", &label, false);
+                    super::select_section(self, section, &open);
+                });
+            });
             ui.add_space(4.0);
         }
         match section {

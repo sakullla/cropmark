@@ -1005,13 +1005,23 @@ fn island_tool_button(
     };
     let stroke = if response.has_focus() {
         Stroke::new(1.5, palette.accent)
-    } else if selected {
-        Stroke::new(1.0, palette.accent.gamma_multiply(0.45))
     } else {
         Stroke::NONE
     };
-    ui.painter()
-        .rect(rect, CornerRadius::same(9), fill, stroke, StrokeKind::Inside);
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(9),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+    if selected {
+        let marker = Rect::from_center_size(
+            rect.center_bottom() - Vec2::new(0.0, 2.0),
+            Vec2::new(14.0, 2.0),
+        );
+        ui.painter().rect_filled(marker, 1, palette.accent);
+    }
     let tint = if !ui.is_enabled() {
         palette.muted.gamma_multiply(0.55)
     } else if selected {

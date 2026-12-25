@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 use egui::accesskit::Role;
 use egui::{
     Align, CentralPanel, Color32, ColorImage, CornerRadius, FontId, Frame as EguiFrame, Layout,
-    Margin, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
-    WidgetInfo,
+    Margin, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, WidgetInfo,
 };
 
 use crate::capture::buffer::{fit_display, resize_rgba, Frame};
@@ -487,7 +486,7 @@ fn render_card(
                     i18n::t("quick_access.action.dismiss"),
                 )
             });
-            let close_bg = if close_resp.hovered() {
+            let close_bg = if close_resp.hovered() || close_resp.has_focus() {
                 Color32::from_black_alpha(190)
             } else {
                 Color32::from_black_alpha(135)
@@ -582,7 +581,7 @@ fn render_card(
                 if qa_icon_button(
                     ui,
                     palette,
-                    "save",
+                    "quick-save",
                     &i18n::t("quick_access.action.quick_save"),
                 ) {
                     commands.push(QuickAccessCommand::QuickSave { id: card_id });
@@ -591,21 +590,14 @@ fn render_card(
                     commands.push(QuickAccessCommand::Pin { id: card_id });
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let preview_btn = ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(i18n::t("quick_access.action.edit"))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(palette.accent),
-                            )
-                            .fill(palette.accent_soft)
-                            .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.32)))
-                            .corner_radius(CornerRadius::same(7))
-                            .min_size(Vec2::new(54.0, 26.0)),
-                        )
-                        .on_hover_text(i18n::t("quick_access.action.preview"))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let preview_btn = design::action_sized(
+                        ui,
+                        "edit",
+                        &i18n::t("quick_access.action.edit"),
+                        true,
+                        Vec2::new(84.0, 26.0),
+                    )
+                    .on_hover_text(i18n::t("quick_access.action.preview"));
                     if preview_btn.clicked() {
                         commands.push(QuickAccessCommand::OpenPreview { id: card_id });
                     }
@@ -617,18 +609,18 @@ fn render_card(
 fn qa_icon_button(ui: &mut Ui, palette: Palette, icon: &str, label: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 26.0), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label.to_owned()));
-    let bg = if resp.hovered() {
-        palette.panel
+    let bg = if resp.hovered() || resp.has_focus() {
+        palette.accent_soft
     } else {
         Color32::TRANSPARENT
     };
-    let fg = if resp.hovered() {
-        palette.ink
+    let fg = if resp.hovered() || resp.has_focus() {
+        palette.accent
     } else {
         palette.muted
     };
     ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
-    if resp.hovered() {
+    if resp.hovered() || resp.has_focus() {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(7),
@@ -636,7 +628,7 @@ fn qa_icon_button(ui: &mut Ui, palette: Palette, icon: &str, label: &str) -> boo
             egui::StrokeKind::Inside,
         );
     }
-    design::paint(ui, icon, rect.center(), Vec2::splat(14.5), fg);
+    design::paint(ui, icon, rect.center(), Vec2::splat(16.0), fg);
     resp.on_hover_text(label)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()

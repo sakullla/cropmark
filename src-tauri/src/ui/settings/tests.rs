@@ -1406,3 +1406,20 @@ fn region_tools_can_toggle_quick_save_and_configure_save_location() {
         .is_none());
     harness.check_accessibility();
 }
+
+#[test]
+fn search_result_can_open_its_section_without_saving() {
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::About;
+    harness.state_mut().view.search = i18n::t("settings.capture.delay_label");
+    harness.run();
+    let open = i18n::tp(
+        "settings.search.open_section",
+        &[("section", &Section::Capture.label())],
+    );
+    harness.get_by_label(&open).click();
+    harness.run();
+    assert_eq!(harness.state().view.section, Section::Capture);
+    assert!(harness.state().view.search.is_empty());
+    assert!(last_save(harness.state()).is_none());
+}

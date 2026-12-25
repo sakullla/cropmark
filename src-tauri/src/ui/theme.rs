@@ -147,7 +147,7 @@ impl Accent {
             ),
             (Self::Graphite, false) => (
                 rgb(0x2c, 0x33, 0x40),
-                rgb(0xec, 0xef, 0xf4),
+                rgb(0xeb, 0xef, 0xf6),
                 rgb(0xff, 0xff, 0xff),
             ),
             (Self::Graphite, true) => (
@@ -266,15 +266,15 @@ impl Palette {
         if dark {
             Self {
                 is_dark: true,
-                bg: rgb(0x16, 0x18, 0x1d),
-                panel: rgb(0x1d, 0x20, 0x26),
-                card: rgb(0x25, 0x28, 0x30),
-                elevated: rgb(0x2e, 0x32, 0x3c),
+                bg: rgb(0x10, 0x14, 0x1c),
+                panel: rgb(0x17, 0x1c, 0x26),
+                card: rgb(0x1e, 0x25, 0x31),
+                elevated: rgb(0x25, 0x2e, 0x3d),
                 ink: rgb(0xf3, 0xf5, 0xf8),
                 muted: rgb(0xa4, 0xab, 0xb8),
-                line: rgb(0x36, 0x3b, 0x46),
-                line_strong: rgb(0x4c, 0x52, 0x62),
-                hover: rgb(0x34, 0x39, 0x44),
+                line: rgb(0x30, 0x39, 0x48),
+                line_strong: rgb(0x49, 0x56, 0x6a),
+                hover: rgb(0x30, 0x3b, 0x4d),
                 accent,
                 accent_soft,
                 on_accent,
@@ -292,15 +292,15 @@ impl Palette {
         } else {
             Self {
                 is_dark: false,
-                bg: rgb(0xf5, 0xf6, 0xf9),
-                panel: rgb(0xec, 0xef, 0xf4),
+                bg: rgb(0xf4, 0xf6, 0xfa),
+                panel: rgb(0xeb, 0xef, 0xf6),
                 card: rgb(0xff, 0xff, 0xff),
                 elevated: rgb(0xff, 0xff, 0xff),
-                ink: rgb(0x22, 0x23, 0x29),
-                muted: rgb(0x5f, 0x64, 0x70),
-                line: rgb(0xe2, 0xe5, 0xec),
+                ink: rgb(0x17, 0x23, 0x37),
+                muted: rgb(0x55, 0x63, 0x79),
+                line: rgb(0xdf, 0xe5, 0xef),
                 line_strong: rgb(0xc7, 0xcc, 0xd8),
-                hover: rgb(0xe8, 0xec, 0xf4),
+                hover: rgb(0xe6, 0xec, 0xf6),
                 accent,
                 accent_soft,
                 on_accent,
@@ -414,13 +414,13 @@ impl Palette {
 
     /// 侧栏微弱层次渐变，派生自当前明暗表面与强调色，不含硬编码色块。
     pub fn sidebar_wash(self) -> [Color32; 4] {
-        let tint_top = if self.is_dark { 0.08 } else { 0.06 };
-        let tint_bottom = if self.is_dark { 0.04 } else { 0.03 };
-        let top_left = blend(self.panel, self.accent, tint_top);
-        let top_right = blend(self.panel, self.bg, 0.35);
-        let bottom_right = self.panel;
-        let bottom_left = blend(self.panel, self.accent, tint_bottom);
-        [top_left, top_right, bottom_right, bottom_left]
+        let surface = if self.is_dark { self.panel } else { self.card };
+        let tint = blend(
+            surface,
+            self.accent,
+            if self.is_dark { 0.06 } else { 0.035 },
+        );
+        [surface, surface, surface, tint]
     }
 
     pub fn visuals(self) -> Visuals {

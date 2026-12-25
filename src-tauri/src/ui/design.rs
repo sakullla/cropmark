@@ -142,6 +142,7 @@ fn artwork(ui: &Ui, name: &str, width: u32, height: u32) -> TextureHandle {
         symbol.image(width)
     } else {
         let svg = match name {
+            "guide-scene" => include_str!("../../assets/guide-scene.svg"),
             "brand" => include_str!("../../assets/icons/brand.svg"),
             "landscape" => include_str!("../../assets/icons/landscape.svg"),
             _ => super::icons::tile_source(name)
@@ -492,9 +493,9 @@ pub fn pill_filter(
 ) -> Response {
     let palette = Palette::from_ui(ui);
     let fg = if selected {
-        palette.accent
+        palette.on_accent
     } else {
-        palette.ink
+        palette.muted
     };
     let label_galley =
         ui.painter()
@@ -533,22 +534,16 @@ pub fn pill_filter(
         .ctx()
         .animate_bool(response.id.with("pill-hover"), response.hovered());
     let fill = if selected {
-        palette.accent_soft
+        palette.accent
     } else {
-        palette.card.lerp_to_gamma(palette.hover, hover_t)
+        Color32::TRANSPARENT.lerp_to_gamma(palette.hover, hover_t)
     };
-    let stroke = if selected || response.has_focus() {
-        Stroke::new(1.0, palette.accent)
+    let stroke = if response.has_focus() {
+        Stroke::new(1.5, palette.ink)
     } else {
-        Stroke::new(1.0, palette.line)
+        Stroke::NONE
     };
-    ui.painter().rect(
-        r,
-        CornerRadius::same(14),
-        fill,
-        stroke,
-        StrokeKind::Inside,
-    );
+    ui.painter().rect(r, 8, fill, stroke, StrokeKind::Inside);
     let label_pos = r.left_center() + vec2(12.0, -0.5 * label_galley.size().y);
     let after_label_x = label_pos.x + label_galley.size().x;
     ui.painter().galley(label_pos, label_galley, fg);
@@ -648,17 +643,12 @@ pub fn segmented_tabs(ui: &mut Ui, tabs: &[(&str, &str)], active: Option<usize>)
     }
     let palette = Palette::from_ui(ui);
     let total_width = ui.available_width().max(tabs.len() as f32 * 48.0);
-    let height = 34.0;
-    let (outer, outer_response) = ui.allocate_exact_size(vec2(total_width, height), Sense::hover());
-    ui.painter().rect(
-        outer,
-        CornerRadius::same(10),
-        palette.panel,
+    let (outer, outer_response) = ui.allocate_exact_size(vec2(total_width, 38.0), Sense::hover());
+    ui.painter().line_segment(
+        [outer.left_bottom(), outer.right_bottom()],
         Stroke::new(1.0, palette.line),
-        StrokeKind::Inside,
     );
-    let pad = 3.0;
-    let inner = outer.shrink(pad);
+    let inner = outer.shrink2(vec2(0.0, 2.0));
     let seg_w = inner.width() / tabs.len() as f32;
     for (index, (icon, label)) in tabs.iter().enumerate() {
         let seg_rect = Rect::from_min_size(
@@ -676,43 +666,34 @@ pub fn segmented_tabs(ui: &mut Ui, tabs: &[(&str, &str)], active: Option<usize>)
                 *label,
             )
         });
-        let fill = if is_active {
-            if palette.is_dark {
-                palette.elevated
-            } else {
-                palette.card
-            }
-        } else if response.hovered() {
-            palette.hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        if is_active {
-            ui.painter().add(
-                egui::epaint::RectShape::filled(
-                    seg_rect.translate(vec2(0.0, 1.0)),
-                    7,
-                    Color32::from_black_alpha(palette.shadow_alpha),
-                )
-                .with_blur_width(4.0),
+        if response.hovered() || response.has_focus() {
+            ui.painter()
+                .rect_filled(seg_rect.shrink(2.0), 8, palette.hover);
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                seg_rect.shrink(1.0),
+                8,
+                Stroke::new(1.5, palette.accent),
+                StrokeKind::Inside,
             );
         }
-        let stroke = if response.has_focus() {
-            Stroke::new(1.5, palette.accent)
-        } else if is_active {
-            Stroke::new(1.0, palette.line)
-        } else {
-            Stroke::NONE
-        };
-        ui.painter()
-            .rect(seg_rect, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
-
-        let fg = if is_active || response.hovered() {
+        if is_active {
+            let base = egui::pos2(seg_rect.center().x, outer.bottom() - 0.5);
+            ui.painter().rect_filled(
+                Rect::from_center_size(base, vec2(seg_w - 10.0, 3.0)),
+                2,
+                palette.accent,
+            );
+        }
+        let fg = if is_active {
+            palette.accent
+        } else if response.hovered() {
             palette.ink
         } else {
             palette.muted
         };
-        let icon_color = if is_active { palette.accent } else { fg };
+        let icon_color = fg;
         let has_icon = !icon.is_empty();
         let icon_slot = if has_icon { 18.0 } else { 0.0 };
         let max_text_w = (seg_rect.width() - 12.0 - icon_slot).max(1.0);

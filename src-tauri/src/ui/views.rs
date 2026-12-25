@@ -445,11 +445,16 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
         },
         WindowView::History(history) => match history::history_ui(root, history) {
             HistoryOutcome::None => None,
+            HistoryOutcome::Capture => {
+                Some(ViewRequest::Capture(crate::hotkeys::CaptureMode::Region))
+            }
             HistoryOutcome::Commands(commands) => Some(ViewRequest::History(commands)),
             HistoryOutcome::Close => Some(ViewRequest::Close(WindowKey::History)),
         },
         WindowView::Guide(guide) => match guide::guide_ui(root, guide) {
             GuideOutcome::None => None,
+            GuideOutcome::Capture(mode) => Some(ViewRequest::Capture(mode)),
+            GuideOutcome::DirectOcr => Some(ViewRequest::DirectOcr),
             GuideOutcome::Close => Some(ViewRequest::Close(WindowKey::Guide)),
         },
         WindowView::Toast(view) => match view.ui(root, Instant::now()) {

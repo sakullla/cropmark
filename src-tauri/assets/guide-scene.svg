@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="200" viewBox="0 0 440 200">
+  <defs>
+    <linearGradient id="sky" x2=".15" y2="1">
+      <stop stop-color="#333d86"/><stop offset=".44" stop-color="#8686dd"/>
+      <stop offset=".76" stop-color="#ffaf99"/><stop offset="1" stop-color="#ffdfad"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#fff59f"/><stop offset=".44" stop-color="#ffb387" stop-opacity=".66"/>
+      <stop offset="1" stop-color="#ffb387" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="lake" x2=".24" y2="1">
+      <stop stop-color="#ffccad"/><stop offset=".36" stop-color="#c59ade"/><stop offset="1" stop-color="#505ed0"/>
+    </linearGradient>
+    <linearGradient id="mist">
+      <stop stop-color="#152342"/><stop offset=".55" stop-color="#152342" stop-opacity=".4"/>
+      <stop offset="1" stop-color="#152342" stop-opacity="0"/>
+    </linearGradient>
+    <path id="spark" d="M0 -5 Q0 0 4 0 Q0 0 0 5 Q0 0 -4 0 Q0 0 0 -5" fill="white"/>
+    <path id="pin" d="M-4 -4h8v8h-8z" fill="white" stroke="#4664bb" rx="1"/>
+    <g id="vista">
+      <rect width="440" height="200" fill="url(#sky)"/>
+      <circle cx="285" cy="90" r="112" fill="url(#glow)"/>
+      <circle cx="285" cy="90" r="26" fill="#fff5d7"/>
+      <g fill="#fff" opacity=".72">
+        <circle cx="182" cy="58" r="1"/><circle cx="215" cy="42" r="1"/>
+        <circle cx="199" cy="72" r="1"/><circle cx="342" cy="64" r="1"/>
+        <circle cx="316" cy="51" r="1"/><circle cx="278" cy="26" r="1"/>
+        <circle cx="364" cy="27" r="1"/><circle cx="248" cy="52" r="1"/>
+        <circle cx="123" cy="48" r="1"/><circle cx="147" cy="10" r="1"/>
+      </g>
+      <use href="#spark" x="239" y="61"/><use href="#spark" x="335" y="46"/>
+      <path fill="#c691bc" d="M80 144l85-63 58 25 22-3 32 10 34-12 25-20 17 4 44-27 43 11v80z"/>
+      <path fill="#8b75bc" d="M42 135L153 54l18 15 9 2 22 22 19 5 25 16 29 10 31-14 26-4 26-18 38-13 44-8v70z"/>
+      <path fill="#535da9" d="M0 156V46l133 18 48 31 25 11 12 9 27 4 33 11 56-14 48-20 58-3v62z"/>
+      <path fill="url(#lake)" d="M0 124h440v76H0z"/>
+      <path fill="#ffead0" d="M248 126h67l-34 2 19 1-30 2 19 2-24 1 16 2 21 1-32 1 17 3-22 1 30 2-20 1 15 2-22 2 25 1-12 3 16 1-29 1 11-3-18-1 13-4-21-2 18-2-9-3 6-1-18-2 22-1-13-3 11-1-13-2 18-1z"/>
+      <path stroke="#ffe5de" stroke-width=".8" d="M218 132h20m-52 4h36m78 6h14m-104 4h36m-34 6h10m14 6h15m51-26h42"/>
+      <path fill="#3d4995" d="M0 83l106-12 45 23 66 29 21 7-68-1 41 9-109-1zM440 63l-61 29-33 23-32 12 47 1-38 6h117z"/>
+      <path fill="#26376d" d="M0 66l101 36 74 9 25 13-44 3 56 20-69 2 68 32 57 19H0zM440 87l-51 21-27 27-50 10 63 1-84 32 149 4z"/>
+      <path fill="#142347" d="M0 87l139 30 61 41 52 23 45 11 74-40 69-26v74H0z"/>
+      <path fill="#fff5dc" d="M247 139v16h-10zM249 143v12h6z"/>
+      <path fill="#26376d" d="M235 156h22l-5 3h-12z"/>
+    </g>
+    <clipPath id="outer"><rect x="-30" width="470" height="200" rx="18"/></clipPath>
+    <clipPath id="crop"><rect x="166" y="32" width="207" height="132"/></clipPath>
+  </defs>
+  <g clip-path="url(#outer)">
+    <use href="#vista"/>
+    <rect width="440" height="200" fill="#142343" opacity=".5"/>
+    <rect width="230" height="200" fill="url(#mist)"/>
+    <use href="#vista" clip-path="url(#crop)"/>
+    <rect x="166" y="32" width="207" height="132" fill="none" stroke="white" stroke-width="1.5"/>
+    <use href="#pin" x="166" y="32"/><use href="#pin" x="373" y="32"/>
+    <use href="#pin" x="166" y="164"/><use href="#pin" x="373" y="164"/>
+    <path d="M366 151l26 15-12 2-5 12z" stroke="#162245" stroke-linejoin="round" stroke-width="2.4" fill="#fff"/>
+    <use href="#spark" x="134" y="72"/><use href="#spark" x="393" y="58"/>
+  </g>
+</svg>
