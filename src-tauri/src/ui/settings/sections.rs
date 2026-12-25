@@ -28,21 +28,22 @@ use super::{
 
 const TEMPLATE_TOKENS: [&str; 5] = ["{date}", "{time}", "{datetime}", "{mode}", "{seq}"];
 
-const REGION_TOOL_FIELDS: [(&str, &str); 14] = [
-    ("arrow", "selection.tool.arrow"),
-    ("rect", "selection.tool.rect"),
-    ("ellipse", "selection.tool.ellipse"),
-    ("highlighter", "selection.tool.highlighter"),
-    ("mosaic", "selection.tool.mosaic"),
-    ("text", "selection.tool.text"),
-    ("number", "selection.tool.number"),
-    ("spotlight", "selection.tool.spotlight"),
-    ("magnifier", "selection.tool.magnifier"),
-    ("bubble", "selection.tool.bubble"),
-    ("sticker", "selection.tool.sticker"),
-    ("erase", "selection.tool.erase"),
-    ("ocr", "selection.action.ocr"),
-    ("qr", "selection.action.qr"),
+const REGION_TOOL_FIELDS: [(&str, &str, &str); 15] = [
+    ("arrow", "arrow", "selection.tool.arrow"),
+    ("rect", "rect", "selection.tool.rect"),
+    ("ellipse", "ellipse", "selection.tool.ellipse"),
+    ("highlighter", "highlighter", "selection.tool.highlighter"),
+    ("mosaic", "mosaic", "selection.tool.mosaic"),
+    ("text", "text", "selection.tool.text"),
+    ("number", "number", "selection.tool.number"),
+    ("spotlight", "spotlight", "selection.tool.spotlight"),
+    ("magnifier", "magnifier", "selection.tool.magnifier"),
+    ("bubble", "bubble", "selection.tool.bubble"),
+    ("sticker", "sticker", "selection.tool.sticker"),
+    ("erase", "erase", "selection.tool.erase"),
+    ("ocr", "ocr", "selection.action.ocr"),
+    ("qr", "qr", "selection.action.qr"),
+    ("quick_save", "down", "selection.action.quick_save"),
 ];
 
 /// 搜索面板需要知道每个分类包含哪些行；与渲染时的判定共用同一组词条。
@@ -108,6 +109,11 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
             ("selection.tool.erase", ""),
             ("selection.action.ocr", ""),
             ("selection.action.qr", ""),
+            ("selection.action.quick_save", ""),
+            (
+                "settings.region_tools.quick_save_dir_label",
+                "settings.region_tools.quick_save_dir_hint",
+            ),
         ],
         Section::Shortcuts => &[
             ("settings.mode.region", "settings.hotkeys.hint"),
@@ -988,15 +994,22 @@ impl SettingsView {
     fn region_tools(&mut self, ui: &mut Ui, filter: &Filter<'_>) {
         let tool_hit = REGION_TOOL_FIELDS
             .iter()
-            .any(|(_, label_key)| filter.row(label_key, ""));
-        if !filter.row("settings.region_tools.title", "settings.region_tools.hint") && !tool_hit {
+            .any(|(_, _, label_key)| filter.row(label_key, ""));
+        let save_dir_hit = filter.row(
+            "settings.region_tools.quick_save_dir_label",
+            "settings.region_tools.quick_save_dir_hint",
+        );
+        if !filter.row("settings.region_tools.title", "settings.region_tools.hint")
+            && !tool_hit
+            && !save_dir_hit
+        {
             return;
         }
         let palette = Palette::from_ui(ui);
         let mut tools = self.settings.region_tools;
         let enabled = REGION_TOOL_FIELDS
             .iter()
-            .filter(|(field, _)| region_tool_get(&tools, field))
+            .filter(|(field, _, _)| region_tool_get(&tools, field))
             .count();
         ui.horizontal(|ui| {
             ui.label(
@@ -1028,18 +1041,64 @@ impl SettingsView {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let fields: Vec<_> = REGION_TOOL_FIELDS
                     .iter()
-                    .filter(|(_, key)| filter.row(key, ""))
+                    .filter(|(_, _, key)| filter.row(key, ""))
                     .collect();
-                let columns = if ui.available_width() >= 552.0 { 7 } else { 5 };
+                let columns = 5;
                 for row in fields.chunks(columns) {
                     ui.columns(columns, |cells| {
-                        for (cell, (field, key)) in cells.iter_mut().zip(row.iter().copied()) {
+                        for (cell, (field, icon, key)) in cells.iter_mut().zip(row.iter().copied())
+                        {
                             let value = region_tool_get(&tools, field);
-                            if design::tile(cell, field, &i18n::t(key), value, false).clicked() {
+                            if design::tile(cell, icon, &i18n::t(key), value, false).clicked() {
                                 region_tool_set(&mut tools, field, !value);
                             }
                         }
                     });
+                }
+                if tools.quick_save && (filter.query.is_empty() || save_dir_hit) {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    let (display_dir, hover_dir, missing) =
+                        format_save_dir_display(&self.settings.export);
+                    labeled_row(
+                        ui,
+                        "region-quick-save-dir",
+                        "settings.region_tools.quick_save_dir_label",
+                        "settings.region_tools.quick_save_dir_hint",
+                        |ui, _label| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if design::action(
+                                    ui,
+                                    "folder",
+                                    &i18n::t("settings.region_tools.quick_save_dir_choose"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    self.commands.push(SettingsCommand::PickExportDirectory);
+                                }
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(i18n::t("settings.export.dir_open"))
+                                                .size(12.5)
+                                                .color(palette.ink),
+                                        )
+                                        .fill(palette.panel)
+                                        .stroke(Stroke::new(1.0, palette.line))
+                                        .corner_radius(7),
+                                    )
+                                    .clicked()
+                                {
+                                    self.commands.push(SettingsCommand::OpenExportDirectory);
+                                }
+                            });
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    render_save_dir_banner(ui, &palette, &display_dir, &hover_dir, missing);
                 }
                 ui.add_space(6.0);
                 let show_reset = !region_tools_at_defaults(&tools);
@@ -1678,6 +1737,158 @@ impl SettingsView {
         let mut slider_dragging = false;
         let mut slider_commit = false;
         let mut non_slider_export_changed = false;
+
+        let show_dir = filter.row("settings.export.dir_label", "settings.export.dir_hint");
+        let show_format = filter.row(
+            "settings.export.format_label",
+            "settings.export.format_hint",
+        );
+        let show_quality = filter.row(
+            "settings.export.quality_label",
+            "settings.export.quality_hint",
+        );
+        if show_dir || show_format || show_quality {
+            design::sheet(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new(i18n::t("settings.export.defaults_title"))
+                        .size(16.0)
+                        .strong()
+                        .variation("wght", 625.0)
+                        .color(palette.ink),
+                );
+                let mut drew = false;
+
+                if show_dir {
+                    drew = true;
+                    let has_configured = export.effective_configured_dir().is_some();
+                    let (display_dir, hover_dir, missing) = format_save_dir_display(&export);
+                    labeled_row(
+                        ui,
+                        "export-default-dir",
+                        "settings.export.dir_label",
+                        "settings.export.dir_hint",
+                        |ui, _label| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if design::action(
+                                    ui,
+                                    "folder",
+                                    &i18n::t("settings.export.dir_choose"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    self.commands.push(SettingsCommand::PickExportDirectory);
+                                }
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(i18n::t("settings.export.dir_open"))
+                                                .size(12.5)
+                                                .color(palette.ink),
+                                        )
+                                        .fill(palette.panel)
+                                        .stroke(Stroke::new(1.0, palette.line))
+                                        .corner_radius(7),
+                                    )
+                                    .clicked()
+                                {
+                                    self.commands.push(SettingsCommand::OpenExportDirectory);
+                                }
+                                if has_configured
+                                    && ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(i18n::t("settings.export.dir_clear"))
+                                                    .size(12.5)
+                                                    .color(palette.muted),
+                                            )
+                                            .fill(palette.panel)
+                                            .stroke(Stroke::new(1.0, palette.line))
+                                            .corner_radius(7),
+                                        )
+                                        .clicked()
+                                {
+                                    export.save_dir = None;
+                                    export.last_dir = None;
+                                }
+                            });
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    render_save_dir_banner(ui, &palette, &display_dir, &hover_dir, missing);
+                }
+
+                if show_format {
+                    if drew {
+                        ui.separator();
+                    }
+                    drew = true;
+                    let mut format = export.last_format;
+                    let options = [
+                        (ExportFormat::Png, ExportFormat::Png.label().to_string()),
+                        (ExportFormat::Jpeg, ExportFormat::Jpeg.label().to_string()),
+                        (ExportFormat::Webp, ExportFormat::Webp.label().to_string()),
+                    ];
+                    labeled_row(
+                        ui,
+                        "export-default-format",
+                        "settings.export.format_label",
+                        "settings.export.format_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "export-default-format-group",
+                                &mut format,
+                                &options,
+                                true,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if format != export.last_format {
+                        export.last_format = format;
+                    }
+                }
+
+                if show_quality {
+                    if drew {
+                        ui.separator();
+                    }
+                    let mut quality = export.quality;
+                    let options = [
+                        (ExportQuality::High, i18n::t("settings.export.quality.high")),
+                        (
+                            ExportQuality::Medium,
+                            i18n::t("settings.export.quality.medium"),
+                        ),
+                        (ExportQuality::Low, i18n::t("settings.export.quality.low")),
+                    ];
+                    labeled_row(
+                        ui,
+                        "export-default-quality",
+                        "settings.export.quality_label",
+                        "settings.export.quality_hint",
+                        |ui, _label| {
+                            radio_group(
+                                ui,
+                                "export-default-quality-group",
+                                &mut quality,
+                                &options,
+                                true,
+                            );
+                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                        },
+                    );
+                    if quality != export.quality {
+                        export.quality = quality;
+                    }
+                }
+            });
+            ui.add_space(12.0);
+        }
 
         let show_apply = filter.row(
             "settings.export.apply_label",
@@ -2684,164 +2895,6 @@ impl SettingsView {
                         } else {
                             error_label(ui, &notice);
                         }
-                    }
-                }
-            });
-            ui.add_space(12.0);
-        }
-
-        let show_dir = filter.row("settings.export.dir_label", "settings.export.dir_hint");
-        let show_format = filter.row(
-            "settings.export.format_label",
-            "settings.export.format_hint",
-        );
-        let show_quality = filter.row(
-            "settings.export.quality_label",
-            "settings.export.quality_hint",
-        );
-        if show_dir || show_format || show_quality {
-            design::sheet(ui).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.label(
-                    RichText::new(i18n::t("settings.export.defaults_title"))
-                        .size(16.0)
-                        .strong()
-                        .variation("wght", 625.0)
-                        .color(palette.ink),
-                );
-                let mut drew = false;
-
-                if show_dir {
-                    drew = true;
-                    let current_dir = export.last_dir.clone();
-                    labeled_row(
-                        ui,
-                        "export-default-dir",
-                        "settings.export.dir_label",
-                        "settings.export.dir_hint",
-                        |ui, _label| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                if design::action(
-                                    ui,
-                                    "folder",
-                                    &i18n::t("settings.export.dir_choose"),
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    self.commands.push(SettingsCommand::PickExportDirectory);
-                                }
-                                if current_dir.is_some()
-                                    && ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new(i18n::t("settings.export.dir_clear"))
-                                                    .size(12.5)
-                                                    .color(palette.muted),
-                                            )
-                                            .fill(palette.panel)
-                                            .stroke(Stroke::new(1.0, palette.line))
-                                            .corner_radius(7),
-                                        )
-                                        .clicked()
-                                {
-                                    export.last_dir = None;
-                                }
-                            });
-                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                        },
-                    );
-                    let display_dir = current_dir
-                        .as_deref()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| i18n::t("settings.export.dir_unset"));
-                    Frame::new()
-                        .fill(palette.panel)
-                        .stroke(Stroke::new(1.0, palette.line))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&display_dir)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(palette.muted),
-                                )
-                                .truncate(),
-                            );
-                            if current_dir.is_some() {
-                                resp.on_hover_text(&display_dir);
-                            }
-                        });
-                }
-
-                if show_format {
-                    if drew {
-                        ui.separator();
-                    }
-                    drew = true;
-                    let mut format = export.last_format;
-                    let options = [
-                        (ExportFormat::Png, ExportFormat::Png.label().to_string()),
-                        (ExportFormat::Jpeg, ExportFormat::Jpeg.label().to_string()),
-                        (ExportFormat::Webp, ExportFormat::Webp.label().to_string()),
-                    ];
-                    labeled_row(
-                        ui,
-                        "export-default-format",
-                        "settings.export.format_label",
-                        "settings.export.format_hint",
-                        |ui, _label| {
-                            radio_group(
-                                ui,
-                                "export-default-format-group",
-                                &mut format,
-                                &options,
-                                true,
-                            );
-                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                        },
-                    );
-                    if format != export.last_format {
-                        export.last_format = format;
-                    }
-                }
-
-                if show_quality {
-                    if drew {
-                        ui.separator();
-                    }
-                    let mut quality = export.quality;
-                    let options = [
-                        (ExportQuality::High, i18n::t("settings.export.quality.high")),
-                        (
-                            ExportQuality::Medium,
-                            i18n::t("settings.export.quality.medium"),
-                        ),
-                        (ExportQuality::Low, i18n::t("settings.export.quality.low")),
-                    ];
-                    labeled_row(
-                        ui,
-                        "export-default-quality",
-                        "settings.export.quality_label",
-                        "settings.export.quality_hint",
-                        |ui, _label| {
-                            radio_group(
-                                ui,
-                                "export-default-quality-group",
-                                &mut quality,
-                                &options,
-                                true,
-                            );
-                            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-                        },
-                    );
-                    if quality != export.quality {
-                        export.quality = quality;
                     }
                 }
             });
@@ -4425,6 +4478,77 @@ fn appearance_live_preview(ui: &mut Ui, mode: ThemeMode, accent: Accent) {
     }
 }
 
+fn format_save_dir_display(export: &crate::settings::ExportSettings) -> (String, String, bool) {
+    if let Some(dir) = export.configured_save_dir() {
+        let missing = !std::path::Path::new(dir).is_dir();
+        return (dir.to_owned(), dir.to_owned(), missing);
+    }
+    if let Some(last) = export
+        .last_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        let missing = !std::path::Path::new(last).is_dir();
+        return (
+            i18n::tp("settings.export.dir_last_prefix", &[("path", last)]),
+            last.to_owned(),
+            missing,
+        );
+    }
+    let fallback = crate::export::default_save_dir_preview()
+        .display()
+        .to_string();
+    (
+        i18n::tp("settings.export.dir_default_prefix", &[("path", &fallback)]),
+        fallback,
+        false,
+    )
+}
+
+fn render_save_dir_banner(
+    ui: &mut Ui,
+    palette: &Palette,
+    display_dir: &str,
+    hover_dir: &str,
+    missing: bool,
+) {
+    Frame::new()
+        .fill(palette.panel)
+        .stroke(Stroke::new(
+            1.0,
+            if missing {
+                palette.danger.gamma_multiply(0.55)
+            } else {
+                palette.line
+            },
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if missing {
+                    design::status_badge(
+                        ui,
+                        &i18n::t("settings.export.dir_missing"),
+                        BadgeTone::Warning,
+                    );
+                }
+                let resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(display_dir)
+                            .monospace()
+                            .size(12.0)
+                            .color(palette.muted),
+                    )
+                    .truncate(),
+                );
+                resp.on_hover_text(hover_dir);
+            });
+        });
+}
+
 fn region_tool_get(tools: &RegionTools, field: &str) -> bool {
     match field {
         "arrow" => tools.arrow,
@@ -4441,6 +4565,7 @@ fn region_tool_get(tools: &RegionTools, field: &str) -> bool {
         "erase" => tools.erase,
         "ocr" => tools.ocr,
         "qr" => tools.qr,
+        "quick_save" => tools.quick_save,
         _ => false,
     }
 }
@@ -4461,6 +4586,7 @@ fn region_tool_set(tools: &mut RegionTools, field: &str, value: bool) {
         "erase" => tools.erase = value,
         "ocr" => tools.ocr = value,
         "qr" => tools.qr = value,
+        "quick_save" => tools.quick_save = value,
         _ => {}
     }
 }
@@ -4469,7 +4595,7 @@ fn region_tools_at_defaults(tools: &RegionTools) -> bool {
     let defaults = RegionTools::default();
     REGION_TOOL_FIELDS
         .iter()
-        .all(|(field, _)| region_tool_get(tools, field) == region_tool_get(&defaults, field))
+        .all(|(field, _, _)| region_tool_get(tools, field) == region_tool_get(&defaults, field))
 }
 
 /// 与 legacy `settings/index.ts` 相同的顺序：非法字符、保留名、首尾空白、超长。

@@ -1188,8 +1188,20 @@
     "en": "Auto"
   },
   "settings.region_tools.hint": {
-    "zh-CN": "选择截图时显示的工具。直线在箭头工具中，模糊在马赛克工具中。",
-    "en": "Choose tools for the selection toolbar. Find Line under Arrow and Blur under Mosaic."
+    "zh-CN": "选择截图时显示的工具与动作。直线在箭头工具中，模糊在马赛克工具中。",
+    "en": "Choose tools and actions for the selection toolbar. Find Line under Arrow and Blur under Mosaic."
+  },
+  "settings.region_tools.quick_save_dir_label": {
+    "zh-CN": "快速保存位置",
+    "en": "Quick save location"
+  },
+  "settings.region_tools.quick_save_dir_hint": {
+    "zh-CN": "选区快速保存与默认导出的目标目录。",
+    "en": "Target folder for selection Quick Save and default exports."
+  },
+  "settings.region_tools.quick_save_dir_choose": {
+    "zh-CN": "设置位置",
+    "en": "Set location"
   },
   "notice.history_applied": {
     "zh-CN": "历史记录设置已应用",
@@ -4408,16 +4420,20 @@
     "en": "Default export settings"
   },
   "settings.export.dir_label": {
-    "zh-CN": "默认保存目录",
-    "en": "Default save folder"
+    "zh-CN": "保存位置",
+    "en": "Save location"
   },
   "settings.export.dir_hint": {
-    "zh-CN": "保存预览、历史与贴图时的默认起始目录。",
-    "en": "Initial folder when saving captures from preview, history, or pins."
+    "zh-CN": "用于快速保存、截后自动保存，以及保存截图、贴图、历史与录屏时的默认目录。",
+    "en": "Used for Quick Save, auto-save, and as the default folder when saving captures, pins, history, and recordings."
   },
   "settings.export.dir_choose": {
     "zh-CN": "选择目录",
     "en": "Choose folder"
+  },
+  "settings.export.dir_open": {
+    "zh-CN": "打开目录",
+    "en": "Open folder"
   },
   "settings.export.dir_clear": {
     "zh-CN": "清除",
@@ -4427,9 +4443,21 @@
     "zh-CN": "未设置（保存时选择）",
     "en": "Not set (ask on save)"
   },
+  "settings.export.dir_default_prefix": {
+    "zh-CN": "系统默认 · {path}",
+    "en": "System default · {path}"
+  },
+  "settings.export.dir_last_prefix": {
+    "zh-CN": "跟随上次保存 · {path}",
+    "en": "Last saved · {path}"
+  },
+  "settings.export.dir_missing": {
+    "zh-CN": "目录不存在",
+    "en": "Folder not found"
+  },
   "settings.export.dir_dialog_title": {
-    "zh-CN": "选择默认保存目录",
-    "en": "Choose default save folder"
+    "zh-CN": "选择保存位置",
+    "en": "Choose save location"
   },
   "settings.export.format_label": {
     "zh-CN": "默认导出格式",

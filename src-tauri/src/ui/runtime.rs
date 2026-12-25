@@ -4089,7 +4089,11 @@ impl NativeApp {
                     .settings
                     .export
                     .existing_directory()
-                    .map(std::path::Path::to_path_buf);
+                    .map(std::path::Path::to_path_buf)
+                    .or_else(|| {
+                        let fallback = crate::export::default_save_dir_preview();
+                        fallback.is_dir().then_some(fallback)
+                    });
                 let slot = Arc::clone(&self.picked_export_dir);
                 let proxy = self.proxy.clone();
                 crate::host::spawn(async move {
@@ -4108,6 +4112,29 @@ impl NativeApp {
                         }
                     }
                 });
+            }
+            SettingsCommand::OpenExportDirectory => {
+                match crate::export::resolve_quick_save_dir(&self.settings.export)
+                    .and_then(|dir| crate::ui::settings::open_directory(&dir))
+                {
+                    Ok(()) => {}
+                    Err(message) => {
+                        if let Some(view) = self
+                            .views
+                            .get_mut(&WindowKey::Settings)
+                            .and_then(WindowView::settings)
+                        {
+                            view.set_error(message.clone());
+                        }
+                        self.show_toast_payload(
+                            event_loop,
+                            super::toast::ToastPayload::new(
+                                message,
+                                super::toast::ToastTone::Danger,
+                            ),
+                        );
+                    }
+                }
             }
             SettingsCommand::PickBeautifyImage => {
                 let slot = Arc::clone(&self.picked_beautify_image);
@@ -5783,15 +5810,11 @@ impl NativeApp {
         crate::host::spawn(async move {
             let result = match crate::host::spawn_blocking(move || {
                 let outcome = crate::export::quick_save_frame(frame, &export, None, false)?;
-                let last_dir = outcome
-                    .path
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned());
                 Ok(Some(PinSaveOutcome {
                     name: outcome.name,
                     path: outcome.path,
                     format: outcome.format,
-                    last_dir,
+                    last_dir: None,
                 }))
             })
             .await
@@ -6271,7 +6294,7 @@ impl NativeApp {
             .and_then(|mut guard| guard.take());
         if let Some(dir) = picked {
             let mut next = self.settings.clone();
-            next.export.last_dir = Some(dir);
+            next.export.save_dir = Some(dir);
             self.apply_settings(next, true);
         }
         let picked_bg = self

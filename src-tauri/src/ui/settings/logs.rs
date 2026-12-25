@@ -26,6 +26,17 @@ pub fn open_log_directory() -> Result<(), String> {
     open_path(&dir)
 }
 
+/// 用系统文件管理器打开指定目录（要求目录已存在）。
+pub fn open_directory(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(crate::i18n::tp(
+            "error.capture.quick_save_dir_missing",
+            &[("path", &dir.display().to_string())],
+        ));
+    }
+    open_path(dir)
+}
+
 /// 用系统默认浏览器打开一个 https 地址；只接受 http(s)，避免把任意字符串
 /// 交给 shell。
 pub fn open_url(url: &str) -> Result<(), String> {

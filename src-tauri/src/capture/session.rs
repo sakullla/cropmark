@@ -1128,6 +1128,7 @@ async fn capture_region_native_with(
         flags.tools = region_tools_from_settings(region_tools);
         flags.ocr_entry = region_tools.ocr;
         flags.qr_entry = region_tools.qr;
+        flags.toolbar_quick_save = flags.toolbar_save && region_tools.quick_save;
         // 贴图固定出现(录屏/长截图壳自己关掉 toolbar_pin)。直线跟随箭头,模糊跟随马赛克。
         if flags.toolbar_pin {
             flags.pin_entry = true;
@@ -1957,6 +1958,7 @@ fn recording_selection_flags(
             pin_entry: false,
             toolbar_copy: false,
             toolbar_save: false,
+            toolbar_quick_save: false,
             toolbar_pin: false,
             ..super::selection::FeatureFlags::default()
         },
@@ -1967,6 +1969,7 @@ fn recording_selection_flags(
             pin_entry: false,
             toolbar_copy: false,
             toolbar_save: false,
+            toolbar_quick_save: false,
             toolbar_pin: false,
             ..super::selection::FeatureFlags::default()
         },

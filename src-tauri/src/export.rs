@@ -207,16 +207,11 @@ pub struct QuickSaveOutcome {
 }
 
 /// 确定一键快存的目标目录：
-/// - 若用户显式配置了 `export.last_dir`，要求该目录必须真实存在，否则返回明确错误
-///   （不静默改写到未知位置，调用方可提示切换目录或退回另存为）。
-/// - 未配置默认目录时回退到系统图片目录（缺省回退桌面或应用数据目录下的 `captures`）。
+/// - 优先使用用户显式配置的 `export.save_dir`，其次回退到记忆目录 `export.last_dir`；
+///   若已配置但目录不存在，返回明确错误（不静默改写到未知位置）。
+/// - 均未配置时回退到系统图片目录（缺省回退桌面或应用数据目录下的 `captures`）。
 pub fn resolve_quick_save_dir(export: &crate::settings::ExportSettings) -> Result<PathBuf, String> {
-    if let Some(configured) = export
-        .last_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|dir| !dir.is_empty())
-    {
+    if let Some(configured) = export.effective_configured_dir() {
         let dir = PathBuf::from(configured);
         if dir.is_dir() {
             return Ok(dir);
@@ -229,7 +224,8 @@ pub fn resolve_quick_save_dir(export: &crate::settings::ExportSettings) -> Resul
     default_quick_save_dir()
 }
 
-fn default_quick_save_dir() -> Result<PathBuf, String> {
+/// 预览系统默认的保存目录（只读，不创建目录），供设置页展示当前实际回退路径。
+pub fn default_save_dir_preview() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
@@ -237,15 +233,22 @@ fn default_quick_save_dir() -> Result<PathBuf, String> {
     {
         for candidate in [home.join("Pictures"), home.join("Desktop")] {
             if candidate.is_dir() {
-                return Ok(candidate);
+                return candidate;
             }
         }
     }
-    let fallback = crate::context::get()
+    crate::context::get()
         .map(|ctx| ctx.paths.data_dir.join("captures"))
-        .unwrap_or_else(|| crate::paths::AppPaths::platform().data_dir.join("captures"));
-    std::fs::create_dir_all(&fallback).map_err(|error| save_error(&fallback, &error))?;
-    Ok(fallback)
+        .unwrap_or_else(|| crate::paths::AppPaths::platform().data_dir.join("captures"))
+}
+
+fn default_quick_save_dir() -> Result<PathBuf, String> {
+    let candidate = default_save_dir_preview();
+    if candidate.is_dir() {
+        return Ok(candidate);
+    }
+    std::fs::create_dir_all(&candidate).map_err(|error| save_error(&candidate, &error))?;
+    Ok(candidate)
 }
 
 /// 一键快存（R2）：按默认目录 + 格式/质量 + 文件名模板自动避重名静默写盘，不弹出保存框。
@@ -680,6 +683,42 @@ mod tests {
         };
         let err = quick_save_frame(solid(4, 4, [0, 0, 0, 255]), &export, None, false).unwrap_err();
         assert!(!err.trim().is_empty());
+    }
+
+    #[test]
+    fn quick_save_prefers_explicit_save_dir_over_last_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "cropmark-quicksave-pref-{}",
+            std::process::id()
+        ));
+        let fixed = root.join("fixed");
+        let last = root.join("last");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&fixed).unwrap();
+        std::fs::create_dir_all(&last).unwrap();
+
+        let export = crate::settings::ExportSettings {
+            save_dir: Some(fixed.to_string_lossy().into_owned()),
+            last_dir: Some(last.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let outcome = quick_save_frame(solid(8, 8, [12, 34, 56, 255]), &export, None, false)
+            .expect("quick save should write to explicit save_dir");
+        assert_eq!(outcome.path.parent(), Some(fixed.as_path()));
+        assert!(outcome.path.is_file());
+        assert_eq!(std::fs::read_dir(&last).unwrap().count(), 0);
+
+        let missing = root.join("missing");
+        let broken = crate::settings::ExportSettings {
+            save_dir: Some(missing.to_string_lossy().into_owned()),
+            last_dir: Some(last.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert!(
+            resolve_quick_save_dir(&broken).is_err(),
+            "missing explicit save_dir must error instead of silently falling back to last_dir"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

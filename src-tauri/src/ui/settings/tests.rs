@@ -674,7 +674,21 @@ fn about_update_card_verifying_installing_failed_and_relaunch_notice_render_acce
 
 #[test]
 fn export_section_renders_live_beautify_preview_and_template_example() {
-    let mut harness = harness();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(960.0, 1500.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = settings_ui(ui, &mut state.view);
+                if !outcome.is_empty() {
+                    state.outcomes.push(outcome);
+                }
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        );
     harness.state_mut().view.section = Section::Export;
     harness.state_mut().view.settings.export.apply_beautify = true;
     harness.state_mut().view.settings.export.use_filename_template = true;
@@ -902,7 +916,7 @@ fn about_quit_and_region_tools_hint_do_not_overlap_right_buttons_when_narrow() {
 #[test]
 fn clicking_filename_template_token_chip_persists_template_immediately() {
     let mut harness = Harness::builder()
-        .with_size(egui::vec2(960.0, 1200.0))
+        .with_size(egui::vec2(960.0, 1600.0))
         .with_context_setup(|context| context.set_fonts(test_fonts()))
         .build_ui_state(
             |ui, state: &mut TestState| {
@@ -1150,19 +1164,25 @@ fn export_defaults_directory_format_and_quality_controls_work() {
             },
         );
     harness.state_mut().view.section = Section::Export;
-    harness.state_mut().view.settings.export.last_dir = Some("C:/Captures".into());
+    harness.state_mut().view.settings.export.save_dir = Some("C:/Captures".into());
+    harness.state_mut().view.settings.export.last_dir = Some("C:/LastSaved".into());
     harness.run();
 
     harness
         .get_by_label(&i18n::t("settings.export.dir_choose"))
         .click();
+    harness
+        .get_by_label(&i18n::t("settings.export.dir_open"))
+        .click();
     harness.run();
     assert!(all_commands(harness.state()).contains(&SettingsCommand::PickExportDirectory));
+    assert!(all_commands(harness.state()).contains(&SettingsCommand::OpenExportDirectory));
 
     harness
         .get_by_label(&i18n::t("settings.export.dir_clear"))
         .click();
     harness.run();
+    assert!(harness.state().view.settings.export.save_dir.is_none());
     assert!(harness.state().view.settings.export.last_dir.is_none());
 
     harness.get_by_label("WebP").click();
@@ -1340,4 +1360,49 @@ fn history_storage_governance_and_config_backup_reset_emit_commands() {
     assert!(cmds.contains(&SettingsCommand::ExportSettings));
     assert!(cmds.contains(&SettingsCommand::ImportSettings));
     assert!(cmds.contains(&SettingsCommand::ResetDefaults));
+}
+
+#[test]
+fn region_tools_can_toggle_quick_save_and_configure_save_location() {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(960.0, 1600.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = settings_ui(ui, &mut state.view);
+                if !outcome.is_empty() {
+                    state.outcomes.push(outcome);
+                }
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        );
+    harness.state_mut().view.section = Section::Capture;
+    harness.run();
+
+    assert!(harness.state().view.settings.region_tools.quick_save);
+    harness
+        .get_by_label(&i18n::t("settings.region_tools.quick_save_dir_choose"))
+        .click();
+    harness
+        .get_by_label(&i18n::t("settings.export.dir_open"))
+        .click();
+    harness.run();
+    let cmds = all_commands(harness.state());
+    assert!(cmds.contains(&SettingsCommand::PickExportDirectory));
+    assert!(cmds.contains(&SettingsCommand::OpenExportDirectory));
+
+    // 在选区工具中关闭「快速保存」并持久化。
+    harness
+        .get_by_label(&i18n::t("selection.action.quick_save"))
+        .click();
+    harness.run();
+    let saved = last_save(harness.state()).expect("toggling quick_save should save");
+    assert!(!saved.region_tools.quick_save);
+    assert!(harness
+        .query_by_label(&i18n::t("settings.region_tools.quick_save_dir_choose"))
+        .is_none());
+    harness.check_accessibility();
 }

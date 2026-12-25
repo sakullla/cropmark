@@ -564,7 +564,9 @@ fn capture_actions(flags: FeatureFlags) -> Vec<SelectionAction> {
     }
     if flags.toolbar_save {
         actions.push(SelectionAction::Save);
-        actions.push(SelectionAction::QuickSave);
+        if flags.toolbar_quick_save {
+            actions.push(SelectionAction::QuickSave);
+        }
     }
     if flags.toolbar_pin && flags.pin_entry {
         actions.push(SelectionAction::Pin);
@@ -611,7 +613,9 @@ pub fn toolbar_buttons(flags: FeatureFlags, text_input: bool) -> Vec<SelectionAc
     }
     if flags.toolbar_save {
         buttons.push(SelectionAction::Save);
-        buttons.push(SelectionAction::QuickSave);
+        if flags.toolbar_quick_save {
+            buttons.push(SelectionAction::QuickSave);
+        }
     }
     if flags.toolbar_copy {
         buttons.push(SelectionAction::Copy);
@@ -5813,7 +5817,9 @@ pub fn window_action_bar(
     }
     if flags.toolbar_save {
         kinds.push(WindowBarButton::Save);
-        kinds.push(WindowBarButton::QuickSave);
+        if flags.toolbar_quick_save {
+            kinds.push(WindowBarButton::QuickSave);
+        }
     }
     if flags.toolbar_pin && flags.pin_entry {
         kinds.push(WindowBarButton::Pin);

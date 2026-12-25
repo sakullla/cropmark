@@ -232,13 +232,17 @@ impl ExportQuality {
     }
 }
 
-/// 导出记忆(R3/R11/R9):上次格式、目录、质量档位,以及美化参数、是否套用
-/// 美化与文件名模板、是否套用模板。后两项是配置精简后保留的普通选项,
+/// 导出记忆(R3/R11/R9):上次格式、固定保存位置、上次保存目录、质量档位,以及美化参数、
+/// 是否套用美化与文件名模板、是否套用模板。后两项是配置精简后保留的普通选项,
 /// 默认值与精简前的同名开关一致(都默认关闭)。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ExportSettings {
     pub last_format: ExportFormat,
+    /// 用户显式设置的保存位置：优先用于快速保存、截后自动保存以及保存对话框默认目录，
+    /// 不会被单次「另存为」操作覆盖。
+    #[serde(default)]
+    pub save_dir: Option<String>,
     pub last_dir: Option<String>,
     pub quality: ExportQuality,
     #[serde(default)]
@@ -261,6 +265,7 @@ impl Default for ExportSettings {
     fn default() -> Self {
         Self {
             last_format: ExportFormat::Png,
+            save_dir: None,
             last_dir: None,
             quality: ExportQuality::High,
             beautify: BeautifyOptions::default(),
@@ -279,6 +284,10 @@ impl ExportSettings {
     pub fn sanitized(self) -> Self {
         Self {
             last_format: self.last_format,
+            save_dir: self
+                .save_dir
+                .map(|dir| dir.trim().to_string())
+                .filter(|dir| !dir.is_empty()),
             last_dir: self.last_dir.filter(|dir| !dir.trim().is_empty()),
             quality: self.quality,
             beautify: self.beautify.sanitized(),
@@ -287,8 +296,32 @@ impl ExportSettings {
         }
     }
 
-    /// 对话框起始目录:目录已不存在时忽略记忆,避免弹窗定位失败。
+    /// 用户显式配置的保存位置（去首尾空白且非空）。
+    pub fn configured_save_dir(&self) -> Option<&str> {
+        self.save_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+    }
+
+    /// 当前生效的自定义或记忆保存目录：优先显式配置的 `save_dir`，其次 `last_dir`。
+    pub fn effective_configured_dir(&self) -> Option<&str> {
+        self.configured_save_dir().or_else(|| {
+            self.last_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+        })
+    }
+
+    /// 对话框起始目录:优先显式保存位置,其次上次目录;目录已不存在时忽略,避免弹窗定位失败。
     pub fn existing_directory(&self) -> Option<&std::path::Path> {
+        if let Some(dir) = self.configured_save_dir() {
+            let path = std::path::Path::new(dir);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
         let dir = self.last_dir.as_deref()?;
         let path = std::path::Path::new(dir);
         path.is_dir().then_some(path)
@@ -739,6 +772,9 @@ pub struct RegionTools {
     pub ocr: bool,
     /// 菜单里的识别二维码。
     pub qr: bool,
+    /// 选区工具栏与菜单里的一键快速保存。
+    #[serde(default = "default_true")]
+    pub quick_save: bool,
 }
 
 impl Default for RegionTools {
@@ -758,6 +794,7 @@ impl Default for RegionTools {
             erase: true,
             ocr: true,
             qr: true,
+            quick_save: true,
         }
     }
 }
@@ -779,6 +816,7 @@ fn v1_default_region_tools() -> RegionTools {
         erase: false,
         ocr: true,
         qr: false,
+        quick_save: true,
     }
 }
 
@@ -799,6 +837,7 @@ fn legacy_region_tools() -> RegionTools {
         erase: true,
         ocr: true,
         qr: true,
+        quick_save: true,
     }
 }
 
@@ -819,6 +858,7 @@ impl RegionTools {
             && self.erase
             && self.ocr
             && self.qr
+            && self.quick_save
     }
 
     /// 修订 1 的未改动默认集合（忽略已废弃的 line/blur/pin 字段）。
@@ -838,6 +878,7 @@ impl RegionTools {
             && self.erase == v1.erase
             && self.ocr == v1.ocr
             && self.qr == v1.qr
+            && self.quick_save == v1.quick_save
     }
 }
 
@@ -997,6 +1038,7 @@ mod tests {
             },
             export: ExportSettings {
                 last_format: ExportFormat::Jpeg,
+                save_dir: Some("D:/Cropmark".into()),
                 last_dir: Some("C:/shots".into()),
                 quality: ExportQuality::Low,
                 beautify: BeautifyOptions {
@@ -1539,6 +1581,7 @@ mod tests {
     fn export_sanitize_drops_blank_directory() {
         let blank = ExportSettings {
             last_format: ExportFormat::Webp,
+            save_dir: Some("  \t  ".into()),
             last_dir: Some("   ".into()),
             quality: ExportQuality::Medium,
             beautify: BeautifyOptions {
@@ -1555,6 +1598,7 @@ mod tests {
             auto_copy: false,
         }
         .sanitized();
+        assert_eq!(blank.save_dir, None);
         assert_eq!(blank.last_dir, None);
         assert_eq!(blank.last_format, ExportFormat::Webp);
         assert_eq!(blank.quality, ExportQuality::Medium);
@@ -1623,6 +1667,34 @@ mod tests {
         };
         assert!(missing.existing_directory().is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_save_dir_takes_precedence_over_last_dir_and_sanitizes() {
+        let root = std::env::temp_dir().join(format!("cropmark-save-dir-{}", std::process::id()));
+        let fixed = root.join("fixed");
+        let last = root.join("last");
+        fs::create_dir_all(&fixed).unwrap();
+        fs::create_dir_all(&last).unwrap();
+
+        let export = ExportSettings {
+            save_dir: Some(format!("  {}  ", fixed.display())),
+            last_dir: Some(last.to_string_lossy().into_owned()),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(export.configured_save_dir(), Some(fixed.to_string_lossy().as_ref()));
+        assert_eq!(export.existing_directory(), Some(fixed.as_path()));
+
+        let legacy_json = r#"{"regionTools":{"arrow":true,"ocr":true,"qr":false}}"#;
+        let parsed: StoredSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.region_tools.quick_save);
+
+        let off_json = r#"{"regionTools":{"quickSave":false}}"#;
+        let parsed_off: StoredSettings = serde_json::from_str(off_json).unwrap();
+        assert!(!parsed_off.region_tools.quick_save);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1912,6 +1984,7 @@ mod tests {
             erase: true,
             ocr: true,
             qr: true,
+            quick_save: true,
         }
     }
 

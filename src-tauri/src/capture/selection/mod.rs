@@ -605,6 +605,8 @@ pub struct FeatureFlags {
     pub magnifier: bool,
     pub toolbar_copy: bool,
     pub toolbar_save: bool,
+    /// 选区工具栏/窗口栏/右键菜单里的一键快速保存入口。
+    pub toolbar_quick_save: bool,
     pub toolbar_pin: bool,
     pub cursor_hints: bool,
     /// R21:选区即时标注;关闭后选区不出现标注工具,`标注` 动作仍进预览编辑器。
@@ -653,6 +655,7 @@ impl Default for FeatureFlags {
             magnifier: true,
             toolbar_copy: true,
             toolbar_save: true,
+            toolbar_quick_save: true,
             toolbar_pin: true,
             cursor_hints: true,
             inline_annotation: true,
@@ -2669,7 +2672,7 @@ impl SelectionEngine {
                 match button {
                     WindowBarButton::Copy => self.finish_window_action(locked_idx, WindowExit::Copy),
                     WindowBarButton::Save => {
-                        let exit = if self.modifiers.shift {
+                        let exit = if self.modifiers.shift && self.flags.toolbar_quick_save {
                             WindowExit::QuickSave
                         } else {
                             WindowExit::Save
@@ -2677,7 +2680,11 @@ impl SelectionEngine {
                         self.finish_window_action(locked_idx, exit)
                     }
                     WindowBarButton::QuickSave => {
-                        self.finish_window_action(locked_idx, WindowExit::QuickSave)
+                        if self.flags.toolbar_quick_save {
+                            self.finish_window_action(locked_idx, WindowExit::QuickSave)
+                        } else {
+                            EngineOutcome::Redraw
+                        }
                     }
                     WindowBarButton::Pin => self.finish_window_action(locked_idx, WindowExit::Pin),
                     WindowBarButton::Preview => {
@@ -2931,6 +2938,9 @@ impl SelectionEngine {
                         .unwrap_or(EngineOutcome::Redraw);
                 }
                 LogicalKey::SaveAction => {
+                    if !self.flags.toolbar_save || (shift && !self.flags.toolbar_quick_save) {
+                        return EngineOutcome::Redraw;
+                    }
                     let exit = if shift {
                         WindowExit::QuickSave
                     } else {
@@ -2955,14 +2965,20 @@ impl SelectionEngine {
                 }
                 LogicalKey::Enter => self.finish_window_action(locked_idx, WindowExit::Preview),
                 LogicalKey::CopyAction => self.finish_window_action(locked_idx, WindowExit::Copy),
-                LogicalKey::SaveAction => self.finish_window_action(
-                    locked_idx,
-                    if shift {
-                        WindowExit::QuickSave
+                LogicalKey::SaveAction => {
+                    if !self.flags.toolbar_save || (shift && !self.flags.toolbar_quick_save) {
+                        EngineOutcome::Redraw
                     } else {
-                        WindowExit::Save
-                    },
-                ),
+                        self.finish_window_action(
+                            locked_idx,
+                            if shift {
+                                WindowExit::QuickSave
+                            } else {
+                                WindowExit::Save
+                            },
+                        )
+                    }
+                }
                 LogicalKey::Mode(ToolMode::Pen) => {
                     self.finish_window_action(locked_idx, WindowExit::Pin)
                 }
@@ -2983,19 +2999,24 @@ impl SelectionEngine {
                     .workspace_hovered
                     .map(|idx| self.finish_window_action(idx, WindowExit::Copy))
                     .unwrap_or(EngineOutcome::Redraw),
-                LogicalKey::SaveAction => self
-                    .workspace_hovered
-                    .map(|idx| {
-                        self.finish_window_action(
-                            idx,
-                            if shift {
-                                WindowExit::QuickSave
-                            } else {
-                                WindowExit::Save
-                            },
-                        )
-                    })
-                    .unwrap_or(EngineOutcome::Redraw),
+                LogicalKey::SaveAction => {
+                    if !self.flags.toolbar_save || (shift && !self.flags.toolbar_quick_save) {
+                        EngineOutcome::Redraw
+                    } else {
+                        self.workspace_hovered
+                            .map(|idx| {
+                                self.finish_window_action(
+                                    idx,
+                                    if shift {
+                                        WindowExit::QuickSave
+                                    } else {
+                                        WindowExit::Save
+                                    },
+                                )
+                            })
+                            .unwrap_or(EngineOutcome::Redraw)
+                    }
+                }
                 LogicalKey::Mode(ToolMode::Pen) => self
                     .workspace_hovered
                     .map(|idx| self.finish_window_action(idx, WindowExit::Pin))
@@ -3446,7 +3467,10 @@ impl SelectionEngine {
                         EngineOutcome::Cancelled
                     } else if let Some(outcome) = self.recording_confirm_outcome(action) {
                         outcome
-                    } else if action == SelectionAction::Save && self.modifiers.shift {
+                    } else if action == SelectionAction::Save
+                        && self.modifiers.shift
+                        && self.flags.toolbar_quick_save
+                    {
                         EngineOutcome::Action(SelectionAction::QuickSave)
                     } else {
                         EngineOutcome::Action(action)
@@ -3560,7 +3584,11 @@ impl SelectionEngine {
                     && self.flags.toolbar_save
                 {
                     if shift {
-                        EngineOutcome::Action(SelectionAction::QuickSave)
+                        if self.flags.toolbar_quick_save {
+                            EngineOutcome::Action(SelectionAction::QuickSave)
+                        } else {
+                            EngineOutcome::Redraw
+                        }
                     } else {
                         EngineOutcome::Action(SelectionAction::Save)
                     }
@@ -9500,6 +9528,111 @@ mod tests {
         assert_eq!(
             win_engine.take_window_action().unwrap().exit,
             WindowExit::QuickSave
+        );
+    }
+
+    #[test]
+    fn disabling_toolbar_quick_save_hides_button_and_blocks_shortcut_while_keeping_save() {
+        let flags = FeatureFlags {
+            toolbar_quick_save: false,
+            ..FeatureFlags::default()
+        };
+        let mut engine = SelectionEngine::new(960, 600, flags);
+        drag_selection(&mut engine, (120, 100), (420, 300));
+
+        let toolbar = engine.unified_toolbar().expect("toolbar");
+        assert!(
+            !toolbar
+                .buttons
+                .iter()
+                .any(|(action, _)| *action == SelectionAction::QuickSave),
+            "toolbar should hide QuickSave when toolbar_quick_save is false"
+        );
+        assert!(
+            !toolbar.menu.contains(&SelectionAction::QuickSave),
+            "more menu should not include QuickSave when toolbar_quick_save is false"
+        );
+        assert!(
+            !engine
+                .current_menu_items()
+                .contains(&SelectionAction::QuickSave),
+            "context menu should not include QuickSave when toolbar_quick_save is false"
+        );
+        // Ctrl+Shift+S is disabled when quick save is turned off, while Ctrl+S still saves.
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::SaveAction,
+                shift: true,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(
+            engine.handle_event(InputEvent::Key {
+                key: LogicalKey::SaveAction,
+                shift: false,
+            }),
+            EngineOutcome::Action(SelectionAction::Save)
+        );
+
+        // Shift+clicking Save degrades to Save when quick save is disabled.
+        let save_rect = toolbar
+            .buttons
+            .iter()
+            .find(|(action, _)| *action == SelectionAction::Save)
+            .map(|(_, rect)| *rect)
+            .expect("Save button should remain visible");
+        let (sx, sy) = save_rect.center();
+        engine.handle_event(InputEvent::ModifiersChanged {
+            shift: true,
+            ctrl: false,
+            alt: false,
+        });
+        assert_eq!(
+            engine.handle_event(InputEvent::LeftDown { x: sx, y: sy }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(
+            engine.handle_event(InputEvent::LeftUp { x: sx, y: sy }),
+            EngineOutcome::Action(SelectionAction::Save)
+        );
+
+        // Window mode also hides QuickSave and ignores Ctrl+Shift+S while keeping Ctrl+S.
+        let mut win_engine = SelectionEngine::new(640, 420, flags).with_workspace(WorkspaceRequest {
+            mode: WorkspaceMode::Window,
+            windows: vec![WorkspaceWindow {
+                id: "w1".into(),
+                app_name: "App".into(),
+                title: "Main".into(),
+                monitor_id: "m1".into(),
+                monitor_label: "Display 1".into(),
+                raw_width: 240,
+                raw_height: 160,
+                rect: Some(PhysicalRect {
+                    x: 40,
+                    y: 40,
+                    width: 240,
+                    height: 160,
+                }),
+            }],
+        });
+        win_engine.handle_event(InputEvent::PointerMove { x: 100, y: 100 });
+        assert_eq!(
+            win_engine.handle_event(InputEvent::Key {
+                key: LogicalKey::SaveAction,
+                shift: true,
+            }),
+            EngineOutcome::Redraw
+        );
+        assert_eq!(
+            win_engine.handle_event(InputEvent::Key {
+                key: LogicalKey::SaveAction,
+                shift: false,
+            }),
+            EngineOutcome::WindowSelected(0)
+        );
+        assert_eq!(
+            win_engine.take_window_action().unwrap().exit,
+            WindowExit::Save
         );
     }
 }

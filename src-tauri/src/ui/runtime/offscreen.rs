@@ -358,6 +358,7 @@ fn region_sample(
         tools: crate::capture::session::region_tools_from_settings(settings.region_tools),
         ocr_entry: settings.region_tools.ocr,
         qr_entry: settings.region_tools.qr,
+        toolbar_quick_save: settings.region_tools.quick_save,
         long_capture: label == "region-menu",
         recording: label == "region-menu",
         ..Default::default()

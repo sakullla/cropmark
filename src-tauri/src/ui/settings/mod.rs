@@ -19,7 +19,7 @@ use crate::settings::StoredSettings;
 use crate::ui::design::{self, BadgeTone};
 use crate::ui::theme::Palette;
 
-pub use logs::{log_display, open_log_directory, open_url};
+pub use logs::{log_display, open_directory, open_log_directory, open_url};
 
 pub(crate) use sections::row_keys;
 
@@ -218,6 +218,8 @@ pub enum SettingsCommand {
     ResetDefaults,
     /// R8: 异步弹出系统文件夹选择器设置默认导出目录。
     PickExportDirectory,
+    /// 打开当前生效的导出/快速保存目录。
+    OpenExportDirectory,
     /// R4: 异步弹出系统文件选择器挑选默认美化背景图片。
     PickBeautifyImage,
     Open(crate::ui::window::WindowKey),
