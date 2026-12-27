@@ -24,6 +24,18 @@ pub use cropmark_core::record::{
 /// NeuQuant 量化速度(1 最慢最好、30 最快);录制按实时性优先取中间偏快。
 const GIF_SPEED: i32 = 10;
 
+/// 按脏矩形像素规模自适应选择 NeuQuant 采样步长：小面积差分块像素本就很少，
+/// 步长降到 1 几乎无耗时且避免漏采小块颜色导致色偏。
+fn gif_neuquant_speed(pixel_count: usize) -> i32 {
+    if pixel_count <= 16_384 {
+        1
+    } else if pixel_count <= 65_536 {
+        3
+    } else {
+        GIF_SPEED
+    }
+}
+
 /// 逐帧编码接口。`finish` 成功后才保留临时文件,失败或未收尾时由 `Drop` 清理。
 /// `end_ms` 是不含暂停的录制结束时刻,最后一帧的持续时间补到这个时刻。
 pub trait FrameEncoder: Send {
@@ -105,6 +117,103 @@ fn frame_rgb(frame: &Frame) -> Result<Vec<u8>, RecordError> {
     Ok(rgb)
 }
 
+/// 帧间变化包围盒（像素坐标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirtyRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// 计算前后两帧 RGB 的变化脏矩形；完全相同时返回 `None`。
+/// `even_align = true` 时将左上角向下对齐到偶数像素、右下角向上对齐到偶数像素（钳制在画布内），
+/// 满足 WebP `ANMF` 块 2px 步进坐标规范并避免 YUV 4:2:0 奇数边缘色度伪影。
+fn compute_dirty_rect(
+    prev_rgb: &[u8],
+    curr_rgb: &[u8],
+    width: u32,
+    height: u32,
+    even_align: bool,
+) -> Option<DirtyRect> {
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.checked_mul(3)?;
+    let total = row_bytes.checked_mul(h)?;
+    if prev_rgb.len() < total || curr_rgb.len() < total || w == 0 || h == 0 {
+        return None;
+    }
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+
+    for y in 0..h {
+        let row_start = y * row_bytes;
+        let row_end = row_start + row_bytes;
+        let prev_row = &prev_rgb[row_start..row_end];
+        let curr_row = &curr_rgb[row_start..row_end];
+        if prev_row == curr_row {
+            continue;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        max_y = y;
+        for x in 0..w {
+            let p = x * 3;
+            if prev_row[p..p + 3] != curr_row[p..p + 3] {
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+            }
+        }
+    }
+
+    if min_y > max_y || min_x > max_x {
+        return None;
+    }
+
+    let (x0, y0, x1, y1) = if even_align {
+        let x0 = (min_x as u32) & !1;
+        let y0 = (min_y as u32) & !1;
+        let x1 = (((max_x as u32) + 2) & !1).min(width).max(x0 + 1);
+        let y1 = (((max_y as u32) + 2) & !1).min(height).max(y0 + 1);
+        (x0, y0, x1, y1)
+    } else {
+        (
+            min_x as u32,
+            min_y as u32,
+            (max_x as u32) + 1,
+            (max_y as u32) + 1,
+        )
+    };
+
+    Some(DirtyRect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}
+
+/// 从整帧 RGB 中提取脏矩形子块像素。
+fn extract_rgb_subrect(rgb: &[u8], canvas_width: u32, rect: DirtyRect) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rect.width as usize * rect.height as usize * 3);
+    let src_stride = canvas_width as usize * 3;
+    let copy_bytes = rect.width as usize * 3;
+    let x_bytes = rect.x as usize * 3;
+    for row in rect.y..(rect.y + rect.height) {
+        let start = row as usize * src_stride + x_bytes;
+        out.extend_from_slice(&rgb[start..start + copy_bytes]);
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // GIF
 // ---------------------------------------------------------------------------
@@ -148,7 +257,13 @@ impl GifQualityMode {
 
 /// 纯 Rust 中位切分调色板量化器：按质量档位缩减色表与 LZW 位宽，
 /// 保证中/低画质 GIF 文件体积严格且可观察地小于高画质。
-fn quantize_rgb_median_cut(rgb: &[u8], mode: GifQualityMode) -> (Vec<u8>, Vec<u8>) {
+/// 当 `changed_mask` 为 `Some` 时仅量化变化像素，并为未变化像素预留透明索引复用上一帧画布。
+fn quantize_rgb_median_cut_masked(
+    rgb: &[u8],
+    changed_mask: Option<&[bool]>,
+    mode: GifQualityMode,
+) -> (Vec<u8>, Vec<u8>, Option<u8>) {
+    let px_count = rgb.len() / 3;
     let shift = mode.channel_shift();
     let levels = 1usize << (8 - shift);
     let total_bins = levels * levels * levels;
@@ -157,7 +272,10 @@ fn quantize_rgb_median_cut(rgb: &[u8], mode: GifQualityMode) -> (Vec<u8>, Vec<u8
     let mut sum_g = vec![0u64; total_bins];
     let mut sum_b = vec![0u64; total_bins];
 
-    for px in rgb.chunks_exact(3) {
+    for (i, px) in rgb.chunks_exact(3).enumerate() {
+        if changed_mask.is_some_and(|mask| !mask[i]) {
+            continue;
+        }
         let r = (px[0] >> shift) as usize;
         let g = (px[1] >> shift) as usize;
         let b = (px[2] >> shift) as usize;
@@ -193,10 +311,16 @@ fn quantize_rgb_median_cut(rgb: &[u8], mode: GifQualityMode) -> (Vec<u8>, Vec<u8
     }
 
     if active.is_empty() {
-        return (vec![0u8; rgb.len() / 3], vec![0, 0, 0]);
+        let transparent = changed_mask.map(|_| 0u8);
+        return (vec![0u8; px_count], vec![0, 0, 0], transparent);
     }
 
-    let max_colors = mode.max_colors().clamp(2, 256);
+    let has_transparent = changed_mask.is_some();
+    let max_colors = if has_transparent {
+        mode.max_colors().saturating_sub(1).clamp(1, 255)
+    } else {
+        mode.max_colors().clamp(2, 256)
+    };
     let mut boxes: Vec<Vec<Bin>> = vec![active];
     while boxes.len() < max_colors {
         let split_idx = boxes
@@ -262,7 +386,8 @@ fn quantize_rgb_median_cut(rgb: &[u8], mode: GifQualityMode) -> (Vec<u8>, Vec<u8
         boxes.push(right);
     }
 
-    let mut palette = Vec::with_capacity(boxes.len() * 3);
+    let extra = usize::from(has_transparent);
+    let mut palette = Vec::with_capacity((boxes.len() + extra) * 3);
     let mut bin_to_index = vec![0u8; total_bins];
     for (color_idx, bucket) in boxes.iter().enumerate() {
         let mut tr = 0u64;
@@ -283,15 +408,29 @@ fn quantize_rgb_median_cut(rgb: &[u8], mode: GifQualityMode) -> (Vec<u8>, Vec<u8
         palette.push((tb / denom) as u8);
     }
 
-    let mut indices = Vec::with_capacity(rgb.len() / 3);
-    for px in rgb.chunks_exact(3) {
+    let transparent_idx = if has_transparent {
+        let idx = boxes.len() as u8;
+        palette.extend_from_slice(&[0, 0, 0]);
+        Some(idx)
+    } else {
+        None
+    };
+
+    let mut indices = Vec::with_capacity(px_count);
+    for (i, px) in rgb.chunks_exact(3).enumerate() {
+        if let Some(t_idx) = transparent_idx {
+            if changed_mask.is_some_and(|mask| !mask[i]) {
+                indices.push(t_idx);
+                continue;
+            }
+        }
         let r = (px[0] >> shift) as usize;
         let g = (px[1] >> shift) as usize;
         let b = (px[2] >> shift) as usize;
         let bin = (r * levels + g) * levels + b;
         indices.push(bin_to_index[bin]);
     }
-    (indices, palette)
+    (indices, palette, transparent_idx)
 }
 
 struct GifEncoder {
@@ -302,6 +441,8 @@ struct GifEncoder {
     quality_mode: GifQualityMode,
     /// 上一帧的 RGB 与它开始覆盖的录制时刻。持续时间要等下一帧才知道。
     pending: Option<Vec<u8>>,
+    /// 已写入 GIF 流中的上一帧完整 RGB，用于帧间脏矩形裁剪与透明复用。
+    last_written: Option<Vec<u8>>,
     /// 已经写进文件的厘秒终点,用来把各帧对齐到同一条墙钟网格。
     written_cs: u64,
     finished: bool,
@@ -325,27 +466,123 @@ impl GifEncoder {
             height,
             quality_mode: GifQualityMode::from_quality(config.quality),
             pending: None,
+            last_written: None,
             written_cs: 0,
             finished: false,
         })
     }
 
     fn write_rgb(&mut self, rgb: &[u8], delay_cs: u16) -> Result<(), RecordError> {
-        let mut gif_frame = match self.quality_mode {
-            GifQualityMode::High => {
-                gif::Frame::from_rgb_speed(self.width, self.height, rgb, GIF_SPEED)
+        let canvas_w = u32::from(self.width);
+        let canvas_h = u32::from(self.height);
+        let mut gif_frame = if let Some(prev) = self.last_written.as_deref() {
+            match compute_dirty_rect(prev, rgb, canvas_w, canvas_h, false) {
+                None => {
+                    // 与已写画布完全一致：写最小 1×1 透明占位帧保持画布内容。
+                    gif::Frame::from_palette_pixels(1, 1, vec![0], vec![0, 0, 0], Some(0))
+                }
+                Some(rect) => {
+                    let sub_w = rect.width as u16;
+                    let sub_h = rect.height as u16;
+                    let sub_pixels = rect.width as usize * rect.height as usize;
+                    let stride = canvas_w as usize * 3;
+                    let mut has_unchanged = false;
+
+                    let mut frame = match self.quality_mode {
+                        GifQualityMode::High => {
+                            let mut sub_rgba = Vec::with_capacity(sub_pixels * 4);
+                            let mut sub_rgb = Vec::with_capacity(sub_pixels * 3);
+                            for row in rect.y..(rect.y + rect.height) {
+                                let row_off = row as usize * stride;
+                                for col in rect.x..(rect.x + rect.width) {
+                                    let p = row_off + col as usize * 3;
+                                    let curr_px = &rgb[p..p + 3];
+                                    if curr_px == &prev[p..p + 3] {
+                                        has_unchanged = true;
+                                        sub_rgba.extend_from_slice(&[0, 0, 0, 0]);
+                                    } else {
+                                        sub_rgba.extend_from_slice(&[
+                                            curr_px[0], curr_px[1], curr_px[2], 255,
+                                        ]);
+                                    }
+                                    sub_rgb.extend_from_slice(curr_px);
+                                }
+                            }
+                            let speed = gif_neuquant_speed(sub_pixels);
+                            if has_unchanged {
+                                gif::Frame::from_rgba_speed(sub_w, sub_h, &mut sub_rgba, speed)
+                            } else {
+                                gif::Frame::from_rgb_speed(sub_w, sub_h, &sub_rgb, speed)
+                            }
+                        }
+                        GifQualityMode::Medium | GifQualityMode::Low => {
+                            let mut sub_rgb = Vec::with_capacity(sub_pixels * 3);
+                            let mut changed_mask = Vec::with_capacity(sub_pixels);
+                            for row in rect.y..(rect.y + rect.height) {
+                                let row_off = row as usize * stride;
+                                for col in rect.x..(rect.x + rect.width) {
+                                    let p = row_off + col as usize * 3;
+                                    let curr_px = &rgb[p..p + 3];
+                                    let changed = curr_px != &prev[p..p + 3];
+                                    if !changed {
+                                        has_unchanged = true;
+                                    }
+                                    changed_mask.push(changed);
+                                    sub_rgb.extend_from_slice(curr_px);
+                                }
+                            }
+                            let (indices, palette, transparent) = quantize_rgb_median_cut_masked(
+                                &sub_rgb,
+                                has_unchanged.then_some(changed_mask.as_slice()),
+                                self.quality_mode,
+                            );
+                            gif::Frame::from_palette_pixels(
+                                sub_w,
+                                sub_h,
+                                indices,
+                                palette,
+                                transparent,
+                            )
+                        }
+                    };
+                    frame.left = rect.x as u16;
+                    frame.top = rect.y as u16;
+                    frame
+                }
             }
-            GifQualityMode::Medium | GifQualityMode::Low => {
-                let (indices, palette) = quantize_rgb_median_cut(rgb, self.quality_mode);
-                gif::Frame::from_palette_pixels(self.width, self.height, indices, palette, None)
+        } else {
+            match self.quality_mode {
+                GifQualityMode::High => {
+                    gif::Frame::from_rgb_speed(self.width, self.height, rgb, GIF_SPEED)
+                }
+                GifQualityMode::Medium | GifQualityMode::Low => {
+                    let (indices, palette, transparent) =
+                        quantize_rgb_median_cut_masked(rgb, None, self.quality_mode);
+                    gif::Frame::from_palette_pixels(
+                        self.width,
+                        self.height,
+                        indices,
+                        palette,
+                        transparent,
+                    )
+                }
             }
         };
+        gif_frame.dispose = gif::DisposalMethod::Keep;
         gif_frame.delay = delay_cs.max(1);
         self.encoder
             .as_mut()
             .ok_or_else(|| encode_error("gif encoder already finished"))?
             .write_frame(&gif_frame)
-            .map_err(|error| encode_error(error.to_string()))
+            .map_err(|error| encode_error(error.to_string()))?;
+        match self.last_written.as_mut() {
+            Some(buf) => {
+                buf.clear();
+                buf.extend_from_slice(rgb);
+            }
+            None => self.last_written = Some(rgb.to_vec()),
+        }
+        Ok(())
     }
 }
 
@@ -361,7 +598,10 @@ impl FrameEncoder for GifEncoder {
         };
         if let Some(pending) = self.pending.take() {
             let end_cs = gif_cs(timestamp_ms);
-            if end_cs > self.written_cs {
+            if pending == rgb && end_cs.saturating_sub(self.written_cs) < u64::from(u16::MAX / 2) {
+                // 连续完全相同帧合并持续时间，避免写出多余帧头。
+                self.pending = Some(pending);
+            } else if end_cs > self.written_cs {
                 let delay = u16::try_from(end_cs - self.written_cs).unwrap_or(u16::MAX);
                 self.write_rgb(&pending, delay)?;
                 self.written_cs = end_cs;
@@ -463,7 +703,11 @@ impl FrameEncoder for WebpEncoder {
         } else {
             timestamp_ms
         };
-        if let Some((_, pending_timestamp)) = self.pending.as_ref() {
+        if let Some((pending_rgb, pending_timestamp)) = self.pending.as_ref() {
+            if *pending_rgb == rgb && timestamp_ms.saturating_sub(*pending_timestamp) < 0x0080_0000 {
+                // 连续完全相同帧合并持续时间，不写入冗余 ANMF 帧。
+                return Ok(());
+            }
             let duration = timestamp_ms.saturating_sub(*pending_timestamp).max(1) as u32;
             self.flush_pending(duration)?;
         }
@@ -513,11 +757,14 @@ pub fn check_webp_riff_bounds(
 }
 
 /// 动画 WebP 容器写出:RIFF/WEBP + VP8X/ANIM 头 + 每帧 ANMF。
-/// 帧数据来自 `webp::Encoder` 逐帧编码的 VP8 块。
+/// 帧数据来自 `webp::Encoder` 逐帧编码的 VP8/VP8L 块；后续帧仅写出 2px 偶数对齐的
+/// 帧间变化脏矩形（`flags = 0x02`：覆写子矩形、保留其余画布），显著压缩局部变化录屏体积。
 struct AnimatedWebpWriter {
     file: BufWriter<File>,
     path: PathBuf,
     written_bytes: u64,
+    /// 已写入容器的上一帧完整 RGB，用于计算最小偶数对齐脏矩形。
+    last_rgb: Option<Vec<u8>>,
 }
 
 impl AnimatedWebpWriter {
@@ -551,6 +798,7 @@ impl AnimatedWebpWriter {
             file,
             path: path.to_path_buf(),
             written_bytes: header.len() as u64,
+            last_rgb: None,
         })
     }
 
@@ -562,9 +810,37 @@ impl AnimatedWebpWriter {
         duration_ms: u32,
         quality: u8,
     ) -> Result<(), RecordError> {
-        let memory = webp::Encoder::from_rgb(rgb, width, height).encode(f32::from(quality));
+        let rect = match self.last_rgb.as_deref() {
+            None => DirtyRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            Some(prev) => match compute_dirty_rect(prev, rgb, width, height, true) {
+                Some(dirty) => dirty,
+                None => DirtyRect {
+                    x: 0,
+                    y: 0,
+                    width: width.min(2),
+                    height: height.min(2),
+                },
+            },
+        };
+        debug_assert_eq!(rect.x % 2, 0);
+        debug_assert_eq!(rect.y % 2, 0);
+        let is_full = rect.x == 0 && rect.y == 0 && rect.width == width && rect.height == height;
+        let sub_buf;
+        let encode_rgb: &[u8] = if is_full {
+            rgb
+        } else {
+            sub_buf = extract_rgb_subrect(rgb, width, rect);
+            &sub_buf
+        };
+        let memory = webp::Encoder::from_rgb(encode_rgb, rect.width, rect.height)
+            .encode(f32::from(quality));
         let encoded: &[u8] = &memory;
-        let payload = webp_vp8_payload(encoded)?;
+        let (fourcc, payload) = webp_frame_chunk(encoded)?;
         let pad = payload.len() % 2;
         let payload_len = u32::try_from(payload.len())
             .map_err(|_| encode_error("webp frame payload exceeds 4GB"))?;
@@ -575,16 +851,16 @@ impl AnimatedWebpWriter {
             .ok_or_else(|| encode_error("webp ANMF chunk overflow"))?;
         let frame_total_bytes = 8u64 + u64::from(chunk_size);
         let next_total = check_webp_riff_bounds(self.written_bytes, frame_total_bytes)?;
-        let mut header = Vec::with_capacity(24);
+        let mut header = Vec::with_capacity(32);
         header.extend_from_slice(b"ANMF");
         header.extend_from_slice(&chunk_size.to_le_bytes());
-        write_u24(&mut header, 0); // 帧 X(单位 2px)
-        write_u24(&mut header, 0); // 帧 Y
-        write_u24(&mut header, width - 1);
-        write_u24(&mut header, height - 1);
+        write_u24(&mut header, rect.x / 2); // 帧 X(单位 2px)
+        write_u24(&mut header, rect.y / 2); // 帧 Y(单位 2px)
+        write_u24(&mut header, rect.width - 1);
+        write_u24(&mut header, rect.height - 1);
         write_u24(&mut header, duration_ms & 0x00FF_FFFF);
-        header.push(0x02); // B=1(不混合)、D=0(不处置):整帧覆盖画布
-        header.extend_from_slice(b"VP8 ");
+        header.push(0x02); // B=1(不混合、直接覆写子矩形)、D=0(不处置、保留其余画布)
+        header.extend_from_slice(fourcc);
         header.extend_from_slice(&payload_len.to_le_bytes());
         self.file
             .write_all(&header)
@@ -596,6 +872,13 @@ impl AnimatedWebpWriter {
                 .map_err(|error| RecordError::TempIo(error.to_string()))?;
         }
         self.written_bytes = next_total;
+        match self.last_rgb.as_mut() {
+            Some(buf) => {
+                buf.clear();
+                buf.extend_from_slice(rgb);
+            }
+            None => self.last_rgb = Some(rgb.to_vec()),
+        }
         Ok(())
     }
 
@@ -626,14 +909,16 @@ impl AnimatedWebpWriter {
     }
 }
 
-/// 从单帧 WebP 文件里取出 VP8/VP8L 码流块(去掉 RIFF 容器)。
-fn webp_vp8_payload(bytes: &[u8]) -> Result<&[u8], RecordError> {
+/// 从单帧 WebP 文件里取出 VP8/VP8L FourCC 与码流块(去掉 RIFF 容器)。
+fn webp_frame_chunk(bytes: &[u8]) -> Result<(&[u8; 4], &[u8]), RecordError> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return Err(encode_error("webp container malformed"));
     }
     let mut offset = 12usize;
     while offset + 8 <= bytes.len() {
-        let fourcc = &bytes[offset..offset + 4];
+        let fourcc: &[u8; 4] = bytes[offset..offset + 4]
+            .try_into()
+            .map_err(|_| encode_error("webp chunk fourcc"))?;
         let size = u32::from_le_bytes(
             bytes[offset + 4..offset + 8]
                 .try_into()
@@ -645,7 +930,7 @@ fn webp_vp8_payload(bytes: &[u8]) -> Result<&[u8], RecordError> {
             .filter(|end| *end <= bytes.len())
             .ok_or_else(|| encode_error("webp chunk truncated"))?;
         if fourcc == b"VP8 " || fourcc == b"VP8L" {
-            return Ok(&bytes[start..end]);
+            return Ok((fourcc, &bytes[start..end]));
         }
         offset = end + (size % 2);
     }
@@ -1000,5 +1285,445 @@ mod tests {
             p
         };
         assert!(!dropped_path.exists(), "unfinished encoder must delete temp file on Drop");
+    }
+
+    /// 构造拟真桌面背景（平滑渐变 + 规则卡片色块）+ 局部移动红色指示块的测试帧序列。
+    fn localized_motion_frame(w: u32, h: u32, box_x: u32, box_y: u32, box_size: u32) -> Frame {
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let p = (y as usize * w as usize + x as usize) * 4;
+                // 平滑渐变 + 规则 UI 卡片条纹（保证全帧编码具备真实桌面复杂度且无极端锯齿噪声）
+                let card = ((x / 32) + (y / 24)) % 3;
+                let base_r = 28u32 + (x * 100) / w.max(1);
+                let base_g = 48u32 + (y * 110) / h.max(1);
+                let base_b = 110u32 + ((x + y) * 70) / (w + h).max(1);
+                let delta = match card {
+                    0 => 0u32,
+                    1 => 18,
+                    _ => 34,
+                };
+                rgba[p] = (base_r + delta).min(235) as u8;
+                rgba[p + 1] = (base_g + delta).min(235) as u8;
+                rgba[p + 2] = (base_b + delta / 2).min(235) as u8;
+                rgba[p + 3] = 255;
+            }
+        }
+        for y in box_y..(box_y + box_size).min(h) {
+            for x in box_x..(box_x + box_size).min(w) {
+                let p = (y as usize * w as usize + x as usize) * 4;
+                rgba[p] = 240;
+                rgba[p + 1] = 36;
+                rgba[p + 2] = 36;
+                rgba[p + 3] = 255;
+            }
+        }
+        accept_buffer(RawBuffer::ready(w, h, rgba)).expect("motion frame")
+    }
+
+    fn read_u24_le(bytes: &[u8]) -> u32 {
+        u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16)
+    }
+
+    #[test]
+    fn dirty_rect_handles_identical_odd_coords_and_even_alignment() {
+        let f0 = localized_motion_frame(64, 48, 10, 10, 8);
+        let rgb0 = frame_rgb(&f0).unwrap();
+        assert_eq!(compute_dirty_rect(&rgb0, &rgb0, 64, 48, false), None);
+        assert_eq!(compute_dirty_rect(&rgb0, &rgb0, 64, 48, true), None);
+
+        // 单个奇数坐标像素变化 (15, 13)
+        let mut rgb1 = rgb0.clone();
+        let idx = (13 * 64 + 15) * 3;
+        rgb1[idx] = rgb1[idx].wrapping_add(50);
+
+        let exact = compute_dirty_rect(&rgb0, &rgb1, 64, 48, false).expect("dirty");
+        assert_eq!(
+            exact,
+            DirtyRect {
+                x: 15,
+                y: 13,
+                width: 1,
+                height: 1
+            }
+        );
+
+        let aligned = compute_dirty_rect(&rgb0, &rgb1, 64, 48, true).expect("aligned dirty");
+        assert_eq!(aligned.x % 2, 0);
+        assert_eq!(aligned.y % 2, 0);
+        assert!(aligned.x <= 15 && aligned.x + aligned.width > 15);
+        assert!(aligned.y <= 13 && aligned.y + aligned.height > 13);
+        assert_eq!(aligned, DirtyRect { x: 14, y: 12, width: 2, height: 2 });
+    }
+
+    #[test]
+    fn encoder_gif_differential_reduces_size_and_roundtrips_without_ghosting() {
+        let (w, h) = (240u32, 160u32);
+        let positions: [(u32, u32); 8] = [
+            (21, 21),
+            (37, 25),
+            (53, 29),
+            (69, 33),
+            (85, 37),
+            (101, 41),
+            (117, 45),
+            (133, 49),
+        ];
+        let frames: Vec<Frame> = positions
+            .iter()
+            .map(|&(x, y)| localized_motion_frame(w, h, x, y, 16))
+            .collect();
+
+        for quality in [90u8, 72u8, 50u8] {
+            // 1) 差分编码
+            let config = RecordConfig {
+                format: RecordFormat::Gif,
+                fps: 10,
+                quality,
+                ..RecordConfig::default()
+            };
+            let region = RecordRegion::new(0, 0, w, h);
+            let mut enc = open(&config, region).expect("open diff gif");
+            let diff_path = enc.temp_path().to_path_buf();
+            for (i, frame) in frames.iter().enumerate() {
+                enc.push(frame, (i as u64) * 100).expect("push");
+            }
+            enc.finish(frames.len() as u64 * 100).expect("finish");
+            let diff_bytes = std::fs::read(&diff_path).expect("read diff gif");
+            let _ = std::fs::remove_file(&diff_path);
+
+            // 2) 对照：全帧 GIF 编码基线（每帧均整幅编码）
+            let mut full_bytes = Vec::new();
+            {
+                let mut full_enc =
+                    gif::Encoder::new(&mut full_bytes, w as u16, h as u16, &[]).expect("full enc");
+                full_enc.set_repeat(gif::Repeat::Infinite).unwrap();
+                let mode = GifQualityMode::from_quality(quality);
+                for frame in &frames {
+                    let rgb = frame_rgb(frame).unwrap();
+                    let mut gf = match mode {
+                        GifQualityMode::High => {
+                            gif::Frame::from_rgb_speed(w as u16, h as u16, &rgb, GIF_SPEED)
+                        }
+                        GifQualityMode::Medium | GifQualityMode::Low => {
+                            let (indices, palette, _) =
+                                quantize_rgb_median_cut_masked(&rgb, None, mode);
+                            gif::Frame::from_palette_pixels(
+                                w as u16,
+                                h as u16,
+                                indices,
+                                palette,
+                                None,
+                            )
+                        }
+                    };
+                    gf.delay = 10;
+                    full_enc.write_frame(&gf).unwrap();
+                }
+            }
+            assert!(
+                diff_bytes.len() < full_bytes.len() / 2,
+                "quality={quality}: differential gif ({}B) should be < 50% of full-frame ({}B)",
+                diff_bytes.len(),
+                full_bytes.len()
+            );
+
+            // 3) 用 gif 解码器逐帧合成，验证零残影且旧位置完整恢复背景
+            let mut decode_opts = gif::DecodeOptions::new();
+            decode_opts.set_color_output(gif::ColorOutput::RGBA);
+            let mut decoder = decode_opts
+                .read_info(std::io::Cursor::new(&diff_bytes))
+                .expect("decode gif");
+            let mut canvas = vec![0u8; (w * h * 4) as usize];
+            let mut decoded_count = 0usize;
+            while let Some(gf) = decoder.read_next_frame().expect("read frame") {
+                assert_eq!(gf.dispose, gif::DisposalMethod::Keep);
+                if decoded_count > 0 {
+                    assert!(
+                        u32::from(gf.width) < w && u32::from(gf.height) < h,
+                        "subsequent frame should be cropped to dirty rect"
+                    );
+                }
+                for row in 0..usize::from(gf.height) {
+                    for col in 0..usize::from(gf.width) {
+                        let s = (row * usize::from(gf.width) + col) * 4;
+                        if gf.buffer[s + 3] == 0 {
+                            continue;
+                        }
+                        let dst_x = usize::from(gf.left) + col;
+                        let dst_y = usize::from(gf.top) + row;
+                        let d = (dst_y * w as usize + dst_x) * 4;
+                        canvas[d..d + 4].copy_from_slice(&gf.buffer[s..s + 4]);
+                    }
+                }
+                // 校验当前红块中心显著偏红（Low 档仅 20 色覆盖整幅首帧，放宽首帧色差；后续差分块或中/高档严格校验）
+                let (bx, by) = positions[decoded_count];
+                let center = ((by + 8) as usize * w as usize + (bx + 8) as usize) * 4;
+                if quality >= 65 || decoded_count > 0 {
+                    assert!(
+                        canvas[center] > 180 && canvas[center + 1] < 90 && canvas[center + 2] < 90,
+                        "quality={quality} frame={decoded_count}: active box color wrong: {:?}",
+                        &canvas[center..center + 4]
+                    );
+                } else {
+                    assert!(
+                        canvas[center] > canvas[center + 1].saturating_add(40)
+                            && canvas[center] > canvas[center + 2].saturating_add(20),
+                        "quality={quality} frame=0: active box should stay reddish: {:?}",
+                        &canvas[center..center + 4]
+                    );
+                }
+                // 校验上一帧红块旧位置已还原为背景（无红色残影）
+                if decoded_count > 0 {
+                    let (px, py) = positions[decoded_count - 1];
+                    let old_p = ((py + 2) as usize * w as usize + (px + 2) as usize) * 4;
+                    let expected = &frames[decoded_count].rgba[old_p..old_p + 3];
+                    let got = &canvas[old_p..old_p + 3];
+                    let max_err = expected[0]
+                        .abs_diff(got[0])
+                        .max(expected[1].abs_diff(got[1]))
+                        .max(expected[2].abs_diff(got[2]));
+                    assert!(
+                        max_err <= 48,
+                        "quality={quality} frame={decoded_count}: ghosting at old pos ({px},{py}): expected={expected:?}, got={got:?}"
+                    );
+                }
+                decoded_count += 1;
+            }
+            assert_eq!(decoded_count, frames.len());
+        }
+    }
+
+    #[test]
+    fn encoder_webp_differential_anmf_even_aligned_reduces_size_and_reconstructs_cleanly() {
+        let (w, h) = (240u32, 160u32);
+        // 刻意采用奇数起始坐标验证 ANMF 2px 偶数对齐
+        let positions: [(u32, u32); 8] = [
+            (21, 21),
+            (37, 25),
+            (53, 29),
+            (69, 33),
+            (85, 37),
+            (101, 41),
+            (117, 45),
+            (133, 49),
+        ];
+        let frames: Vec<Frame> = positions
+            .iter()
+            .map(|&(x, y)| localized_motion_frame(w, h, x, y, 16))
+            .collect();
+
+        let config = RecordConfig {
+            format: RecordFormat::Webp,
+            fps: 10,
+            quality: 80,
+            ..RecordConfig::default()
+        };
+        let region = RecordRegion::new(0, 0, w, h);
+        let mut enc = open(&config, region).expect("open diff webp");
+        let path = enc.temp_path().to_path_buf();
+        for (i, frame) in frames.iter().enumerate() {
+            enc.push(frame, (i as u64) * 100).expect("push");
+        }
+        enc.finish(frames.len() as u64 * 100).expect("finish");
+        let bytes = std::fs::read(&path).expect("read webp");
+        let _ = std::fs::remove_file(&path);
+
+        // 全帧 VP8 编码体积基线
+        let full_total: usize = frames
+            .iter()
+            .map(|f| {
+                let rgb = frame_rgb(f).unwrap();
+                let mem = webp::Encoder::from_rgb(&rgb, w, h).encode(80.0);
+                mem.len()
+            })
+            .sum();
+        assert!(
+            bytes.len() < full_total / 2,
+            "differential webp ({}B) should be < 50% of full-frame baseline ({}B)",
+            bytes.len(),
+            full_total
+        );
+
+        // 严格解析 RIFF / VP8X / ANIM / ANMF 并用 webp::Decoder 逐子块解码复原画布
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WEBP");
+        let riff_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        assert_eq!(riff_len + 8, bytes.len());
+
+        let mut offset = 12usize;
+        let mut saw_vp8x = false;
+        let mut saw_anim = false;
+        let mut canvas = vec![0u8; (w * h * 3) as usize];
+        let mut frame_idx = 0usize;
+
+        while offset + 8 <= bytes.len() {
+            let fourcc = &bytes[offset..offset + 4];
+            let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            let chunk = &bytes[offset + 8..offset + 8 + size];
+            match fourcc {
+                b"VP8X" => {
+                    saw_vp8x = true;
+                    assert_eq!(size, 10);
+                    assert_eq!(chunk[0] & 0x02, 0x02);
+                    assert_eq!(read_u24_le(&chunk[4..7]) + 1, w);
+                    assert_eq!(read_u24_le(&chunk[7..10]) + 1, h);
+                }
+                b"ANIM" => {
+                    saw_anim = true;
+                    assert_eq!(size, 6);
+                }
+                b"ANMF" => {
+                    assert!(size >= 24);
+                    let fx = read_u24_le(&chunk[0..3]) * 2;
+                    let fy = read_u24_le(&chunk[3..6]) * 2;
+                    let fw = read_u24_le(&chunk[6..9]) + 1;
+                    let fh = read_u24_le(&chunk[9..12]) + 1;
+                    let duration = read_u24_le(&chunk[12..15]);
+                    let flags = chunk[15];
+                    assert_eq!(fx % 2, 0);
+                    assert_eq!(fy % 2, 0);
+                    assert!(fx + fw <= w && fy + fh <= h);
+                    assert_eq!(duration, 100);
+                    assert_eq!(flags, 0x02);
+                    if frame_idx > 0 {
+                        assert!(
+                            fw < w && fh < h,
+                            "frame {frame_idx} ANMF should be cropped: {fw}x{fh}"
+                        );
+                    }
+                    let sub_fourcc = &chunk[16..20];
+                    assert!(sub_fourcc == b"VP8 " || sub_fourcc == b"VP8L");
+                    let sub_size =
+                        u32::from_le_bytes(chunk[20..24].try_into().unwrap()) as usize;
+                    let sub_payload = &chunk[24..24 + sub_size];
+
+                    // 封装为单帧 WebP 解码子矩形并按 flags=0x02 覆写到画布验证无残影
+                    let pad = sub_payload.len() % 2;
+                    let single_riff_len = (4 + 8 + sub_payload.len() + pad) as u32;
+                    let mut single_webp = Vec::with_capacity(8 + single_riff_len as usize);
+                    single_webp.extend_from_slice(b"RIFF");
+                    single_webp.extend_from_slice(&single_riff_len.to_le_bytes());
+                    single_webp.extend_from_slice(b"WEBP");
+                    single_webp.extend_from_slice(sub_fourcc);
+                    single_webp.extend_from_slice(&(sub_payload.len() as u32).to_le_bytes());
+                    single_webp.extend_from_slice(sub_payload);
+                    if pad == 1 {
+                        single_webp.push(0);
+                    }
+                    let decoded = webp::Decoder::new(&single_webp)
+                        .decode()
+                        .expect("decode ANMF sub-frame");
+                    assert_eq!(decoded.width(), fw);
+                    assert_eq!(decoded.height(), fh);
+                    let sub_pixels: &[u8] = &decoded;
+                    let sub_bpp = if decoded.is_alpha() { 4 } else { 3 };
+                    for row in 0..fh as usize {
+                        for col in 0..fw as usize {
+                            let s = (row * fw as usize + col) * sub_bpp;
+                            let d = ((fy as usize + row) * w as usize + (fx as usize + col)) * 3;
+                            canvas[d] = sub_pixels[s];
+                            canvas[d + 1] = sub_pixels[s + 1];
+                            canvas[d + 2] = sub_pixels[s + 2];
+                        }
+                    }
+
+                    // 验证当前红块已渲染且旧位置已还原无残影
+                    let (bx, by) = positions[frame_idx];
+                    let center = ((by + 8) as usize * w as usize + (bx + 8) as usize) * 3;
+                    assert!(
+                        canvas[center] > 180
+                            && canvas[center + 1] < 90
+                            && canvas[center + 2] < 90,
+                        "webp frame={frame_idx}: active box color wrong: {:?}",
+                        &canvas[center..center + 3]
+                    );
+                    if frame_idx > 0 {
+                        let (px, py) = positions[frame_idx - 1];
+                        let old_p = ((py + 2) as usize * w as usize + (px + 2) as usize) * 3;
+                        let exp_p = ((py + 2) as usize * w as usize + (px + 2) as usize) * 4;
+                        let expected = &frames[frame_idx].rgba[exp_p..exp_p + 3];
+                        let got = &canvas[old_p..old_p + 3];
+                        let max_err = expected[0]
+                            .abs_diff(got[0])
+                            .max(expected[1].abs_diff(got[1]))
+                            .max(expected[2].abs_diff(got[2]));
+                        assert!(
+                            max_err <= 42,
+                            "webp frame={frame_idx}: ghosting at old pos ({px},{py}): expected={expected:?}, got={got:?}"
+                        );
+                    }
+                    frame_idx += 1;
+                }
+                _ => {}
+            }
+            offset += 8 + size + (size % 2);
+        }
+        assert!(saw_vp8x && saw_anim);
+        assert_eq!(frame_idx, frames.len());
+    }
+
+    #[test]
+    fn encoder_coalesces_identical_consecutive_frames_in_gif_and_webp() {
+        let (w, h) = (64u32, 48u32);
+        let f0 = localized_motion_frame(w, h, 8, 8, 12);
+        let f1 = localized_motion_frame(w, h, 32, 20, 12);
+
+        // GIF: 4 consecutive identical f0 frames + 1 f1 frame -> only 2 encoded GIF frames
+        let gif_cfg = RecordConfig {
+            format: RecordFormat::Gif,
+            fps: 10,
+            quality: 80,
+            ..RecordConfig::default()
+        };
+        let mut g = open(&gif_cfg, RecordRegion::new(0, 0, w, h)).expect("open gif");
+        let g_path = g.temp_path().to_path_buf();
+        g.push(&f0, 0).unwrap();
+        g.push(&f0, 100).unwrap();
+        g.push(&f0, 200).unwrap();
+        g.push(&f0, 300).unwrap();
+        g.push(&f1, 400).unwrap();
+        g.finish(500).unwrap();
+        let g_bytes = std::fs::read(&g_path).unwrap();
+        let _ = std::fs::remove_file(&g_path);
+
+        let mut dec = gif::DecodeOptions::new()
+            .read_info(std::io::Cursor::new(&g_bytes))
+            .unwrap();
+        let mut delays = Vec::new();
+        while let Some(fr) = dec.read_next_frame().unwrap() {
+            delays.push(fr.delay);
+        }
+        assert_eq!(delays, vec![40, 10]);
+
+        // WebP: same sequence -> only 2 ANMF frames with durations 400ms and 100ms
+        let webp_cfg = RecordConfig {
+            format: RecordFormat::Webp,
+            fps: 10,
+            quality: 80,
+            ..RecordConfig::default()
+        };
+        let mut we = open(&webp_cfg, RecordRegion::new(0, 0, w, h)).expect("open webp");
+        let w_path = we.temp_path().to_path_buf();
+        we.push(&f0, 0).unwrap();
+        we.push(&f0, 100).unwrap();
+        we.push(&f0, 200).unwrap();
+        we.push(&f0, 300).unwrap();
+        we.push(&f1, 400).unwrap();
+        we.finish(500).unwrap();
+        let w_bytes = std::fs::read(&w_path).unwrap();
+        let _ = std::fs::remove_file(&w_path);
+
+        let mut durations = Vec::new();
+        let mut off = 12usize;
+        while off + 8 <= w_bytes.len() {
+            let fourcc = &w_bytes[off..off + 4];
+            let size = u32::from_le_bytes(w_bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+            if fourcc == b"ANMF" {
+                durations.push(read_u24_le(&w_bytes[off + 8 + 12..off + 8 + 15]));
+            }
+            off += 8 + size + (size % 2);
+        }
+        assert_eq!(durations, vec![400, 100]);
     }
 }

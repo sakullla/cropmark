@@ -21,7 +21,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-use super::CaptureAxis;
+use super::{AutoScrollSpeed, CaptureAxis};
 use cropmark_core::geometry::MonitorGeom;
 use crate::RegionSelection;
 
@@ -51,6 +51,7 @@ struct PaintState {
 static PAINT: Mutex<Option<PaintState>> = Mutex::new(None);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static AXIS: AtomicU8 = AtomicU8::new(0);
+static AUTO_SCROLL_SPEED: AtomicU8 = AtomicU8::new(1);
 static AUTO_SCROLL_ARMED: AtomicBool = AtomicBool::new(false);
 static AUTO_SCROLL_ENABLED: AtomicBool = AtomicBool::new(true);
 static SCROLL_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -62,6 +63,10 @@ pub(crate) fn arm_auto_scroll() {
 
 pub(crate) fn set_auto_scroll_enabled(enabled: bool) {
     AUTO_SCROLL_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+pub(crate) fn set_auto_scroll_speed(speed: AutoScrollSpeed) {
+    AUTO_SCROLL_SPEED.store(speed.as_u8(), Ordering::SeqCst);
 }
 
 pub(crate) fn set_paused(paused: bool) {
@@ -88,19 +93,24 @@ pub(crate) fn take_wheel_start_request() -> Option<CaptureAxis> {
     None
 }
 
-fn nudge_wheel_deltas(axis: CaptureAxis) -> (u32, i32, i32) {
+fn nudge_wheel_deltas(axis: CaptureAxis, speed: AutoScrollSpeed) -> (u32, i32, i32) {
+    let lines = match speed {
+        AutoScrollSpeed::Slow => 2,
+        AutoScrollSpeed::Medium => 3,
+        AutoScrollSpeed::Fast => 5,
+    };
     match axis {
-        CaptureAxis::Vertical => (1, -3, 0),
-        CaptureAxis::Horizontal => (2, 0, -3),
+        CaptureAxis::Vertical => (1, -lines, 0),
+        CaptureAxis::Horizontal => (2, 0, -lines),
     }
 }
 
-fn post_auto_scroll_nudge(location: CGPoint, axis: CaptureAxis) {
+fn post_auto_scroll_nudge(location: CGPoint, axis: CaptureAxis, speed: AutoScrollSpeed) {
     if !CGPreflightPostEventAccess() {
         return;
     }
     let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState);
-    let (wheel_count, wheel1, wheel2) = nudge_wheel_deltas(axis);
+    let (wheel_count, wheel1, wheel2) = nudge_wheel_deltas(axis, speed);
     if let Some(event) = CGEvent::new_scroll_wheel_event2(
         source.as_deref(),
         CGScrollEventUnit::Line,
@@ -185,18 +195,26 @@ impl Guard {
         guard.auto_thread = std::thread::Builder::new()
             .name("cropmark-scroll-auto".into())
             .spawn(move || {
+                let mut elapsed_ms = 0u64;
                 while !closed.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(400));
+                    std::thread::sleep(Duration::from_millis(50));
                     if closed.load(Ordering::SeqCst) {
                         break;
                     }
+                    let speed =
+                        AutoScrollSpeed::from_u8(AUTO_SCROLL_SPEED.load(Ordering::SeqCst));
+                    elapsed_ms = elapsed_ms.saturating_add(50);
+                    if elapsed_ms < speed.interval_ms() {
+                        continue;
+                    }
+                    elapsed_ms = 0;
                     if AUTO_SCROLL_ARMED.load(Ordering::SeqCst)
                         && AUTO_SCROLL_ENABLED.load(Ordering::SeqCst)
                         && !SCROLL_PAUSED.load(Ordering::SeqCst)
                         && !AUTO_SCROLL_HOLD.load(Ordering::SeqCst)
                     {
                         let current_axis = CaptureAxis::from_u8(AXIS.load(Ordering::SeqCst));
-                        post_auto_scroll_nudge(center, current_axis);
+                        post_auto_scroll_nudge(center, current_axis, speed);
                     }
                 }
             })

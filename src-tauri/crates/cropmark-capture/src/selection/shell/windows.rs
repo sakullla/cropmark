@@ -598,13 +598,19 @@ fn feed_event(state: &mut ShellState, event: InputEvent, hwnd: HWND) -> bool {
                 }
                 false
             }
-            // 标注工具条动作(工具切换/撤销/重做/删除/更多)在引擎内消费,
+            // 标注工具条与 R7 选区辅助动作在引擎内消费,
             // 不会到达这里;防御性忽略,不结束会话。
             SelectionAction::Tool(_)
+            | SelectionAction::Mode(_)
             | SelectionAction::Undo
             | SelectionAction::Redo
             | SelectionAction::Delete
-            | SelectionAction::More => false,
+            | SelectionAction::More
+            | SelectionAction::ToggleRuler
+            | SelectionAction::ToggleEyedropper
+            | SelectionAction::HistoryPrev
+            | SelectionAction::HistoryNext
+            | SelectionAction::CycleColorFormat => false,
             quiet => {
                 if let (Some(rect), Some(action)) =
                     (state.canvas.engine.selection(), quiet_action_for(quiet))
@@ -691,7 +697,12 @@ fn quiet_action_for(action: SelectionAction) -> Option<QuietAction> {
         | SelectionAction::Delete
         | SelectionAction::LongCapture
         | SelectionAction::Recording
-        | SelectionAction::More => None,
+        | SelectionAction::More
+        | SelectionAction::ToggleRuler
+        | SelectionAction::ToggleEyedropper
+        | SelectionAction::HistoryPrev
+        | SelectionAction::HistoryNext
+        | SelectionAction::CycleColorFormat => None,
     }
 }
 

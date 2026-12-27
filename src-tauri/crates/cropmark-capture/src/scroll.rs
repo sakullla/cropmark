@@ -62,6 +62,13 @@ pub trait ScrollHost: Send + Sync + 'static {
     fn show_toast(&self, message: &str);
     fn show_toast_key(&self, key: &str);
     fn show_toast_key_params(&self, key: &str, params: &[(&str, &str)]);
+
+    /// 控制窗是否已启用平台防捕获保护（Windows `WDA_EXCLUDEFROMCAPTURE` / macOS
+    /// `NSWindowSharingType::None`）。启用时单屏全屏长截图允许控制窗安全内嵌停靠，
+    /// 不再报 `scroll_no_space`。
+    fn control_window_protected(&self) -> bool {
+        cfg!(any(windows, target_os = "macos"))
+    }
 }
 
 static SCROLL_HOST: RwLock<Option<Arc<dyn ScrollHost>>> = RwLock::new(None);
@@ -131,14 +138,16 @@ pub(crate) const AUTO_FINISH_UNCHANGED_AFTER: u32 = 25;
 const MIN_STICKY_MARGIN: u32 = 4;
 /// 接缝自动向重叠区内部回退寻找空白/低差行的最大深度（物理像素）。
 const MAX_SEAM_TRIM: u32 = 48;
+/// Windows 自动滚动在 `PostMessageW` 连续无变化达到该轮数后切换 `SendInput` 回退注入。
+pub(crate) const SEND_INPUT_FALLBACK_AFTER: u32 = 6;
 /// 沿滚动轴的拼接长度上限(物理像素):达到后自动完成并提示。
-pub(crate) const MAX_STITCH_LENGTH: u32 = 12_000;
+pub const MAX_STITCH_LENGTH: u32 = 30_000;
 /// R2:可回退段数上限。每段多存一帧全选区尺寸锚点(2560×1400 选区约
 /// 14MB/帧),上限过大会让长会话内存达 GB 级;只保留最近几步,溢出丢弃
 /// 最旧段——回退深度受限是接受取舍,更早的已拼接内容留在图里不再可回退。
 const MAX_UNDO_SEGMENTS: usize = 8;
-/// 拼接像素总量上限:限制超长区域的内存占用(长度上限随之收紧)。
-pub(crate) const MAX_STITCH_PIXELS: u64 = 40_000_000;
+/// 拼接像素总量上限:限制超长/超宽区域的内存占用(长度上限随之收紧防 OOM)。
+pub const MAX_STITCH_PIXELS: u64 = 90_000_000;
 
 /// 控制窗期望逻辑尺寸(含 R5 方向选择一行与开始按钮)。
 const CONTROL_WIDTH: f64 = 320.0;
@@ -184,8 +193,64 @@ impl ScrollFinishAction {
     }
 }
 
-/// 实时拼接预览缩略图的长边上限（物理像素）：轻量降采样，不拖慢拼接主循环。
-pub const PREVIEW_MAX_EDGE: u32 = 240;
+/// 实时拼接尾部切片预览的目标宽度（物理像素）：双线性缩采样，固定合理宽度不坍缩。
+pub const PREVIEW_MAX_EDGE: u32 = 280;
+
+/// R8: 自动滚动速度档位（慢 / 中 / 快）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoScrollSpeed {
+    Slow,
+    #[default]
+    Medium,
+    Fast,
+}
+
+impl AutoScrollSpeed {
+    pub const ALL: [Self; 3] = [Self::Slow, Self::Medium, Self::Fast];
+
+    pub(crate) fn as_u8(self) -> u8 {
+        match self {
+            Self::Slow => 0,
+            Self::Medium => 1,
+            Self::Fast => 2,
+        }
+    }
+
+    pub(crate) fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Slow,
+            2 => Self::Fast,
+            _ => Self::Medium,
+        }
+    }
+
+    /// 自动滚动节拍间隔（毫秒）。
+    pub fn interval_ms(self) -> u64 {
+        match self {
+            Self::Slow => 650,
+            Self::Medium => 400,
+            Self::Fast => 220,
+        }
+    }
+
+    /// 单次触发的滚轮步进倍率。
+    pub fn wheel_steps(self) -> u32 {
+        match self {
+            Self::Slow => 1,
+            Self::Medium => 1,
+            Self::Fast => 2,
+        }
+    }
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Slow => "scroll.speed.slow",
+            Self::Medium => "scroll.speed.medium",
+            Self::Fast => "scroll.speed.fast",
+        }
+    }
+}
 
 /// 实时拼接预览缩略图快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +287,8 @@ static SCROLL_UNDO_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static SCROLL_RESET_ANCHOR: AtomicBool = AtomicBool::new(false);
 /// 自动滚动用户开关（R7）：默认开启（在受限平台自动回退手动滚动）。
 static SCROLL_AUTO_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 自动滚动速度档位（R8）：默认中速（`AutoScrollSpeed::Medium`）。
+static SCROLL_AUTO_SPEED: AtomicU8 = AtomicU8::new(1);
 /// 触底自动完成开关（R7）：默认关闭。
 static SCROLL_AUTO_FINISH: AtomicBool = AtomicBool::new(false);
 /// 本次长截图完成出口（预览 / 直接复制 / 一键快存）。
@@ -1516,26 +1583,30 @@ impl Stitcher {
         }
     }
 
-    /// 增量产出降采样实时拼接缩略图（长边不超过 `max_edge`），保持原始宽高比；
-    /// 横向模式直接跨列块采样，不拼装整幅原图。
-    pub(crate) fn preview_thumbnail(&self, max_edge: u32) -> ScrollPreviewThumbnail {
+    /// 增量产出实时拼接尾部切片双线性预览（R8）：
+    /// - 纵向拼接：保持固定合理宽度（`<= target_width`），当拼接高度超出预览视口比例时自动切片
+    ///   跟踪最新拼接尾部（最底端区域），双线性缩采样避免超长图坍缩成细线；
+    /// - 横向拼接：保持合理高度并切片跟踪最右端最新拼接尾部，跨列块双线性采样，不拼装整幅原图。
+    pub(crate) fn preview_thumbnail(&self, target_width: u32) -> ScrollPreviewThumbnail {
+        let max_w = target_width.max(1);
+        let max_h = (max_w * 3 / 4).max(1);
         match self.axis {
             CaptureAxis::Vertical => {
-                downsample_rgba_preview(&self.rgba, self.width, self.height, max_edge, 0)
+                downsample_tail_viewport_rgba(&self.rgba, self.width, self.height, max_w, max_h, 0)
             }
             CaptureAxis::Horizontal => {
-                let max_edge = max_edge.max(1);
                 let sw = self.width.max(1);
                 let sh = self.height.max(1);
-                let longest = sw.max(sh);
-                let (dst_w, dst_h) = if longest <= max_edge {
-                    (sw, sh)
+                let dst_h = sh.min(max_h).max(1);
+                let scale = f64::from(dst_h) / f64::from(sh);
+                let full_scaled_w = (f64::from(sw) * scale).round().max(1.0) as u32;
+                let (src_x0, slice_w, dst_w) = if full_scaled_w <= max_w {
+                    (0u32, sw, full_scaled_w)
                 } else {
-                    let scale = f64::from(max_edge) / f64::from(longest);
-                    (
-                        ((f64::from(sw) * scale).round() as u32).clamp(1, max_edge),
-                        ((f64::from(sh) * scale).round() as u32).clamp(1, max_edge),
-                    )
+                    let slice_w = (f64::from(max_w) / scale)
+                        .round()
+                        .clamp(1.0, f64::from(sw)) as u32;
+                    (sw.saturating_sub(slice_w), slice_w, max_w)
                 };
                 let chunks: Vec<&HorizontalChunk> = self
                     .horiz_chunks
@@ -1549,23 +1620,53 @@ impl Stitcher {
                     offsets.push(acc);
                     acc = acc.saturating_add(chunk.width);
                 }
+                let sample_px = |gx: u32, gy: u32| -> [u8; 4] {
+                    if chunks.is_empty() {
+                        return [0, 0, 0, 0];
+                    }
+                    let gx = gx.min(sw - 1);
+                    let gy = gy.min(sh - 1) as usize;
+                    let ci = offsets.partition_point(|&off| off <= gx).saturating_sub(1);
+                    let chunk = chunks[ci.min(chunks.len() - 1)];
+                    let lx = gx.saturating_sub(offsets[ci]).min(chunk.width - 1) as usize;
+                    let idx = gy * (chunk.stride_width as usize * 4) + lx * 4;
+                    if idx + 4 <= chunk.rgba.len() {
+                        [
+                            chunk.rgba[idx],
+                            chunk.rgba[idx + 1],
+                            chunk.rgba[idx + 2],
+                            chunk.rgba[idx + 3],
+                        ]
+                    } else {
+                        [0, 0, 0, 0]
+                    }
+                };
                 let mut out = vec![0u8; dst_w as usize * dst_h as usize * 4];
                 if !chunks.is_empty() {
-                    for x in 0..dst_w {
-                        let sx = ((u64::from(x) * u64::from(sw)) / u64::from(dst_w))
-                            .min(u64::from(sw - 1)) as u32;
-                        let ci = offsets.partition_point(|&off| off <= sx).saturating_sub(1);
-                        let chunk = chunks[ci.min(chunks.len() - 1)];
-                        let local_x = sx.saturating_sub(offsets[ci]).min(chunk.width - 1) as usize;
-                        let chunk_stride = chunk.stride_width as usize * 4;
-                        for y in 0..dst_h {
-                            let sy = ((u64::from(y) * u64::from(sh)) / u64::from(dst_h))
-                                .min(u64::from(sh - 1)) as usize;
-                            let s = sy * chunk_stride + local_x * 4;
-                            let d = (y as usize * dst_w as usize + x as usize) * 4;
-                            if s + 4 <= chunk.rgba.len() {
-                                out[d..d + 4].copy_from_slice(&chunk.rgba[s..s + 4]);
-                            }
+                    let x_ratio = f64::from(slice_w) / f64::from(dst_w);
+                    let y_ratio = f64::from(sh) / f64::from(dst_h);
+                    for dy in 0..dst_h {
+                        let fy_src = ((f64::from(dy) + 0.5) * y_ratio - 0.5)
+                            .clamp(0.0, f64::from(sh.saturating_sub(1)));
+                        let y0 = fy_src.floor() as u32;
+                        let y1 = (y0 + 1).min(sh - 1);
+                        let wy = fy_src - f64::from(y0);
+                        let row_off = dy as usize * dst_w as usize * 4;
+                        for dx in 0..dst_w {
+                            let fx_src = ((f64::from(dx) + 0.5) * x_ratio - 0.5)
+                                .clamp(0.0, f64::from(slice_w.saturating_sub(1)));
+                            let lx0 = fx_src.floor() as u32;
+                            let lx1 = (lx0 + 1).min(slice_w - 1);
+                            let wx = fx_src - f64::from(lx0);
+                            let gx0 = src_x0 + lx0;
+                            let gx1 = src_x0 + lx1;
+                            let p00 = sample_px(gx0, y0);
+                            let p10 = sample_px(gx1, y0);
+                            let p01 = sample_px(gx0, y1);
+                            let p11 = sample_px(gx1, y1);
+                            let dst = row_off + dx as usize * 4;
+                            out[dst..dst + 4]
+                                .copy_from_slice(&bilerp_rgba(p00, p10, p01, p11, wx, wy));
                         }
                     }
                 }
@@ -1580,39 +1681,78 @@ impl Stitcher {
     }
 }
 
-/// 轻量最近邻降采样，将拼接结果压缩至长边 ≤ `max_edge` 的 RGBA 缩略图。
-fn downsample_rgba_preview(
+#[inline]
+fn bilerp_rgba(p00: [u8; 4], p10: [u8; 4], p01: [u8; 4], p11: [u8; 4], wx: f64, wy: f64) -> [u8; 4] {
+    let w00 = (1.0 - wx) * (1.0 - wy);
+    let w10 = wx * (1.0 - wy);
+    let w01 = (1.0 - wx) * wy;
+    let w11 = wx * wy;
+    let mut out = [0u8; 4];
+    for c in 0..4 {
+        let v = f64::from(p00[c]) * w00
+            + f64::from(p10[c]) * w10
+            + f64::from(p01[c]) * w01
+            + f64::from(p11[c]) * w11;
+        out[c] = v.round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+/// 纵向尾部切片双线性降采样：保持宽度贴近 `max_w`，超出 `max_h` 比例时自动跟踪最底端接缝区域。
+fn downsample_tail_viewport_rgba(
     rgba: &[u8],
     src_w: u32,
     src_h: u32,
-    max_edge: u32,
+    max_w: u32,
+    max_h: u32,
     revision: u64,
 ) -> ScrollPreviewThumbnail {
-    let max_edge = max_edge.max(1);
+    let max_w = max_w.max(1);
+    let max_h = max_h.max(1);
     let sw = src_w.max(1);
     let sh = src_h.max(1);
-    let longest = sw.max(sh);
-    let (dst_w, dst_h) = if longest <= max_edge {
-        (sw, sh)
+    let dst_w = sw.min(max_w).max(1);
+    let scale = f64::from(dst_w) / f64::from(sw);
+    let full_scaled_h = (f64::from(sh) * scale).round().max(1.0) as u32;
+    let (src_y0, slice_h, dst_h) = if full_scaled_h <= max_h {
+        (0u32, sh, full_scaled_h)
     } else {
-        let scale = f64::from(max_edge) / f64::from(longest);
-        (
-            ((f64::from(sw) * scale).round() as u32).clamp(1, max_edge),
-            ((f64::from(sh) * scale).round() as u32).clamp(1, max_edge),
-        )
+        let slice_h = (f64::from(max_h) / scale)
+            .round()
+            .clamp(1.0, f64::from(sh)) as u32;
+        (sh.saturating_sub(slice_h), slice_h, max_h)
     };
     let mut out = vec![0u8; dst_w as usize * dst_h as usize * 4];
     let expected = sw as usize * sh as usize * 4;
     if rgba.len() >= expected {
-        for y in 0..dst_h {
-            let sy = ((u64::from(y) * u64::from(sh)) / u64::from(dst_h)).min(u64::from(sh - 1)) as usize;
-            let dst_row = y as usize * dst_w as usize * 4;
-            let src_row = sy * sw as usize * 4;
-            for x in 0..dst_w {
-                let sx = ((u64::from(x) * u64::from(sw)) / u64::from(dst_w)).min(u64::from(sw - 1)) as usize;
-                let s = src_row + sx * 4;
-                let d = dst_row + x as usize * 4;
-                out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+        let stride = sw as usize * 4;
+        let x_ratio = f64::from(sw) / f64::from(dst_w);
+        let y_ratio = f64::from(slice_h) / f64::from(dst_h);
+        for dy in 0..dst_h {
+            let fy_src = ((f64::from(dy) + 0.5) * y_ratio - 0.5)
+                .clamp(0.0, f64::from(slice_h.saturating_sub(1)));
+            let ly0 = fy_src.floor() as u32;
+            let ly1 = (ly0 + 1).min(slice_h - 1);
+            let wy = fy_src - f64::from(ly0);
+            let row0 = (src_y0 + ly0) as usize * stride;
+            let row1 = (src_y0 + ly1) as usize * stride;
+            let dst_row = dy as usize * dst_w as usize * 4;
+            for dx in 0..dst_w {
+                let fx_src = ((f64::from(dx) + 0.5) * x_ratio - 0.5)
+                    .clamp(0.0, f64::from(sw.saturating_sub(1)));
+                let x0 = fx_src.floor() as usize;
+                let x1 = (x0 + 1).min(sw as usize - 1);
+                let wx = fx_src - x0 as f64;
+                let i00 = row0 + x0 * 4;
+                let i10 = row0 + x1 * 4;
+                let i01 = row1 + x0 * 4;
+                let i11 = row1 + x1 * 4;
+                let p00 = [rgba[i00], rgba[i00 + 1], rgba[i00 + 2], rgba[i00 + 3]];
+                let p10 = [rgba[i10], rgba[i10 + 1], rgba[i10 + 2], rgba[i10 + 3]];
+                let p01 = [rgba[i01], rgba[i01 + 1], rgba[i01 + 2], rgba[i01 + 3]];
+                let p11 = [rgba[i11], rgba[i11 + 1], rgba[i11 + 2], rgba[i11 + 3]];
+                let d = dst_row + dx as usize * 4;
+                out[d..d + 4].copy_from_slice(&bilerp_rgba(p00, p10, p01, p11, wx, wy));
             }
         }
     }
@@ -1700,14 +1840,17 @@ fn placement_on(
 /// 控制窗放置:优先贴选区右侧,右侧放不下改左侧、下侧、上侧;都放不下时
 /// 放到其他显示器;仍放不下则在本显示器上收缩到可用下限以上贴边。
 ///
-/// 结果保证完整落在某台显示器内且**与采集区域不相交**(物理像素比较,混合
-/// DPI 下不会把逻辑坐标当物理坐标误判)。没有任何合法位置时返回 None,调用
-/// 方以明确文案失败,而不是把控制窗压进采集区域污染拼接结果。
-pub(crate) fn control_placement(
+/// 当 `allow_inside == true`（Windows `WDA_EXCLUDEFROMCAPTURE` / macOS
+/// `NSWindowSharingType::None` 防捕获保护平台）且选区外部无任何合法空间时，
+/// 允许退回选区内部右下角安全停靠（控制窗自身已被平台排除出抓取，不污染拼接图）；
+/// 当 `allow_inside == false`（无防捕获保证的平台）时仍严格要求与选区不相交，
+/// 放不下返回 `None`。
+pub fn control_placement(
     monitors: &[MonitorGeom],
     region_monitor: &MonitorGeom,
     region: &RegionSelection,
     window: (f64, f64),
+    allow_inside: bool,
 ) -> Option<ControlPlacement> {
     let (ww, wh) = window;
     let region_rect: PhysicalRect = (
@@ -1812,6 +1955,33 @@ pub(crate) fn control_placement(
             ));
         }
     }
+
+    // 4) R8: 防捕获平台允许在单屏全屏/近全屏选区内部右下角安全停靠。
+    if allow_inside {
+        let avail_w = (mrect.2 - 2.0 * gap).max(0.0);
+        let avail_h = (mrect.3 - 2.0 * gap).max(0.0);
+        let dock_w = full_w.min(avail_w);
+        let dock_h = full_h.min(avail_h);
+        if dock_w >= min_w && dock_h >= min_h {
+            let margin = gap * 2.0;
+            let min_x = mrect.0 + gap;
+            let max_x = (mrect.0 + mrect.2 - dock_w - gap).max(min_x);
+            let min_y = mrect.1 + gap;
+            let max_y = (mrect.1 + mrect.3 - dock_h - gap).max(min_y);
+            let x = (rx + rw - dock_w - margin).clamp(min_x, max_x);
+            let y = (ry + rh - dock_h - margin).clamp(min_y, max_y);
+            let inner_rect = (x, y, dock_w, dock_h);
+            if rect_contains(mrect, inner_rect) {
+                return Some(placement_on(
+                    region_monitor,
+                    x,
+                    y,
+                    dock_w / scale,
+                    dock_h / scale,
+                ));
+            }
+        }
+    }
     None
 }
 
@@ -1838,7 +2008,8 @@ pub fn mark_session_started(axis: CaptureAxis) {
 
 fn update_preview_from_rgba(rgba: &[u8], width: u32, height: u32) {
     let rev = PREVIEW_REVISION.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    let thumb = downsample_rgba_preview(rgba, width, height, PREVIEW_MAX_EDGE, rev);
+    let max_h = (PREVIEW_MAX_EDGE * 3 / 4).max(1);
+    let thumb = downsample_tail_viewport_rgba(rgba, width, height, PREVIEW_MAX_EDGE, max_h, rev);
     *LAST_PREVIEW
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(thumb);
@@ -1950,6 +2121,27 @@ pub fn set_auto_scroll_enabled(enabled: bool) {
     highlight::set_auto_scroll_enabled(enabled);
 }
 
+/// 当前自动滚动速度档位（R8）。
+pub fn auto_scroll_speed() -> AutoScrollSpeed {
+    AutoScrollSpeed::from_u8(SCROLL_AUTO_SPEED.load(Ordering::SeqCst))
+}
+
+/// 切换自动滚动速度档位（慢 / 中 / 快，会话中实时生效）。
+pub fn set_auto_scroll_speed(speed: AutoScrollSpeed) {
+    SCROLL_AUTO_SPEED.store(speed.as_u8(), Ordering::SeqCst);
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    highlight::set_auto_scroll_speed(speed);
+}
+
+/// Windows 自动滚动 `PostMessageW` 无画面变化时是否应切换至 `SendInput` 回退注入。
+pub(crate) fn should_enable_send_input_fallback(
+    auto_active: bool,
+    unchanged_while_auto: u32,
+    already_enabled: bool,
+) -> bool {
+    auto_active && !already_enabled && unchanged_while_auto >= SEND_INPUT_FALLBACK_AFTER
+}
+
 /// 当前平台是否支持自动滚动。
 pub fn auto_scroll_supported() -> bool {
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -2024,6 +2216,7 @@ pub fn start(
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         highlight::set_auto_scroll_enabled(SCROLL_AUTO_ENABLED.load(Ordering::SeqCst));
+        highlight::set_auto_scroll_speed(auto_scroll_speed());
         highlight::set_paused(false);
     }
     let (freeze, monitor) = match host.scroll_source(generation) {
@@ -2090,8 +2283,14 @@ fn open_control_window(
     monitor: &MonitorGeom,
     region: &RegionSelection,
 ) -> Result<(), CaptureError> {
-    let placement = control_placement(monitors, monitor, region, (CONTROL_WIDTH, CONTROL_HEIGHT))
-        .ok_or_else(|| CaptureError::unavailable("error.capture.scroll_no_space"))?;
+    let placement = control_placement(
+        monitors,
+        monitor,
+        region,
+        (CONTROL_WIDTH, CONTROL_HEIGHT),
+        host.control_window_protected(),
+    )
+    .ok_or_else(|| CaptureError::unavailable("error.capture.scroll_no_space"))?;
     host.open_scroll_control(&placement)
 }
 
@@ -2191,6 +2390,8 @@ fn run_session(
     let mut control_ready_at: Option<std::time::Instant> = None;
     let mut auto_scroll_armed = false;
     let mut auto_scroll_cooldown: u8 = 0;
+    let mut unchanged_while_auto: u32 = 0;
+    let mut send_input_fallback_enabled = false;
     let mut capture_session = platform::CaptureSession::new();
     loop {
         let state = SCROLL_STATE.load(Ordering::SeqCst);
@@ -2324,6 +2525,23 @@ fn run_session(
         }
         match stitcher.tick(next) {
             ScrollTick::Unchanged { hint } => {
+                let auto_active = auto_scroll_armed
+                    && SCROLL_AUTO_ENABLED.load(Ordering::SeqCst)
+                    && auto_scroll_cooldown == 0;
+                if auto_active {
+                    unchanged_while_auto = unchanged_while_auto.saturating_add(1);
+                    if should_enable_send_input_fallback(
+                        auto_active,
+                        unchanged_while_auto,
+                        send_input_fallback_enabled,
+                    ) {
+                        send_input_fallback_enabled = true;
+                        #[cfg(windows)]
+                        highlight::set_send_input_fallback(true);
+                    }
+                } else {
+                    unchanged_while_auto = 0;
+                }
                 auto_scroll_cooldown = auto_scroll_cooldown.saturating_sub(1);
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 highlight::set_auto_scroll_hold(auto_scroll_cooldown > 0);
@@ -2345,6 +2563,7 @@ fn run_session(
                 emit_status(status_from(&stitcher, state_name));
             }
             ScrollTick::Appended { fast } => {
+                unchanged_while_auto = 0;
                 if fast {
                     // 单步位移较大时短暂停顿自动滚轮 2 拍，让平滑滚动动画彻底落稳再滚下一格。
                     auto_scroll_cooldown = 2;
@@ -2972,27 +3191,131 @@ mod tests {
             &primary,
             &region,
             (CONTROL_WIDTH, CONTROL_HEIGHT),
+            false,
         )
         .expect("must fit beside region");
         let placed_phys = physical_rect(&primary, placed.x, placed.y, placed.width, placed.height);
         let region_phys = (100.0, 100.0, 800.0, 600.0);
         assert!(!rects_intersect(placed_phys, region_phys));
 
-        // Fullscreen region on primary falls back to secondary monitor, or None if alone.
+        // Fullscreen region on primary falls back to secondary monitor, or None if alone and allow_inside=false.
         let full = RegionSelection {
             x: 0,
             y: 0,
             width: 1920,
             height: 1080,
         };
-        assert!(control_placement(std::slice::from_ref(&primary), &primary, &full, (CONTROL_WIDTH, CONTROL_HEIGHT)).is_none());
+        assert!(control_placement(
+            std::slice::from_ref(&primary),
+            &primary,
+            &full,
+            (CONTROL_WIDTH, CONTROL_HEIGHT),
+            false
+        )
+        .is_none());
+
+        // R8: allow_inside=true allows safe inner docking on single fullscreen monitor (protected platforms).
+        let docked = control_placement(
+            std::slice::from_ref(&primary),
+            &primary,
+            &full,
+            (CONTROL_WIDTH, CONTROL_HEIGHT),
+            true,
+        )
+        .expect("protected platform must dock inside fullscreen region");
+        let docked_phys = physical_rect(&primary, docked.x, docked.y, docked.width, docked.height);
+        assert!(rect_contains(monitor_rect(&primary), docked_phys));
+        assert!(docked.width >= MIN_CONTROL_WIDTH && docked.height >= MIN_CONTROL_HEIGHT);
+
         let fallback = control_placement(
             &[primary.clone(), secondary.clone()],
             &primary,
             &full,
             (CONTROL_WIDTH, CONTROL_HEIGHT),
+            false,
         )
         .expect("must fall back to secondary monitor");
         assert!(fallback.physical_x >= secondary.physical_x as f64);
+    }
+
+    #[test]
+    fn scroll_tail_viewport_preview_caps_and_auto_scroll_speed() {
+        // 1) R8: MAX_STITCH_LENGTH >= 30_000 and pixel cap protects ultra-wide captures.
+        const { assert!(MAX_STITCH_LENGTH >= 30_000) };
+        assert_eq!(stitch_cap_height(1920), 30_000);
+        assert!(stitch_cap_height(3840) > 12_000 && stitch_cap_height(3840) < 30_000);
+
+        // 2) R8: AutoScrollSpeed ordering & SendInput fallback trigger policy.
+        assert!(AutoScrollSpeed::Slow.interval_ms() > AutoScrollSpeed::Medium.interval_ms());
+        assert!(AutoScrollSpeed::Medium.interval_ms() > AutoScrollSpeed::Fast.interval_ms());
+        assert!(AutoScrollSpeed::Fast.wheel_steps() >= AutoScrollSpeed::Medium.wheel_steps());
+        assert!(!should_enable_send_input_fallback(false, 10, false));
+        assert!(!should_enable_send_input_fallback(true, SEND_INPUT_FALLBACK_AFTER - 1, false));
+        assert!(should_enable_send_input_fallback(true, SEND_INPUT_FALLBACK_AFTER, false));
+        assert!(!should_enable_send_input_fallback(true, SEND_INPUT_FALLBACK_AFTER, true));
+
+        // 3) R8: Vertical tail-slice preview stays fixed target width (no thin-sliver collapse)
+        // and displays the bottommost tail region rather than the top.
+        let (w, h) = (600u32, 2400u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            // Top half bright red, bottom half bright blue so tail vs head is unmistakable.
+            let color = if y < h / 2 {
+                [230, 30, 30, 255]
+            } else {
+                [30, 80, 235, 255]
+            };
+            for x in 0..w {
+                let p = (y as usize * w as usize + x as usize) * 4;
+                rgba[p..p + 4].copy_from_slice(&color);
+            }
+        }
+        let tall = Frame {
+            width: w,
+            height: h,
+            rgba,
+            scale: 1.0,
+        };
+        let stitcher = Stitcher::new(tall, CaptureAxis::Vertical, MAX_STITCH_LENGTH);
+        let thumb = stitcher.preview_thumbnail(PREVIEW_MAX_EDGE);
+        assert_eq!(thumb.width, PREVIEW_MAX_EDGE);
+        assert!(thumb.height >= 120 && thumb.height <= PREVIEW_MAX_EDGE);
+        let mid = ((thumb.height / 2) * thumb.width + thumb.width / 2) as usize * 4;
+        assert!(
+            thumb.rgba[mid + 2] > 200 && thumb.rgba[mid] < 60,
+            "vertical tail preview should show bottom blue tail, got {:?}",
+            &thumb.rgba[mid..mid + 4]
+        );
+
+        // 4) Horizontal tail-slice preview tracks the rightmost tail without collapsing height.
+        let (hw, hh) = (2400u32, 300u32);
+        let mut hrgba = vec![0u8; (hw * hh * 4) as usize];
+        for y in 0..hh {
+            for x in 0..hw {
+                let color = if x < hw / 2 {
+                    [230, 30, 30, 255]
+                } else {
+                    [30, 210, 80, 255]
+                };
+                let p = (y as usize * hw as usize + x as usize) * 4;
+                hrgba[p..p + 4].copy_from_slice(&color);
+            }
+        }
+        let wide = Frame {
+            width: hw,
+            height: hh,
+            rgba: hrgba,
+            scale: 1.0,
+        };
+        let h_stitcher = Stitcher::new(wide, CaptureAxis::Horizontal, MAX_STITCH_LENGTH);
+        let h_thumb = h_stitcher.preview_thumbnail(PREVIEW_MAX_EDGE);
+        assert_eq!(h_thumb.width, PREVIEW_MAX_EDGE);
+        assert!(h_thumb.height >= 120);
+        let hmid = ((h_thumb.height / 2) * h_thumb.width + h_thumb.width / 2) as usize * 4;
+        assert!(
+            h_thumb.rgba[hmid + 1] > 180 && h_thumb.rgba[hmid] < 60,
+            "horizontal tail preview should show rightmost green tail, got {:?}",
+            &h_thumb.rgba[hmid..hmid + 4]
+        );
     }
 }

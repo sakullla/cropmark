@@ -813,6 +813,16 @@ pub enum SelectionAction {
     LongCapture,
     /// R3 录屏:以当前选区开始录制会话,由设置里的录屏开关门控(默认关闭)。
     Recording,
+    /// R7: 切换选区像素标尺模式（`U`），由引擎内部消费。
+    ToggleRuler,
+    /// R7: 切换选定态独立取色放大镜（`D`），由引擎内部消费。
+    ToggleEyedropper,
+    /// R7: 回溯上一个历史选区（`,`），由引擎内部消费。
+    HistoryPrev,
+    /// R7: 前进到下一个历史选区（`.`），由引擎内部消费。
+    HistoryNext,
+    /// R7: 切换放大镜取色格式 HEX / RGB / HSL（`F`），由引擎内部消费。
+    CycleColorFormat,
 }
 
 /// 一次输入事件的处理结果;除 `None` 外都意味着需要重新合成并呈现。
@@ -3235,6 +3245,24 @@ impl SelectionEngine {
         if self.workspace_mode == WorkspaceMode::Window {
             return self.window_on_left_down();
         }
+        // R7: 标尺/取色态下仍优先放行悬浮工具栏与「更多」/右键菜单点击，允许通过界面按钮切换开关或结束选区。
+        if self.eyedropper_active || self.ruler_active {
+            if self.state == EngineState::Menu {
+                if let Some(action) = self.hit_menu(x, y) {
+                    self.state = EngineState::PressingChrome { action };
+                    return EngineOutcome::Redraw;
+                }
+            } else if self.state == EngineState::Selected {
+                if let Some(action) = self.hit_more_panel(x, y) {
+                    self.state = EngineState::PressingChrome { action };
+                    return EngineOutcome::Redraw;
+                }
+                if let Some(action) = self.hit_toolbar(x, y) {
+                    self.state = EngineState::PressingChrome { action };
+                    return EngineOutcome::Redraw;
+                }
+            }
+        }
         if self.eyedropper_active {
             return EngineOutcome::Action(SelectionAction::CopyColor);
         }
@@ -3345,20 +3373,22 @@ impl SelectionEngine {
         if self.workspace_mode == WorkspaceMode::Window {
             return self.window_on_left_up();
         }
-        if self.eyedropper_active {
-            return EngineOutcome::Redraw;
-        }
-        if self.ruler_active && self.ruler_dragging {
-            self.ruler_dragging = false;
-            if let Some((start, end)) = self.ruler_line {
-                let dist = (end.0 - start.0).abs().max((end.1 - start.1).abs());
-                if dist < 3 {
-                    // 单击未拉线：回到自动边缘测距并复制当前尺寸读数。
-                    self.ruler_line = None;
-                    return EngineOutcome::Action(SelectionAction::CopyColor);
-                }
+        if !matches!(self.state, EngineState::PressingChrome { .. }) {
+            if self.eyedropper_active {
+                return EngineOutcome::Redraw;
             }
-            return EngineOutcome::Redraw;
+            if self.ruler_active && self.ruler_dragging {
+                self.ruler_dragging = false;
+                if let Some((start, end)) = self.ruler_line {
+                    let dist = (end.0 - start.0).abs().max((end.1 - start.1).abs());
+                    if dist < 3 {
+                        // 单击未拉线：回到自动边缘测距并复制当前尺寸读数。
+                        self.ruler_line = None;
+                        return EngineOutcome::Action(SelectionAction::CopyColor);
+                    }
+                }
+                return EngineOutcome::Redraw;
+            }
         }
         match self.state {
             EngineState::Dragging { anchor_x, anchor_y } => {
@@ -3442,8 +3472,7 @@ impl SelectionEngine {
                 if self.is_internal_annotation_action(action) {
                     let still = self.hit_toolbar(x, y) == Some(action)
                         || self.hit_more_panel(x, y) == Some(action)
-                        || (action == SelectionAction::Annotate
-                            && self.hit_menu(x, y) == Some(action));
+                        || self.hit_menu(x, y) == Some(action);
                     self.state = if self.selection.is_some() {
                         EngineState::Selected
                     } else {
@@ -3755,8 +3784,10 @@ impl SelectionEngine {
                     LogicalKey::ArrowDown => (0, step),
                     _ => (0, 0),
                 };
-                if self.modifiers.ctrl || self.modifiers.alt {
+                if self.modifiers.ctrl {
                     self.resize_by_step(dx, dy);
+                } else if self.modifiers.alt {
+                    self.resize_top_left_by_step(dx, dy);
                 } else {
                     self.nudge(dx, dy);
                 }
@@ -3818,7 +3849,7 @@ impl SelectionEngine {
         }
     }
 
-    /// Ctrl/Alt + 方向键步进微调选区右/下边界尺寸，钳制在屏幕内且不小于最小选区尺寸。
+    /// Ctrl + 方向键步进微调选区右/下边界尺寸，钳制在屏幕内且不小于最小选区尺寸。
     fn resize_by_step(&mut self, dw: i32, dh: i32) {
         if let Some(selection) = self.selection {
             let max_w = self.width.saturating_sub(selection.x).max(MIN_SELECTION_SIZE);
@@ -3830,6 +3861,26 @@ impl SelectionEngine {
             self.assign_selection(PhysicalRect {
                 x: selection.x,
                 y: selection.y,
+                width: next_w,
+                height: next_h,
+            });
+        }
+    }
+
+    /// R7: Alt + 方向键步进微调选区上/左边界（保持右/下边界不动），钳制在屏幕内且不小于最小选区尺寸。
+    fn resize_top_left_by_step(&mut self, dx: i32, dy: i32) {
+        if let Some(selection) = self.selection {
+            let right = selection.x.saturating_add(selection.width);
+            let bottom = selection.y.saturating_add(selection.height);
+            let max_x = right.saturating_sub(MIN_SELECTION_SIZE) as i32;
+            let max_y = bottom.saturating_sub(MIN_SELECTION_SIZE) as i32;
+            let next_x = (selection.x as i32 + dx).clamp(0, max_x) as u32;
+            let next_y = (selection.y as i32 + dy).clamp(0, max_y) as u32;
+            let next_w = right.saturating_sub(next_x).max(MIN_SELECTION_SIZE);
+            let next_h = bottom.saturating_sub(next_y).max(MIN_SELECTION_SIZE);
+            self.assign_selection(PhysicalRect {
+                x: next_x,
+                y: next_y,
                 width: next_w,
                 height: next_h,
             });
@@ -4347,6 +4398,43 @@ impl SelectionEngine {
             }
             SelectionAction::Delete => {
                 self.delete_annotation();
+            }
+            SelectionAction::ToggleRuler => {
+                self.ruler_active = !self.ruler_active;
+                if self.ruler_active {
+                    self.eyedropper_active = false;
+                    self.tool = None;
+                    self.draft = None;
+                } else {
+                    self.ruler_line = None;
+                    self.ruler_dragging = false;
+                }
+                self.more_open = false;
+            }
+            SelectionAction::ToggleEyedropper => {
+                if self.flags.magnifier {
+                    self.eyedropper_active = !self.eyedropper_active;
+                    if self.eyedropper_active {
+                        self.ruler_active = false;
+                        self.ruler_line = None;
+                        self.ruler_dragging = false;
+                        self.tool = None;
+                        self.draft = None;
+                    }
+                }
+                self.more_open = false;
+            }
+            SelectionAction::HistoryPrev => {
+                self.step_selection_history(false);
+                self.more_open = false;
+            }
+            SelectionAction::HistoryNext => {
+                self.step_selection_history(true);
+                self.more_open = false;
+            }
+            SelectionAction::CycleColorFormat => {
+                self.color_format = self.color_format.next();
+                self.more_open = false;
             }
             _ => {}
         }
@@ -4899,7 +4987,12 @@ impl SelectionEngine {
             SelectionAction::Undo
             | SelectionAction::Redo
             | SelectionAction::Delete
-            | SelectionAction::More => true,
+            | SelectionAction::More
+            | SelectionAction::ToggleRuler
+            | SelectionAction::ToggleEyedropper
+            | SelectionAction::HistoryPrev
+            | SelectionAction::HistoryNext
+            | SelectionAction::CycleColorFormat => true,
             SelectionAction::Annotate => self.flags.inline_annotation,
             _ => false,
         }
@@ -5373,5 +5466,167 @@ mod tests {
         assert_eq!(evdev_text(30, false), Some('a'));
         assert_eq!(evdev_text(30, true), Some('A'));
         assert!(logical_key_from_evdev(0).is_none());
+    }
+
+    #[test]
+    fn selection_four_edge_independent_keyboard_resize_and_discoverable_actions() {
+        let mut engine = SelectionEngine::new(
+            960,
+            640,
+            FeatureFlags {
+                inline_annotation: true,
+                magnifier: true,
+                ..FeatureFlags::default()
+            },
+        )
+        .with_selection_history(vec![
+            PhysicalRect { x: 20, y: 20, width: 120, height: 90 },
+            PhysicalRect { x: 200, y: 120, width: 300, height: 200 },
+        ]);
+
+        drag(&mut engine, (100, 100), (299, 249));
+        assert_eq!(
+            engine.selection(),
+            Some(PhysicalRect { x: 100, y: 100, width: 200, height: 150 })
+        );
+
+        // Ctrl + Arrow adjusts right & bottom edges only (x/y fixed).
+        engine.handle_event(InputEvent::ModifiersChanged {
+            ctrl: true,
+            alt: false,
+            shift: false,
+        });
+        engine.handle_event(InputEvent::Key { key: LogicalKey::ArrowRight, shift: false });
+        assert_eq!(
+            engine.selection(),
+            Some(PhysicalRect { x: 100, y: 100, width: 201, height: 150 })
+        );
+        engine.handle_event(InputEvent::Key { key: LogicalKey::ArrowDown, shift: true });
+        assert_eq!(
+            engine.selection(),
+            Some(PhysicalRect { x: 100, y: 100, width: 201, height: 160 })
+        );
+        engine.handle_event(InputEvent::Key { key: LogicalKey::ArrowLeft, shift: false });
+        engine.handle_event(InputEvent::Key { key: LogicalKey::ArrowUp, shift: true });
+        assert_eq!(
+            engine.selection(),
+            Some(PhysicalRect { x: 100, y: 100, width: 200, height: 150 })
+        );
+
+        // Alt + Arrow adjusts left & top edges only (right=300, bottom=250 stay fixed).
+        engine.handle_event(InputEvent::ModifiersChanged {
+            ctrl: false,
+            alt: true,
+            shift: false,
+        });
+        engine.handle_event(InputEvent::Key { key: LogicalKey::ArrowLeft, shift: false });
+        assert_eq!(
+            engine.selection(),
+            Some(PhysicalRect { x: 99, y: 100, width: 201, height: 150 })
+        );
+        engine.handle_event(InputEvent::Key { key: LogicalKey::ArrowUp, shift: true });
+        assert_eq!(
+            engine.selection(),
+            Some(PhysicalRect { x: 99, y: 90, width: 201, height: 160 })
+        );
+        engine.handle_event(InputEvent::Key { key: LogicalKey::ArrowRight, shift: false });
+        engine.handle_event(InputEvent::Key { key: LogicalKey::ArrowDown, shift: true });
+        assert_eq!(
+            engine.selection(),
+            Some(PhysicalRect { x: 100, y: 100, width: 200, height: 150 })
+        );
+
+        // Alt + ArrowLeft clamps cleanly at x=0 without moving right edge.
+        engine.handle_event(InputEvent::ModifiersChanged {
+            ctrl: false,
+            alt: false,
+            shift: false,
+        });
+        drag(&mut engine, (2, 2), (51, 51));
+        engine.handle_event(InputEvent::ModifiersChanged {
+            ctrl: false,
+            alt: true,
+            shift: false,
+        });
+        engine.handle_event(InputEvent::Key { key: LogicalKey::ArrowLeft, shift: true });
+        assert_eq!(
+            engine.selection(),
+            Some(PhysicalRect { x: 0, y: 2, width: 52, height: 50 })
+        );
+        engine.handle_event(InputEvent::ModifiersChanged {
+            ctrl: false,
+            alt: false,
+            shift: false,
+        });
+
+        // Discoverable More panel exposes Ruler / Eyedropper / ColorFormat / HistoryPrev / HistoryNext
+        // and clicking each entry works via mouse without relying solely on memorized shortcuts.
+        let toolbar = engine.unified_toolbar().expect("toolbar");
+        for expected in [
+            SelectionAction::ToggleRuler,
+            SelectionAction::ToggleEyedropper,
+            SelectionAction::CycleColorFormat,
+            SelectionAction::HistoryPrev,
+            SelectionAction::HistoryNext,
+        ] {
+            assert!(
+                toolbar.menu.contains(&expected),
+                "expected {:?} in toolbar.menu",
+                expected
+            );
+        }
+
+        let click_more_item = |eng: &mut SelectionEngine, target: SelectionAction| {
+            let tb = eng.unified_toolbar().expect("tb");
+            let (_, more_rect) = tb
+                .buttons
+                .iter()
+                .rev()
+                .find(|(a, _)| *a == SelectionAction::More)
+                .copied()
+                .expect("more btn");
+            let (mx, my) = more_rect.center();
+            eng.handle_event(InputEvent::PointerMove { x: mx, y: my });
+            eng.handle_event(InputEvent::LeftDown { x: mx, y: my });
+            eng.handle_event(InputEvent::LeftUp { x: mx, y: my });
+            let (_, items) = eng.more_panel().expect("more panel open");
+            let (_, rect) = items
+                .into_iter()
+                .find(|(a, _)| *a == target)
+                .expect("target item in more panel");
+            let (ix, iy) = rect.center();
+            eng.handle_event(InputEvent::PointerMove { x: ix, y: iy });
+            eng.handle_event(InputEvent::LeftDown { x: ix, y: iy });
+            eng.handle_event(InputEvent::LeftUp { x: ix, y: iy });
+        };
+
+        assert!(!engine.ruler_active());
+        click_more_item(&mut engine, SelectionAction::ToggleRuler);
+        assert!(engine.ruler_active());
+        click_more_item(&mut engine, SelectionAction::ToggleEyedropper);
+        assert!(engine.eyedropper_active());
+        assert!(!engine.ruler_active());
+        click_more_item(&mut engine, SelectionAction::ToggleEyedropper);
+        assert!(!engine.eyedropper_active());
+
+        assert_eq!(engine.color_format(), ColorFormat::Hex);
+        click_more_item(&mut engine, SelectionAction::CycleColorFormat);
+        assert_eq!(engine.color_format(), ColorFormat::Rgb);
+
+        click_more_item(&mut engine, SelectionAction::HistoryPrev);
+        assert_eq!(
+            engine.selection(),
+            Some(PhysicalRect { x: 200, y: 120, width: 300, height: 200 })
+        );
+        click_more_item(&mut engine, SelectionAction::HistoryPrev);
+        assert_eq!(
+            engine.selection(),
+            Some(PhysicalRect { x: 20, y: 20, width: 120, height: 90 })
+        );
+        click_more_item(&mut engine, SelectionAction::HistoryNext);
+        assert_eq!(
+            engine.selection(),
+            Some(PhysicalRect { x: 200, y: 120, width: 300, height: 200 })
+        );
     }
 }

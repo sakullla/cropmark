@@ -15,27 +15,39 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
-    GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, PostThreadMessageW, RegisterClassExW, SetTimer,
-    SetWindowDisplayAffinity, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
-    UpdateLayeredWindow, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWL_EXSTYLE,
-    GW_HWNDNEXT, HCURSOR, HICON, HTTRANSPARENT, MSG, SW_SHOWNOACTIVATE, ULW_ALPHA, WH_MOUSE_LL,
-    WINDOW_DISPLAY_AFFINITY, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUIT, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, PostThreadMessageW, RegisterClassExW,
+    SetCursorPos, SetTimer, SetWindowDisplayAffinity, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow, WindowFromPoint, CS_HREDRAW,
+    CS_VREDRAW, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, HCURSOR, HICON, HTTRANSPARENT, MSG,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WH_MOUSE_LL, WINDOW_DISPLAY_AFFINITY, WM_MOUSEHWHEEL,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use super::{CaptureAxis, SCROLL_SESSION_STARTED};
+use super::{AutoScrollSpeed, CaptureAxis, SCROLL_SESSION_STARTED};
 use cropmark_core::geometry::MonitorGeom;
 use crate::RegionSelection;
 
 const BORDER: i32 = 3;
 const DIM_ALPHA: u8 = 72;
+/// 定时器轮询周期（毫秒）：按此节拍检查是否到达当前档位间隔，支持会话中实时调速。
+const TIMER_TICK_MS: u32 = 50;
 
 /// 自动滚动方向:定时器线程与拼接会话线程之间共享(首个内容变化前可切换)。
 static AXIS: AtomicU8 = AtomicU8::new(0);
+/// 自动滚动速度档位（慢 / 中 / 快）。
+static AUTO_SCROLL_SPEED: AtomicU8 = AtomicU8::new(1);
+/// 当 `PostMessageW(WM_MOUSEWHEEL)` 连续无画面变化时启用 `SendInput` 滚轮回退注入。
+static USE_SEND_INPUT_FALLBACK: AtomicBool = AtomicBool::new(false);
+/// 距离上次发送自动滚轮已累计的定时器毫秒数（仅在 UI 线程访问，用原子类型简化同步）。
+static TIMER_ELAPSED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 自动滚动闸门:默认关闭,会话线程在控制窗就绪且方向选择落定后开闸
 /// (见 `scroll::auto_scroll_start_allowed`)。关闸时定时器不发送任何滚轮
@@ -100,6 +112,16 @@ pub(crate) fn set_auto_scroll_enabled(enabled: bool) {
     AUTO_SCROLL_ENABLED.store(enabled, Ordering::SeqCst);
 }
 
+/// 切换自动滚动速度档位（R8，会话中实时生效）。
+pub(crate) fn set_auto_scroll_speed(speed: AutoScrollSpeed) {
+    AUTO_SCROLL_SPEED.store(speed.as_u8(), Ordering::SeqCst);
+}
+
+/// 切换 Windows `SendInput` 滚轮回退注入策略（R8）。
+pub(crate) fn set_send_input_fallback(enabled: bool) {
+    USE_SEND_INPUT_FALLBACK.store(enabled, Ordering::SeqCst);
+}
+
 /// 同步长截图暂停态：暂停期间禁止自动滚动。
 pub(crate) fn set_paused(paused: bool) {
     SCROLL_PAUSED.store(paused, Ordering::SeqCst);
@@ -154,6 +176,8 @@ impl Guard {
         AUTO_SCROLL_ARMED.store(false, Ordering::SeqCst);
         SCROLL_PAUSED.store(false, Ordering::SeqCst);
         AUTO_SCROLL_HOLD.store(false, Ordering::SeqCst);
+        USE_SEND_INPUT_FALLBACK.store(false, Ordering::SeqCst);
+        TIMER_ELAPSED_MS.store(0, Ordering::SeqCst);
         WHEEL_START_REQUEST.store(0xFF, Ordering::SeqCst);
         let width = monitor.physical_width.max(1);
         let height = monitor.physical_height.max(1);
@@ -263,10 +287,10 @@ fn ui_thread(
     // 就绪期框内滚轮由低级鼠标钩子观察(不拦截,点击与滚轮照常落到
     // 内容窗);线程内安装,消息循环退出时摘掉。
     let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) }.ok();
-    // 每 400ms 由定时器尝试一次自动滚动(未开闸时为空操作)。不抢焦点,
-    // 编辑光标就不会闪。
+    // 每 50ms 轮询一次，按当前速度档位间隔触发自动滚动（未开闸时为空操作），
+    // 支持会话中实时切换慢/中/快三档且不抢焦点。
     unsafe {
-        let _ = SetTimer(Some(hwnd), 1, 400, None);
+        let _ = SetTimer(Some(hwnd), 1, TIMER_TICK_MS, None);
     }
     let tid = unsafe { GetCurrentThreadId() };
     if ready.send(Some((hwnd.0 as isize, tid))).is_err() {
@@ -633,12 +657,13 @@ struct MSLLHOOKSTRUCT {
 const LLMHF_INJECTED: u32 = 0x01;
 
 fn shift_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000 != 0 }
+}
+
+fn mouse_buttons_down() -> bool {
     unsafe {
-        windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
-            windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
-        ) as u16
-            & 0x8000
-            != 0
+        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0)
+            || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000 != 0)
     }
 }
 
@@ -646,16 +671,71 @@ static SCROLL_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::ne
 static SCROLL_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// 自动滚动指令:纵向发 WM_MOUSEWHEEL 向下(负值),横向发 WM_MOUSEHWHEEL
-/// 向右(正值)。
-fn nudge_message(axis: CaptureAxis) -> (u32, i32) {
+/// 向右(正值)，按速度档位缩放单步滚轮刻度。
+fn nudge_message(axis: CaptureAxis, speed: AutoScrollSpeed) -> (u32, i32) {
+    let steps = speed.wheel_steps().clamp(1, 4) as i32;
     match axis {
-        CaptureAxis::Vertical => (WM_MOUSEWHEEL, -120),
-        CaptureAxis::Horizontal => (WM_MOUSEHWHEEL, 120),
+        CaptureAxis::Vertical => (WM_MOUSEWHEEL, -120 * steps),
+        CaptureAxis::Horizontal => (WM_MOUSEHWHEEL, 120 * steps),
     }
 }
 
 fn nudge_scroll_allowed(armed: bool, enabled: bool, paused: bool, held: bool) -> bool {
     armed && enabled && !paused && !held
+}
+
+/// 当 `PostMessageW` 无响应时使用 `SendInput` 注入滚轮事件：
+/// - 用户按下鼠标键或光标悬停在本应用控制窗上时跳过，避免与用户抢鼠标；
+/// - 若光标已在捕获区内则原地发滚轮，否则瞬移至捕获区中心发滚轮并立即复位光标。
+fn nudge_scroll_via_send_input(
+    axis: CaptureAxis,
+    speed: AutoScrollSpeed,
+    scroll_x: i32,
+    scroll_y: i32,
+) {
+    if mouse_buttons_down() {
+        return;
+    }
+    let mut orig = POINT::default();
+    if unsafe { GetCursorPos(&mut orig) }.is_err() {
+        return;
+    }
+    let hit = unsafe { WindowFromPoint(orig) };
+    if !hit.0.is_null() && belongs_to_us(hit) {
+        return;
+    }
+    let inside = ACTIVE_REGION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .is_some_and(|region| region.contains(orig));
+    let (_, delta) = nudge_message(axis, speed);
+    let flags = match axis {
+        CaptureAxis::Vertical => MOUSEEVENTF_WHEEL,
+        CaptureAxis::Horizontal => MOUSEEVENTF_HWHEEL,
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: delta as u32,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe {
+        if !inside {
+            let _ = SetCursorPos(scroll_x, scroll_y);
+        }
+        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if !inside {
+            let _ = SetCursorPos(orig.x, orig.y);
+        }
+    }
 }
 
 /// 给框中心下面的窗口发一格滚动指令。不移动鼠标，也不抢焦点。
@@ -667,15 +747,29 @@ fn nudge_scroll() {
         SCROLL_PAUSED.load(Ordering::SeqCst),
         AUTO_SCROLL_HOLD.load(Ordering::SeqCst),
     ) {
+        TIMER_ELAPSED_MS.store(0, Ordering::SeqCst);
         return;
     }
+    let speed = AutoScrollSpeed::from_u8(AUTO_SCROLL_SPEED.load(Ordering::SeqCst));
+    let elapsed = TIMER_ELAPSED_MS.fetch_add(u64::from(TIMER_TICK_MS), Ordering::SeqCst)
+        + u64::from(TIMER_TICK_MS);
+    if elapsed < speed.interval_ms() {
+        return;
+    }
+    TIMER_ELAPSED_MS.store(0, Ordering::SeqCst);
+
     let x = SCROLL_X.load(Ordering::SeqCst);
     let y = SCROLL_Y.load(Ordering::SeqCst);
+    let axis = CaptureAxis::from_u8(AXIS.load(Ordering::SeqCst));
+    if USE_SEND_INPUT_FALLBACK.load(Ordering::SeqCst) {
+        nudge_scroll_via_send_input(axis, speed, x, y);
+        return;
+    }
     let point = POINT { x, y };
     let Some(hwnd) = scroll_target(point) else {
         return;
     };
-    let (message, delta) = nudge_message(CaptureAxis::from_u8(AXIS.load(Ordering::SeqCst)));
+    let (message, delta) = nudge_message(axis, speed);
     // 高字为有符号位移,低字保留;坐标是屏幕坐标。
     let packed = ((y as u32) << 16) | (x as u16 as u32);
     unsafe {

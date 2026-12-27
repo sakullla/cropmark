@@ -39,6 +39,11 @@ pub fn icon_for_action(action: SelectionAction) -> IconName {
         SelectionAction::LongCapture => IconName::Long,
         SelectionAction::Recording => IconName::Video,
         SelectionAction::CopyColor => IconName::Eyedropper,
+        SelectionAction::ToggleRuler => IconName::Guide,
+        SelectionAction::ToggleEyedropper => IconName::Eyedropper,
+        SelectionAction::HistoryPrev => IconName::Left,
+        SelectionAction::HistoryNext => IconName::Right,
+        SelectionAction::CycleColorFormat => IconName::Magic,
     }
 }
 

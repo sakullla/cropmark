@@ -732,7 +732,12 @@ impl WaylandShell {
             | SelectionAction::Undo
             | SelectionAction::Redo
             | SelectionAction::Delete
-            | SelectionAction::More => {}
+            | SelectionAction::More
+            | SelectionAction::ToggleRuler
+            | SelectionAction::ToggleEyedropper
+            | SelectionAction::HistoryPrev
+            | SelectionAction::HistoryNext
+            | SelectionAction::CycleColorFormat => {}
             quiet => {
                 if let (Some(rect), Some(action)) =
                     (self.engine.selection(), quiet_action_for(quiet))

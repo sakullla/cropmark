@@ -504,6 +504,11 @@ pub fn action_label(action: SelectionAction) -> String {
         SelectionAction::More => "selection.toolbar.more",
         SelectionAction::LongCapture => "selection.action.long_capture",
         SelectionAction::Recording => "selection.action.recording",
+        SelectionAction::ToggleRuler => "selection.action.ruler",
+        SelectionAction::ToggleEyedropper => "selection.action.pick_color",
+        SelectionAction::HistoryPrev => "selection.action.history_prev",
+        SelectionAction::HistoryNext => "selection.action.history_next",
+        SelectionAction::CycleColorFormat => "selection.action.color_format",
     })
 }
 
@@ -533,15 +538,24 @@ pub fn action_shortcut(action: SelectionAction) -> Option<String> {
         SelectionAction::Delete => Some("Del".to_string()),
         SelectionAction::Cancel => Some("Esc".to_string()),
         SelectionAction::CopyColor => Some("C".to_string()),
+        SelectionAction::ToggleRuler => Some("U".to_string()),
+        SelectionAction::ToggleEyedropper => Some("D".to_string()),
+        SelectionAction::HistoryPrev => Some(",".to_string()),
+        SelectionAction::HistoryNext => Some(".".to_string()),
+        SelectionAction::CycleColorFormat => Some("F".to_string()),
         _ => None,
     }
 }
 
-/// 悬停提示文案:名称 + 快捷键提示(如有)。
+/// 悬停提示文案:名称 + 快捷键提示(如有，若文案已含 `(<key>)` 则不重复拼接)。
 pub fn tooltip_label(action: SelectionAction) -> String {
     let label = action_label(action);
     if let Some(shortcut) = action_shortcut(action) {
-        format!("{label} · {shortcut}")
+        if label.contains(&format!("({shortcut})")) {
+            label
+        } else {
+            format!("{label} · {shortcut}")
+        }
     } else {
         label
     }
@@ -654,6 +668,16 @@ fn pinned_menu_actions(flags: FeatureFlags) -> Vec<SelectionAction> {
     }
     if flags.qr_entry && !flags.workspace_bar {
         actions.push(SelectionAction::Qr);
+    }
+    // R7: 在「更多」/右键菜单中显式暴露标尺、选定态取色、色值格式与历史选区入口。
+    actions.push(SelectionAction::ToggleRuler);
+    if flags.magnifier {
+        actions.push(SelectionAction::ToggleEyedropper);
+        actions.push(SelectionAction::CycleColorFormat);
+    }
+    if !flags.workspace_bar {
+        actions.push(SelectionAction::HistoryPrev);
+        actions.push(SelectionAction::HistoryNext);
     }
     if flags.inline_annotation {
         actions.push(SelectionAction::Delete);
@@ -3335,6 +3359,7 @@ impl Composer {
                             Some(overlay),
                         );
                     }
+                    self.draw_selection_hint_bar(out, self.width, self.height, scene, Some(overlay));
                 }
             } else if let Some(rect) = scene.snap_highlight {
                 // R7:恢复暗幕会擦掉高亮,按同一矩形重绘(含尺寸徽标)。
@@ -3421,6 +3446,7 @@ impl Composer {
                 if scene.toolbar_visible {
                     self.draw_unified_toolbar(out, w, h, selection, scene, overlay);
                 }
+                self.draw_selection_hint_bar(out, w, h, scene, overlay);
             }
         } else if let Some(rect) = scene.snap_highlight {
             // R7:尚无选区时的悬停吸附高亮(窗口/控件边界 + 尺寸徽标)。
@@ -3788,6 +3814,9 @@ impl Composer {
                         }
                     }
                 }
+            }
+            if let Some((_, hint_rect)) = self.selection_hint_bar_layout(scene, overlay) {
+                bounds = bounds.union(hint_rect.inflate(shadow_pad));
             }
         } else if let Some(rect) = scene.snap_highlight {
             // R7:悬停高亮本身 + 其尺寸徽标(徽标在矩形上方/下方,留出余量)。
@@ -4396,12 +4425,16 @@ impl Composer {
                     overlay
                         .tool
                         .is_some_and(|tool| toolbar.menu.contains(&SelectionAction::Tool(tool)))
+                        || overlay.ruler_active
+                        || overlay.eyedropper_active
                 });
             let selected_tool = match (action, overlay) {
                 (SelectionAction::Tool(tool), Some(overlay)) => overlay.tool == Some(*tool),
                 (SelectionAction::Mode(mode), Some(overlay)) => {
                     overlay.tool == Some(mode.tool()) && overlay.mode == Some(*mode)
                 }
+                (SelectionAction::ToggleRuler, Some(overlay)) => overlay.ruler_active,
+                (SelectionAction::ToggleEyedropper, Some(overlay)) => overlay.eyedropper_active,
                 (SelectionAction::More, _) => more_has_active_tool,
                 (_, _) => false,
             };
@@ -4587,6 +4620,8 @@ impl Composer {
                 (SelectionAction::Mode(mode), Some(overlay)) => {
                     overlay.tool == Some(mode.tool()) && overlay.mode == Some(mode)
                 }
+                (SelectionAction::ToggleRuler, Some(overlay)) => overlay.ruler_active,
+                (SelectionAction::ToggleEyedropper, Some(overlay)) => overlay.eyedropper_active,
                 _ => false,
             };
             let danger = matches!(action, SelectionAction::Cancel | SelectionAction::Delete);
@@ -4645,29 +4680,136 @@ impl Composer {
                 color,
             );
             if let Some(shortcut) = action_shortcut(action) {
-                let sw = text::measure_ui_width(&shortcut, shortcut_font)
-                    .unwrap_or(shortcut_font * 0.65 * shortcut.len() as f32);
-                let sx = (rect.right() - metrics.menu_pad * 2) as f32 - sw;
-                let shortcut_color = if hover && danger {
-                    self.palette.danger
-                } else if hover || active {
-                    self.palette.accent
-                } else {
-                    self.palette.muted
+                if !label.contains(&format!("({shortcut})")) {
+                    let sw = text::measure_ui_width(&shortcut, shortcut_font)
+                        .unwrap_or(shortcut_font * 0.65 * shortcut.len() as f32);
+                    let sx = (rect.right() - metrics.menu_pad * 2) as f32 - sw;
+                    let shortcut_color = if hover && danger {
+                        self.palette.danger
+                    } else if hover || active {
+                        self.palette.accent
+                    } else {
+                        self.palette.muted
+                    }
+                    .to_array();
+                    text::draw_ui_text(
+                        rgba,
+                        w,
+                        h,
+                        sx,
+                        text::y_for_center(cy as f32, shortcut_font),
+                        &shortcut,
+                        shortcut_font,
+                        shortcut_color,
+                    );
                 }
-                .to_array();
-                text::draw_ui_text(
-                    rgba,
-                    w,
-                    h,
-                    sx,
-                    text::y_for_center(cy as f32, shortcut_font),
-                    &shortcut,
-                    shortcut_font,
-                    shortcut_color,
-                );
             }
         }
+    }
+
+    /// R7: 选定态轻量快捷键提示条布局（提示四边微调键位与标尺/取色/历史选区/色值格式入口）。
+    /// 优先停靠屏幕底边居中，若与选区/工具条相交则改停顶边居中；两者均冲突或屏宽不足时隐藏，不遮挡核心交互。
+    pub(crate) fn selection_hint_bar_layout(
+        &self,
+        scene: &Scene,
+        overlay: Option<&AnnotationOverlay>,
+    ) -> Option<(String, IntRect)> {
+        if self.workspace_fixed
+            || !scene.toolbar_visible
+            || scene.more_open
+            || scene.menu_open
+            || !scene.flags.cursor_hints
+        {
+            return None;
+        }
+        let selection = scene.selection?;
+        let text = format!("{} · U/D/,/./F", i18n::t("selection.hint.nudge_edges"));
+        let scale = self.metrics.scale;
+        let font = (11.5 * scale).round().clamp(10.0, 28.0);
+        let pad_x = (12.0 * scale).round() as i32;
+        let pad_y = (6.0 * scale).round() as i32;
+        let text_w = text::measure_ui_width(&text, font)
+            .unwrap_or(font * 0.62 * text.chars().count() as f32)
+            .ceil() as i32;
+        let pill_w = text_w + pad_x * 2;
+        let pill_h = (text::line_height(font).ceil() as i32) + pad_y * 2;
+        let margin = (14.0 * scale).round() as i32;
+        let screen_w = self.width as i32;
+        let screen_h = self.height as i32;
+        if pill_w + margin * 2 > screen_w || pill_h + margin * 2 > screen_h {
+            return None;
+        }
+        let x = (screen_w - pill_w) / 2;
+        let text_input = overlay.map(|ov| ov.text_input).unwrap_or(false);
+        let toolbar_panel = unified_toolbar(
+            self.metrics,
+            selection,
+            (self.width, self.height),
+            scene.flags,
+            text_input,
+        )
+        .map(|tb| tb.panel);
+        let style_panel = overlay.and_then(|ov| self.style_bounds(scene, ov));
+        let sel_rect = IntRect::from(selection).inflate((6.0 * scale).round() as i32);
+
+        let candidates = [
+            IntRect {
+                x,
+                y: screen_h - pill_h - margin,
+                width: pill_w,
+                height: pill_h,
+            },
+            IntRect {
+                x,
+                y: margin,
+                width: pill_w,
+                height: pill_h,
+            },
+        ];
+        for rect in candidates {
+            if intersects(rect, sel_rect) {
+                continue;
+            }
+            if toolbar_panel.is_some_and(|panel| intersects(rect, panel)) {
+                continue;
+            }
+            if style_panel.is_some_and(|panel| intersects(rect, panel)) {
+                continue;
+            }
+            return Some((text, rect));
+        }
+        None
+    }
+
+    fn draw_selection_hint_bar(
+        &self,
+        rgba: &mut [u8],
+        w: u32,
+        h: u32,
+        scene: &Scene,
+        overlay: Option<&AnnotationOverlay>,
+    ) {
+        let Some((label, panel)) = self.selection_hint_bar_layout(scene, overlay) else {
+            return;
+        };
+        let scale = self.metrics.scale;
+        let font = (11.5 * scale).round().clamp(10.0, 28.0);
+        let radius = panel.height / 2;
+        draw_panel_chrome(rgba, w, h, panel, radius, self.palette, scale);
+        let text_w = text::measure_ui_width(&label, font)
+            .unwrap_or(font * 0.62 * label.chars().count() as f32);
+        let tx = panel.center().0 as f32 - text_w * 0.5;
+        let ty = text::y_for_center(panel.center().1 as f32, font);
+        text::draw_ui_text(
+            rgba,
+            w,
+            h,
+            tx,
+            ty,
+            &label,
+            font,
+            self.palette.muted.to_array(),
+        );
     }
 
     /// 精致圆点手柄:微阴影外晕 + 强调环 + 纯白内芯,亮暗背景均锐利可辨。
@@ -6878,5 +7020,26 @@ mod tests {
             .ruler_readout((100, 100), Some(((100, 100), (200, 100))), 2.0)
             .expect("manual ruler readout");
         assert!(readout.contains("100"));
+
+        // R7: Selection hint bar renders cleanly on spacious screens and stays synced with dirty compose.
+        let wide_frame = gradient_frame(1280, 720, 1.0);
+        let wide_composer = Composer::new(&wide_frame, CorePalette::new(Accent::Cobalt, false)).unwrap();
+        let mut wide_engine = SelectionEngine::new(1280, 720, FeatureFlags::default());
+        wide_engine.handle_event(InputEvent::LeftDown { x: 160, y: 120 });
+        wide_engine.handle_event(InputEvent::PointerMove { x: 640, y: 420 });
+        wide_engine.handle_event(InputEvent::LeftUp { x: 640, y: 420 });
+        let wide_scene = wide_engine.scene();
+        let wide_overlay = wide_engine.annotation_overlay();
+        let (hint_text, hint_rect) = wide_composer
+            .selection_hint_bar_layout(&wide_scene, Some(&wide_overlay))
+            .expect("hint bar should be visible on desktop screen");
+        assert!(hint_text.contains("Ctrl") && hint_text.contains("Alt"));
+        assert!(hint_rect.x >= 0 && hint_rect.right() <= 1280);
+        assert!(hint_rect.y >= 0 && hint_rect.bottom() <= 720);
+
+        let mut inc = wide_frame.rgba.clone();
+        let full = wide_composer.compose_with_overlay(&wide_scene, &wide_overlay);
+        wide_composer.compose_into_dirty(&wide_scene, &wide_overlay, &mut inc, None);
+        assert_eq!(inc, full);
     }
 }

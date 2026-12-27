@@ -20,11 +20,12 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT};
 
-use super::CaptureAxis;
+use super::{AutoScrollSpeed, CaptureAxis};
 use cropmark_core::geometry::MonitorGeom;
 use crate::RegionSelection;
 
 static AXIS: AtomicU8 = AtomicU8::new(0);
+static AUTO_SCROLL_SPEED: AtomicU8 = AtomicU8::new(1);
 static AUTO_SCROLL_ARMED: AtomicBool = AtomicBool::new(false);
 static AUTO_SCROLL_ENABLED: AtomicBool = AtomicBool::new(true);
 static SCROLL_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -37,6 +38,10 @@ pub(crate) fn arm_auto_scroll() {
 
 pub(crate) fn set_auto_scroll_enabled(enabled: bool) {
     AUTO_SCROLL_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+pub(crate) fn set_auto_scroll_speed(speed: AutoScrollSpeed) {
+    AUTO_SCROLL_SPEED.store(speed.as_u8(), Ordering::SeqCst);
 }
 
 pub(crate) fn set_paused(paused: bool) {
@@ -375,11 +380,19 @@ impl Guard {
                     };
                     let net_wm_pid = intern_atom(&xconn, b"_NET_WM_PID");
                     let own_pid = std::process::id();
+                    let mut elapsed_ms = 0u64;
                     while !stop.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(400));
+                        std::thread::sleep(Duration::from_millis(50));
                         if stop.load(Ordering::SeqCst) {
                             break;
                         }
+                        let speed =
+                            AutoScrollSpeed::from_u8(AUTO_SCROLL_SPEED.load(Ordering::SeqCst));
+                        elapsed_ms = elapsed_ms.saturating_add(50);
+                        if elapsed_ms < speed.interval_ms() {
+                            continue;
+                        }
+                        elapsed_ms = 0;
                         if !(AUTO_SCROLL_ARMED.load(Ordering::SeqCst)
                             && AUTO_SCROLL_ENABLED.load(Ordering::SeqCst)
                             && !SCROLL_PAUSED.load(Ordering::SeqCst)
@@ -406,27 +419,30 @@ impl Guard {
                         let button = x11_wheel_button(CaptureAxis::from_u8(
                             AXIS.load(Ordering::SeqCst),
                         ));
+                        let clicks = speed.wheel_steps().clamp(1, 4);
                         match step {
                             AutoScrollStep::Skip => continue,
                             AutoScrollStep::WheelInPlace => {
-                                let _ = xconn.xtest_fake_input(
-                                    xproto::BUTTON_PRESS_EVENT,
-                                    button,
-                                    0,
-                                    xroot,
-                                    0,
-                                    0,
-                                    0,
-                                );
-                                let _ = xconn.xtest_fake_input(
-                                    xproto::BUTTON_RELEASE_EVENT,
-                                    button,
-                                    0,
-                                    xroot,
-                                    0,
-                                    0,
-                                    0,
-                                );
+                                for _ in 0..clicks {
+                                    let _ = xconn.xtest_fake_input(
+                                        xproto::BUTTON_PRESS_EVENT,
+                                        button,
+                                        0,
+                                        xroot,
+                                        0,
+                                        0,
+                                        0,
+                                    );
+                                    let _ = xconn.xtest_fake_input(
+                                        xproto::BUTTON_RELEASE_EVENT,
+                                        button,
+                                        0,
+                                        xroot,
+                                        0,
+                                        0,
+                                        0,
+                                    );
+                                }
                                 let _ = xconn.flush();
                             }
                             AutoScrollStep::WarpWheelAndRestore { target, restore } => {
@@ -439,24 +455,26 @@ impl Guard {
                                     target.1,
                                     0,
                                 );
-                                let _ = xconn.xtest_fake_input(
-                                    xproto::BUTTON_PRESS_EVENT,
-                                    button,
-                                    0,
-                                    xroot,
-                                    0,
-                                    0,
-                                    0,
-                                );
-                                let _ = xconn.xtest_fake_input(
-                                    xproto::BUTTON_RELEASE_EVENT,
-                                    button,
-                                    0,
-                                    xroot,
-                                    0,
-                                    0,
-                                    0,
-                                );
+                                for _ in 0..clicks {
+                                    let _ = xconn.xtest_fake_input(
+                                        xproto::BUTTON_PRESS_EVENT,
+                                        button,
+                                        0,
+                                        xroot,
+                                        0,
+                                        0,
+                                        0,
+                                    );
+                                    let _ = xconn.xtest_fake_input(
+                                        xproto::BUTTON_RELEASE_EVENT,
+                                        button,
+                                        0,
+                                        xroot,
+                                        0,
+                                        0,
+                                        0,
+                                    );
+                                }
                                 let _ = xconn.xtest_fake_input(
                                     xproto::MOTION_NOTIFY_EVENT,
                                     0,

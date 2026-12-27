@@ -15,6 +15,7 @@ pub mod scroll;
 pub mod selection;
 pub mod snap;
 pub mod windows_list;
+pub use windows_list::SourceWindowMeta;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
