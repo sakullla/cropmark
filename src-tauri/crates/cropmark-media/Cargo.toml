@@ -10,7 +10,7 @@ publish = false
 doctest = false
 
 [dependencies]
-cropmark-core = { path = "../cropmark-core" }
+cropmark-core = { version = "0.6.3", path = "../cropmark-core" }
 gif = "0.14.2"
 log = "0.4"
 mp4 = "0.14.0"

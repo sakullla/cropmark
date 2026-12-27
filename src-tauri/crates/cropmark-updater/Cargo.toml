@@ -11,7 +11,7 @@ doctest = false
 
 [dependencies]
 base64 = "0.22"
-cropmark-core = { path = "../cropmark-core" }
+cropmark-core = { version = "0.6.3", path = "../cropmark-core" }
 log = "0.4"
 minisign-verify = "0.3"
 semver = "1"

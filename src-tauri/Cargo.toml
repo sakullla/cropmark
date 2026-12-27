@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 edition = "2021"
 # openh264 0.9.8 与 openh264-sys2 0.9.8 声明 rust-version = "1.85"。
 rust-version = "1.85"
+publish = false
 
 # R16:xtask 是独立成员，只依赖 serde/semver/minisign 等轻量 crate；这样
 # `cargo run -p xtask` 不会编译主 crate 的桌面依赖，也不需要 WebKitGTK 开发包。
@@ -43,12 +44,12 @@ crate-type = ["rlib"]
 doctest = false
 
 [dependencies]
-cropmark-capture = { path = "crates/cropmark-capture" }
-cropmark-core = { path = "crates/cropmark-core" }
-cropmark-imaging = { path = "crates/cropmark-imaging" }
-cropmark-media = { path = "crates/cropmark-media" }
-cropmark-ocr = { path = "crates/cropmark-ocr" }
-cropmark-updater = { path = "crates/cropmark-updater" }
+cropmark-capture = { version = "0.6.3", path = "crates/cropmark-capture" }
+cropmark-core = { version = "0.6.3", path = "crates/cropmark-core" }
+cropmark-imaging = { version = "0.6.3", path = "crates/cropmark-imaging" }
+cropmark-media = { version = "0.6.3", path = "crates/cropmark-media" }
+cropmark-ocr = { version = "0.6.3", path = "crates/cropmark-ocr" }
+cropmark-updater = { version = "0.6.3", path = "crates/cropmark-updater" }
 ab_glyph = "0.2.32"
 arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 base64 = "0.22"
@@ -194,7 +195,7 @@ x11rb = { version = "0.13", features = ["randr", "shm", "xtest"] }
 libc = "0.2"
 
 [dev-dependencies]
-cropmark-core = { path = "crates/cropmark-core", features = ["test-default-zh"] }
+cropmark-core = { version = "0.6.3", path = "crates/cropmark-core", features = ["test-default-zh"] }
 # R2/R13:普通窗口的无头交互测试(键盘焦点、AccessKit 角色与标签)。
 egui_kittest = "0.38"
 

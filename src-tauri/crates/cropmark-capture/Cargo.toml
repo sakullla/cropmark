@@ -14,8 +14,8 @@ cc = "1"
 
 [dependencies]
 ab_glyph = "0.2.32"
-cropmark-core = { path = "../cropmark-core" }
-cropmark-imaging = { path = "../cropmark-imaging" }
+cropmark-core = { version = "0.6.3", path = "../cropmark-core" }
+cropmark-imaging = { version = "0.6.3", path = "../cropmark-imaging" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -92,5 +92,5 @@ url = "2"
 x11rb = { version = "0.13", features = ["randr", "shm", "xtest"] }
 
 [dev-dependencies]
-cropmark-core = { path = "../cropmark-core", features = ["test-default-zh"] }
+cropmark-core = { version = "0.6.3", path = "../cropmark-core", features = ["test-default-zh"] }
 serde_json = "1"

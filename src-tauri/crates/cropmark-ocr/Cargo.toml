@@ -10,8 +10,8 @@ publish = false
 doctest = false
 
 [dependencies]
-cropmark-core = { path = "../cropmark-core" }
-cropmark-imaging = { path = "../cropmark-imaging" }
+cropmark-core = { version = "0.6.3", path = "../cropmark-core" }
+cropmark-imaging = { version = "0.6.3", path = "../cropmark-imaging" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 log = "0.4"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["ndarray", "std", "tracing", "download-binaries"] }
