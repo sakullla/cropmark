@@ -45,6 +45,9 @@ static AUTO_SCROLL_ARMED: AtomicBool = AtomicBool::new(false);
 static AUTO_SCROLL_ENABLED: AtomicBool = AtomicBool::new(true);
 /// 长截图暂停态：暂停期间停止发送自动滚轮事件。
 static SCROLL_PAUSED: AtomicBool = AtomicBool::new(false);
+/// 拼接背压暂缓位：遇到 `NoMatch` 或大幅快速滚动尚未落稳时暂缓下一次自动滚轮，
+/// 避免平滑滚动叠加过冲导致丢段。
+static AUTO_SCROLL_HOLD: AtomicBool = AtomicBool::new(false);
 
 /// 就绪期框内滚轮推导开始:`value` 记录方向(同 `CaptureAxis`),
 /// 255 = 无请求。就绪期低级鼠标钩子只观察不拦截:滚轮事件照进内容窗
@@ -102,6 +105,11 @@ pub(crate) fn set_paused(paused: bool) {
     SCROLL_PAUSED.store(paused, Ordering::SeqCst);
 }
 
+/// 同步拼接背压暂缓位：`hold = true` 时暂停自动滚轮直到画面落稳重锁。
+pub(crate) fn set_auto_scroll_hold(hold: bool) {
+    AUTO_SCROLL_HOLD.store(hold, Ordering::SeqCst);
+}
+
 /// Windows 始终支持自动滚动（PostMessage 滚轮，无需额外权限）。
 pub(crate) fn auto_scroll_supported() -> bool {
     true
@@ -145,6 +153,7 @@ impl Guard {
         // 就绪期滚轮请求与暂停态一并清掉,防上一次会话残留。
         AUTO_SCROLL_ARMED.store(false, Ordering::SeqCst);
         SCROLL_PAUSED.store(false, Ordering::SeqCst);
+        AUTO_SCROLL_HOLD.store(false, Ordering::SeqCst);
         WHEEL_START_REQUEST.store(0xFF, Ordering::SeqCst);
         let width = monitor.physical_width.max(1);
         let height = monitor.physical_height.max(1);
@@ -645,17 +654,18 @@ fn nudge_message(axis: CaptureAxis) -> (u32, i32) {
     }
 }
 
-fn nudge_scroll_allowed(armed: bool, enabled: bool, paused: bool) -> bool {
-    armed && enabled && !paused
+fn nudge_scroll_allowed(armed: bool, enabled: bool, paused: bool, held: bool) -> bool {
+    armed && enabled && !paused && !held
 }
 
 /// 给框中心下面的窗口发一格滚动指令。不移动鼠标，也不抢焦点。
-/// 只有会话线程开闸、自动滚动开启且未暂停时才发送。
+/// 只有会话线程开闸、自动滚动开启且未暂停/未背压暂缓时才发送。
 fn nudge_scroll() {
     if !nudge_scroll_allowed(
         AUTO_SCROLL_ARMED.load(Ordering::SeqCst),
         AUTO_SCROLL_ENABLED.load(Ordering::SeqCst),
         SCROLL_PAUSED.load(Ordering::SeqCst),
+        AUTO_SCROLL_HOLD.load(Ordering::SeqCst),
     ) {
         return;
     }

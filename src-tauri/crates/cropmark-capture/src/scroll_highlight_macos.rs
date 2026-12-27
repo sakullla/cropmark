@@ -54,6 +54,7 @@ static AXIS: AtomicU8 = AtomicU8::new(0);
 static AUTO_SCROLL_ARMED: AtomicBool = AtomicBool::new(false);
 static AUTO_SCROLL_ENABLED: AtomicBool = AtomicBool::new(true);
 static SCROLL_PAUSED: AtomicBool = AtomicBool::new(false);
+static AUTO_SCROLL_HOLD: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn arm_auto_scroll() {
     AUTO_SCROLL_ARMED.store(true, Ordering::SeqCst);
@@ -65,6 +66,10 @@ pub(crate) fn set_auto_scroll_enabled(enabled: bool) {
 
 pub(crate) fn set_paused(paused: bool) {
     SCROLL_PAUSED.store(paused, Ordering::SeqCst);
+}
+
+pub(crate) fn set_auto_scroll_hold(hold: bool) {
+    AUTO_SCROLL_HOLD.store(hold, Ordering::SeqCst);
 }
 
 pub(crate) fn auto_scroll_supported() -> bool {
@@ -138,6 +143,7 @@ impl Guard {
         AXIS.store(axis.as_u8(), Ordering::SeqCst);
         AUTO_SCROLL_ARMED.store(false, Ordering::SeqCst);
         SCROLL_PAUSED.store(false, Ordering::SeqCst);
+        AUTO_SCROLL_HOLD.store(false, Ordering::SeqCst);
         let scale = if monitor.scale.is_finite() && monitor.scale > 0.0 {
             monitor.scale
         } else {
@@ -187,6 +193,7 @@ impl Guard {
                     if AUTO_SCROLL_ARMED.load(Ordering::SeqCst)
                         && AUTO_SCROLL_ENABLED.load(Ordering::SeqCst)
                         && !SCROLL_PAUSED.load(Ordering::SeqCst)
+                        && !AUTO_SCROLL_HOLD.load(Ordering::SeqCst)
                     {
                         let current_axis = CaptureAxis::from_u8(AXIS.load(Ordering::SeqCst));
                         post_auto_scroll_nudge(center, current_axis);

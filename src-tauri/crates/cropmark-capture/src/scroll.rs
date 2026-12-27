@@ -103,32 +103,34 @@ pub(crate) const AUTO_SCROLL_GRACE: Duration = Duration::from_millis(2_000);
 /// 滚动永久停摆(无前端交互时仍沿用旧的自动滚动行为)。
 pub(crate) const AUTO_SCROLL_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 对齐模板沿滚动轴的最大长度。取区域沿轴长度的 1/3,保证单帧还能识别
-/// 超过半屏的位移。
-pub(crate) const STRIP_LENGTH: u32 = 48;
-/// 条带最多占区域沿轴长度的比例分母。
-const STRIP_DIVISOR: u32 = 3;
-/// 沿滚动轴的采样步长。调试构建里逐像素对齐会拖过抓取周期。
-const SAMPLE_STEP: u32 = 4;
-/// 滚动条不参与对齐:它不随内容移动,会把位移判成 0 或判歪。
-/// 纵向滚动条在右侧,横向滚动条在底部。
-const SCROLLBAR_GUTTER: u32 = 16;
-/// 平均绝对亮度差上限(0–255)。超过则该候选不可信。
-const MATCH_MAX_MEAN_DIFF: u64 = 18;
-/// 最优比次优至少好这么多(平均亮度)才采纳。差一点的候选当成周期纹理,不拼接。
-const MATCH_AMBIGUITY_GAP: u64 = 4;
-/// 连续对不齐达到该次数后,才改用当前帧做基准(不追加)。一次失手不丢掉锚点。
-const RESYNC_AFTER: u32 = 3;
+/// 粗搜每行分桶数（每桶存平均亮度 + 水平边缘活跃度，共 32 字节/行）。
+const COARSE_BINS: usize = 16;
+/// 粗搜选入精验的局部最优候选数量上限。
+const COARSE_TOP_K: usize = 6;
+/// 采样点局部梯度超过该值视为前景/边缘活跃像素（用于白底黑字等高留白页面抗误匹配）。
+const EDGE_GRAD_THRESHOLD: u8 = 16;
+/// 单像素 RGB 通道最大差在此容差内视为匹配（吸收 ClearType / 亚像素抗锯齿抖动）。
+const PIXEL_MATCH_TOL: u8 = 18;
+/// 全重叠区平均单通道 RGB 差上限（×100 定点数，1200 = 12.0）。
+const MATCH_MAX_MEAN_DIFF_X100: u64 = 1200;
+/// 全重叠区活跃/边缘像素失配率上限（×1000，260 = 26%）。
+const MATCH_MAX_ACTIVE_MISMATCH_X1000: u64 = 260;
+/// 接缝邻域平均单通道 RGB 差上限（×100 定点数，1800 = 18.0）。
+const SEAM_MAX_MEAN_DIFF_X100: u64 = 1800;
+/// 接缝邻域活跃像素失配率上限（×1000，380 = 38%）。
+const SEAM_MAX_ACTIVE_MISMATCH_X1000: u64 = 380;
+/// 最优与次优综合评分最小绝对间隔（用于拒绝周期重复纹理与模糊匹配）。
+const MATCH_DISTINCT_GAP: u64 = 220;
 /// 小于这个位移不当作滚动。光标闪一下也会让相邻帧差几个像素。
 const MIN_APPEND_DELTA: u32 = 4;
 /// 内容未变化连续达到该次数后给出提示(提示不终止会话)。
 pub(crate) const UNCHANGED_HINT_AFTER: u32 = 12;
 /// 开启「触底自动完成」时，连续无变化达到该次数自动收尾（约 2.5 秒）。
 pub(crate) const AUTO_FINISH_UNCHANGED_AFTER: u32 = 25;
-/// 连续两帧中判定固定顶/底栏的单线平均亮度差上限。
-const STICKY_LINE_TOLERANCE: u64 = 3;
 /// 固定栏最小有效厚度（物理像素），避免 1–3px 巧合重合触发误判。
 const MIN_STICKY_MARGIN: u32 = 4;
+/// 接缝自动向重叠区内部回退寻找空白/低差行的最大深度（物理像素）。
+const MAX_SEAM_TRIM: u32 = 48;
 /// 沿滚动轴的拼接长度上限(物理像素):达到后自动完成并提示。
 pub(crate) const MAX_STITCH_LENGTH: u32 = 12_000;
 /// R2:可回退段数上限。每段多存一帧全选区尺寸锚点(2560×1400 选区约
@@ -306,9 +308,32 @@ pub(crate) enum ScrollTick {
     LimitReached,
 }
 
-/// 条带长度:不超过 `STRIP_LENGTH` 且不超过区域沿轴长度的 1/3。
-pub(crate) fn strip_length(frame_length: u32) -> u32 {
-    (frame_length / STRIP_DIVISOR).clamp(1, STRIP_LENGTH)
+/// 按 DPI 缩放计算要剔除的滚动条留白宽度（高 DPI 屏滚动条可达 24–36px）。
+fn scrollbar_gutter(scale: f64, cross_len: u32) -> u32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let scaled = (20.0 * scale).round().clamp(16.0, 40.0) as u32;
+    if cross_len > scaled + 32 {
+        scaled
+    } else if cross_len > 24 {
+        16
+    } else {
+        0
+    }
+}
+
+/// 跨轴自适应采样步长：中窄视口用 1–2px 防止细字体笔画混叠丢失，超宽屏用 3px 控制开销。
+fn cross_sample_step(usable: u32) -> u32 {
+    if usable <= 320 {
+        1
+    } else if usable <= 1280 {
+        2
+    } else {
+        3
+    }
 }
 
 /// 采样/匹配使用的区域长度(纵向为高度,横向为宽度)。
@@ -345,125 +370,118 @@ pub(crate) fn stitch_cap(axis: CaptureAxis, initial: &Frame) -> u32 {
     }
 }
 
-fn luma(px: &[u8]) -> u32 {
-    (u32::from(px[0]) * 299 + u32::from(px[1]) * 587 + u32::from(px[2]) * 114) / 1000
-}
-
-/// 沿滚动轴逐线按步长采样的亮度。对齐只比较这些样本,避免逐像素拖慢
-/// 调试构建。纵向一线 = 一行(跨 x 采样,忽略右侧滚动条);横向一线 =
-/// 一列(跨 y 采样,忽略底部滚动条)。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 沿滚动轴逐线采样的 RGB + 粗搜特征 + 行梯度能量。
+/// - `rgb`: 逐线保留三通道 RGB，避免纯灰度丢失彩色图标/链接/语法高亮区分度；
+/// - `coarse`: 每行 `COARSE_BINS * 2` 字节（桶均亮度 + 桶水平边缘活跃度），
+///   用于全重叠区 O(H) 极速粗搜，在白底黑字稀疏文本页上仍能形成清晰空间指纹；
+/// - `line_energy`: 每行水平梯度总能量，用于接缝优选自动落入文本行间空白处。
+#[derive(Debug, Clone)]
 struct AxisSamples {
     n: usize,
-    lines: Vec<u8>,
+    rgb: Vec<u8>,
+    coarse: Vec<u8>,
+    line_energy: Vec<u32>,
 }
 
 fn axis_samples(frame: &Frame, axis: CaptureAxis) -> AxisSamples {
-    let step = SAMPLE_STEP.max(1);
-    match axis {
-        CaptureAxis::Vertical => {
-            let gutter = if frame.width > SCROLLBAR_GUTTER + 8 {
-                SCROLLBAR_GUTTER
-            } else {
-                0
-            };
-            let usable = frame.width - gutter;
-            let n = usable.div_ceil(step).max(1) as usize;
-            let mut lines = vec![0u8; frame.height as usize * n];
-            let stride = frame.width as usize * 4;
-            for y in 0..frame.height as usize {
-                let src = y * stride;
-                let dest = y * n;
-                let mut i = 0usize;
-                let mut x = 0u32;
-                while x < usable && i < n {
-                    let p = src + x as usize * 4;
-                    lines[dest + i] = luma(&frame.rgba[p..p + 4]) as u8;
-                    i += 1;
-                    x += step;
-                }
-            }
-            AxisSamples { n, lines }
-        }
-        CaptureAxis::Horizontal => {
-            let gutter = if frame.height > SCROLLBAR_GUTTER + 8 {
-                SCROLLBAR_GUTTER
-            } else {
-                0
-            };
-            let usable = frame.height - gutter;
-            let n = usable.div_ceil(step).max(1) as usize;
-            let mut lines = vec![0u8; frame.width as usize * n];
-            let stride = frame.width as usize * 4;
-            for x in 0..frame.width as usize {
-                let dest = x * n;
-                let mut i = 0usize;
-                let mut y = 0u32;
-                while y < usable && i < n {
-                    let p = y as usize * stride + x * 4;
-                    lines[dest + i] = luma(&frame.rgba[p..p + 4]) as u8;
-                    i += 1;
-                    y += step;
-                }
-            }
-            AxisSamples { n, lines }
-        }
-    }
-}
+    let (length, cross) = match axis {
+        CaptureAxis::Vertical => (frame.height, frame.width),
+        CaptureAxis::Horizontal => (frame.width, frame.height),
+    };
+    let gutter = scrollbar_gutter(frame.scale, cross);
+    let usable = cross.saturating_sub(gutter).max(1);
+    let step = cross_sample_step(usable);
+    let n = usable.div_ceil(step).max(1) as usize;
+    let len_usize = length as usize;
+    let mut rgb = vec![0u8; len_usize * n * 3];
+    let mut coarse = vec![0u8; len_usize * COARSE_BINS * 2];
+    let mut line_energy = vec![0u32; len_usize];
+    let stride = frame.width as usize * 4;
 
-fn band_mean(
-    prev: &AxisSamples,
-    next: &AxisSamples,
-    prev_line: u32,
-    next_line: u32,
-    lines: u32,
-) -> u64 {
-    let n = prev.n;
-    let mut sum = 0u64;
-    for dl in 0..lines as usize {
-        let a = (prev_line as usize + dl) * n;
-        let b = (next_line as usize + dl) * n;
+    for (line, energy_slot) in line_energy.iter_mut().enumerate() {
+        let rgb_base = line * n * 3;
+        let mut bin_luma = [0u32; COARSE_BINS];
+        let mut bin_edge = [0u32; COARSE_BINS];
+        let mut bin_count = [0u32; COARSE_BINS];
+        let mut energy = 0u32;
+        let mut prev_r = 0u8;
+        let mut prev_g = 0u8;
+        let mut prev_b = 0u8;
+
         for i in 0..n {
-            sum += u64::from(prev.lines[a + i].abs_diff(next.lines[b + i]));
+            let cross_pos = (i as u32 * step).min(usable - 1) as usize;
+            let p = match axis {
+                CaptureAxis::Vertical => line * stride + cross_pos * 4,
+                CaptureAxis::Horizontal => cross_pos * stride + line * 4,
+            };
+            let r = frame.rgba[p];
+            let g = frame.rgba[p + 1];
+            let b = frame.rgba[p + 2];
+            let dst = rgb_base + i * 3;
+            rgb[dst] = r;
+            rgb[dst + 1] = g;
+            rgb[dst + 2] = b;
+
+            let bin = (i * COARSE_BINS) / n;
+            let y_luma = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
+            bin_luma[bin] += y_luma;
+            bin_count[bin] += 1;
+
+            if i > 0 {
+                let grad = (u32::from(r.abs_diff(prev_r))
+                    + u32::from(g.abs_diff(prev_g))
+                    + u32::from(b.abs_diff(prev_b)))
+                    / 3;
+                energy += grad;
+                bin_edge[bin] += grad;
+            }
+            prev_r = r;
+            prev_g = g;
+            prev_b = b;
+        }
+
+        *energy_slot = energy;
+        let coarse_base = line * COARSE_BINS * 2;
+        for b in 0..COARSE_BINS {
+            let cnt = bin_count[b].max(1);
+            coarse[coarse_base + b * 2] = (bin_luma[b] / cnt).min(255) as u8;
+            coarse[coarse_base + b * 2 + 1] = ((bin_edge[b] * 3) / cnt).min(255) as u8;
         }
     }
-    let count = (lines as u64) * (n as u64);
-    sum / count.max(1)
+
+    AxisSamples {
+        n,
+        rgb,
+        coarse,
+        line_energy,
+    }
 }
 
-/// 次优是否和最优拉开了差距。紧挨着的 ±2px 算同一处谷底,不拿来比。
-fn match_is_distinct(costs: &[u64], best_at: usize) -> bool {
-    let best = costs[best_at];
-    let mut second = u64::MAX;
-    for (index, cost) in costs.iter().enumerate() {
-        if index.abs_diff(best_at) <= 2 {
-            continue;
-        }
-        second = second.min(*cost);
-    }
-    if second == u64::MAX {
-        return true;
-    }
-    let gap = second.saturating_sub(best);
-    gap >= MATCH_AMBIGUITY_GAP || (second > best && gap.saturating_mul(4) >= best.max(1))
-}
-
-/// 单线平均绝对亮度差（用于连续帧差分识别固定顶/底栏）。
-fn line_mean_diff(prev: &AxisSamples, next: &AxisSamples, line: u32) -> u64 {
+/// 判定两帧同一位置的单线是否严格静止（用于固定顶/底栏检测）。
+/// 同时约束平均通道差与明显变化采样点个数，防止宽屏上的短文本行被误判为固定栏。
+fn line_is_static(prev: &AxisSamples, next: &AxisSamples, line: u32) -> bool {
     let n = prev.n;
-    let offset = line as usize * n;
+    let base = line as usize * n * 3;
     let mut sum = 0u64;
+    let mut changed = 0usize;
     for i in 0..n {
-        sum += u64::from(prev.lines[offset + i].abs_diff(next.lines[offset + i]));
+        let p = base + i * 3;
+        let dr = prev.rgb[p].abs_diff(next.rgb[p]);
+        let dg = prev.rgb[p + 1].abs_diff(next.rgb[p + 1]);
+        let db = prev.rgb[p + 2].abs_diff(next.rgb[p + 2]);
+        let max_d = dr.max(dg).max(db);
+        sum += u64::from(dr) + u64::from(dg) + u64::from(db);
+        if max_d > PIXEL_MATCH_TOL {
+            changed += 1;
+        }
     }
-    sum / (n as u64).max(1)
+    let mean_x100 = (sum * 100) / ((n as u64) * 3).max(1);
+    let max_changed = (n / 250).max(2);
+    mean_x100 <= 200 && changed <= max_changed
 }
 
-/// 连续帧差分自适应识别沿滚动轴两端的固定悬浮栏（Sticky Header / Footer，
-/// 横向为固定左/右侧边栏）。
-///
-/// - 若整帧静止（全部行差均在容差内），返回 `(0, 0)` 交给常规静止判定；
-/// - 仅当中间动态区存在明显滚动变化且保留足够对齐宽度时，返回 `(sticky_start, sticky_end)`。
+/// 连续帧差分自适应识别沿滚动轴两端的候选固定悬浮栏（Sticky Header / Footer）。
+/// 仅作为候选区间，后续须与全帧匹配结果对比，只有显著降低误差时才启用裁剪。
 fn detect_sticky_margins(
     prev: &AxisSamples,
     next: &AxisSamples,
@@ -472,21 +490,19 @@ fn detect_sticky_margins(
     if length < 16 || prev.n == 0 || prev.n != next.n {
         return (0, 0);
     }
-    let mut diffs = Vec::with_capacity(length as usize);
+    let mut is_static = Vec::with_capacity(length as usize);
     for line in 0..length {
-        diffs.push(line_mean_diff(prev, next, line));
+        is_static.push(line_is_static(prev, next, line));
     }
     let mut start = 0u32;
-    while start < length && diffs[start as usize] <= STICKY_LINE_TOLERANCE {
+    while start < length && is_static[start as usize] {
         start += 1;
     }
     if start == length {
         return (0, 0);
     }
     let mut end = 0u32;
-    while end < length.saturating_sub(start)
-        && diffs[(length - 1 - end) as usize] <= STICKY_LINE_TOLERANCE
-    {
+    while end < length.saturating_sub(start) && is_static[(length - 1 - end) as usize] {
         end += 1;
     }
     let sticky_start = if start >= MIN_STICKY_MARGIN { start } else { 0 };
@@ -501,68 +517,419 @@ fn detect_sticky_margins(
     {
         return (0, 0);
     }
-    let dyn_start = sticky_start as usize;
-    let dyn_end = (length - sticky_end) as usize;
-    let dyn_sum: u64 = diffs[dyn_start..dyn_end].iter().copied().sum();
-    let dyn_mean = dyn_sum / (dyn_end - dyn_start).max(1) as u64;
-    if dyn_mean <= STICKY_LINE_TOLERANCE {
-        return (0, 0);
-    }
     (sticky_start, sticky_end)
 }
 
-/// 在指定动态区 `[range_start, range_end)` 内匹配模板条带，返回沿轴位移 `delta`。
-fn match_delta_in_range(
-    prev_samples: &AxisSamples,
-    next_samples: &AxisSamples,
-    range_start: u32,
-    range_end: u32,
-) -> Option<u32> {
-    let span = range_end.saturating_sub(range_start);
-    if span < 2 {
-        return None;
-    }
-    let template = strip_length(span);
-    let strip_start = range_end - template;
-    let search_count = strip_start.saturating_sub(range_start) as usize + 1;
-    let mut costs = Vec::with_capacity(search_count);
-    for candidate in range_start..=strip_start {
-        costs.push(band_mean(
-            prev_samples,
-            next_samples,
-            strip_start,
-            candidate,
-            template,
-        ));
-    }
-    let zero_at = costs.len() - 1;
-    let zero = costs[zero_at];
-    let mut best_at = 0usize;
-    let mut best = u64::MAX;
-    for (index, cost) in costs.iter().enumerate() {
-        if *cost < best {
-            best = *cost;
-            best_at = index;
-        }
-    }
-    if zero <= MATCH_MAX_MEAN_DIFF && best + MATCH_AMBIGUITY_GAP >= zero {
-        return Some(0);
-    }
-    if best > MATCH_MAX_MEAN_DIFF || !match_is_distinct(&costs, best_at) {
-        return None;
-    }
-    let matched_pos = range_start + best_at as u32;
-    Some(strip_start.saturating_sub(matched_pos))
+#[inline]
+fn max_rgb_diff(buf: &[u8], a: usize, b: usize) -> u8 {
+    buf[a]
+        .abs_diff(buf[b])
+        .max(buf[a + 1].abs_diff(buf[b + 1]))
+        .max(buf[a + 2].abs_diff(buf[b + 2]))
 }
 
-/// 自适应条带匹配结果：位移与检测到的尾部固定栏厚度。
+/// 全重叠区精确 RGB 评分：兼顾全局平均差与前景/边缘活跃像素失配率。
+#[derive(Debug, Clone, Copy)]
+struct OverlapScore {
+    mean_diff_x100: u64,
+    active_mismatch_x1000: u64,
+    active_samples: u64,
+    total_samples: u64,
+    combined_score: u64,
+}
+
+fn eval_overlap_rows(
+    prev: &AxisSamples,
+    next: &AxisSamples,
+    prev_start: u32,
+    next_start: u32,
+    overlap: u32,
+    row_step: u32,
+) -> OverlapScore {
+    let n = prev.n;
+    let row_stride = n * 3;
+    let step = row_step.max(1);
+    let mut sum_diff = 0u64;
+    let mut total_samples = 0u64;
+    let mut active_samples = 0u64;
+    let mut active_mismatch = 0u64;
+
+    let mut k = 0u32;
+    while k < overlap {
+        let pl = (prev_start + k) as usize;
+        let nl = (next_start + k) as usize;
+        let pa_row = pl * row_stride;
+        let nb_row = nl * row_stride;
+        let has_above = pl > 0 && nl > 0;
+        let pa_above = if has_above { (pl - 1) * row_stride } else { pa_row };
+        let nb_above = if has_above { (nl - 1) * row_stride } else { nb_row };
+
+        for i in 0..n {
+            let off = i * 3;
+            let pa = pa_row + off;
+            let nb = nb_row + off;
+            let dr = prev.rgb[pa].abs_diff(next.rgb[nb]);
+            let dg = prev.rgb[pa + 1].abs_diff(next.rgb[nb + 1]);
+            let db = prev.rgb[pa + 2].abs_diff(next.rgb[nb + 2]);
+            let max_d = dr.max(dg).max(db);
+            sum_diff += u64::from(dr) + u64::from(dg) + u64::from(db);
+
+            let mismatched = max_d > PIXEL_MATCH_TOL;
+            let active = if mismatched {
+                true
+            } else {
+                let h_edge = i > 0
+                    && (max_rgb_diff(&prev.rgb, pa, pa - 3) >= EDGE_GRAD_THRESHOLD
+                        || max_rgb_diff(&next.rgb, nb, nb - 3) >= EDGE_GRAD_THRESHOLD);
+                if h_edge {
+                    true
+                } else if has_above {
+                    max_rgb_diff(&prev.rgb, pa, pa_above + off) >= EDGE_GRAD_THRESHOLD
+                        || max_rgb_diff(&next.rgb, nb, nb_above + off) >= EDGE_GRAD_THRESHOLD
+                } else {
+                    false
+                }
+            };
+            if active {
+                active_samples += 1;
+                if mismatched {
+                    active_mismatch += 1;
+                }
+            }
+        }
+        total_samples += n as u64;
+        k += step;
+    }
+
+    let mean_diff_x100 = (sum_diff * 100) / (total_samples * 3).max(1);
+    let active_mismatch_x1000 = (active_mismatch * 1000)
+        .checked_div(active_samples)
+        .unwrap_or(0);
+    let combined_score = mean_diff_x100.saturating_add(active_mismatch_x1000.saturating_mul(2));
+    OverlapScore {
+        mean_diff_x100,
+        active_mismatch_x1000,
+        active_samples,
+        total_samples,
+        combined_score,
+    }
+}
+
+fn eval_overlap_delta(
+    prev: &AxisSamples,
+    next: &AxisSamples,
+    range_start: u32,
+    range_end: u32,
+    delta: u32,
+) -> OverlapScore {
+    let overlap = range_end.saturating_sub(range_start).saturating_sub(delta);
+    let row_step = if overlap > 120 {
+        (overlap / 96).max(1)
+    } else {
+        1
+    };
+    eval_overlap_rows(
+        prev,
+        next,
+        range_start + delta,
+        range_start,
+        overlap,
+        row_step,
+    )
+}
+
+/// 粗特征全重叠评分（使用 32 字节/行的分桶亮度+边缘指纹，单次全扫描 < 1ms）。
+fn coarse_overlap_cost(
+    prev: &AxisSamples,
+    next: &AxisSamples,
+    range_start: u32,
+    range_end: u32,
+    delta: u32,
+) -> u64 {
+    let overlap = range_end.saturating_sub(range_start).saturating_sub(delta);
+    if overlap == 0 {
+        return u64::MAX;
+    }
+    let width = COARSE_BINS * 2;
+    let row_step = (overlap / 48).clamp(1, 6);
+    let mut sum = 0u64;
+    let mut rows = 0u64;
+    let mut k = 0u32;
+    while k < overlap {
+        let pa = (range_start + delta + k) as usize * width;
+        let nb = (range_start + k) as usize * width;
+        for j in 0..width {
+            sum += u64::from(prev.coarse[pa + j].abs_diff(next.coarse[nb + j]));
+        }
+        rows += 1;
+        k += row_step;
+    }
+    (sum * 100) / (rows * width as u64).max(1)
+}
+
+/// 接缝邻域二次核验：确保接缝附近（略过最末 4px 视口边缘抗锯齿/淡出区）同样严丝合缝，
+/// 既拒绝半屏渲染撕裂帧，又允许 `choose_seam_trim` 自动剔除视口最底端数像素的边缘裁剪瑕疵。
+fn verify_seam_band(
+    prev: &AxisSamples,
+    next: &AxisSamples,
+    range_start: u32,
+    range_end: u32,
+    delta: u32,
+) -> bool {
+    let overlap = range_end.saturating_sub(range_start).saturating_sub(delta);
+    if overlap == 0 {
+        return false;
+    }
+    let edge_skip = if overlap >= 24 { 4 } else { 0 };
+    let usable = overlap - edge_skip;
+    let band = usable.min(48);
+    let prev_start = range_end - edge_skip - band;
+    let next_start = range_end - delta - edge_skip - band;
+    let seam = eval_overlap_rows(prev, next, prev_start, next_start, band, 1);
+    if seam.mean_diff_x100 > SEAM_MAX_MEAN_DIFF_X100 {
+        return false;
+    }
+    if seam.active_samples >= 16 && seam.active_mismatch_x1000 > SEAM_MAX_ACTIVE_MISMATCH_X1000 {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RangeMatch {
+    delta: u32,
+    score: OverlapScore,
+    zero_stable: bool,
+}
+
+/// 在指定动态区 `[range_start, range_end)` 内执行两阶段全重叠区位移匹配：
+/// 1. 粗特征（亮度+边缘桶）全范围扫描，筛选 Top-K 局部极小值候选；
+/// 2. 精确 RGB 全重叠区复核 + ±3px 逐像素精修 + 前景失配率与接缝一致性校验。
+fn match_delta_in_range(
+    prev: &AxisSamples,
+    next: &AxisSamples,
+    range_start: u32,
+    range_end: u32,
+) -> Option<RangeMatch> {
+    let dyn_len = range_end.saturating_sub(range_start);
+    if dyn_len < 4 {
+        return None;
+    }
+
+    // 1) 优先快速判定静止帧（delta = 0）。
+    let zero = eval_overlap_delta(prev, next, range_start, range_end, 0);
+    if zero.mean_diff_x100 <= 150
+        && (zero.active_samples == 0 || zero.active_mismatch_x1000 <= 60)
+    {
+        return Some(RangeMatch {
+            delta: 0,
+            score: zero,
+            zero_stable: true,
+        });
+    }
+
+    let min_overlap = (dyn_len / 5).clamp(24, 96).min(dyn_len.saturating_sub(1)).max(1);
+    let max_delta = dyn_len.saturating_sub(min_overlap);
+    if max_delta == 0 {
+        return None;
+    }
+
+    // 2) Stage 1：全范围粗搜。
+    let delta_step = if max_delta > 240 { 2 } else { 1 };
+    let mut coarse_samples: Vec<(u32, u64)> =
+        Vec::with_capacity((max_delta / delta_step) as usize + 2);
+    let mut d = 1u32;
+    while d <= max_delta {
+        coarse_samples.push((d, coarse_overlap_cost(prev, next, range_start, range_end, d)));
+        d += delta_step;
+    }
+
+    // 提取局部极小值（及全局靠前候选），避免只看单一窄条带落入局部伪谷。
+    let mut ranked: Vec<(u32, u64)> = Vec::with_capacity(coarse_samples.len());
+    for i in 0..coarse_samples.len() {
+        let (cd, cost) = coarse_samples[i];
+        let left_ok = i == 0 || cost <= coarse_samples[i - 1].1;
+        let right_ok = i + 1 == coarse_samples.len() || cost <= coarse_samples[i + 1].1;
+        if left_ok && right_ok {
+            ranked.push((cd, cost));
+        }
+    }
+    if ranked.is_empty() {
+        ranked.extend_from_slice(&coarse_samples);
+    }
+    ranked.sort_by_key(|&(_, cost)| cost);
+
+    let mut candidates: Vec<u32> = Vec::with_capacity(COARSE_TOP_K + 8);
+    for (cd, _) in ranked {
+        if candidates.iter().all(|&existing| existing.abs_diff(cd) >= 4) {
+            candidates.push(cd);
+            if candidates.len() >= COARSE_TOP_K {
+                break;
+            }
+        }
+    }
+    // 补充若干小位移探测点，防止步长为 2 时漏检极小平滑滚动。
+    for probe in [4u32, 8, 12] {
+        if probe <= max_delta && !candidates.contains(&probe) {
+            candidates.push(probe);
+        }
+    }
+
+    // 3) Stage 2：精确 RGB 全重叠区复核与 1px 精修。
+    let mut eval_cache: Vec<Option<OverlapScore>> = vec![None; max_delta as usize + 1];
+    let mut eval_at = |cand: u32| -> OverlapScore {
+        let idx = cand as usize;
+        if let Some(score) = eval_cache[idx] {
+            return score;
+        }
+        let score = eval_overlap_delta(prev, next, range_start, range_end, cand);
+        eval_cache[idx] = Some(score);
+        score
+    };
+
+    let mut best_d = 0u32;
+    let mut best_score: Option<OverlapScore> = None;
+    for &cd in &candidates {
+        let score = eval_at(cd);
+        if best_score.is_none_or(|b| score.combined_score < b.combined_score) {
+            best_score = Some(score);
+            best_d = cd;
+        }
+    }
+    if best_d == 0 {
+        return None;
+    }
+
+    // 围绕最优候选 ±3px 做精确 1px 微调（同时在步长 > 1 时核验次优邻域，保证精确且不误放周期纹）。
+    let refine_lo = best_d.saturating_sub(3).max(1);
+    let refine_hi = (best_d + 3).min(max_delta);
+    for probe in refine_lo..=refine_hi {
+        let score = eval_at(probe);
+        if best_score.is_none_or(|b| score.combined_score < b.combined_score) {
+            best_score = Some(score);
+            best_d = probe;
+        }
+    }
+    let best = best_score?;
+
+    // 4) 静止次优兜底：轻微局部动画导致 zero 未命中 fast-path 时，若无明显更优位移则判未滚动。
+    if zero.mean_diff_x100 <= 800
+        && (zero.active_samples == 0 || zero.active_mismatch_x1000 <= 160)
+        && (best.combined_score.saturating_add(MATCH_DISTINCT_GAP) >= zero.combined_score
+            || zero.combined_score < best.combined_score.saturating_mul(2))
+    {
+        return Some(RangeMatch {
+            delta: 0,
+            score: zero,
+            zero_stable: false,
+        });
+    }
+
+    // 5) 严格质量门槛：全局均值差 + 最低活跃纹理量 + 前景失配率 + 接缝邻域一致性。
+    let min_active = (best.total_samples / 250).max(16);
+    if best.mean_diff_x100 > MATCH_MAX_MEAN_DIFF_X100
+        || best.active_samples < min_active
+        || best.active_mismatch_x1000 > MATCH_MAX_ACTIVE_MISMATCH_X1000
+    {
+        return None;
+    }
+    if !verify_seam_band(prev, next, range_start, range_end, best_d) {
+        return None;
+    }
+
+    // 6) 唯一性校验：与所有非邻近候选（|d - best_d| > 4）拉开明确差距，拒绝周期重复纹。
+    let mut second = u64::MAX;
+    for (idx, slot) in eval_cache.iter().enumerate() {
+        if idx == 0 || (idx as u32).abs_diff(best_d) <= 4 {
+            continue;
+        }
+        if let Some(score) = slot {
+            second = second.min(score.combined_score);
+        }
+    }
+    if second != u64::MAX {
+        let gap = second.saturating_sub(best.combined_score);
+        // 几乎逐像素全吻合（combined_score <= 15）时，次优只要高出 80+ 即为明确唯一谷底；
+        // 否则要求绝对间隔 >= MATCH_DISTINCT_GAP 且次优至少为最优的 2 倍，彻底杜绝周期纹理与弱匹配误拼。
+        let distinct = if best.combined_score <= 15 {
+            gap >= 80
+        } else {
+            gap >= MATCH_DISTINCT_GAP && second >= best.combined_score.saturating_mul(2)
+        };
+        if !distinct {
+            return None;
+        }
+    }
+
+    Some(RangeMatch {
+        delta: best_d,
+        score: best,
+        zero_stable: false,
+    })
+}
+
+/// 在重叠区尾部寻找最优接缝回退深度 `seam_trim`：
+/// 优先落入「两帧完全一致 + 水平梯度能量最低（文本行间空白）」的行，
+/// 避免接缝切在字符笔画中间或选区边缘抗锯齿/阴影抖动处。
+fn choose_seam_trim(
+    prev: &AxisSamples,
+    next: &AxisSamples,
+    range_start: u32,
+    range_end: u32,
+    delta: u32,
+) -> u32 {
+    let overlap = range_end.saturating_sub(range_start).saturating_sub(delta);
+    if delta == 0 || overlap < 16 || prev.n == 0 {
+        return 0;
+    }
+    let max_trim = (overlap / 3).min(MAX_SEAM_TRIM);
+    let n = prev.n;
+    let row_stride = n * 3;
+    let mut best_trim = 0u32;
+    let mut best_cost = u64::MAX;
+    for trim in 0..=max_trim {
+        let prev_l = (range_end - 1 - trim) as usize;
+        let next_l = (range_end - 1 - trim - delta) as usize;
+        let pa = prev_l * row_stride;
+        let nb = next_l * row_stride;
+        let mut sum = 0u64;
+        for j in 0..row_stride {
+            sum += u64::from(prev.rgb[pa + j].abs_diff(next.rgb[nb + j]));
+        }
+        let line_diff_x100 = (sum * 100) / row_stride.max(1) as u64;
+        let energy_avg =
+            u64::from(prev.line_energy[prev_l] + next.line_energy[next_l]) / (2 * n as u64).max(1);
+        let cost = line_diff_x100
+            .saturating_mul(4)
+            .saturating_add(energy_avg.saturating_mul(12))
+            .saturating_add(u64::from(trim));
+        if cost < best_cost {
+            best_cost = cost;
+            best_trim = trim;
+            if best_cost == 0 {
+                break;
+            }
+        }
+    }
+    best_trim
+}
+
+/// 自适应条带匹配结果：位移、尾部固定栏厚度、接缝回退深度与静止稳定标记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StripMatch {
     pub delta: u32,
     pub sticky_end: u32,
+    pub seam_trim: u32,
+    pub zero_stable: bool,
 }
 
-/// 带固定顶/底栏抗干扰能力的条带匹配（R7）。
+/// 带固定顶/底栏抗干扰与最优接缝定位的全重叠区匹配。
+///
+/// 策略：
+/// 1. 优先尝试无裁剪全帧匹配，若已达到高精度（无固定栏干扰），直接采用并令 `sticky_end = 0`，
+///    彻底杜绝普通白底留白或短文本行被误裁；
+/// 2. 仅当全帧匹配失败或误差偏高时，才启用严格逐点静止检测分离固定顶/底栏；
+/// 3. 若同时检测到顶/底静态边，优先验证“仅去顶栏”是否已足够干净，避免误把底端空白当固定底栏。
 pub(crate) fn match_strip_adaptive(
     prev: &Frame,
     next: &Frame,
@@ -573,37 +940,110 @@ pub(crate) fn match_strip_adaptive(
         return None;
     }
     let prev_length = axis_length(prev, axis);
-    if prev_length < 2 {
+    if prev_length < 4 {
         return None;
     }
     let prev_samples = axis_samples(prev, axis);
     let next_samples = axis_samples(next, axis);
-    let (sticky_start, sticky_end) = detect_sticky_margins(&prev_samples, &next_samples, prev_length);
-    if sticky_start > 0 || sticky_end > 0 {
-        if let Some(delta) = match_delta_in_range(
+
+    // 1) 优先无裁剪全帧匹配。
+    let full = match_delta_in_range(&prev_samples, &next_samples, 0, prev_length);
+    if let Some(m) = full {
+        if m.delta == 0 {
+            return Some(StripMatch {
+                delta: 0,
+                sticky_end: 0,
+                seam_trim: 0,
+                zero_stable: m.zero_stable,
+            });
+        }
+        if m.score.mean_diff_x100 <= 250 && m.score.active_mismatch_x1000 <= 80 {
+            let seam_trim = choose_seam_trim(&prev_samples, &next_samples, 0, prev_length, m.delta);
+            return Some(StripMatch {
+                delta: m.delta,
+                sticky_end: 0,
+                seam_trim,
+                zero_stable: false,
+            });
+        }
+    }
+
+    // 2) 存在潜在固定顶/底栏时，做严格静态边缘检测并按需回退裁剪匹配。
+    let (sticky_start, sticky_end) =
+        detect_sticky_margins(&prev_samples, &next_samples, prev_length);
+    let beats_full = |cand: RangeMatch| -> bool {
+        match full {
+            None => true,
+            Some(f) => {
+                cand.score.combined_score.saturating_mul(3)
+                    <= f.score.combined_score.saturating_mul(2)
+                    && cand.score.combined_score.saturating_add(120) <= f.score.combined_score
+            }
+        }
+    };
+
+    // 2a) 若有固定顶栏，先验证“仅裁顶栏、保留底部”是否已能获得干净匹配，避免误裁底端留白。
+    if sticky_start > 0 {
+        if let Some(m) = match_delta_in_range(&prev_samples, &next_samples, sticky_start, prev_length)
+        {
+            if m.delta > 0
+                && beats_full(m)
+                && (sticky_end == 0
+                    || (m.score.mean_diff_x100 <= 250 && m.score.active_mismatch_x1000 <= 80))
+            {
+                let seam_trim = choose_seam_trim(
+                    &prev_samples,
+                    &next_samples,
+                    sticky_start,
+                    prev_length,
+                    m.delta,
+                );
+                return Some(StripMatch {
+                    delta: m.delta,
+                    sticky_end: 0,
+                    seam_trim,
+                    zero_stable: false,
+                });
+            }
+        }
+    }
+
+    // 2b) 存在真正阻碍匹配的固定底/右栏时，裁剪 `[sticky_start, prev_length - sticky_end)`。
+    if sticky_end > 0 {
+        if let Some(m) = match_delta_in_range(
             &prev_samples,
             &next_samples,
             sticky_start,
             prev_length - sticky_end,
         ) {
-            if delta > 0 {
-                return Some(StripMatch { delta, sticky_end });
+            if m.delta > 0 && beats_full(m) {
+                return Some(StripMatch {
+                    delta: m.delta,
+                    sticky_end,
+                    seam_trim: 0,
+                    zero_stable: false,
+                });
             }
         }
     }
-    match_delta_in_range(&prev_samples, &next_samples, 0, prev_length).map(|delta| StripMatch {
-        delta,
-        sticky_end: 0,
+
+    // 3) 固定栏裁剪未显著更优时，回落到已通过校验的全帧匹配。
+    full.map(|m| {
+        let seam_trim = if m.delta > 0 {
+            choose_seam_trim(&prev_samples, &next_samples, 0, prev_length, m.delta)
+        } else {
+            0
+        };
+        StripMatch {
+            delta: m.delta,
+            sticky_end: 0,
+            seam_trim,
+            zero_stable: m.zero_stable,
+        }
     })
 }
 
-/// 在 `next` 中寻找 `prev` 末尾模板(纵向为底部条带、横向为右侧条带)的
-/// 位置(只允许向滚动方向移动,即只支持向右/向下滚动):返回模板沿滚动轴
-/// 的起点。没有足够好、且唯一的候选时返回 None,调用方不得按猜测的位移
-/// 拼接。
-///
-/// 纯色或静止画面的零位移已经够好、又没有明显更优的别的位移时,直接判为
-/// 没滚动。相似文本行会在多个位移上得到接近的分数,这种情况拒绝拼接。
+/// 在 `next` 中寻找 `prev` 末尾对应位置（仅供测试验证位移对齐准确性）。
 #[cfg(test)]
 pub(crate) fn match_strip_offset(prev: &Frame, next: &Frame, axis: CaptureAxis) -> Option<u32> {
     if prev.width == 0 || prev.height == 0 || next.width != prev.width || next.height != prev.height
@@ -611,13 +1051,11 @@ pub(crate) fn match_strip_offset(prev: &Frame, next: &Frame, axis: CaptureAxis) 
         return None;
     }
     let prev_length = axis_length(prev, axis);
-    if prev_length < 2 {
+    if prev_length < 4 {
         return None;
     }
-    let template = strip_length(prev_length);
-    let strip_start = prev_length - template;
     let matched = match_strip_adaptive(prev, next, axis)?;
-    Some(strip_start.saturating_sub(matched.delta))
+    Some(prev_length.saturating_sub(matched.delta))
 }
 
 /// 横向 O(1) 分段列块（R7）：每段只存自身宽度列，追加与回退均不拷贝已拼接整图；
@@ -648,11 +1086,13 @@ impl HorizontalChunk {
     }
 }
 
-/// R2 回退段:一次 append 的像素量、固定尾栏元数据与追加前的锚帧。
+/// R2 回退段:一次 append 的像素量、固定尾栏/接缝回退元数据与追加前的锚帧。
 #[derive(Debug)]
 struct Segment {
     amount: u32,
     sticky_end: u32,
+    /// 纵向模式下本次拼接覆盖替换的尾部行数（`sticky_end + seam_trim`），回退时从锚帧无损恢复。
+    vertical_replace_tail: u32,
     /// 横向模式下回退前被裁剪的 `(chunk_index, trimmed_width)` 列表与旧固定右栏，
     /// 保证当固定右栏跨多个小列块变宽时仍维持总宽度不变量并支持精确回滚。
     horiz_trimmed: Vec<(usize, u32)>,
@@ -824,12 +1264,9 @@ impl Stitcher {
         }
         let prev_length = axis_length(&self.prev, self.axis);
         let Some(matched) = match_strip_adaptive(&self.prev, &next, self.axis) else {
-            // 对不齐时先留着上一帧。用户放慢后仍能接上;连续失败才改锚点,不把错行写进去。
-            self.no_match_ticks += 1;
-            if self.no_match_ticks >= RESYNC_AFTER {
-                self.prev = next;
-                self.no_match_ticks = 0;
-            }
+            // 始终保持 `self.prev` 与当前已拼接画布尾部严格对齐：绝不在失配时静默覆写锚点，
+            // 避免丢失中间段落或产生半行截断接缝；待画面落稳或用户略微回滚即可无缝重锁。
+            self.no_match_ticks = self.no_match_ticks.saturating_add(1);
             return ScrollTick::NoMatch;
         };
         self.no_match_ticks = 0;
@@ -837,7 +1274,8 @@ impl Stitcher {
         // 1–3px 多半是光标闪烁或抓屏抖动。记成一段会把「段数」打到几百，图也会错行。
         if delta < MIN_APPEND_DELTA {
             self.unchanged_ticks += 1;
-            if delta == 0 {
+            // 仅在画面几乎逐像素一致时刷新锚帧；存在微小漂移时保留原锚，等待累积满阈值再拼。
+            if delta == 0 && matched.zero_stable {
                 self.prev = next;
             }
             return ScrollTick::Unchanged {
@@ -852,17 +1290,29 @@ impl Stitcher {
             .sticky_end
             .min(prev_length.saturating_sub(append))
             .min(self.axis_length());
+        let seam_trim = if self.axis == CaptureAxis::Vertical && sticky_end == 0 && append == delta
+        {
+            matched
+                .seam_trim
+                .min(prev_length.saturating_sub(append))
+                .min(self.height)
+        } else {
+            0
+        };
+        let vertical_replace_tail = sticky_end.saturating_add(seam_trim);
         if self.segments.len() >= MAX_UNDO_SEGMENTS {
             // 栈满丢弃最旧段:回退深度受限,更早已拼接的内容留在图里。
             self.segments.remove(0);
         }
         self.strips += 1;
-        let (horiz_trimmed, horiz_prev_tail) = self.append_axis(&next, append, sticky_end);
-        let fast = delta > prev_length / 2;
+        let (horiz_trimmed, horiz_prev_tail) =
+            self.append_axis(&next, append, sticky_end, seam_trim);
+        let fast = delta > (prev_length * 45) / 100;
         // 上一帧此后只供撤销使用,直接转移所有权,不逐段复制整幅选区。
         self.segments.push(Segment {
             amount: append,
             sticky_end,
+            vertical_replace_tail,
             horiz_trimmed,
             horiz_prev_tail,
             anchor: std::mem::replace(&mut self.prev, next),
@@ -874,13 +1324,14 @@ impl Stitcher {
         ScrollTick::Appended { fast }
     }
 
-    /// 沿滚动轴追加 `next` 新增的 `amount` 像素（若检测到尾部固定栏 `sticky_end`，
-    /// 则覆盖替换尾部固定栏并把新内容插在固定栏之前，避免重复拼接固定底/右栏）。
+    /// 沿滚动轴追加 `next` 新增的 `amount` 像素（若检测到尾部固定栏 `sticky_end`
+    /// 或优选接缝回退 `seam_trim`，则以 `next` 中更干净的对应尾部行无缝覆盖替换）。
     fn append_axis(
         &mut self,
         next: &Frame,
         amount: u32,
         sticky_end: u32,
+        seam_trim: u32,
     ) -> (Vec<(usize, u32)>, Option<HorizontalChunk>) {
         if amount == 0 {
             return (Vec::new(), None);
@@ -888,12 +1339,13 @@ impl Stitcher {
         let result = match self.axis {
             CaptureAxis::Vertical => {
                 let stride = self.width as usize * 4;
-                if sticky_end > 0 {
-                    let drop_bytes = sticky_end as usize * stride;
+                let replace_tail = sticky_end.saturating_add(seam_trim);
+                if replace_tail > 0 {
+                    let drop_bytes = replace_tail as usize * stride;
                     if self.rgba.len() >= drop_bytes {
                         self.rgba.truncate(self.rgba.len() - drop_bytes);
                     }
-                    let take_rows = (amount + sticky_end) as usize;
+                    let take_rows = (amount + replace_tail) as usize;
                     let start = (next.height as usize - take_rows) * stride;
                     self.rgba
                         .extend_from_slice(&next.rgba[start..start + take_rows * stride]);
@@ -976,12 +1428,12 @@ impl Stitcher {
         match self.axis {
             CaptureAxis::Vertical => {
                 let stride = self.width as usize * 4;
-                if segment.sticky_end > 0 {
-                    let remove = (segment.amount + segment.sticky_end) as usize * stride;
+                let replace_tail = segment.vertical_replace_tail;
+                if replace_tail > 0 {
+                    let remove = (segment.amount + replace_tail) as usize * stride;
                     self.rgba.truncate(self.rgba.len().saturating_sub(remove));
-                    let tail_start =
-                        (segment.anchor.height - segment.sticky_end) as usize * stride;
-                    let tail_len = segment.sticky_end as usize * stride;
+                    let tail_start = (segment.anchor.height - replace_tail) as usize * stride;
+                    let tail_len = replace_tail as usize * stride;
                     self.rgba.extend_from_slice(
                         &segment.anchor.rgba[tail_start..tail_start + tail_len],
                     );
@@ -1738,6 +2190,7 @@ fn run_session(
     let session_started = std::time::Instant::now();
     let mut control_ready_at: Option<std::time::Instant> = None;
     let mut auto_scroll_armed = false;
+    let mut auto_scroll_cooldown: u8 = 0;
     let mut capture_session = platform::CaptureSession::new();
     loop {
         let state = SCROLL_STATE.load(Ordering::SeqCst);
@@ -1765,6 +2218,9 @@ fn run_session(
                 undone = stitcher.undo_last_segment() || undone;
             }
             if undone {
+                auto_scroll_cooldown = 0;
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                highlight::set_auto_scroll_hold(false);
                 update_preview(&stitcher);
                 let label = if state == STATE_PAUSED {
                     "paused"
@@ -1847,6 +2303,9 @@ fn run_session(
         if SCROLL_RESET_ANCHOR.swap(false, Ordering::SeqCst) {
             // 暂停后恢复：以当前画面重置对齐锚点，跳过本次差分拼接，无缝衔接后续滚动。
             stitcher.reset_anchor(next);
+            auto_scroll_cooldown = 0;
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            highlight::set_auto_scroll_hold(false);
             emit_status(status_from(&stitcher, "running"));
             continue;
         }
@@ -1865,6 +2324,9 @@ fn run_session(
         }
         match stitcher.tick(next) {
             ScrollTick::Unchanged { hint } => {
+                auto_scroll_cooldown = auto_scroll_cooldown.saturating_sub(1);
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                highlight::set_auto_scroll_hold(auto_scroll_cooldown > 0);
                 if hint
                     && stitcher.scrolled()
                     && SCROLL_AUTO_FINISH.load(Ordering::SeqCst)
@@ -1883,11 +2345,26 @@ fn run_session(
                 emit_status(status_from(&stitcher, state_name));
             }
             ScrollTick::Appended { fast } => {
+                if fast {
+                    // 单步位移较大时短暂停顿自动滚轮 2 拍，让平滑滚动动画彻底落稳再滚下一格。
+                    auto_scroll_cooldown = 2;
+                } else {
+                    auto_scroll_cooldown = auto_scroll_cooldown.saturating_sub(1);
+                }
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                highlight::set_auto_scroll_hold(auto_scroll_cooldown > 0);
                 update_preview(&stitcher);
                 emit_status(status_from(&stitcher, if fast { "fast" } else { "running" }));
             }
-            ScrollTick::NoMatch => emit_status(status_from(&stitcher, "no_match")),
+            ScrollTick::NoMatch => {
+                // 画面未对齐期间立即暂停自动滚轮，防止越滚越远永久丢段。
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                highlight::set_auto_scroll_hold(true);
+                emit_status(status_from(&stitcher, "no_match"));
+            }
             ScrollTick::LimitReached => {
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                highlight::set_auto_scroll_hold(true);
                 update_preview(&stitcher);
                 emit_status(status_from(&stitcher, "limit"));
                 break;
@@ -2228,6 +2705,76 @@ mod tests {
         frame
     }
 
+    fn with_sticky_footer(mut frame: Frame, footer_rows: u32, color: u8) -> Frame {
+        let start = frame.height.saturating_sub(footer_rows) as usize;
+        for y in start..frame.height as usize {
+            for x in 0..frame.width as usize {
+                let i = (y * frame.width as usize + x) * 4;
+                frame.rgba[i] = color;
+                frame.rgba[i + 1] = color;
+                frame.rgba[i + 2] = color;
+                frame.rgba[i + 3] = 255;
+            }
+        }
+        frame
+    }
+
+    /// 构造高留白白底文档（模拟终端/对话/代码页）：绝大部分为纯白，仅左侧稀疏分布短标题、
+    /// 重复前缀（模拟 `• Thought for ...` / `• Ran (...)`）以及大段空白行间距。
+    fn sparse_light_document(width: u32, height: u32) -> Frame {
+        let mut rgba = vec![255u8; width as usize * height as usize * 4];
+        let mut draw_glyph_block = |x0: u32, y0: u32, w: u32, h: u32, rgb: [u8; 3]| {
+            for y in y0..(y0 + h).min(height) {
+                for x in x0..(x0 + w).min(width) {
+                    let i = (y as usize * width as usize + x as usize) * 4;
+                    rgba[i] = rgb[0];
+                    rgba[i + 1] = rgb[1];
+                    rgba[i + 2] = rgb[2];
+                }
+            }
+        };
+        // 每 38px 放一行稀疏文本（含 24px 空白间距），部分行共享相同左侧前缀但右侧内容不同。
+        let mut y = 20u32;
+        let mut idx = 0u32;
+        while y + 14 < height {
+            // 重复前缀（类似 `• Thought for` / `• Ran`）
+            let accent = if idx % 3 == 0 {
+                [0x22, 0x8B, 0x22]
+            } else {
+                [0x40, 0x48, 0x58]
+            };
+            draw_glyph_block(16, y + 3, 6, 6, accent);
+            for c in 0..10u32 {
+                draw_glyph_block(28 + c * 9, y + 1 + (c % 2), 5, 10, [48, 52, 60]);
+            }
+            // 每行独特的文本指纹（长短不一，包含仅有少量字的短标题）
+            let words = if idx % 5 == 0 { 3 } else { 8 + (idx % 12) };
+            for w_idx in 0..words {
+                let seed = idx.wrapping_mul(37).wrapping_add(w_idx.wrapping_mul(19));
+                let bx = 130 + w_idx * 26 + (seed % 5);
+                if bx + 18 >= width {
+                    break;
+                }
+                let bh = 6 + (seed % 7);
+                let bw = 4 + (seed % 11);
+                let ink = [
+                    (30 + (seed % 40)) as u8,
+                    (35 + ((seed * 3) % 45)) as u8,
+                    (40 + ((seed * 7) % 90)) as u8,
+                ];
+                draw_glyph_block(bx, y + (12 - bh) / 2, bw, bh, ink);
+            }
+            y += if idx % 4 == 0 { 52 } else { 36 };
+            idx += 1;
+        }
+        Frame {
+            width,
+            height,
+            rgba,
+            scale: 1.0,
+        }
+    }
+
     #[test]
     fn scroll_vertical_and_horizontal_stitching_with_sticky_margins() {
         // 1) Vertical stitching matches exact pixels and detects seam offset.
@@ -2244,12 +2791,20 @@ mod tests {
         let stitched = v.into_frame();
         assert_eq!(stitched.rgba, viewport(&doc, 0, 300).rgba);
 
-        // 2) Sticky fixed header does not corrupt vertical delta matching.
+        // 2) Sticky fixed header & footer do not corrupt vertical delta matching.
         let s0 = with_sticky_header(viewport(&doc, 0, 200), 24, 240);
         let s1 = with_sticky_header(viewport(&doc, 50, 200), 24, 240);
         let mut sticky = Stitcher::new(s0, CaptureAxis::Vertical, 2000);
         assert_eq!(sticky.tick(s1), ScrollTick::Appended { fast: false });
         assert_eq!(sticky.height(), 250);
+
+        let sf0 = with_sticky_footer(viewport(&doc, 0, 200), 28, 220);
+        let sf1 = with_sticky_footer(viewport(&doc, 50, 200), 28, 220);
+        let mut sticky_footer = Stitcher::new(sf0, CaptureAxis::Vertical, 2000);
+        assert_eq!(sticky_footer.tick(sf1), ScrollTick::Appended { fast: false });
+        assert_eq!(sticky_footer.height(), 250);
+        assert!(sticky_footer.undo_last_segment());
+        assert_eq!(sticky_footer.height(), 200);
 
         // 3) Horizontal stitching grows width, keeps height, and locks axis once scrolled.
         let wide = wide_page(400, 160, 9);
@@ -2264,12 +2819,68 @@ mod tests {
         let h_frame = h.into_frame();
         assert_eq!(h_frame.rgba, horizontal_viewport(&wide, 0, 240).rgba);
 
-        // 4) Unrelated frames report NoMatch and resync after RESYNC_AFTER misses.
+        // 4) Unrelated frames report NoMatch without corrupting anchor; resuming from an
+        // overlapping continuation stitches seamlessly with zero missing content.
         let mut miss = Stitcher::new(viewport(&doc, 0, 180), CaptureAxis::Vertical, 2000);
-        for _ in 0..RESYNC_AFTER {
+        for _ in 0..6 {
             assert_eq!(miss.tick(flat(160, 180, 100)), ScrollTick::NoMatch);
         }
         assert!(!miss.scrolled());
+        assert_eq!(
+            miss.tick(viewport(&doc, 60, 180)),
+            ScrollTick::Appended { fast: false }
+        );
+        assert_eq!(miss.into_frame().rgba, viewport(&doc, 0, 240).rgba);
+
+        // 5) Sparse light-background text page with repeated prefixes, short headings,
+        // transient unmatchable jumps, and noisy bottom edge stitches bit-exact without
+        // false matches, line slicing, or dropped paragraphs.
+        let sparse = sparse_light_document(960, 1400);
+        let mut s = Stitcher::new(viewport(&sparse, 0, 420), CaptureAxis::Vertical, 4000);
+        // Step 1: normal scroll across repeated prefixes & blank margins.
+        assert_eq!(
+            s.tick(viewport(&sparse, 140, 420)),
+            ScrollTick::Appended { fast: false }
+        );
+        // Step 2: huge unmatchable jump (no overlap with y=140..560) must be rejected repeatedly
+        // and must NOT overwrite the anchor or drop the middle section!
+        for _ in 0..5 {
+            assert_eq!(s.tick(viewport(&sparse, 920, 420)), ScrollTick::NoMatch);
+        }
+        // Step 3: once scroll settles back into overlap (even large ~60% jump), resumes cleanly!
+        assert_eq!(
+            s.tick(viewport(&sparse, 390, 420)),
+            ScrollTick::Appended { fast: true }
+        );
+        // Step 4: continue to y=580 and verify the entire 1000px stitched document is bit-exact.
+        assert_eq!(
+            s.tick(viewport(&sparse, 580, 420)),
+            ScrollTick::Appended { fast: true }
+        );
+        let final_sparse = s.into_frame();
+        assert_eq!(final_sparse.height, 1000);
+        assert_eq!(final_sparse.rgba, viewport(&sparse, 0, 1000).rgba);
+
+        // Step 5: seam snapping replaces a slightly corrupted/clipped 2px bottom edge of prev
+        // with the clean interior pixels from next, and undo restores cleanly.
+        let mut noisy_f0 = viewport(&sparse, 0, 420);
+        let row_bytes = noisy_f0.width as usize * 4;
+        for y in 418..420 {
+            for x in 0..noisy_f0.width as usize {
+                let p = y * row_bytes + x * 4;
+                noisy_f0.rgba[p] = 220;
+                noisy_f0.rgba[p + 1] = 220;
+                noisy_f0.rgba[p + 2] = 220;
+            }
+        }
+        let mut seam_s = Stitcher::new(noisy_f0, CaptureAxis::Vertical, 4000);
+        assert_eq!(
+            seam_s.tick(viewport(&sparse, 140, 420)),
+            ScrollTick::Appended { fast: false }
+        );
+        let cleaned = seam_s.into_frame();
+        assert_eq!(cleaned.height, 560);
+        assert_eq!(cleaned.rgba, viewport(&sparse, 0, 560).rgba);
     }
 
     #[test]

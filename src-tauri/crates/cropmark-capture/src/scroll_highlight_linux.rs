@@ -28,6 +28,7 @@ static AXIS: AtomicU8 = AtomicU8::new(0);
 static AUTO_SCROLL_ARMED: AtomicBool = AtomicBool::new(false);
 static AUTO_SCROLL_ENABLED: AtomicBool = AtomicBool::new(true);
 static SCROLL_PAUSED: AtomicBool = AtomicBool::new(false);
+static AUTO_SCROLL_HOLD: AtomicBool = AtomicBool::new(false);
 static XTEST_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn arm_auto_scroll() {
@@ -40,6 +41,10 @@ pub(crate) fn set_auto_scroll_enabled(enabled: bool) {
 
 pub(crate) fn set_paused(paused: bool) {
     SCROLL_PAUSED.store(paused, Ordering::SeqCst);
+}
+
+pub(crate) fn set_auto_scroll_hold(hold: bool) {
+    AUTO_SCROLL_HOLD.store(hold, Ordering::SeqCst);
 }
 
 pub(crate) fn auto_scroll_supported() -> bool {
@@ -257,6 +262,7 @@ impl Guard {
         AXIS.store(axis.as_u8(), Ordering::SeqCst);
         AUTO_SCROLL_ARMED.store(false, Ordering::SeqCst);
         SCROLL_PAUSED.store(false, Ordering::SeqCst);
+        AUTO_SCROLL_HOLD.store(false, Ordering::SeqCst);
         XTEST_AVAILABLE.store(false, Ordering::SeqCst);
         // Wayland 会话不走 X11 覆盖层（XWayland 下 override-redirect 无法定位到真实顶层坐标）。
         if cropmark_core::wayland_session(
@@ -376,7 +382,8 @@ impl Guard {
                         }
                         if !(AUTO_SCROLL_ARMED.load(Ordering::SeqCst)
                             && AUTO_SCROLL_ENABLED.load(Ordering::SeqCst)
-                            && !SCROLL_PAUSED.load(Ordering::SeqCst))
+                            && !SCROLL_PAUSED.load(Ordering::SeqCst)
+                            && !AUTO_SCROLL_HOLD.load(Ordering::SeqCst))
                         {
                             continue;
                         }
