@@ -150,6 +150,13 @@ struct PinBadge {
     until: Instant,
 }
 
+/// 菜单内「拖出文件」项的拖拽手势状态：记录主鼠标键按下起点，达到阈值即在按住状态下触发原生文件拖出。
+#[derive(Debug, Clone, Copy, Default)]
+struct DragOutState {
+    origin: Option<Pos2>,
+    triggered: bool,
+}
+
 /// 一张贴图窗口的展示状态。真实状态由运行时光标处从核心快照灌入。
 pub struct PinView {
     pub state: PinState,
@@ -178,6 +185,7 @@ pub struct PinView {
     toolbar_focused: bool,
     /// 右下角缩放手柄持续拖拽态：跨帧窗口尺寸变化导致手柄矩形位移时保持不中断。
     resizing_handle: bool,
+    drag_out: DragOutState,
     wheel: f32,
     wheel_at: Option<Instant>,
     dirty: bool,
@@ -207,6 +215,7 @@ impl PinView {
             toolbar_visible: false,
             toolbar_focused: false,
             resizing_handle: false,
+            drag_out: DragOutState::default(),
             wheel: 0.0,
             wheel_at: None,
             dirty: true,
@@ -359,6 +368,7 @@ impl PinView {
     pub fn open_menu(&mut self) {
         self.menu_open = true;
         self.color_picker_active = false;
+        self.drag_out = DragOutState::default();
         self.dirty = true;
     }
 
@@ -449,6 +459,7 @@ pub struct PinMenuView {
     pub pin_count: usize,
     pub color_picker_active: bool,
     pub has_closed_pins: bool,
+    drag_out: DragOutState,
     requested_size: Option<Vec2>,
     dirty: bool,
 }
@@ -484,6 +495,7 @@ impl PinMenuView {
             pin_count: 0,
             color_picker_active: false,
             has_closed_pins: false,
+            drag_out: DragOutState::default(),
             requested_size: None,
             dirty: true,
         }
@@ -504,6 +516,7 @@ impl PinMenuView {
         self.pin_count = pin_count;
         self.color_picker_active = color_picker_active;
         self.has_closed_pins = has_closed_pins;
+        self.drag_out = DragOutState::default();
         self.requested_size = None;
         self.dirty = true;
     }
@@ -599,11 +612,13 @@ impl<'a> MenuContext<'a> {
 /// 独立小贴图右键菜单浮层 UI（`WindowKey::PinMenu`）。
 pub fn pin_menu_ui(root: &mut Ui, view: &mut PinMenuView) -> PinMenuOutcome {
     if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+        view.drag_out = DragOutState::default();
         return PinMenuOutcome::Close;
     }
     let palette = Palette::from_ui(root);
     let mut commands = Vec::new();
     let mut content_height = 0.0f32;
+    let mut drag_out = view.drag_out;
     egui::CentralPanel::default()
         .frame(
             Frame::new()
@@ -617,7 +632,7 @@ pub fn pin_menu_ui(root: &mut Ui, view: &mut PinMenuView) -> PinMenuOutcome {
             ui.spacing_mut().item_spacing.y = 2.0;
             let ctx = MenuContext::from_menu(view);
             let inner = ui.vertical(|ui| {
-                output_actions(ui, &ctx, &mut commands, 25.0);
+                output_actions(ui, &ctx, &mut drag_out, &mut commands, 25.0);
                 ui.separator();
                 transform_actions(ui, &ctx, &mut commands, 25.0);
                 if ctx.state.source_kind == PinSourceKind::Text {
@@ -629,6 +644,7 @@ pub fn pin_menu_ui(root: &mut Ui, view: &mut PinMenuView) -> PinMenuOutcome {
             });
             content_height = inner.response.rect.height() + 14.0;
         });
+    view.drag_out = drag_out;
 
     let target_h = content_height.clamp(120.0, 720.0);
     let current_h = root.ctx().content_rect().height();
@@ -637,6 +653,7 @@ pub fn pin_menu_ui(root: &mut Ui, view: &mut PinMenuView) -> PinMenuOutcome {
     }
 
     if let Some(command) = commands.into_iter().next() {
+        view.drag_out = DragOutState::default();
         PinMenuOutcome::Command {
             target_label: view.target_label.clone(),
             command,
@@ -797,6 +814,7 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
     if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
         if view.menu_open {
             view.menu_open = false;
+            view.drag_out = DragOutState::default();
             view.dirty = true;
         } else if view.color_picker_active {
             view.color_picker_active = false;
@@ -1089,6 +1107,7 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
             })
         {
             view.menu_open = false;
+            view.drag_out = DragOutState::default();
             view.dirty = true;
         }
     }
@@ -1587,6 +1606,7 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
     view.menu_pos = Some(position);
     let mut rect = Rect::NOTHING;
     let before = commands.len();
+    let mut drag_out = view.drag_out;
     let menu_ctx = MenuContext::from_pin(view);
     let show_opacity_header = screen.height() >= 340.0;
     egui::Area::new(Id::unique(("pin-menu", view.state.label.as_str())))
@@ -1603,7 +1623,13 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
                     .show(ui, |ui| {
                         if columns {
                             ui.columns(2, |cols| {
-                                output_actions(&mut cols[0], &menu_ctx, commands, col_row_h);
+                                output_actions(
+                                    &mut cols[0],
+                                    &menu_ctx,
+                                    &mut drag_out,
+                                    commands,
+                                    col_row_h,
+                                );
                                 cols[0].separator();
                                 transform_actions(&mut cols[0], &menu_ctx, commands, col_row_h);
                                 if menu_ctx.state.source_kind == PinSourceKind::Text {
@@ -1618,7 +1644,7 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
                                 );
                             });
                         } else {
-                            output_actions(ui, &menu_ctx, commands, 25.0);
+                            output_actions(ui, &menu_ctx, &mut drag_out, commands, 25.0);
                             ui.separator();
                             transform_actions(ui, &menu_ctx, commands, 25.0);
                             if menu_ctx.state.source_kind == PinSourceKind::Text {
@@ -1632,6 +1658,7 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
             });
             rect = ui.min_rect();
         });
+    view.drag_out = drag_out;
     // 菜单超出窗口时整体往回挪；下一帧按新位置绘制。
     let overflow_x = (rect.right() - screen.right() + EDGE_MARGIN).max(0.0);
     let overflow_y = (rect.bottom() - screen.bottom() + EDGE_MARGIN).max(0.0);
@@ -1652,6 +1679,7 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
             }
         }
         view.menu_open = false;
+        view.drag_out = DragOutState::default();
         view.dirty = true;
     }
     rect
@@ -1661,6 +1689,7 @@ fn menu_ui(ui: &mut Ui, view: &mut PinView, commands: &mut Vec<PinCommand>) -> R
 fn output_actions(
     ui: &mut Ui,
     ctx: &MenuContext<'_>,
+    drag_out: &mut DragOutState,
     commands: &mut Vec<PinCommand>,
     row_height: f32,
 ) {
@@ -1687,15 +1716,7 @@ fn output_actions(
         PinCommand::CopyFile,
         commands,
     );
-    menu_button(
-        ui,
-        &i18n::t("pin.toolbar.drag_out"),
-        true,
-        None,
-        row_height,
-        PinCommand::DragOut,
-        commands,
-    );
+    menu_drag_out_button(ui, row_height, drag_out, commands);
     menu_button(
         ui,
         &i18n::t("pin.menu.save"),
@@ -2082,6 +2103,108 @@ fn window_actions(
     );
 }
 
+/// 菜单内「拖出文件」行：视觉与 `design::nav_with_shortcut` 对齐，保留键盘焦点环与
+/// AccessKit 按钮语义；使用 `Sense::click_and_drag()`，仅在主鼠标键按住拖动距离 >= 6px 时
+/// 立即发射 `PinCommand::DragOut`（不响应松手后的 `clicked()`），确保跨平台原生文件拖放生效。
+fn menu_drag_out_button(
+    ui: &mut Ui,
+    row_height: f32,
+    drag_out: &mut DragOutState,
+    commands: &mut Vec<PinCommand>,
+) {
+    const DRAG_OUT_THRESHOLD: f32 = 6.0;
+    let label = i18n::t("pin.toolbar.drag_out");
+    let (r, mut response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_height),
+        Sense::click_and_drag(),
+    );
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::accesskit::Role::Button, enabled, false, label.clone())
+    });
+    let palette = Palette::from_ui(ui);
+    let dragging = enabled && response.dragged_by(egui::PointerButton::Primary);
+    let hover_t = ui.ctx().animate_bool(
+        response.id.with("hover"),
+        enabled && (response.hovered() || dragging),
+    );
+    let fill = if hover_t > 0.0 {
+        Color32::TRANSPARENT.lerp_to_gamma(palette.hover, hover_t)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if enabled && response.has_focus() {
+        Stroke::new(1.5, palette.accent)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(r, 9, fill, stroke, StrokeKind::Inside);
+    let text = if !enabled {
+        palette.muted.gamma_multiply(0.65)
+    } else {
+        palette.ink
+    };
+    let active = enabled && (response.hovered() || dragging);
+    if r.width() < 70.0 {
+        design::paint(ui, "export", r.center(), Vec2::splat(19.0), text);
+    } else {
+        design::paint(
+            ui,
+            "export",
+            r.left_center() + Vec2::new(21.0, 0.0),
+            Vec2::splat(18.0),
+            if !enabled {
+                palette.muted.gamma_multiply(0.55)
+            } else if active {
+                text
+            } else {
+                palette.muted
+            },
+        );
+        let mut layout =
+            egui::text::LayoutJob::simple_singleline(label, FontId::proportional(14.0), text);
+        layout.wrap =
+            egui::text::TextWrapping::truncate_at_width((r.width() - 40.0 - 6.0).max(1.0));
+        let galley = ui.painter().layout_job(layout);
+        ui.painter().galley(
+            r.left_center() + Vec2::new(40.0, -galley.size().y * 0.5),
+            galley,
+            text,
+        );
+    }
+
+    if enabled {
+        if dragging {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
+        response = response
+            .on_hover_cursor(if dragging {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Grab
+            })
+            .on_hover_text(i18n::t("pin.toolbar.drag_out_title"));
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            drag_out.origin = ui.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()));
+            drag_out.triggered = false;
+        }
+        if dragging && ui.input(|i| i.pointer.primary_down()) && !drag_out.triggered {
+            if let (Some(origin), Some(curr)) =
+                (drag_out.origin, ui.input(|i| i.pointer.interact_pos()))
+            {
+                if origin.distance(curr) >= DRAG_OUT_THRESHOLD {
+                    drag_out.triggered = true;
+                    commands.push(PinCommand::DragOut);
+                }
+            }
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            drag_out.origin = None;
+            drag_out.triggered = false;
+        }
+    }
+}
+
 fn menu_button(
     ui: &mut Ui,
     label: &str,
@@ -2101,7 +2224,6 @@ fn menu_button(
             }),
         ),
         PinCommand::CopyFile => ("folder", None),
-        PinCommand::DragOut => ("export", None),
         PinCommand::Save => (
             "save",
             Some(if cfg!(target_os = "macos") {

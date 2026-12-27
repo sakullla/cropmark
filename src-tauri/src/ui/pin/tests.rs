@@ -1106,3 +1106,175 @@ fn pin_menu_at_360x480_switches_to_two_columns_and_exposes_window_actions_withou
         Vec2::new(360.0, 480.0),
     )));
 }
+
+#[test]
+fn inline_menu_drag_out_emits_while_primary_held_and_ignores_plain_click() {
+    let mut pin = state();
+    pin.logical_width = 400.0;
+    pin.logical_height = 420.0;
+    pin.window_width = 400.0;
+    pin.window_height = 420.0;
+    let mut harness = harness_with_size(pin, options(), Vec2::new(400.0, 420.0));
+    harness.state_mut().0.open_menu();
+    harness.run_steps(2);
+    harness.check_accessibility();
+
+    let drag_label = i18n::t("pin.toolbar.drag_out");
+    let item_rect = harness.get_by_label(&drag_label).rect();
+    let origin = item_rect.center();
+
+    // 单纯点击（按下后直接松手）不得触发松手后失效的 DragOut。
+    harness.hover_at(origin);
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: origin,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: origin,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run();
+    assert!(
+        !commands(&harness).contains(&PinCommand::DragOut),
+        "plain click on DragOut menu item must not emit post-release DragOut: {:?}",
+        commands(&harness)
+    );
+    assert!(
+        harness.state().0.menu_open,
+        "plain click on DragOut menu item should keep menu open"
+    );
+
+    // 拖动不足 6px 也不得提前误触。
+    let short_pos = origin + Vec2::new(3.0, 0.0);
+    harness.hover_at(origin);
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: origin,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness.hover_at(short_pos);
+    harness.step();
+    assert!(
+        !commands(&harness).contains(&PinCommand::DragOut),
+        "drag shorter than 6px must not emit DragOut yet: {:?}",
+        commands(&harness)
+    );
+
+    // 主鼠标键仍按住且拖动距离 >= 6px 时必须立即发射 DragOut 并收起菜单（不可等到松手）。
+    let drag_target = origin + Vec2::new(16.0, 4.0);
+    harness.hover_at(drag_target);
+    harness.step();
+    assert_eq!(
+        commands(&harness),
+        vec![PinCommand::DragOut],
+        "dragging >= 6px while primary button is held must immediately emit PinCommand::DragOut"
+    );
+    assert!(
+        !harness.state().0.menu_open,
+        "inline menu must close as soon as DragOut triggers"
+    );
+
+    // 后续松开鼠标键不得重复触发 DragOut。
+    harness.event(egui::Event::PointerButton {
+        pos: drag_target,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run();
+    assert_eq!(
+        commands(&harness),
+        vec![PinCommand::DragOut],
+        "releasing primary button after drag-out must not duplicate PinCommand::DragOut"
+    );
+}
+
+#[test]
+fn external_pin_menu_drag_out_emits_while_primary_held_and_ignores_plain_click() {
+    type MenuTestState = (PinMenuView, Vec<PinMenuOutcome>);
+    let mut menu_view = PinMenuView::empty(options());
+    menu_view.load("pin-1".into(), state(), options(), 2, false, true);
+    let mut popup = Harness::builder()
+        .with_size(Vec2::new(EXTERNAL_MENU_WIDTH, 560.0))
+        .with_step_dt(0.05)
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut MenuTestState| {
+                let outcome = pin_menu_ui(ui, &mut state.0);
+                if outcome != PinMenuOutcome::None {
+                    state.1.push(outcome);
+                }
+            },
+            (menu_view, Vec::new()),
+        );
+    popup.run();
+    popup.check_accessibility();
+
+    let drag_label = i18n::t("pin.toolbar.drag_out");
+    let item_rect = popup.get_by_label(&drag_label).rect();
+    let origin = item_rect.center();
+
+    // 单纯点击不得触发松手后失效的 DragOut。
+    popup.hover_at(origin);
+    popup.step();
+    popup.event(egui::Event::PointerButton {
+        pos: origin,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    popup.step();
+    popup.event(egui::Event::PointerButton {
+        pos: origin,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    popup.run();
+    assert!(
+        popup.state().1.is_empty(),
+        "plain click on detached PinMenu DragOut must not emit DragOut: {:?}",
+        popup.state().1
+    );
+
+    // 主鼠标键按住拖动 >= 6px 时立即触发 PinMenuOutcome::Command(DragOut)（尚未松手）。
+    let drag_target = origin + Vec2::new(14.0, 6.0);
+    popup.hover_at(origin);
+    popup.step();
+    popup.event(egui::Event::PointerButton {
+        pos: origin,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    popup.step();
+    popup.hover_at(drag_target);
+    popup.step();
+    assert_eq!(
+        popup.state().1,
+        vec![PinMenuOutcome::Command {
+            target_label: "pin-1".into(),
+            command: PinCommand::DragOut,
+        }],
+        "dragging >= 6px on detached PinMenu DragOut while held must immediately emit DragOut"
+    );
+
+    // 松开主鼠标键后不得重复发射。
+    popup.event(egui::Event::PointerButton {
+        pos: drag_target,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    popup.run();
+    assert_eq!(popup.state().1.len(), 1);
+}
