@@ -5859,17 +5859,9 @@
     "zh-CN": "打开预览",
     "en": "Open preview"
   },
-  "pin.menu.ocr": {
-    "zh-CN": "原地取字",
-    "en": "OCR text"
-  },
   "pin.menu.ocr_exit": {
     "zh-CN": "退出取字",
     "en": "Exit OCR"
-  },
-  "pin.menu.close_group": {
-    "zh-CN": "关闭整组",
-    "en": "Close group"
   },
   "pin.ocr.running": {
     "zh-CN": "正在离线识别文字…",

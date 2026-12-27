@@ -1464,6 +1464,66 @@ fn draw_dashed_rounded_rect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn blend_coverage_mask(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    bx0: u32,
+    by0: u32,
+    mw: u32,
+    mh: u32,
+    mask: &[u8],
+    color: [u8; 4],
+) {
+    for my in 0..mh {
+        for mx in 0..mw {
+            let cover = f32::from(mask[(my * mw + mx) as usize]) / 255.0;
+            if cover > 0.0 {
+                blend_pixel(
+                    rgba,
+                    width,
+                    height,
+                    (bx0 + mx) as i32,
+                    (by0 + my) as i32,
+                    color,
+                    cover,
+                );
+            }
+        }
+    }
+}
+
+fn stamp_triangle_mask(
+    mask: &mut [u8],
+    mw: u32,
+    mh: u32,
+    a: (f32, f32),
+    b: (f32, f32),
+    c: (f32, f32),
+) {
+    let min_x = a.0.min(b.0).min(c.0).floor().max(0.0) as i32;
+    let max_x = a.0.max(b.0).max(c.0).ceil().min(mw.saturating_sub(1) as f32) as i32;
+    let min_y = a.1.min(b.1).min(c.1).floor().max(0.0) as i32;
+    let max_y = a.1.max(b.1).max(c.1).ceil().min(mh.saturating_sub(1) as f32) as i32;
+    let area = (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1);
+    if area.abs() < 0.5 {
+        return;
+    }
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let w0 = (b.0 - px) * (c.1 - py) - (c.0 - px) * (b.1 - py);
+            let w1 = (c.0 - px) * (a.1 - py) - (a.0 - px) * (c.1 - py);
+            let w2 = (a.0 - px) * (b.1 - py) - (b.0 - px) * (a.1 - py);
+            if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0) {
+                mask[(y as u32 * mw + x as u32) as usize] = 255;
+            }
+        }
+    }
+}
+
 fn rounded_rect_sdf(lx: f32, ly: f32, w: f32, h: f32, r: f32) -> f32 {
     let px = lx - w * 0.5;
     let py = ly - h * 0.5;
@@ -2015,7 +2075,7 @@ fn fill_ellipse(
 }
 
 /// 椭圆描边：按半径和周长估算采样步数，沿参数曲线盖章圆盘，
-/// 保证任意宽高比下的线宽与箭头/矩形一致。
+/// 保证任意宽高比下的线宽与箭头/矩形一致；半透明颜色统一走覆盖掩码单次混合。
 #[allow(clippy::too_many_arguments)]
 fn draw_ellipse(
     rgba: &mut [u8],
@@ -2028,7 +2088,7 @@ fn draw_ellipse(
     thickness: f32,
     color: [u8; 4],
 ) {
-    if w < 1.0 || h < 1.0 {
+    if w < 1.0 || h < 1.0 || color[3] == 0 {
         return;
     }
     let cx = x + w * 0.5;
@@ -2037,6 +2097,31 @@ fn draw_ellipse(
     let ry = h * 0.5;
     let radius = (thickness * 0.5).max(0.8);
     let steps = (((rx + ry) * std::f32::consts::PI * 2.0).ceil() as i32).clamp(24, 8192);
+    if color[3] < 255 {
+        let bx0 = (x - radius - 1.5).floor().max(0.0) as u32;
+        let by0 = (y - radius - 1.5).floor().max(0.0) as u32;
+        let bx1 = (x + w + radius + 1.5).ceil().min(width as f32).max(0.0) as u32;
+        let by1 = (y + h + radius + 1.5).ceil().min(height as f32).max(0.0) as u32;
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        let mw = bx1 - bx0;
+        let mh = by1 - by0;
+        let mut mask = vec![0u8; mw as usize * mh as usize];
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32 * std::f32::consts::TAU;
+            stamp_disk_mask(
+                &mut mask,
+                mw,
+                mh,
+                cx + rx * t.cos() - bx0 as f32,
+                cy + ry * t.sin() - by0 as f32,
+                radius,
+            );
+        }
+        blend_coverage_mask(rgba, width, height, bx0, by0, mw, mh, &mask, color);
+        return;
+    }
     for i in 0..=steps {
         let t = i as f32 / steps as f32 * std::f32::consts::TAU;
         stamp_disk(
@@ -2108,7 +2193,7 @@ fn draw_dashed_ellipse(
     thickness: f32,
     color: [u8; 4],
 ) {
-    if w < 1.0 || h < 1.0 {
+    if w < 1.0 || h < 1.0 || color[3] == 0 {
         return;
     }
     let cx = x + w * 0.5;
@@ -2120,6 +2205,40 @@ fn draw_dashed_ellipse(
     let gap = (thickness * 2.2).max(4.0);
     let period = dash + gap;
     let steps = (((rx + ry) * std::f32::consts::PI * 2.0).ceil() as i32).clamp(48, 8192);
+    if color[3] < 255 {
+        let bx0 = (x - radius - 1.5).floor().max(0.0) as u32;
+        let by0 = (y - radius - 1.5).floor().max(0.0) as u32;
+        let bx1 = (x + w + radius + 1.5).ceil().min(width as f32).max(0.0) as u32;
+        let by1 = (y + h + radius + 1.5).ceil().min(height as f32).max(0.0) as u32;
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        let mw = bx1 - bx0;
+        let mh = by1 - by0;
+        let mut mask = vec![0u8; mw as usize * mh as usize];
+        let mut dist = 0.0f32;
+        let mut prev = (cx + rx, cy);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32 * std::f32::consts::TAU;
+            let cur = (cx + rx * t.cos(), cy + ry * t.sin());
+            if i > 0 {
+                dist += (cur.0 - prev.0).hypot(cur.1 - prev.1);
+            }
+            if (dist % period) <= dash {
+                stamp_disk_mask(
+                    &mut mask,
+                    mw,
+                    mh,
+                    cur.0 - bx0 as f32,
+                    cur.1 - by0 as f32,
+                    radius,
+                );
+            }
+            prev = cur;
+        }
+        blend_coverage_mask(rgba, width, height, bx0, by0, mw, mh, &mask, color);
+        return;
+    }
     let mut dist = 0.0f32;
     let mut prev = (cx + rx, cy);
     for i in 0..=steps {
@@ -2150,13 +2269,43 @@ fn draw_dashed_line(
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len = dx.hypot(dy);
-    if len < 0.5 {
+    if len < 0.5 || color[3] == 0 {
         return;
     }
     let dash = (thickness * 3.2).max(6.0);
     let gap = (thickness * 2.2).max(4.0);
     let ux = dx / len;
     let uy = dy / len;
+    if color[3] < 255 {
+        let radius = (thickness * 0.5).max(0.8);
+        let bx0 = (x0.min(x1) - radius - 1.5).floor().max(0.0) as u32;
+        let by0 = (y0.min(y1) - radius - 1.5).floor().max(0.0) as u32;
+        let bx1 = (x0.max(x1) + radius + 1.5).ceil().min(width as f32).max(0.0) as u32;
+        let by1 = (y0.max(y1) + radius + 1.5).ceil().min(height as f32).max(0.0) as u32;
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        let mw = bx1 - bx0;
+        let mh = by1 - by0;
+        let mut mask = vec![0u8; mw as usize * mh as usize];
+        let mut pos = 0.0f32;
+        while pos < len {
+            let end = (pos + dash).min(len);
+            stamp_line_mask(
+                &mut mask,
+                mw,
+                mh,
+                x0 + ux * pos - bx0 as f32,
+                y0 + uy * pos - by0 as f32,
+                x0 + ux * end - bx0 as f32,
+                y0 + uy * end - by0 as f32,
+                radius,
+            );
+            pos += dash + gap;
+        }
+        blend_coverage_mask(rgba, width, height, bx0, by0, mw, mh, &mask, color);
+        return;
+    }
     let mut pos = 0.0f32;
     while pos < len {
         let end = (pos + dash).min(len);
@@ -2175,6 +2324,27 @@ fn draw_dashed_line(
     }
 }
 
+type Triangle2D = ((f32, f32), (f32, f32), (f32, f32));
+
+fn arrow_head_vertices(
+    tip_x: f32,
+    tip_y: f32,
+    ux: f32,
+    uy: f32,
+    head: f32,
+) -> Triangle2D {
+    let back_x = tip_x - ux * head;
+    let back_y = tip_y - uy * head;
+    let px = -uy;
+    let py = ux;
+    let spread = head * 0.42;
+    (
+        (tip_x, tip_y),
+        (back_x + px * spread, back_y + py * spread),
+        (back_x - px * spread, back_y - py * spread),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_arrow_head(
     rgba: &mut [u8],
@@ -2187,20 +2357,8 @@ fn draw_arrow_head(
     head: f32,
     color: [u8; 4],
 ) {
-    let back_x = tip_x - ux * head;
-    let back_y = tip_y - uy * head;
-    let px = -uy;
-    let py = ux;
-    let spread = head * 0.42;
-    fill_triangle(
-        rgba,
-        width,
-        height,
-        (tip_x, tip_y),
-        (back_x + px * spread, back_y + py * spread),
-        (back_x - px * spread, back_y - py * spread),
-        color,
-    );
+    let (a, b, c) = arrow_head_vertices(tip_x, tip_y, ux, uy, head);
+    fill_triangle(rgba, width, height, a, b, c, color);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2220,10 +2378,25 @@ fn draw_arrow(
     let x1 = to.x as f32;
     let y1 = to.y as f32;
     let chord_len = (x1 - x0).hypot(y1 - y0);
-    if chord_len < 2.0 {
+    if chord_len < 2.0 || color[3] == 0 {
         return;
     }
     let head = resolve_arrow_head(thickness);
+    if color[3] < 255 {
+        draw_arrow_translucent(
+            rgba,
+            width,
+            height,
+            from,
+            to,
+            thickness,
+            head,
+            color,
+            bidirectional,
+            curve_offset,
+        );
+        return;
+    }
     if let Some(ctrl) = super::arrow_control_point(from, to, curve_offset) {
         let samples = super::sample_arrow_points(from, to, curve_offset, 32);
         let trim = (head - thickness * 0.5).max(0.0);
@@ -2262,6 +2435,113 @@ fn draw_arrow(
     if bidirectional {
         draw_arrow_head(rgba, width, height, x0, y0, -ux, -uy, head, color);
     }
+}
+
+/// 半透明箭头（直线/曲线、单向/双向）：将杆身折线与全部箭头三角写入同一覆盖掩码，
+/// 再按原始 Alpha 单次混合，确保杆身与箭头透明度完全一致且接缝无叠暗。
+#[allow(clippy::too_many_arguments)]
+fn draw_arrow_translucent(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    from: Point,
+    to: Point,
+    thickness: f32,
+    head: f32,
+    color: [u8; 4],
+    bidirectional: bool,
+    curve_offset: Option<(f64, f64)>,
+) {
+    let x0 = from.x as f32;
+    let y0 = from.y as f32;
+    let x1 = to.x as f32;
+    let y1 = to.y as f32;
+    let radius = (thickness * 0.5).max(0.8);
+    let trim = (head - thickness * 0.5).max(0.0);
+    let start_trim = if bidirectional { trim } else { 0.0 };
+
+    let mut shaft_points: Vec<(f32, f32)> = Vec::new();
+    let mut heads: Vec<Triangle2D> = Vec::with_capacity(2);
+
+    if let Some(ctrl) = super::arrow_control_point(from, to, curve_offset) {
+        let samples = super::sample_arrow_points(from, to, curve_offset, 32);
+        let trimmed = trim_polyline(&samples, start_trim, trim);
+        if trimmed.len() >= 2 {
+            shaft_points.extend(trimmed.into_iter().map(|p| (p.x as f32, p.y as f32)));
+        }
+        let (ex, ey) = ((to.x - ctrl.x) as f32, (to.y - ctrl.y) as f32);
+        let elen = ex.hypot(ey).max(1e-4);
+        heads.push(arrow_head_vertices(x1, y1, ex / elen, ey / elen, head));
+        if bidirectional {
+            let (sx, sy) = ((from.x - ctrl.x) as f32, (from.y - ctrl.y) as f32);
+            let slen = sx.hypot(sy).max(1e-4);
+            heads.push(arrow_head_vertices(x0, y0, sx / slen, sy / slen, head));
+        }
+    } else {
+        let chord_len = (x1 - x0).hypot(y1 - y0).max(1e-4);
+        let ux = (x1 - x0) / chord_len;
+        let uy = (y1 - y0) / chord_len;
+        if chord_len > start_trim + trim {
+            shaft_points.push((x0 + ux * start_trim, y0 + uy * start_trim));
+            shaft_points.push((x1 - ux * trim, y1 - uy * trim));
+        }
+        heads.push(arrow_head_vertices(x1, y1, ux, uy, head));
+        if bidirectional {
+            heads.push(arrow_head_vertices(x0, y0, -ux, -uy, head));
+        }
+    }
+
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    let mut include = |px: f32, py: f32, pad: f32| {
+        min_x = min_x.min(px - pad);
+        min_y = min_y.min(py - pad);
+        max_x = max_x.max(px + pad);
+        max_y = max_y.max(py + pad);
+    };
+    for &(px, py) in &shaft_points {
+        include(px, py, radius + 1.5);
+    }
+    for &(a, b, c) in &heads {
+        include(a.0, a.1, 1.5);
+        include(b.0, b.1, 1.5);
+        include(c.0, c.1, 1.5);
+    }
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    let bx0 = min_x.floor().max(0.0) as u32;
+    let by0 = min_y.floor().max(0.0) as u32;
+    let bx1 = max_x.ceil().min(width as f32).max(0.0) as u32;
+    let by1 = max_y.ceil().min(height as f32).max(0.0) as u32;
+    if bx1 <= bx0 || by1 <= by0 {
+        return;
+    }
+    let mw = bx1 - bx0;
+    let mh = by1 - by0;
+    let mut mask = vec![0u8; mw as usize * mh as usize];
+    for pair in shaft_points.windows(2) {
+        stamp_line_mask(
+            &mut mask,
+            mw,
+            mh,
+            pair[0].0 - bx0 as f32,
+            pair[0].1 - by0 as f32,
+            pair[1].0 - bx0 as f32,
+            pair[1].1 - by0 as f32,
+            radius,
+        );
+    }
+    for &(a, b, c) in &heads {
+        stamp_triangle_mask(
+            &mut mask,
+            mw,
+            mh,
+            (a.0 - bx0 as f32, a.1 - by0 as f32),
+            (b.0 - bx0 as f32, b.1 - by0 as f32),
+            (c.0 - bx0 as f32, c.1 - by0 as f32),
+        );
+    }
+    blend_coverage_mask(rgba, width, height, bx0, by0, mw, mh, &mask, color);
 }
 
 /// 沿折线两端裁剪指定弧长，用于弯曲箭头杆身与箭头三角无缝衔接。
@@ -3134,5 +3414,129 @@ mod tests {
             .expect("styled text");
             assert_ne!(plain.rgba, styled.rgba);
         }
+    }
+
+    #[test]
+    fn translucent_stroked_ellipse_dashed_line_and_arrow_blend_uniformly_without_alpha_buildup() {
+        // #2563eb80 over pure white [255, 255, 255]:
+        // Expected single-pass R = round(255 * (1 - 128/255) + 37 * (128/255)) = 146.
+        // Without coverage-mask deduplication, repeated stamp_disk drives R down to ~37.
+        let base = solid_frame(120, 120, [255, 255, 255, 255]);
+        let expected_r = 146i32;
+
+        // 1. Solid stroked Ellipse
+        let ellipse = rasterize(
+            &base,
+            &[Annotation::Ellipse {
+                x: 20.0,
+                y: 20.0,
+                width: 80.0,
+                height: 60.0,
+                color: "#2563eb80".into(),
+                stroke_width: Some(6.0),
+                filled: false,
+                dashed: false,
+            }],
+        )
+        .expect("translucent solid ellipse");
+        // Top midpoint of ellipse at (60, 20)
+        let top_px = ((20 * 120 + 60) * 4) as usize;
+        assert!(
+            (i32::from(ellipse.rgba[top_px]) - expected_r).abs() <= 2,
+            "solid ellipse R expected ~{expected_r}, got {}",
+            ellipse.rgba[top_px]
+        );
+
+        // 2. Dashed stroked Ellipse
+        let dashed_ellipse = rasterize(
+            &base,
+            &[Annotation::Ellipse {
+                x: 20.0,
+                y: 20.0,
+                width: 80.0,
+                height: 60.0,
+                color: "#2563eb80".into(),
+                stroke_width: Some(6.0),
+                filled: false,
+                dashed: true,
+            }],
+        )
+        .expect("translucent dashed ellipse");
+        // Rightmost start of ellipse at (100, 50) lies on the first dash (dist = 0)
+        let right_px = ((50 * 120 + 100) * 4) as usize;
+        assert!(
+            (i32::from(dashed_ellipse.rgba[right_px]) - expected_r).abs() <= 2,
+            "dashed ellipse R expected ~{expected_r}, got {}",
+            dashed_ellipse.rgba[right_px]
+        );
+
+        // 3. Dashed Line
+        let dashed_line = rasterize(
+            &base,
+            &[Annotation::Line {
+                from: Point { x: 10.0, y: 60.0 },
+                to: Point { x: 110.0, y: 60.0 },
+                color: "#2563eb80".into(),
+                stroke_width: Some(6.0),
+                dashed: true,
+            }],
+        )
+        .expect("translucent dashed line");
+        let line_px = ((60 * 120 + 16) * 4) as usize;
+        assert!(
+            (i32::from(dashed_line.rgba[line_px]) - expected_r).abs() <= 2,
+            "dashed line R expected ~{expected_r}, got {}",
+            dashed_line.rgba[line_px]
+        );
+
+        // 4. Straight Arrow: shaft and arrowhead must have identical single-pass alpha
+        let arrow = rasterize(
+            &base,
+            &[Annotation::Arrow {
+                from: Point { x: 10.0, y: 60.0 },
+                to: Point { x: 100.0, y: 60.0 },
+                color: "#2563eb80".into(),
+                stroke_width: Some(6.0),
+                bidirectional: false,
+                curve_offset: None,
+            }],
+        )
+        .expect("translucent straight arrow");
+        let shaft_px = ((60 * 120 + 40) * 4) as usize;
+        let head_px = ((60 * 120 + 90) * 4) as usize;
+        assert!(
+            (i32::from(arrow.rgba[shaft_px]) - expected_r).abs() <= 2,
+            "arrow shaft R expected ~{expected_r}, got {}",
+            arrow.rgba[shaft_px]
+        );
+        assert_eq!(
+            arrow.rgba[shaft_px..shaft_px + 4],
+            arrow.rgba[head_px..head_px + 4],
+            "arrow shaft and arrowhead must blend with identical alpha"
+        );
+
+        // 5. Curved bidirectional Arrow: minimum red channel across entire canvas must stay >= expected_r - 2
+        let curved = rasterize(
+            &base,
+            &[Annotation::Arrow {
+                from: Point { x: 15.0, y: 80.0 },
+                to: Point { x: 105.0, y: 80.0 },
+                color: "#2563eb80".into(),
+                stroke_width: Some(6.0),
+                bidirectional: true,
+                curve_offset: Some((0.0, -30.0)),
+            }],
+        )
+        .expect("translucent curved arrow");
+        let min_r = curved
+            .rgba
+            .chunks_exact(4)
+            .map(|px| i32::from(px[0]))
+            .min()
+            .unwrap();
+        assert!(
+            (min_r - expected_r).abs() <= 2,
+            "curved arrow darkest R expected ~{expected_r} (no alpha buildup), got {min_r}"
+        );
     }
 }

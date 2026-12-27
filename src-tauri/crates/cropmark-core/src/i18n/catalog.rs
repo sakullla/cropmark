@@ -112,5 +112,49 @@ mod tests {
             assert_ne!(lookup(Language::ZhCn, key), key);
             assert_ne!(lookup(Language::En, key), key);
         }
+
+        // Verify original translations for pre-existing keys were not overwritten
+        assert_eq!(lookup(Language::En, "pin.menu.ocr"), "Extract text (OCR)");
+        assert_eq!(lookup(Language::En, "pin.menu.close_group"), "Close pin group");
+    }
+
+    #[test]
+    fn catalog_raw_json_has_no_duplicate_top_level_keys() {
+        use serde::de::{Deserializer, MapAccess, Visitor};
+        use std::collections::HashSet;
+
+        struct UniqueKeysVisitor;
+
+        impl<'de> Visitor<'de> for UniqueKeysVisitor {
+            type Value = Vec<String>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with unique top-level i18n keys")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = HashSet::new();
+                let mut duplicates = Vec::new();
+                while let Some((key, _value)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
+                    if !seen.insert(key.clone()) {
+                        duplicates.push(key);
+                    }
+                }
+                Ok(duplicates)
+            }
+        }
+
+        let raw = include_str!("../../../../i18n/catalog.json");
+        let mut de = serde_json::Deserializer::from_str(raw);
+        let duplicates = de
+            .deserialize_map(UniqueKeysVisitor)
+            .expect("catalog.json must be a valid JSON object");
+        assert!(
+            duplicates.is_empty(),
+            "catalog.json contains duplicate top-level keys: {duplicates:?}"
+        );
     }
 }
