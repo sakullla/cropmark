@@ -1,6 +1,6 @@
 [package]
 name = "cropmark-media"
-version = "0.6.3"
+version = "0.7.0"
 license = "GPL-3.0-only"
 edition = "2021"
 rust-version = "1.85"
@@ -10,7 +10,7 @@ publish = false
 doctest = false
 
 [dependencies]
-cropmark-core = { version = "0.6.3", path = "../cropmark-core" }
+cropmark-core = { version = "0.7.0", path = "../cropmark-core" }
 gif = "0.14.2"
 log = "0.4"
 mp4 = "0.14.0"
