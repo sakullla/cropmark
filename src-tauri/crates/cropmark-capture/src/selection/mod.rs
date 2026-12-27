@@ -4146,6 +4146,7 @@ impl SelectionEngine {
                 stroke_width,
                 filled: false,
                 dashed: false,
+                corner_radius: 0.0,
             },
         }
     }
@@ -4504,6 +4505,8 @@ impl SelectionEngine {
             size,
             color,
             background: false,
+            stroke: false,
+            shadow: false,
         });
     }
 
@@ -5082,6 +5085,19 @@ fn annotation_bounds(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
                 bounds.3 = bounds.3.max(point.y);
             }
             Some(bounds)
+        }
+        Annotation::MosaicBrush { points, radius, .. }
+        | Annotation::BlurBrush { points, radius, .. } => {
+            let first = points.first()?;
+            let r = radius.abs();
+            let mut bounds = (first.x, first.y, first.x, first.y);
+            for point in points {
+                bounds.0 = bounds.0.min(point.x);
+                bounds.1 = bounds.1.min(point.y);
+                bounds.2 = bounds.2.max(point.x);
+                bounds.3 = bounds.3.max(point.y);
+            }
+            Some((bounds.0 - r, bounds.1 - r, bounds.2 + r, bounds.3 + r))
         }
     }
 }

@@ -457,11 +457,15 @@ fn paint_annotation_ex(
             stroke_width: sw,
             filled,
             dashed,
+            corner_radius,
         } => {
             let rect = view.rect(*x, *y, *width, *height);
             let tint = faint(color(hex), alpha);
+            let radius = ((*corner_radius as f32).max(0.0) * scale)
+                .min(rect.width() * 0.5)
+                .min(rect.height() * 0.5);
             if *filled {
-                painter.rect_filled(rect, 0.0, tint);
+                painter.rect_filled(rect, radius, tint);
             } else if *dashed {
                 let w = stroke_width(*sw, frame_scale, scale);
                 let stroke = Stroke::new(w, tint);
@@ -478,7 +482,7 @@ fn paint_annotation_ex(
             } else {
                 painter.rect_stroke(
                     rect,
-                    0.0,
+                    radius,
                     Stroke::new(stroke_width(*sw, frame_scale, scale), tint),
                     StrokeKind::Middle,
                 );
@@ -809,6 +813,7 @@ fn paint_annotation_ex(
             size,
             color: hex,
             background,
+            ..
         } => {
             let base_color = color(hex);
             let tint = faint(base_color, alpha);
@@ -924,6 +929,23 @@ fn paint_annotation_ex(
                         faint(color(hex), alpha),
                     ),
                 ));
+            }
+        }
+        Annotation::MosaicBrush { points, radius, .. }
+        | Annotation::BlurBrush { points, radius, .. } => {
+            if skip_pixel_ops {
+                return;
+            }
+            let screen_pts: Vec<Pos2> = points
+                .iter()
+                .map(|point| view.to_screen(point.x, point.y))
+                .collect();
+            let width = (*radius as f32 * 2.0 * scale).max(2.0);
+            let tint = Color32::from_rgba_unmultiplied(190, 198, 214, if preview { 90 } else { 130 });
+            if screen_pts.len() >= 2 {
+                painter.add(egui::Shape::line(screen_pts, Stroke::new(width, tint)));
+            } else if let Some(&pt) = screen_pts.first() {
+                painter.circle_filled(pt, width * 0.5, tint);
             }
         }
         Annotation::Ruler {

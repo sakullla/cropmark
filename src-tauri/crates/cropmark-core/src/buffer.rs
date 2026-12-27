@@ -154,6 +154,52 @@ pub fn rotate_frame_ccw(frame: &Frame) -> Frame {
     }
 }
 
+/// 水平翻转（左右镜像）:像素 (x, y) → (w-1-x, y),尺寸不变。
+pub fn flip_frame_horizontal(frame: &Frame) -> Frame {
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    if width == 0 || height == 0 || frame.rgba.len() != width.saturating_mul(height).saturating_mul(4)
+    {
+        return frame.clone();
+    }
+    let mut rgba = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let src = (row + x) * 4;
+            let dst = (row + (width - 1 - x)) * 4;
+            rgba[dst..dst + 4].copy_from_slice(&frame.rgba[src..src + 4]);
+        }
+    }
+    Frame {
+        width: frame.width,
+        height: frame.height,
+        rgba,
+        scale: frame.scale,
+    }
+}
+
+/// 垂直翻转（上下镜像）:像素 (x, y) → (x, h-1-y),尺寸不变。
+pub fn flip_frame_vertical(frame: &Frame) -> Frame {
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    if width == 0 || height == 0 || frame.rgba.len() != width.saturating_mul(height).saturating_mul(4)
+    {
+        return frame.clone();
+    }
+    let row_bytes = width * 4;
+    let mut rgba = vec![0u8; row_bytes * height];
+    for y in 0..height {
+        let src = y * row_bytes;
+        let dst = (height - 1 - y) * row_bytes;
+        rgba[dst..dst + row_bytes].copy_from_slice(&frame.rgba[src..src + row_bytes]);
+    }
+    Frame {
+        width: frame.width,
+        height: frame.height,
+        rgba,
+        scale: frame.scale,
+    }
+}
+
 pub fn crop_desktop_to_monitor(
     frame: Frame,
     monitor: &crate::geometry::MonitorGeom,
@@ -194,6 +240,68 @@ pub fn encode_png(frame: &Frame) -> Result<Vec<u8>, CaptureError> {
         )
         .map_err(|_| CaptureError::api("error.capture.encode_png"))?;
     Ok(bytes)
+}
+
+/// 按 HiDPI 缩放倍数推导 PNG `pHYs` 块的每米像素数（以 72×scale DPI 换算）。
+pub fn png_phys_pixels_per_meter(scale: f64) -> u32 {
+    let effective = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 16.0)
+    } else {
+        1.0
+    };
+    ((72.0 * effective) / 0.0254).round().clamp(1.0, u32::MAX as f64) as u32
+}
+
+/// 编码带 `pHYs` DPI 元数据块的 PNG，使支持 HiDPI/Retina 逻辑尺寸的应用按 `72 * scale` DPI 解析物理尺寸。
+pub fn encode_png_with_scale(frame: &Frame, scale: f64) -> Result<Vec<u8>, CaptureError> {
+    let png = encode_png(frame)?;
+    let ppm = png_phys_pixels_per_meter(scale);
+    Ok(insert_png_phys_chunk(png, ppm))
+}
+
+fn insert_png_phys_chunk(png: Vec<u8>, ppm: u32) -> Vec<u8> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < 33 || &png[..8] != PNG_SIG || &png[12..16] != b"IHDR" {
+        return png;
+    }
+    let ihdr_len = u32::from_be_bytes([png[8], png[9], png[10], png[11]]) as usize;
+    let insert_pos = 8usize
+        .saturating_add(4)
+        .saturating_add(4)
+        .saturating_add(ihdr_len)
+        .saturating_add(4);
+    if insert_pos > png.len() {
+        return png;
+    }
+    let mut chunk_body = [0u8; 13];
+    chunk_body[..4].copy_from_slice(b"pHYs");
+    chunk_body[4..8].copy_from_slice(&ppm.to_be_bytes());
+    chunk_body[8..12].copy_from_slice(&ppm.to_be_bytes());
+    chunk_body[12] = 1; // unit = meter
+    let crc = png_crc32(&chunk_body);
+
+    let mut out = Vec::with_capacity(png.len() + 21);
+    out.extend_from_slice(&png[..insert_pos]);
+    out.extend_from_slice(&9u32.to_be_bytes());
+    out.extend_from_slice(&chunk_body);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&png[insert_pos..]);
+    out
+}
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
 }
 
 pub fn validate_frame(frame: &Frame) -> Result<(), CaptureError> {
@@ -280,6 +388,34 @@ pub fn fit_display(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
 }
 
 pub fn resize_rgba(frame: &Frame, width: u32, height: u32) -> Result<Frame, CaptureError> {
+    resize_rgba_with_filter(frame, width, height, image::imageops::FilterType::Triangle)
+}
+
+/// 高质量 Lanczos3 重采样，适用于 HiDPI 1× 逻辑分辨率降采样与导出缩放。
+pub fn resize_rgba_lanczos3(frame: &Frame, width: u32, height: u32) -> Result<Frame, CaptureError> {
+    resize_rgba_with_filter(frame, width, height, image::imageops::FilterType::Lanczos3)
+}
+
+/// 当 `frame.scale > 1.0` 时按 Lanczos3 高质量降采样为 1× 逻辑分辨率（`scale = 1.0`）；
+/// 非高分屏原样返回克隆。
+pub fn downsample_to_logical_1x(frame: &Frame) -> Result<Frame, CaptureError> {
+    validate_frame(frame)?;
+    if !frame.scale.is_finite() || frame.scale <= 1.0 {
+        return Ok(frame.clone());
+    }
+    let target_w = ((f64::from(frame.width) / frame.scale).round() as u32).max(1);
+    let target_h = ((f64::from(frame.height) / frame.scale).round() as u32).max(1);
+    let mut resized = resize_rgba_lanczos3(frame, target_w, target_h)?;
+    resized.scale = 1.0;
+    Ok(resized)
+}
+
+fn resize_rgba_with_filter(
+    frame: &Frame,
+    width: u32,
+    height: u32,
+    filter: image::imageops::FilterType,
+) -> Result<Frame, CaptureError> {
     validate_frame(frame)?;
     if width == 0 || height == 0 {
         return Err(CaptureError::invalid_buffer(
@@ -295,12 +431,7 @@ pub fn resize_rgba(frame: &Frame, width: u32, height: u32) -> Result<Frame, Capt
         frame.rgba.as_slice(),
     )
     .ok_or_else(|| CaptureError::invalid_buffer("error.capture.buffer_uninitialized"))?;
-    let resized = image::imageops::resize(
-        &source,
-        width,
-        height,
-        image::imageops::FilterType::Triangle,
-    );
+    let resized = image::imageops::resize(&source, width, height, filter);
     Ok(Frame {
         width,
         height,
@@ -598,5 +729,79 @@ mod tests {
         .expect("shadow");
         assert!(shadowed.width > 24 && shadowed.height > 20);
         assert_eq!(shadowed.rgba[3], 0);
+    }
+
+    fn find_png_phys(png: &[u8]) -> Option<(u32, u32, u8)> {
+        let mut pos = 8usize;
+        while pos + 12 <= png.len() {
+            let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]])
+                as usize;
+            let kind = &png[pos + 4..pos + 8];
+            let data_start = pos + 8;
+            let data_end = data_start.checked_add(len)?;
+            if data_end + 4 > png.len() {
+                return None;
+            }
+            if kind == b"pHYs" && len == 9 {
+                let d = &png[data_start..data_end];
+                let x = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+                let y = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+                return Some((x, y, d[8]));
+            }
+            pos = data_end + 4;
+        }
+        None
+    }
+
+    #[test]
+    fn flip_phys_dpi_and_lanczos_downsample() {
+        let mut rgba = Vec::with_capacity(3 * 2 * 4);
+        for y in 0..2u8 {
+            for x in 0..3u8 {
+                rgba.extend_from_slice(&[x + 1, y + 10, 42, 255]);
+            }
+        }
+        let mut frame = accept_buffer(RawBuffer::ready(3, 2, rgba)).expect("frame");
+        frame.scale = 2.0;
+
+        let fh = flip_frame_horizontal(&frame);
+        assert_eq!((fh.width, fh.height, fh.scale), (3, 2, 2.0));
+        // (0,0) gets old (2,0) = [3, 10, 42, 255]
+        assert_eq!(&fh.rgba[0..4], &[3, 10, 42, 255]);
+        // (2,1) gets old (0,1) = [1, 11, 42, 255]
+        let br = 5 * 4;
+        assert_eq!(&fh.rgba[br..br + 4], &[1, 11, 42, 255]);
+        assert_eq!(flip_frame_horizontal(&fh).rgba, frame.rgba);
+
+        let fv = flip_frame_vertical(&frame);
+        assert_eq!((fv.width, fv.height, fv.scale), (3, 2, 2.0));
+        // (0,0) gets old (0,1) = [1, 11, 42, 255]
+        assert_eq!(&fv.rgba[0..4], &[1, 11, 42, 255]);
+        // (2,1) gets old (2,0) = [3, 10, 42, 255]
+        assert_eq!(&fv.rgba[br..br + 4], &[3, 10, 42, 255]);
+        assert_eq!(flip_frame_vertical(&fv).rgba, frame.rgba);
+
+        // 1x & 2x pHYs chunks + valid CRC roundtrip via decode_png
+        let png_1x = encode_png_with_scale(&frame, 1.0).expect("png 1x");
+        assert_eq!(find_png_phys(&png_1x), Some((2835, 2835, 1)));
+        assert_eq!(decode_png(&png_1x).expect("decode 1x").rgba, frame.rgba);
+
+        let png_2x = encode_png_with_scale(&frame, 2.0).expect("png 2x");
+        assert_eq!(find_png_phys(&png_2x), Some((5669, 5669, 1)));
+        assert_eq!(decode_png(&png_2x).expect("decode 2x").rgba, frame.rgba);
+
+        // Lanczos3 1x logical downsample
+        let hi = Frame {
+            width: 80,
+            height: 60,
+            rgba: vec![120u8; 80 * 60 * 4],
+            scale: 2.0,
+        };
+        let lo = downsample_to_logical_1x(&hi).expect("downsample 2x");
+        assert_eq!((lo.width, lo.height), (40, 30));
+        assert_eq!(lo.scale, 1.0);
+
+        let unchanged = downsample_to_logical_1x(&lo).expect("downsample 1x noop");
+        assert_eq!((unchanged.width, unchanged.height), (40, 30));
     }
 }

@@ -6798,6 +6798,7 @@ mod tests {
             stroke_width: Some(3.0),
             filled: false,
             dashed: false,
+            corner_radius: 0.0,
         }];
         let ann2 = [Annotation::Rect {
             x: 90.0,
@@ -6808,6 +6809,7 @@ mod tests {
             stroke_width: Some(3.0),
             filled: true,
             dashed: false,
+            corner_radius: 0.0,
         }];
         let opts = AnnotationOptions::default();
         let make_overlay = |ops: &'static [Annotation], rev: u64, opts_ref: &'static AnnotationOptions| AnnotationOverlay {

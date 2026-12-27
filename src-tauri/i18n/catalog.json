@@ -5638,5 +5638,373 @@
   "record.bar.options": {
     "zh-CN": "选项",
     "en": "Options"
+  },
+  "quick_access.action.keep": {
+    "zh-CN": "钉住",
+    "en": "Pin"
+  },
+  "quick_access.action.unkeep": {
+    "zh-CN": "取消钉住",
+    "en": "Unpin"
+  },
+  "quick_access.action.keep_title": {
+    "zh-CN": "暂停自动消失倒计时",
+    "en": "Pause auto-dismiss countdown"
+  },
+  "quick_access.action.ocr": {
+    "zh-CN": "取字",
+    "en": "OCR"
+  },
+  "quick_access.action.ocr_title": {
+    "zh-CN": "离线识别文字",
+    "en": "Run offline OCR"
+  },
+  "quick_access.badge.kept": {
+    "zh-CN": "已钉住",
+    "en": "Pinned"
+  },
+  "preview.action.flip_h": {
+    "zh-CN": "水平翻转",
+    "en": "Flip H"
+  },
+  "preview.action.flip_h_title": {
+    "zh-CN": "水平翻转图像（左右镜像）",
+    "en": "Flip image horizontally"
+  },
+  "preview.action.flip_v": {
+    "zh-CN": "垂直翻转",
+    "en": "Flip V"
+  },
+  "preview.action.flip_v_title": {
+    "zh-CN": "垂直翻转图像（上下镜像）",
+    "en": "Flip image vertically"
+  },
+  "preview.action.always_on_top": {
+    "zh-CN": "保持最前",
+    "en": "On top"
+  },
+  "preview.action.always_on_top_title": {
+    "zh-CN": "切换预览窗口始终保持最前",
+    "en": "Toggle preview window always on top"
+  },
+  "preview.action.import_overlay": {
+    "zh-CN": "叠图",
+    "en": "Overlay"
+  },
+  "preview.action.import_overlay_title": {
+    "zh-CN": "导入或贴入图片作为画布叠层",
+    "en": "Import or paste an image overlay onto canvas"
+  },
+  "preview.overlay.delete": {
+    "zh-CN": "移除叠图",
+    "en": "Remove overlay"
+  },
+  "preview.overlay.limit_reached": {
+    "zh-CN": "叠图数量已达上限（最多 {max} 张）。",
+    "en": "Overlay image limit reached (max {max})."
+  },
+  "preview.note.flipped_h": {
+    "zh-CN": "已水平翻转",
+    "en": "Flipped horizontally"
+  },
+  "preview.note.flipped_v": {
+    "zh-CN": "已垂直翻转",
+    "en": "Flipped vertically"
+  },
+  "preview.note.overlay_added": {
+    "zh-CN": "已添加叠图，可拖动调整位置与尺寸。",
+    "en": "Overlay added. Drag to move or resize."
+  },
+  "preview.note.overlay_removed": {
+    "zh-CN": "已移除叠图",
+    "en": "Overlay removed"
+  },
+  "settings.preview.title": {
+    "zh-CN": "预览与画布",
+    "en": "Preview & canvas"
+  },
+  "settings.preview.wheel_mode_label": {
+    "zh-CN": "画布滚轮行为",
+    "en": "Canvas scroll wheel"
+  },
+  "settings.preview.wheel_mode_hint": {
+    "zh-CN": "默认平移适合浏览长截图，按住 Cmd/Ctrl 滚动滚轮可缩放。",
+    "en": "Pan by default for long screenshots; hold Cmd/Ctrl + wheel to zoom."
+  },
+  "settings.preview.wheel_mode.pan": {
+    "zh-CN": "滚轮平移（Cmd/Ctrl 缩放）",
+    "en": "Pan (Cmd/Ctrl to zoom)"
+  },
+  "settings.preview.wheel_mode.zoom": {
+    "zh-CN": "滚轮缩放",
+    "en": "Zoom"
+  },
+  "preview.tool.mosaic_brush": {
+    "zh-CN": "画笔马赛克",
+    "en": "Mosaic brush"
+  },
+  "preview.tool.mosaic_brush_title": {
+    "zh-CN": "自由画笔绘制马赛克",
+    "en": "Freehand mosaic brush"
+  },
+  "preview.tool.blur_brush": {
+    "zh-CN": "画笔模糊",
+    "en": "Blur brush"
+  },
+  "preview.tool.blur_brush_title": {
+    "zh-CN": "自由画笔绘制高斯模糊",
+    "en": "Freehand blur brush"
+  },
+  "preview.style.corner_radius": {
+    "zh-CN": "圆角",
+    "en": "Radius"
+  },
+  "preview.style.brush_radius": {
+    "zh-CN": "画笔粗细",
+    "en": "Brush size"
+  },
+  "preview.style.text_stroke": {
+    "zh-CN": "外框",
+    "en": "Outline"
+  },
+  "preview.style.text_shadow": {
+    "zh-CN": "阴影",
+    "en": "Shadow"
+  },
+  "preview.style.opacity": {
+    "zh-CN": "透明度",
+    "en": "Opacity"
+  },
+  "preview.selection.count": {
+    "zh-CN": "已选 {count} 项",
+    "en": "{count} selected"
+  },
+  "color_picker.hex": {
+    "zh-CN": "色值",
+    "en": "Hex"
+  },
+  "color_picker.alpha": {
+    "zh-CN": "不透明度",
+    "en": "Alpha"
+  },
+  "preview.beautify.border_color": {
+    "zh-CN": "边框色",
+    "en": "Border color"
+  },
+  "preview.beautify.watermark_color": {
+    "zh-CN": "角标颜色",
+    "en": "Watermark color"
+  },
+  "settings.export.border_color_label": {
+    "zh-CN": "内边框颜色",
+    "en": "Border color"
+  },
+  "settings.export.watermark_color_label": {
+    "zh-CN": "角标颜色",
+    "en": "Watermark color"
+  },
+  "settings.export.watermark_pos_label": {
+    "zh-CN": "角标位置",
+    "en": "Watermark position"
+  },
+  "settings.ocr.backend_label": {
+    "zh-CN": "离线识别方式",
+    "en": "Offline OCR engine"
+  },
+  "settings.ocr.backend_hint": {
+    "zh-CN": "默认启用系统本地离线加速，不可用或失败时自动回退随包 CPU 模型，全程离线。",
+    "en": "Prefer local platform acceleration with automatic fallback to bundled CPU models, 100% offline."
+  },
+  "settings.ocr.backend.auto": {
+    "zh-CN": "自动（本地加速）",
+    "en": "Auto (prefer local acceleration)"
+  },
+  "settings.ocr.backend.cpu_onnx": {
+    "zh-CN": "仅使用随包 CPU ONNX",
+    "en": "Bundled CPU ONNX only"
+  },
+  "settings.ocr.backend_active": {
+    "zh-CN": "当前生效方式：{engine}",
+    "en": "Active engine: {engine}"
+  },
+  "settings.ocr.engine.apple_vision": {
+    "zh-CN": "Apple Vision（本地离线）",
+    "en": "Apple Vision (local offline)"
+  },
+  "settings.ocr.engine.directml": {
+    "zh-CN": "DirectML GPU（本地离线）",
+    "en": "DirectML GPU (local offline)"
+  },
+  "settings.ocr.engine.cpu_onnx": {
+    "zh-CN": "CPU ONNX（随包离线）",
+    "en": "CPU ONNX (bundled offline)"
+  },
+  "preview.ocr_panel.edit_mode": {
+    "zh-CN": "编辑文字",
+    "en": "Edit text"
+  },
+  "preview.ocr_panel.edit_done": {
+    "zh-CN": "完成编辑",
+    "en": "Done editing"
+  },
+  "preview.ocr_panel.edit_hint": {
+    "zh-CN": "可直接修改识别结果，点击复制即输出修改后的文本。",
+    "en": "Fix recognition typos directly; Copy outputs your edited text."
+  },
+  "toast.ocr.copied_chars": {
+    "zh-CN": "已复制 {count} 字：{preview}",
+    "en": "Copied {count} chars: {preview}"
+  },
+  "toast.ocr.open_preview": {
+    "zh-CN": "打开预览",
+    "en": "Open preview"
+  },
+  "pin.menu.ocr": {
+    "zh-CN": "原地取字",
+    "en": "OCR text"
+  },
+  "pin.menu.ocr_exit": {
+    "zh-CN": "退出取字",
+    "en": "Exit OCR"
+  },
+  "pin.menu.close_group": {
+    "zh-CN": "关闭整组",
+    "en": "Close group"
+  },
+  "pin.ocr.running": {
+    "zh-CN": "正在离线识别文字…",
+    "en": "Recognizing text offline…"
+  },
+  "pin.ocr.hint": {
+    "zh-CN": "点击或拖选文字复制，按 Esc 退出取字",
+    "en": "Click or drag text to copy, press Esc to exit"
+  },
+  "pin.ocr.empty": {
+    "zh-CN": "贴图中未识别到文字。",
+    "en": "No text recognized in pin."
+  },
+  "settings.pin.section_title": {
+    "zh-CN": "贴图",
+    "en": "Pins"
+  },
+  "settings.hotkeys.restore_closed_pin_label": {
+    "zh-CN": "恢复上次关闭的贴图",
+    "en": "Restore closed pin"
+  },
+  "settings.hotkeys.exit_click_through_label": {
+    "zh-CN": "退出全部贴图穿透",
+    "en": "Exit pin click-through"
+  },
+  "settings.hotkeys.open_hub_label": {
+    "zh-CN": "打开主中心 / 历史",
+    "en": "Open Hub / History"
+  },
+  "settings.hotkeys.color_picker_label": {
+    "zh-CN": "独立屏幕取色",
+    "en": "Screen color picker"
+  },
+  "selection.action.ruler": {
+    "zh-CN": "标尺 (U)",
+    "en": "Ruler (U)"
+  },
+  "selection.action.pick_color": {
+    "zh-CN": "取色 (D)",
+    "en": "Pick color (D)"
+  },
+  "selection.action.history_prev": {
+    "zh-CN": "上一个选区 (,)",
+    "en": "Previous region (,)"
+  },
+  "selection.action.history_next": {
+    "zh-CN": "下一个选区 (.)",
+    "en": "Next region (.)"
+  },
+  "selection.action.color_format": {
+    "zh-CN": "色值格式 (F)",
+    "en": "Color format (F)"
+  },
+  "selection.hint.nudge_edges": {
+    "zh-CN": "方向键移动 · Ctrl+方向调右下边 · Alt+方向调左上边",
+    "en": "Arrows move · Ctrl+Arrows resize right/bottom · Alt+Arrows resize top/left"
+  },
+  "scroll.speed.label": {
+    "zh-CN": "滚动速度",
+    "en": "Scroll speed"
+  },
+  "scroll.speed.slow": {
+    "zh-CN": "慢",
+    "en": "Slow"
+  },
+  "scroll.speed.medium": {
+    "zh-CN": "中",
+    "en": "Medium"
+  },
+  "scroll.speed.fast": {
+    "zh-CN": "快",
+    "en": "Fast"
+  },
+  "scroll.preview.expand": {
+    "zh-CN": "展开预览",
+    "en": "Expand preview"
+  },
+  "scroll.preview.collapse": {
+    "zh-CN": "收起预览",
+    "en": "Collapse preview"
+  },
+  "record.preview.window_title": {
+    "zh-CN": "录屏预览与剪辑",
+    "en": "Recording Preview & Trim"
+  },
+  "record.preview.quick_save": {
+    "zh-CN": "一键快存",
+    "en": "Quick save"
+  },
+  "record.preview.copy_file": {
+    "zh-CN": "复制文件",
+    "en": "Copy file"
+  },
+  "record.preview.drag_out": {
+    "zh-CN": "拖出文件",
+    "en": "Drag out"
+  },
+  "record.preview.export_format": {
+    "zh-CN": "导出格式",
+    "en": "Export format"
+  },
+  "record.preview.shortcuts_hint": {
+    "zh-CN": "Space 播放/暂停 · 左/右单帧 · I/O 设裁剪起止",
+    "en": "Space Play/Pause · Left/Right Step frame · I/O Set In/Out"
+  },
+  "settings.export.export_1x_label": {
+    "zh-CN": "高分屏按 1× 标准尺寸导出",
+    "en": "Export HiDPI screenshots at 1× logical size"
+  },
+  "settings.export.export_1x_hint": {
+    "zh-CN": "开启后在 2×/3× 高分屏导出时按高质量 Lanczos3 缩放至 1× 标准尺寸。",
+    "en": "Downscale 2×/3× HiDPI screenshots to 1× logical size using Lanczos3 on export."
+  },
+  "settings.export.template_vars_hint": {
+    "zh-CN": "支持变量：{date} {time} {datetime} {mode} {seq} {app} {title} {width} {height}，可用 / 创建相对目录。",
+    "en": "Variables: {date} {time} {datetime} {mode} {seq} {app} {title} {width} {height}. Use / for relative subfolders."
+  },
+  "settings.export.template_err_abs": {
+    "zh-CN": "文件名模板不支持绝对路径开头，请改用相对路径。",
+    "en": "Absolute path prefixes are not allowed in filename templates; use a relative path."
+  },
+  "settings.export.template_err_traversal": {
+    "zh-CN": "文件名模板不允许包含 .. 上级目录路径。",
+    "en": "Parent directory traversal (..) is not allowed in filename templates."
+  },
+  "settings.hotkeys.conflict_system_hint": {
+    "zh-CN": "该快捷键当前被系统或已有应用占用，已恢复原绑定。如需接管系统截图键，请先在系统设置中关闭对应快捷键。",
+    "en": "This shortcut is occupied by the system or another app; previous binding kept. Disable the system screenshot shortcut in OS Settings first to take it over."
+  },
+  "history.quicklook.title": {
+    "zh-CN": "大图预览",
+    "en": "Quick Look"
+  },
+  "history.quicklook.hint": {
+    "zh-CN": "按 Space 或 Esc 关闭",
+    "en": "Press Space or Esc to close"
   }
 }

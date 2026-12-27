@@ -1079,6 +1079,7 @@ fn draft_annotation(
                 stroke_width: sw,
                 filled: false,
                 dashed: false,
+                corner_radius: 0.0,
             })
         }
         (BorderTool::Arrow, Draft::TwoPoint { start, current }) => {

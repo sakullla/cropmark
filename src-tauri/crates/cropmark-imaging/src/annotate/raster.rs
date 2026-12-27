@@ -3,7 +3,7 @@ use std::sync::Arc;
 use ab_glyph::{Font, FontVec, GlyphId, Outline, PxScale, ScaleFont};
 
 use super::blur;
-use super::mosaic::pixelate;
+use super::mosaic::{pixelate, pixelate_masked};
 use super::{
     exportable, Annotation, Point, ERASE_SAMPLE_RING, HIGHLIGHTER_ALPHA, MAX_MAGNIFIER_ZOOM,
     MIN_MAGNIFIER_ZOOM,
@@ -31,10 +31,21 @@ pub fn rasterize(frame: &Frame, annotations: &[Annotation]) -> Result<Frame, Cap
 /// 宽松合成:逐图元应用,单个图元失败(如系统字体缺失导致文字无法绘制)
 /// 时跳过该图元而不是让整次完成失败。选区即时标注的完成路径使用它,
 /// 标注失败不得阻断复制/保存/贴图/取字(ADR-14 失败边界)。
+/// 多个 `Spotlight` 按并集镂空渲染且互不压暗（R3）。
 pub fn rasterize_lenient(frame: &Frame, annotations: &[Annotation]) -> Frame {
     let mut out = frame.clone();
-    for op in exportable(annotations) {
-        let _ = apply_one(&mut out.rgba, out.width, out.height, out.scale, &op);
+    let ops = exportable(annotations);
+    let (spotlights, max_dim) = collect_spotlights(&ops);
+    let mut spotlights_applied = false;
+    for op in &ops {
+        if matches!(op, Annotation::Spotlight { .. }) {
+            if !spotlights_applied && !spotlights.is_empty() && max_dim > 0.0 {
+                draw_spotlights_union(&mut out.rgba, out.width, out.height, &spotlights, max_dim);
+                spotlights_applied = true;
+            }
+            continue;
+        }
+        let _ = apply_one(&mut out.rgba, out.width, out.height, out.scale, op);
     }
     out
 }
@@ -42,6 +53,7 @@ pub fn rasterize_lenient(frame: &Frame, annotations: &[Annotation]) -> Frame {
 /// 把图元列表应用到任意 RGBA 缓冲,过滤退化图元(`exportable`)。
 /// 与 `rasterize` 共用同一几何/颜色/字体管线:选区即时标注的合成呈现与
 /// 最终输出(`rasterize`)走同一实现,保证所见即所得(ADR-14)。
+/// 多个 `Spotlight` 按并集镂空渲染且互不压暗（R3）。
 pub fn apply_annotations(
     rgba: &mut [u8],
     width: u32,
@@ -49,10 +61,43 @@ pub fn apply_annotations(
     scale: f64,
     annotations: &[Annotation],
 ) -> Result<(), CaptureError> {
-    for op in exportable(annotations) {
-        apply_one(rgba, width, height, scale, &op)?;
+    let ops = exportable(annotations);
+    let (spotlights, max_dim) = collect_spotlights(&ops);
+    let mut spotlights_applied = false;
+    for op in &ops {
+        if matches!(op, Annotation::Spotlight { .. }) {
+            if !spotlights_applied && !spotlights.is_empty() && max_dim > 0.0 {
+                draw_spotlights_union(rgba, width, height, &spotlights, max_dim);
+                spotlights_applied = true;
+            }
+            continue;
+        }
+        apply_one(rgba, width, height, scale, op)?;
     }
     Ok(())
+}
+
+fn collect_spotlights(ops: &[Annotation]) -> (Vec<(f32, f32, f32, f32)>, f32) {
+    let mut rects = Vec::new();
+    let mut max_dim = 0.0f32;
+    for op in ops {
+        if let Annotation::Spotlight {
+            x,
+            y,
+            width,
+            height,
+            dim,
+        } = op
+        {
+            let (nx, ny, nw, nh) = normalized(*x, *y, *width, *height);
+            let clamped_dim = (*dim).clamp(0.0, 1.0) as f32;
+            if nw >= 1.0 && nh >= 1.0 && clamped_dim > 0.0 {
+                rects.push((nx, ny, nx + nw, ny + nh));
+                max_dim = max_dim.max(clamped_dim);
+            }
+        }
+    }
+    (rects, max_dim)
 }
 
 /// 单个图元,不做 `exportable` 过滤:合成器的拖动草稿需要即时反馈,
@@ -87,6 +132,16 @@ fn apply_one(
                 pixelate(rgba, buf_w, buf_h, x, y, w, h, *block);
             }
         }
+        Annotation::MosaicBrush {
+            points,
+            radius,
+            block,
+        } => {
+            if let Some((bx0, by0, mw, mh, mask)) = build_brush_mask(points, *radius, buf_w, buf_h)
+            {
+                pixelate_masked(rgba, buf_w, buf_h, bx0, by0, mw, mh, &mask, *block);
+            }
+        }
         Annotation::Rect {
             x,
             y,
@@ -96,35 +151,39 @@ fn apply_one(
             stroke_width,
             filled,
             dashed,
+            corner_radius,
         } => {
             let (x0, y0, w, h) = normalized(*x, *y, *width, *height);
             let rgba_color = resolve_color(color);
-            if *filled {
-                fill_rect(rgba, buf_w, buf_h, x0, y0, w, h, rgba_color);
-            } else if *dashed {
-                draw_dashed_rect(
-                    rgba,
-                    buf_w,
-                    buf_h,
-                    x0,
-                    y0,
-                    w,
-                    h,
-                    resolve_stroke(scale, *stroke_width),
-                    rgba_color,
-                );
+            let r = if corner_radius.is_finite() && *corner_radius > 0.0 {
+                (*corner_radius as f32).min(w * 0.5).min(h * 0.5)
             } else {
-                draw_rect(
-                    rgba,
-                    buf_w,
-                    buf_h,
-                    x0,
-                    y0,
-                    w,
-                    h,
-                    resolve_stroke(scale, *stroke_width),
-                    rgba_color,
-                );
+                0.0
+            };
+            if *filled {
+                if r > 0.5 {
+                    fill_rounded_rect_aa(rgba, buf_w, buf_h, x0, y0, w, h, r, rgba_color);
+                } else {
+                    fill_rect(rgba, buf_w, buf_h, x0, y0, w, h, rgba_color);
+                }
+            } else if *dashed {
+                let thickness = resolve_stroke(scale, *stroke_width);
+                if r > 0.5 || rgba_color[3] < 255 {
+                    draw_dashed_rounded_rect(
+                        rgba, buf_w, buf_h, x0, y0, w, h, r, thickness, rgba_color,
+                    );
+                } else {
+                    draw_dashed_rect(rgba, buf_w, buf_h, x0, y0, w, h, thickness, rgba_color);
+                }
+            } else {
+                let thickness = resolve_stroke(scale, *stroke_width);
+                if r > 0.5 || rgba_color[3] < 255 {
+                    draw_rounded_rect_sdf(
+                        rgba, buf_w, buf_h, x0, y0, w, h, r, thickness, rgba_color,
+                    );
+                } else {
+                    draw_rect(rgba, buf_w, buf_h, x0, y0, w, h, thickness, rgba_color);
+                }
             }
         }
         Annotation::Arrow {
@@ -154,6 +213,8 @@ fn apply_one(
             size,
             color,
             background,
+            stroke,
+            shadow,
         } => {
             let px_size = (*size as f32).max(10.0);
             let fg = resolve_color(color);
@@ -173,6 +234,37 @@ fn apply_one(
                     th + pad_y * 2.0,
                     radius,
                     bg,
+                );
+            }
+            if *shadow && !text.trim().is_empty() {
+                let dx = (px_size * 0.06).clamp(1.5, 4.0);
+                let dy = (px_size * 0.08).clamp(2.0, 5.0);
+                let shadow_alpha = ((f32::from(fg[3]) / 255.0) * 150.0).round().clamp(1.0, 255.0) as u8;
+                let _ = draw_text(
+                    rgba,
+                    buf_w,
+                    buf_h,
+                    *x as f32 + dx,
+                    *y as f32 + dy,
+                    text,
+                    px_size,
+                    [0, 0, 0, shadow_alpha],
+                    None,
+                );
+            }
+            if *stroke && !text.trim().is_empty() {
+                let stroke_r = (px_size * 0.075).clamp(1.2, 3.5);
+                let stroke_col = super::text_stroke_color(fg);
+                let _ = draw_text_outline(
+                    rgba,
+                    buf_w,
+                    buf_h,
+                    *x as f32,
+                    *y as f32,
+                    text,
+                    px_size,
+                    stroke_r,
+                    stroke_col,
                 );
             }
             draw_text(
@@ -248,6 +340,16 @@ fn apply_one(
                     thickness,
                     rgba_color,
                 );
+            } else if rgba_color[3] < 255 {
+                draw_polyline_translucent(
+                    rgba,
+                    buf_w,
+                    buf_h,
+                    &[*from, *to],
+                    thickness,
+                    [rgba_color[0], rgba_color[1], rgba_color[2], 255],
+                    f32::from(rgba_color[3]) / 255.0,
+                );
             } else {
                 draw_line(
                     rgba,
@@ -301,14 +403,21 @@ fn apply_one(
             color,
             stroke_width,
         } => {
-            draw_polyline(
-                rgba,
-                buf_w,
-                buf_h,
-                points,
-                resolve_stroke(scale, *stroke_width),
-                resolve_color(color),
-            );
+            let rgba_color = resolve_color(color);
+            let thickness = resolve_stroke(scale, *stroke_width);
+            if rgba_color[3] < 255 {
+                draw_polyline_translucent(
+                    rgba,
+                    buf_w,
+                    buf_h,
+                    points,
+                    thickness,
+                    [rgba_color[0], rgba_color[1], rgba_color[2], 255],
+                    f32::from(rgba_color[3]) / 255.0,
+                );
+            } else {
+                draw_polyline(rgba, buf_w, buf_h, points, thickness, rgba_color);
+            }
         }
         Annotation::Blur {
             x,
@@ -320,6 +429,16 @@ fn apply_one(
             let (x, y, w, h) = clamped_rect(*x, *y, *width, *height, buf_w, buf_h);
             if w >= 2 && h >= 2 {
                 blur::gaussian(rgba, buf_w, buf_h, x, y, w, h, *sigma);
+            }
+        }
+        Annotation::BlurBrush {
+            points,
+            radius,
+            sigma,
+        } => {
+            if let Some((bx0, by0, mw, mh, mask)) = build_brush_mask(points, *radius, buf_w, buf_h)
+            {
+                blur::gaussian_masked(rgba, buf_w, buf_h, bx0, by0, mw, mh, &mask, *sigma);
             }
         }
         Annotation::Spotlight {
@@ -515,6 +634,136 @@ fn draw_spotlight(
             dim_row(row);
         }
     }
+}
+
+/// 多聚光灯并集镂空渲染（R3）：汇总所有高亮矩形的并集，仅对所有高亮区之外的像素统一压暗一次，
+/// 任意聚光灯内部均保持原始亮度，互不压暗。
+fn draw_spotlights_union(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    rects: &[(f32, f32, f32, f32)],
+    dim: f32,
+) {
+    if dim <= 0.0 || rects.is_empty() || width == 0 || height == 0 {
+        return;
+    }
+    if rects.len() == 1 {
+        let (x0, y0, x1, y1) = rects[0];
+        draw_spotlight(rgba, width, height, x0, y0, x1 - x0, y1 - y0, dim);
+        return;
+    }
+    let keep = 1.0 - dim.clamp(0.0, 1.0);
+    let dim_row = |row: &mut [u8]| {
+        for pixel in row.chunks_exact_mut(4) {
+            for channel in &mut pixel[..3] {
+                *channel = (f32::from(*channel) * keep).round() as u8;
+            }
+            pixel[3] = 255;
+        }
+    };
+    let w = width as usize;
+    let h = height as usize;
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(rects.len());
+    for py in 0..h {
+        let row_start = py * w * 4;
+        if row_start + w * 4 > rgba.len() {
+            break;
+        }
+        let row = &mut rgba[row_start..row_start + w * 4];
+        let cy = py as f32 + 0.5;
+        intervals.clear();
+        for &(x0, y0, x1, y1) in rects {
+            if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            if cy >= y0 && cy < y1 {
+                let left = ((x0 - 0.5).ceil().max(0.0) as usize).min(w);
+                let right = ((x1 - 0.5).ceil().max(0.0) as usize).min(w);
+                if left < right {
+                    intervals.push((left, right));
+                }
+            }
+        }
+        if intervals.is_empty() {
+            dim_row(row);
+            continue;
+        }
+        intervals.sort_unstable_by_key(|&(l, _)| l);
+        let mut cursor = 0usize;
+        for &(left, right) in &intervals {
+            if left > cursor {
+                dim_row(&mut row[cursor * 4..left * 4]);
+            }
+            if right > cursor {
+                cursor = right;
+            }
+        }
+        if cursor < w {
+            dim_row(&mut row[cursor * 4..]);
+        }
+    }
+}
+
+/// 为自由路径打码（马赛克/模糊画笔）生成局部覆盖掩码与包围盒 `(bx0, by0, mw, mh, mask)`。
+fn build_brush_mask(
+    points: &[Point],
+    radius: f64,
+    buf_w: u32,
+    buf_h: u32,
+) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
+    if points.is_empty() || !radius.is_finite() || radius < 1.0 || buf_w == 0 || buf_h == 0 {
+        return None;
+    }
+    let r = (radius as f32).clamp(1.0, 256.0);
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for point in points {
+        let (x, y) = (point.x as f32, point.y as f32);
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+    let bx0 = (min_x - r - 1.0).floor().max(0.0) as u32;
+    let by0 = (min_y - r - 1.0).floor().max(0.0) as u32;
+    let bx1 = (max_x + r + 1.0).ceil().min(buf_w as f32).max(0.0) as u32;
+    let by1 = (max_y + r + 1.0).ceil().min(buf_h as f32).max(0.0) as u32;
+    if bx1 <= bx0 || by1 <= by0 {
+        return None;
+    }
+    let mw = bx1 - bx0;
+    let mh = by1 - by0;
+    let mut mask = vec![0u8; mw as usize * mh as usize];
+    if points.len() == 1 {
+        stamp_disk_mask(
+            &mut mask,
+            mw,
+            mh,
+            points[0].x as f32 - bx0 as f32,
+            points[0].y as f32 - by0 as f32,
+            r,
+        );
+    } else {
+        for pair in points.windows(2) {
+            stamp_line_mask(
+                &mut mask,
+                mw,
+                mh,
+                pair[0].x as f32 - bx0 as f32,
+                pair[0].y as f32 - by0 as f32,
+                pair[1].x as f32 - bx0 as f32,
+                pair[1].y as f32 - by0 as f32,
+                r,
+            );
+        }
+    }
+    Some((bx0, by0, mw, mh, mask))
 }
 
 /// 放大镜:以区域中心为锚,按 `zoom` 倍率就近采样原像素就地放大;
@@ -1023,6 +1272,204 @@ fn wrap_text(size: f32, text: &str, max_width: f32) -> String {
         lines.push(line);
     }
     lines.join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rounded_rect_aa(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: [u8; 4],
+) {
+    if w < 1.0 || h < 1.0 {
+        return;
+    }
+    let radius = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+    let min_x = (x - 1.0).floor().max(0.0) as i32;
+    let max_x = (x + w + 1.0).ceil().min(width as f32) as i32;
+    let min_y = (y - 1.0).floor().max(0.0) as i32;
+    let max_y = (y + h + 1.0).ceil().min(height as f32) as i32;
+    for py in min_y..max_y {
+        let ly = py as f32 + 0.5 - y;
+        for px in min_x..max_x {
+            let lx = px as f32 + 0.5 - x;
+            let dist = rounded_rect_sdf(lx, ly, w, h, radius);
+            let cover = (0.5 - dist).clamp(0.0, 1.0);
+            if cover > 0.0 {
+                blend_pixel(rgba, width, height, px, py, color, cover);
+            }
+        }
+    }
+}
+
+/// 基于有向距离场的抗锯齿圆角矩形描边（单次每像素混合，完美支持 `#rrggbbaa` 半透明无角点叠暗）。
+#[allow(clippy::too_many_arguments)]
+fn draw_rounded_rect_sdf(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    thickness: f32,
+    color: [u8; 4],
+) {
+    if w < 1.0 || h < 1.0 {
+        return;
+    }
+    let radius = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+    let half = (thickness * 0.5).max(0.8);
+    let min_x = (x - half - 1.5).floor().max(0.0) as i32;
+    let max_x = (x + w + half + 1.5).ceil().min(width as f32) as i32;
+    let min_y = (y - half - 1.5).floor().max(0.0) as i32;
+    let max_y = (y + h + half + 1.5).ceil().min(height as f32) as i32;
+    for py in min_y..max_y {
+        let ly = py as f32 + 0.5 - y;
+        for px in min_x..max_x {
+            let lx = px as f32 + 0.5 - x;
+            let dist = rounded_rect_sdf(lx, ly, w, h, radius);
+            let cover = (half + 0.5 - dist.abs()).clamp(0.0, 1.0);
+            if cover > 0.0 {
+                blend_pixel(rgba, width, height, px, py, color, cover);
+            }
+        }
+    }
+}
+
+/// 虚线圆角矩形（沿周长等弧长采样入掩码后统一混合，支持圆角与 `#rrggbbaa` 半透明）。
+#[allow(clippy::too_many_arguments)]
+fn draw_dashed_rounded_rect(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    thickness: f32,
+    color: [u8; 4],
+) {
+    if w < 1.0 || h < 1.0 {
+        return;
+    }
+    let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+    let line_r = (thickness * 0.5).max(0.8);
+    let dash = (thickness * 3.2).max(6.0);
+    let gap = (thickness * 2.2).max(4.0);
+    let period = dash + gap;
+
+    let mut perimeter: Vec<(f32, f32)> = Vec::new();
+    let push_arc = |pts: &mut Vec<(f32, f32)>, cx: f32, cy: f32, start: f32, end: f32| {
+        if r <= 0.5 {
+            pts.push((cx, cy));
+            return;
+        }
+        let steps = ((r * std::f32::consts::FRAC_PI_2).ceil() as usize).clamp(4, 64);
+        for i in 0..=steps {
+            let t = start + (end - start) * (i as f32 / steps as f32);
+            pts.push((cx + r * t.cos(), cy + r * t.sin()));
+        }
+    };
+    // 顺时针采样四圆角及连接直边
+    push_arc(
+        &mut perimeter,
+        x + r,
+        y + r,
+        std::f32::consts::PI,
+        std::f32::consts::PI * 1.5,
+    );
+    push_arc(
+        &mut perimeter,
+        x + w - r,
+        y + r,
+        std::f32::consts::PI * 1.5,
+        std::f32::consts::TAU,
+    );
+    push_arc(
+        &mut perimeter,
+        x + w - r,
+        y + h - r,
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+    );
+    push_arc(
+        &mut perimeter,
+        x + r,
+        y + h - r,
+        std::f32::consts::FRAC_PI_2,
+        std::f32::consts::PI,
+    );
+    if let Some(&first) = perimeter.first() {
+        perimeter.push(first);
+    }
+
+    let bx0 = (x - line_r - 1.5).floor().max(0.0) as u32;
+    let by0 = (y - line_r - 1.5).floor().max(0.0) as u32;
+    let bx1 = (x + w + line_r + 1.5).ceil().min(width as f32).max(0.0) as u32;
+    let by1 = (y + h + line_r + 1.5).ceil().min(height as f32).max(0.0) as u32;
+    if bx1 <= bx0 || by1 <= by0 {
+        return;
+    }
+    let mw = bx1 - bx0;
+    let mh = by1 - by0;
+    let mut mask = vec![0u8; mw as usize * mh as usize];
+    let mut dist = 0.0f32;
+    for pair in perimeter.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        let seg = (x1 - x0).hypot(y1 - y0);
+        if seg < 1e-4 {
+            continue;
+        }
+        let steps = (seg * 2.0).ceil() as usize;
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            let d = dist + seg * t;
+            if (d % period) <= dash {
+                stamp_disk_mask(
+                    &mut mask,
+                    mw,
+                    mh,
+                    x0 + (x1 - x0) * t - bx0 as f32,
+                    y0 + (y1 - y0) * t - by0 as f32,
+                    line_r,
+                );
+            }
+        }
+        dist += seg;
+    }
+    for my in 0..mh {
+        for mx in 0..mw {
+            let cover = f32::from(mask[(my * mw + mx) as usize]) / 255.0;
+            if cover > 0.0 {
+                blend_pixel(
+                    rgba,
+                    width,
+                    height,
+                    (bx0 + mx) as i32,
+                    (by0 + my) as i32,
+                    color,
+                    cover,
+                );
+            }
+        }
+    }
+}
+
+fn rounded_rect_sdf(lx: f32, ly: f32, w: f32, h: f32, r: f32) -> f32 {
+    let px = lx - w * 0.5;
+    let py = ly - h * 0.5;
+    let qx = px.abs() - w * 0.5 + r;
+    let qy = py.abs() - h * 0.5 + r;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2067,6 +2514,125 @@ pub fn measure_text_bounds(text: &str, size: f32) -> (f32, f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_text_outline(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    text: &str,
+    size: f32,
+    stroke_radius: f32,
+    color: [u8; 4],
+) -> Result<(), CaptureError> {
+    let Some(primary) = ui_font() else {
+        return Err(CaptureError::api("error.capture.text_font_missing"));
+    };
+    let fallback = fallback_latin_font();
+    let prefer_latin = cropmark_core::fonts::system_cjk_font().is_none();
+    let (tw, th) = measure_text_bounds(text, size);
+    let pad = stroke_radius.ceil() + 4.0;
+    let bx0 = (x - pad).floor().max(0.0) as i32;
+    let by0 = (y - pad).floor().max(0.0) as i32;
+    let bx1 = (x + tw + pad).ceil().min(width as f32) as i32;
+    let by1 = (y + th + pad).ceil().min(height as f32) as i32;
+    if bx1 <= bx0 || by1 <= by0 {
+        return Ok(());
+    }
+    let mw = (bx1 - bx0) as usize;
+    let mh = (by1 - by0) as usize;
+    let mut mask = vec![0u8; mw * mh];
+
+    let mut offsets: Vec<(f32, f32)> = Vec::with_capacity(16);
+    let dirs = 12usize;
+    for i in 0..dirs {
+        let angle = (i as f32 / dirs as f32) * std::f32::consts::TAU;
+        offsets.push((stroke_radius * angle.cos(), stroke_radius * angle.sin()));
+    }
+    if stroke_radius > 1.8 {
+        let inner = stroke_radius * 0.5;
+        for i in 0..6usize {
+            let angle = (i as f32 / 6.0) * std::f32::consts::TAU;
+            offsets.push((inner * angle.cos(), inner * angle.sin()));
+        }
+    }
+
+    let scale = PxScale::from(size);
+    let primary_scaled = primary.as_scaled(scale);
+    let fallback_scaled = fallback.as_ref().map(|font| font.as_scaled(scale));
+    for (ox, oy) in offsets {
+        let mut caret_x = x + ox;
+        let mut caret_y = y + oy + primary_scaled.ascent();
+        let mut prev: Option<(bool, GlyphId)> = None;
+        for ch in text.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' {
+                caret_x = x + ox;
+                caret_y += size * LINE_HEIGHT;
+                prev = None;
+                continue;
+            }
+            let primary_id = primary.glyph_id(ch);
+            let (use_fb, active_font, active_scaled, glyph_id) =
+                if let (Some(fb), Some(fb_scaled)) = (fallback.as_ref(), fallback_scaled.as_ref()) {
+                    let fb_id = fb.glyph_id(ch);
+                    if (prefer_latin && ch.is_ascii() && fb_id.0 != 0)
+                        || (primary_id.0 == 0 && fb_id.0 != 0)
+                    {
+                        (true, fb, fb_scaled, fb_id)
+                    } else {
+                        (false, &primary, &primary_scaled, primary_id)
+                    }
+                } else {
+                    (false, &primary, &primary_scaled, primary_id)
+                };
+            if let Some((prev_fb, prev_id)) = prev {
+                if prev_fb == use_fb {
+                    caret_x += active_scaled.kern(prev_id, glyph_id);
+                }
+            }
+            let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(caret_x, caret_y));
+            if let Some(outlined) = active_font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                outlined.draw(|px, py, cover| {
+                    let gx = bounds.min.x as i32 + px as i32;
+                    let gy = bounds.min.y as i32 + py as i32;
+                    if gx >= bx0 && gx < bx1 && gy >= by0 && gy < by1 {
+                        let idx = (gy - by0) as usize * mw + (gx - bx0) as usize;
+                        let val = (cover.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        if val > mask[idx] {
+                            mask[idx] = val;
+                        }
+                    }
+                });
+            }
+            caret_x += active_scaled.h_advance(glyph_id);
+            prev = Some((use_fb, glyph_id));
+        }
+    }
+
+    for my in 0..mh {
+        for mx in 0..mw {
+            let cover = f32::from(mask[my * mw + mx]) / 255.0;
+            if cover > 0.0 {
+                blend_pixel(
+                    rgba,
+                    width,
+                    height,
+                    bx0 + mx as i32,
+                    by0 + my as i32,
+                    color,
+                    cover,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn draw_text(
     rgba: &mut [u8],
     width: u32,
@@ -2362,6 +2928,7 @@ mod tests {
             Annotation::Rect {
                 x: 8.0, y: 24.0, width: 24.0, height: 18.0,
                 color: "#2563eb".into(), stroke_width: Some(2.0), filled: true, dashed: false,
+                corner_radius: 0.0,
             },
             Annotation::Ellipse {
                 x: 44.0, y: 24.0, width: 24.0, height: 18.0,
@@ -2415,16 +2982,157 @@ mod tests {
         let text_and_mag = rasterize_lenient(&base, &[
             Annotation::Text {
                 x: 8.0, y: 42.0, text: "测试Hi".into(), size: 18.0,
-                color: "#111827".into(), background: true,
+                color: "#111827".into(), background: true, stroke: false, shadow: false,
             },
             Annotation::Magnifier {
                 x: 44.0, y: 44.0, width: 24.0, height: 24.0, zoom: 2.0, color: "#2563eb".into(),
             },
             Annotation::Text {
                 x: 0.0, y: 0.0, text: "   ".into(), size: 16.0,
-                color: "#111827".into(), background: false,
+                color: "#111827".into(), background: false, stroke: false, shadow: false,
             },
         ]);
         assert_ne!(text_and_mag.rgba, base.rgba);
+    }
+
+    #[test]
+    fn multi_spotlight_union_preserves_both_highlights_without_double_dimming() {
+        let base = solid_frame(80, 80, [200, 200, 200, 255]);
+        let spots = vec![
+            Annotation::Spotlight {
+                x: 8.0,
+                y: 8.0,
+                width: 20.0,
+                height: 20.0,
+                dim: 0.5,
+            },
+            Annotation::Spotlight {
+                x: 50.0,
+                y: 50.0,
+                width: 20.0,
+                height: 20.0,
+                dim: 0.5,
+            },
+        ];
+        for out in [
+            rasterize(&base, &spots).expect("rasterize union spotlights"),
+            rasterize_lenient(&base, &spots),
+        ] {
+            // Inside spotlight 1: untouched (200)
+            let p1 = ((15 * 80 + 15) * 4) as usize;
+            assert_eq!(out.rgba[p1], 200, "spotlight 1 must stay full brightness");
+            // Inside spotlight 2: untouched (200)
+            let p2 = ((58 * 80 + 58) * 4) as usize;
+            assert_eq!(out.rgba[p2], 200, "spotlight 2 must stay full brightness");
+            // Outside both spotlights: dimmed ONCE (200 * 0.5 = 100), NOT double-dimmed (50)
+            let outside = ((40 * 80 + 40) * 4) as usize;
+            assert!(
+                (out.rgba[outside] as i32 - 100).abs() <= 2,
+                "outside pixel expected ~100, got {}",
+                out.rgba[outside]
+            );
+        }
+    }
+
+    #[test]
+    fn rounded_rect_text_effects_brushes_and_alpha_colors() {
+        // 1. Rounded rect leaves corner untouched and blends #rrggbbaa semi-transparently
+        let base = solid_frame(64, 64, [255, 255, 255, 255]);
+        let rounded = rasterize(
+            &base,
+            &[Annotation::Rect {
+                x: 8.0,
+                y: 8.0,
+                width: 40.0,
+                height: 40.0,
+                color: "#2563eb80".into(),
+                stroke_width: Some(2.0),
+                filled: true,
+                dashed: false,
+                corner_radius: 14.0,
+            }],
+        )
+        .expect("rounded rect");
+        // Corner pixel (8, 8) is outside the rounded corner radius
+        let corner = ((8 * 64 + 8) * 4) as usize;
+        assert_eq!(&rounded.rgba[corner..corner + 3], &[255, 255, 255]);
+        // Center pixel (28, 28) is semi-transparently blended (~50% between white and blue)
+        let center = ((28 * 64 + 28) * 4) as usize;
+        assert!(rounded.rgba[center] > 100 && rounded.rgba[center] < 200);
+        assert!(rounded.rgba[center + 2] > 220);
+
+        // 2. Diagonal MosaicBrush & BlurBrush mask only along the path
+        let mut checker = solid_frame(64, 64, [0, 0, 0, 255]);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let i = ((y * 64 + x) * 4) as usize;
+                let v = if (x + y) % 2 == 0 { 240 } else { 20 };
+                checker.rgba[i..i + 4].copy_from_slice(&[v, 100, 255 - v, 255]);
+            }
+        }
+        let mosaic_out = rasterize(
+            &checker,
+            &[Annotation::MosaicBrush {
+                points: vec![Point { x: 8.0, y: 8.0 }, Point { x: 56.0, y: 56.0 }],
+                radius: 6.0,
+                block: 6,
+            }],
+        )
+        .expect("mosaic brush");
+        // Off-diagonal corner inside bounding box (54, 10) untouched
+        let off_diag = ((10 * 64 + 54) * 4) as usize;
+        assert_eq!(&mosaic_out.rgba[off_diag..off_diag + 4], &checker.rgba[off_diag..off_diag + 4]);
+        // Diagonal center (32, 32) modified
+        let diag_mid = ((32 * 64 + 32) * 4) as usize;
+        assert_ne!(&mosaic_out.rgba[diag_mid..diag_mid + 4], &checker.rgba[diag_mid..diag_mid + 4]);
+
+        let blur_out = rasterize(
+            &checker,
+            &[Annotation::BlurBrush {
+                points: vec![Point { x: 8.0, y: 8.0 }, Point { x: 56.0, y: 56.0 }],
+                radius: 6.0,
+                sigma: 6.0,
+            }],
+        )
+        .expect("blur brush");
+        assert_eq!(&blur_out.rgba[off_diag..off_diag + 4], &checker.rgba[off_diag..off_diag + 4]);
+        assert!(
+            blur_out.rgba[diag_mid] > 60 && blur_out.rgba[diag_mid] < 200,
+            "blur center expected softened, got {}",
+            blur_out.rgba[diag_mid]
+        );
+
+        // 3. Text stroke & shadow
+        if ui_font().is_some() {
+            let plain = rasterize(
+                &base,
+                &[Annotation::Text {
+                    x: 10.0,
+                    y: 20.0,
+                    text: "AB".into(),
+                    size: 20.0,
+                    color: "#2563eb".into(),
+                    background: false,
+                    stroke: false,
+                    shadow: false,
+                }],
+            )
+            .expect("plain text");
+            let styled = rasterize(
+                &base,
+                &[Annotation::Text {
+                    x: 10.0,
+                    y: 20.0,
+                    text: "AB".into(),
+                    size: 20.0,
+                    color: "#2563eb".into(),
+                    background: false,
+                    stroke: true,
+                    shadow: true,
+                }],
+            )
+            .expect("styled text");
+            assert_ne!(plain.rgba, styled.rgba);
+        }
     }
 }

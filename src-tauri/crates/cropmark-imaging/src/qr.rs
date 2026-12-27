@@ -85,6 +85,68 @@ impl QrRuntime {
     pub fn clear_last(&self) {
         self.store(None);
     }
+
+    /// 预览几何变换/裁剪过滤后同步更新允许复制的二维码文本列表。
+    pub fn store_contents(&self, contents: Option<Vec<String>>) {
+        self.store(contents);
+    }
+}
+
+/// R7:按 `FrameTransform`（旋转、翻转、裁剪）重映射二维码定位框；
+/// 裁剪后完全落在目标画幅之外的二维码将被移除，部分在框内则钳制至新画幅边界。
+pub fn remap_codes(
+    codes: &[QrCode],
+    transform: crate::annotate::FrameTransform,
+    new_width: u32,
+    new_height: u32,
+) -> Vec<QrCode> {
+    let max_w = f64::from(new_width);
+    let max_h = f64::from(new_height);
+    let is_crop = matches!(transform, crate::annotate::FrameTransform::Crop { .. });
+    let mut out = Vec::with_capacity(codes.len());
+    for code in codes {
+        if code.width <= 0 || code.height <= 0 {
+            if !is_crop {
+                out.push(code.clone());
+            }
+            continue;
+        }
+        let (nx, ny, nw, nh) = transform.map_bounds(
+            f64::from(code.x),
+            f64::from(code.y),
+            f64::from(code.width),
+            f64::from(code.height),
+        );
+        let x0 = nx.round().clamp(0.0, max_w) as i32;
+        let y0 = ny.round().clamp(0.0, max_h) as i32;
+        let x1 = (nx + nw).round().clamp(0.0, max_w) as i32;
+        let y1 = (ny + nh).round().clamp(0.0, max_h) as i32;
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        if rw <= 0 || rh <= 0 {
+            continue;
+        }
+        out.push(QrCode {
+            text: code.text.clone(),
+            x: x0,
+            y: y0,
+            width: rw,
+            height: rh,
+        });
+    }
+    out
+}
+
+/// 按 `FrameTransform` 同步重映射完整 `QrPayload`，并剔除被裁剪出画幅的条目。
+pub fn remap_payload(
+    payload: &QrPayload,
+    transform: crate::annotate::FrameTransform,
+    new_width: u32,
+    new_height: u32,
+) -> QrPayload {
+    let codes = remap_codes(&payload.codes, transform, new_width, new_height);
+    let contents = codes.iter().map(|c| c.text.clone()).collect();
+    QrPayload { contents, codes }
 }
 
 /// 对已取到的冻结帧/预览帧做二维码识别,并把结果写入运行时。
@@ -610,8 +672,11 @@ fn accepted_copy(contents: &[String], requested: &str) -> Result<String, QrError
     Err(QrError::NoResult)
 }
 
-/// 对整帧做灰度化与二维码检测、解码。常规亮度解码为空时自动执行反色（及低对比度拉伸反色）
-/// 回退识别，支持深色背景上的浅色二维码；每枚码带上轴对齐外接矩形。
+/// 对整帧做灰度化与二维码检测、解码。常规亮度解码为空时依次执行：
+/// 1) 常规灰度；2) 反色（深底浅码）；3) 浅底低对比度正向拉伸；
+/// 4) 深底低对比度反色拉伸；5) 小尺寸/低清码 2× 放大重试（含正向拉伸与反色）。
+///
+/// 每枚码带上映射回原帧物理像素的轴对齐外接矩形。
 pub fn decode_frame(frame: &cropmark_core::buffer::Frame) -> Result<Vec<QrCode>, QrError> {
     let width = frame.width as usize;
     let height = frame.height as usize;
@@ -622,8 +687,11 @@ pub fn decode_frame(frame: &cropmark_core::buffer::Frame) -> Result<Vec<QrCode>,
         return Err(QrError::Failed);
     }
     let rgba = &frame.rgba;
+    let frame_w = frame.width as i32;
+    let frame_h = frame.height as i32;
+
     // 1) 常规灰度解码
-    let codes = decode_with_luma(width, height, frame.width as i32, frame.height as i32, |x, y| {
+    let codes = decode_with_luma(width, height, frame_w, frame_h, 1, |x, y| {
         let index = (y * width + x) * 4;
         luma(rgba[index], rgba[index + 1], rgba[index + 2])
     });
@@ -632,24 +700,18 @@ pub fn decode_frame(frame: &cropmark_core::buffer::Frame) -> Result<Vec<QrCode>,
     }
 
     // 2) 反色回退解码（支持深底浅码二维码）
-    let inverted = decode_with_luma(
-        width,
-        height,
-        frame.width as i32,
-        frame.height as i32,
-        |x, y| {
-            let index = (y * width + x) * 4;
-            255u8.saturating_sub(luma(rgba[index], rgba[index + 1], rgba[index + 2]))
-        },
-    );
+    let inverted = decode_with_luma(width, height, frame_w, frame_h, 1, |x, y| {
+        let index = (y * width + x) * 4;
+        255u8.saturating_sub(luma(rgba[index], rgba[index + 1], rgba[index + 2]))
+    });
     if !inverted.is_empty() {
         return Ok(inverted);
     }
 
-    // 3) 对比度拉伸反色回退（深灰底淡灰码等低对比度深色场景）
+    // 估算亮度范围，供低对比度正向/反色拉伸使用
     let mut min_l = 255u8;
     let mut max_l = 0u8;
-    let step = (width * height / 16_384).max(1);
+    let step = (width * height / 32_768).max(1);
     for px_idx in (0..width * height).step_by(step) {
         let base = px_idx * 4;
         let l = luma(rgba[base], rgba[base + 1], rgba[base + 2]);
@@ -657,22 +719,62 @@ pub fn decode_frame(frame: &cropmark_core::buffer::Frame) -> Result<Vec<QrCode>,
         max_l = max_l.max(l);
     }
     let span = max_l.saturating_sub(min_l);
-    if (12..220).contains(&span) {
+    let low_contrast = (8..230).contains(&span);
+
+    // 3) 浅底低对比度正向拉伸回退（R7：浅灰底浅色码）
+    if low_contrast {
         let span_u32 = u32::from(span);
-        let stretched = decode_with_luma(
-            width,
-            height,
-            frame.width as i32,
-            frame.height as i32,
-            |x, y| {
-                let index = (y * width + x) * 4;
+        let forward_stretched = decode_with_luma(width, height, frame_w, frame_h, 1, |x, y| {
+            let index = (y * width + x) * 4;
+            let l = luma(rgba[index], rgba[index + 1], rgba[index + 2]);
+            (u32::from(l.saturating_sub(min_l)) * 255 / span_u32).min(255) as u8
+        });
+        if !forward_stretched.is_empty() {
+            return Ok(forward_stretched);
+        }
+
+        // 4) 对比度拉伸反色回退（深灰底淡灰码等低对比度深色场景）
+        let inverted_stretched = decode_with_luma(width, height, frame_w, frame_h, 1, |x, y| {
+            let index = (y * width + x) * 4;
+            let l = luma(rgba[index], rgba[index + 1], rgba[index + 2]);
+            let norm = (u32::from(l.saturating_sub(min_l)) * 255 / span_u32).min(255) as u8;
+            255u8.saturating_sub(norm)
+        });
+        if !inverted_stretched.is_empty() {
+            return Ok(inverted_stretched);
+        }
+    }
+
+    // 5) 小尺寸/低清二维码 2× 放大重试（R7：有界分辨率保护防 OOM）
+    const MAX_UPSCALE_EDGE: usize = 1600;
+    const MAX_UPSCALE_PIXELS: usize = 2_000_000;
+    if width.max(height) <= MAX_UPSCALE_EDGE && width.saturating_mul(height) <= MAX_UPSCALE_PIXELS {
+        let w2 = width * 2;
+        let h2 = height * 2;
+        let upscaled = decode_with_luma(w2, h2, frame_w, frame_h, 2, |x, y| {
+            let index = ((y / 2) * width + (x / 2)) * 4;
+            luma(rgba[index], rgba[index + 1], rgba[index + 2])
+        });
+        if !upscaled.is_empty() {
+            return Ok(upscaled);
+        }
+        if low_contrast {
+            let span_u32 = u32::from(span);
+            let upscaled_forward = decode_with_luma(w2, h2, frame_w, frame_h, 2, |x, y| {
+                let index = ((y / 2) * width + (x / 2)) * 4;
                 let l = luma(rgba[index], rgba[index + 1], rgba[index + 2]);
-                let norm = (u32::from(l.saturating_sub(min_l)) * 255 / span_u32).min(255) as u8;
-                255u8.saturating_sub(norm)
-            },
-        );
-        if !stretched.is_empty() {
-            return Ok(stretched);
+                (u32::from(l.saturating_sub(min_l)) * 255 / span_u32).min(255) as u8
+            });
+            if !upscaled_forward.is_empty() {
+                return Ok(upscaled_forward);
+            }
+        }
+        let upscaled_inverted = decode_with_luma(w2, h2, frame_w, frame_h, 2, |x, y| {
+            let index = ((y / 2) * width + (x / 2)) * 4;
+            255u8.saturating_sub(luma(rgba[index], rgba[index + 1], rgba[index + 2]))
+        });
+        if !upscaled_inverted.is_empty() {
+            return Ok(upscaled_inverted);
         }
     }
 
@@ -684,6 +786,7 @@ fn decode_with_luma(
     height: usize,
     frame_w: i32,
     frame_h: i32,
+    coord_div: i32,
     luma_fn: impl Fn(usize, usize) -> u8,
 ) -> Vec<QrCode> {
     let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(width, height, luma_fn);
@@ -697,7 +800,7 @@ fn decode_with_luma(
             continue;
         }
         let (x, y, bounds_width, bounds_height) =
-            axis_aligned_bounds(grid.bounds, frame_w, frame_h);
+            axis_aligned_bounds(grid.bounds, frame_w, frame_h, coord_div);
         codes.push(QrCode {
             text,
             x,
@@ -715,11 +818,21 @@ fn axis_aligned_bounds(
     bounds: [rqrr::Point; 4],
     frame_w: i32,
     frame_h: i32,
+    coord_div: i32,
 ) -> (i32, i32, i32, i32) {
-    let min_x = bounds.iter().map(|point| point.x).min().unwrap_or(0);
-    let min_y = bounds.iter().map(|point| point.y).min().unwrap_or(0);
-    let max_x = bounds.iter().map(|point| point.x).max().unwrap_or(0);
-    let max_y = bounds.iter().map(|point| point.y).max().unwrap_or(0);
+    let div = coord_div.max(1);
+    let min_x = bounds.iter().map(|point| point.x / div).min().unwrap_or(0);
+    let min_y = bounds.iter().map(|point| point.y / div).min().unwrap_or(0);
+    let max_x = bounds
+        .iter()
+        .map(|point| (point.x + div - 1) / div)
+        .max()
+        .unwrap_or(0);
+    let max_y = bounds
+        .iter()
+        .map(|point| (point.y + div - 1) / div)
+        .max()
+        .unwrap_or(0);
     let limit_x = frame_w.max(0);
     let limit_y = frame_h.max(0);
     let x0 = min_x.clamp(0, limit_x);
@@ -803,5 +916,82 @@ mod tests {
             other => panic!("expected Wifi, got {other:?}"),
         }
         assert!(matches!(parse_structured("https://cropmark.app"), QrStructured::Url { .. }));
+    }
+
+    #[test]
+    fn qr_decodes_low_contrast_light_small_2x_and_remaps_bounds() {
+        // 1) 浅底低对比度正向拉伸（浅灰码在浅白底上）
+        let low_contrast_light = render_qr(
+            "light-low-contrast-qr",
+            4,
+            [204, 206, 210, 255],
+            [244, 246, 248, 255],
+        );
+        let light_codes = decode_frame(&low_contrast_light).expect("decode low contrast light");
+        assert_eq!(light_codes[0].text, "light-low-contrast-qr");
+
+        // 2) 小尺寸 1px/module 二维码经 2× 放大重试成功解码且坐标回映射到 1× 帧内
+        let tiny = render_qr("tiny-1px-qr", 1, [0, 0, 0, 255], [255, 255, 255, 255]);
+        let tiny_codes = decode_frame(&tiny).expect("decode tiny 1px qr");
+        assert_eq!(tiny_codes[0].text, "tiny-1px-qr");
+        assert!(tiny_codes[0].width > 0 && tiny_codes[0].width <= tiny.width as i32);
+        assert!(tiny_codes[0].height > 0 && tiny_codes[0].height <= tiny.height as i32);
+
+        // 3) FrameTransform 重映射（旋转、翻转、裁剪剔除框外码）
+        let sample = vec![
+            QrCode {
+                text: "inside".into(),
+                x: 10,
+                y: 20,
+                width: 30,
+                height: 40,
+            },
+            QrCode {
+                text: "outside".into(),
+                x: 120,
+                y: 20,
+                width: 30,
+                height: 40,
+            },
+        ];
+
+        // 顺时针旋转 90° (200x100 -> 100x200)
+        let cw = remap_codes(
+            &sample,
+            crate::annotate::FrameTransform::RotateCw { height: 100.0 },
+            100,
+            200,
+        );
+        assert_eq!(cw.len(), 2);
+        assert_eq!((cw[0].x, cw[0].y, cw[0].width, cw[0].height), (40, 10, 40, 30));
+
+        // 水平翻转 (200x100)
+        let fh = remap_codes(
+            &sample,
+            crate::annotate::FrameTransform::FlipHorizontal { width: 200.0 },
+            200,
+            100,
+        );
+        assert_eq!((fh[0].x, fh[0].y, fh[0].width, fh[0].height), (160, 20, 30, 40));
+
+        // 垂直翻转 (200x100)
+        let fv = remap_codes(
+            &sample,
+            crate::annotate::FrameTransform::FlipVertical { height: 100.0 },
+            200,
+            100,
+        );
+        assert_eq!((fv[0].x, fv[0].y, fv[0].width, fv[0].height), (10, 40, 30, 40));
+
+        // 裁剪到 [0..80, 0..80]：仅保留 inside，移除 outside
+        let cropped = remap_codes(
+            &sample,
+            crate::annotate::FrameTransform::Crop { dx: -5.0, dy: -10.0 },
+            80,
+            80,
+        );
+        assert_eq!(cropped.len(), 1);
+        assert_eq!(cropped[0].text, "inside");
+        assert_eq!((cropped[0].x, cropped[0].y, cropped[0].width, cropped[0].height), (5, 10, 30, 40));
     }
 }

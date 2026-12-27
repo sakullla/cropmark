@@ -494,6 +494,15 @@ pub fn shadow_margin_scaled(radius: u32, shadow: bool, shadow_blur: f32) -> u32 
     ((base as f32) * factor).round().clamp(8.0, 96.0) as u32
 }
 
+/// 规范化用于美化比例缩放的 HiDPI 因子：`scale <= 1.0` 或非法值回退 `1.0`，上限 `4.0`。
+pub fn effective_scale(scale: f64) -> f32 {
+    if scale.is_finite() && scale > 1.0 {
+        (scale as f32).clamp(1.0, 4.0)
+    } else {
+        1.0
+    }
+}
+
 /// 窗口样机顶栏高度（物理像素），预览与导出同源。
 pub fn titlebar_height(frame_width: u32, frame_height: u32, style: BeautifyFrameStyle) -> u32 {
     let min_dim = frame_width.min(frame_height);
@@ -505,6 +514,26 @@ pub fn titlebar_height(frame_width: u32, frame_height: u32, style: BeautifyFrame
         BeautifyFrameStyle::MacTitlebar => (min_dim / 12).clamp(22, 38),
         BeautifyFrameStyle::MinimalBar => (min_dim / 16).clamp(16, 28),
     }
+}
+
+/// 按 `frame.scale` 适配后的窗口样机顶栏高度（物理像素）；`scale = 1.0` 时与 `titlebar_height` 一致。
+pub fn titlebar_height_for_scale(
+    frame_width: u32,
+    frame_height: u32,
+    style: BeautifyFrameStyle,
+    scale: f64,
+) -> u32 {
+    let s = effective_scale(scale);
+    if (s - 1.0).abs() < 1e-4 {
+        return titlebar_height(frame_width, frame_height, style);
+    }
+    let min_dim = frame_width.min(frame_height);
+    if min_dim == 0 || style == BeautifyFrameStyle::None {
+        return 0;
+    }
+    let logical_min = ((min_dim as f32) / s).round().max(1.0) as u32;
+    let logical_bar = titlebar_height(logical_min, logical_min, style);
+    ((logical_bar as f32) * s).round().max(1.0) as u32
 }
 
 /// 预设背景的起止 RGB 色值，与 `apply` 渐变渲染同源，未知预设回退到默认预设。
@@ -636,7 +665,21 @@ pub fn watermark_origin(
     font_size: f32,
     position: WatermarkPosition,
 ) -> (f32, f32) {
-    let margin = (font_size * 0.75).clamp(10.0, 36.0);
+    watermark_origin_for_scale(canvas_w, canvas_h, text_w, text_h, font_size, position, 1.0)
+}
+
+/// 按 `frame.scale` 适配边距后的水印文本左上角坐标（物理像素）。
+pub fn watermark_origin_for_scale(
+    canvas_w: f32,
+    canvas_h: f32,
+    text_w: f32,
+    text_h: f32,
+    font_size: f32,
+    position: WatermarkPosition,
+    scale: f64,
+) -> (f32, f32) {
+    let s = effective_scale(scale);
+    let margin = (font_size * 0.75).clamp(10.0 * s, 36.0 * s);
     let x = match position {
         WatermarkPosition::TopLeft | WatermarkPosition::BottomLeft => margin,
         WatermarkPosition::TopRight | WatermarkPosition::BottomRight => {
@@ -811,17 +854,59 @@ fn fit_wallpaper_rgba(
 }
 
 pub fn layout(width: u32, height: u32, options: &BeautifyOptions) -> BeautifyLayout {
+    layout_for_scale(width, height, options, 1.0)
+}
+
+/// 按 `scale` 对齐 1×/2×/3× HiDPI 截图的留白、圆角、内嵌、顶栏与阴影比例（R4）；
+/// `scale = 1.0` 时与 `layout` 保持完全向后兼容。
+pub fn layout_for_scale(
+    width: u32,
+    height: u32,
+    options: &BeautifyOptions,
+    scale: f64,
+) -> BeautifyLayout {
     let options = options.clone().sanitized();
-    let padding = options.padding;
-    let inset = options.inset;
-    let titlebar_h = titlebar_height(width, height, options.frame_style);
+    let s = effective_scale(scale);
+    let is_1x = (s - 1.0).abs() < 1e-4;
+    let padding = if is_1x {
+        options.padding
+    } else {
+        ((options.padding as f32) * s)
+            .round()
+            .clamp(0.0, (MAX_PADDING as f32) * s) as u32
+    };
+    let inset = if is_1x {
+        options.inset
+    } else {
+        ((options.inset as f32) * s)
+            .round()
+            .clamp(0.0, (MAX_INSET as f32) * s) as u32
+    };
+    let titlebar_h = titlebar_height_for_scale(width, height, options.frame_style, scale);
     let card_width = width.saturating_add(inset.saturating_mul(2));
     let card_height = height
         .saturating_add(inset.saturating_mul(2))
         .saturating_add(titlebar_h);
-    let max_radius = (card_width / 2).min(card_height / 2).min(MAX_RADIUS);
-    let radius = options.radius.min(max_radius);
-    let shadow_margin = shadow_margin_scaled(radius, options.shadow, options.shadow_blur);
+    let max_radius = if is_1x {
+        (card_width / 2).min(card_height / 2).min(MAX_RADIUS)
+    } else {
+        (card_width / 2)
+            .min(card_height / 2)
+            .min(((MAX_RADIUS as f32) * s).round() as u32)
+    };
+    let scaled_radius = if is_1x {
+        options.radius
+    } else {
+        ((options.radius as f32) * s).round() as u32
+    };
+    let radius = scaled_radius.min(max_radius);
+    let shadow_margin = if is_1x {
+        shadow_margin_scaled(radius, options.shadow, options.shadow_blur)
+    } else {
+        let logical_radius = ((radius as f32) / s).round() as u32;
+        let logical_margin = shadow_margin_scaled(logical_radius, options.shadow, options.shadow_blur);
+        ((logical_margin as f32) * s).round() as u32
+    };
     let base_margin = padding.saturating_add(shadow_margin);
     let base_w = card_width.saturating_add(base_margin.saturating_mul(2));
     let base_h = card_height.saturating_add(base_margin.saturating_mul(2));
@@ -862,7 +947,8 @@ pub fn layout(width: u32, height: u32, options: &BeautifyOptions) -> BeautifyLay
 
 pub fn apply(frame: &Frame, options: &BeautifyOptions) -> Result<Frame, CaptureError> {
     let options = options.clone().sanitized();
-    let geom = layout(frame.width, frame.height, &options);
+    let scale = frame.scale;
+    let geom = layout_for_scale(frame.width, frame.height, &options, scale);
     if geom.padding == 0
         && geom.radius == 0
         && geom.shadow_margin == 0
@@ -877,7 +963,13 @@ pub fn apply(frame: &Frame, options: &BeautifyOptions) -> Result<Frame, CaptureE
     }
     let len = byte_len(geom.output_width, geom.output_height)?;
     let mut rgba = vec![0u8; len];
-    fill_background(&mut rgba, geom.output_width, geom.output_height, &options);
+    fill_background(
+        &mut rgba,
+        geom.output_width,
+        geom.output_height,
+        &options,
+        scale,
+    );
     if geom.shadow_margin > 0 && options.shadow_strength > 0.0 {
         paint_shadow(&mut rgba, &geom, &options)?;
     }
@@ -887,14 +979,20 @@ pub fn apply(frame: &Frame, options: &BeautifyOptions) -> Result<Frame, CaptureE
         [0xF8, 0xFA, 0xFC]
     };
     if geom.inset > 0 || geom.titlebar_height > 0 {
-        paint_card_chrome(&mut rgba, &geom, &options, edge_rgb);
+        paint_card_chrome(&mut rgba, &geom, &options, edge_rgb, scale);
     }
     composite_frame(&mut rgba, frame, &geom);
     if options.border_width > 0.0 {
-        paint_card_border(&mut rgba, &geom, &options);
+        paint_card_border(&mut rgba, &geom, &options, scale);
     }
     if options.watermark.is_active() {
-        paint_watermark(&mut rgba, geom.output_width, geom.output_height, &options.watermark);
+        paint_watermark(
+            &mut rgba,
+            geom.output_width,
+            geom.output_height,
+            &options.watermark,
+            scale,
+        );
     }
     Ok(Frame {
         width: geom.output_width,
@@ -932,7 +1030,13 @@ fn byte_len(width: u32, height: u32) -> Result<usize, CaptureError> {
         .ok_or_else(|| CaptureError::api("error.capture.export"))
 }
 
-fn fill_background(rgba: &mut [u8], width: u32, height: u32, options: &BeautifyOptions) {
+fn fill_background(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    options: &BeautifyOptions,
+    scale: f64,
+) {
     match &options.background_mode {
         BeautifyBackgroundMode::Preset => {
             fill_preset_background(rgba, width, height, preset_by_id(&options.preset));
@@ -966,7 +1070,8 @@ fn fill_background(rgba: &mut [u8], width: u32, height: u32, options: &BeautifyO
         BeautifyBackgroundMode::Image { path, blur, fit } => {
             let preset = preset_by_id(&options.preset);
             let fallback = [preset.start.r, preset.start.g, preset.start.b];
-            match load_background_image_rgba(path, width, height, *fit, *blur, fallback) {
+            let scaled_blur = (*blur * effective_scale(scale)).min(MAX_BG_IMAGE_BLUR * 2.0);
+            match load_background_image_rgba(path, width, height, *fit, scaled_blur, fallback) {
                 Ok(img) if img.len() == rgba.len() => rgba.copy_from_slice(&img),
                 _ => fill_preset_background(rgba, width, height, preset),
             }
@@ -1078,7 +1183,9 @@ fn paint_card_chrome(
     geom: &BeautifyLayout,
     options: &BeautifyOptions,
     edge_rgb: [u8; 3],
+    scale: f64,
 ) {
+    let s = effective_scale(scale);
     let radius = geom.radius as f32;
     let card_w = geom.card_width as f32;
     let card_h = geom.card_height as f32;
@@ -1145,7 +1252,7 @@ fn paint_card_chrome(
             BeautifyFrameStyle::None => return,
         };
         let bar_h = geom.titlebar_height as f32;
-        let dot_r = (bar_h * 0.19).clamp(3.0, 6.5);
+        let dot_r = (bar_h * 0.19).clamp(3.0 * s, 6.5 * s);
         let dot_cy = geom.card_y as f32 + bar_h * 0.5;
         let start_x = geom.card_x as f32 + (bar_h * 0.55).max(dot_r * 2.2);
         let spacing = dot_r * 3.1;
@@ -1234,8 +1341,14 @@ fn composite_frame(rgba: &mut [u8], frame: &Frame, geom: &BeautifyLayout) {
     }
 }
 
-fn paint_card_border(rgba: &mut [u8], geom: &BeautifyLayout, options: &BeautifyOptions) {
-    let bw = options.border_width.clamp(0.0, MAX_BORDER_WIDTH);
+fn paint_card_border(
+    rgba: &mut [u8],
+    geom: &BeautifyLayout,
+    options: &BeautifyOptions,
+    scale: f64,
+) {
+    let s = effective_scale(scale);
+    let bw = options.border_width.clamp(0.0, MAX_BORDER_WIDTH) * s;
     if bw <= 0.0 {
         return;
     }
@@ -1265,25 +1378,34 @@ fn paint_card_border(rgba: &mut [u8], geom: &BeautifyLayout, options: &BeautifyO
     }
 }
 
-fn paint_watermark(rgba: &mut [u8], width: u32, height: u32, watermark: &WatermarkOptions) {
+fn paint_watermark(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    watermark: &WatermarkOptions,
+    scale: f64,
+) {
     let text = watermark.text.trim();
     if text.is_empty() {
         return;
     }
+    let s = effective_scale(scale);
     let font_size = watermark
         .font_size
-        .clamp(MIN_WATERMARK_SIZE, MAX_WATERMARK_SIZE);
+        .clamp(MIN_WATERMARK_SIZE, MAX_WATERMARK_SIZE)
+        * s;
     let opacity = watermark
         .opacity
         .clamp(MIN_WATERMARK_OPACITY, MAX_WATERMARK_OPACITY);
     let (tw, th) = crate::annotate::raster::measure_text_bounds(text, font_size);
-    let (wx, wy) = watermark_origin(
+    let (wx, wy) = watermark_origin_for_scale(
         width as f32,
         height as f32,
         tw,
         th,
         font_size,
         watermark.position,
+        scale,
     );
     let rgb = parse_rgb_hex(&watermark.color, [255, 255, 255]);
     let shadow_alpha = (opacity * 0.45 * 255.0).round().clamp(1.0, 255.0) as u8;
@@ -1292,8 +1414,8 @@ fn paint_watermark(rgba: &mut [u8], width: u32, height: u32, watermark: &Waterma
         rgba,
         width,
         height,
-        wx + 1.0,
-        wy + 1.0,
+        wx + s,
+        wy + s,
         text,
         font_size,
         [0, 0, 0, shadow_alpha],
@@ -1470,5 +1592,60 @@ mod tests {
         };
         assert!(background_image_missing(&missing_opts));
         assert!(apply(&frame, &missing_opts).is_ok());
+    }
+
+    #[test]
+    fn beautify_hidpi_scale_preserves_visual_proportions_and_1x_compat() {
+        let opts = BeautifyOptions {
+            padding: 32,
+            radius: 16,
+            inset: 8,
+            shadow: true,
+            border_width: 2.0,
+            frame_style: BeautifyFrameStyle::MacTitlebar,
+            watermark: WatermarkOptions {
+                enabled: true,
+                text: "Cropmark".into(),
+                position: WatermarkPosition::BottomRight,
+                font_size: 16.0,
+                opacity: 0.6,
+                color: "#ffffff".into(),
+            },
+            ..BeautifyOptions::default()
+        };
+
+        // 1x backward compatibility
+        let l1 = layout(1000, 600, &opts);
+        assert_eq!(l1, layout_for_scale(1000, 600, &opts, 1.0));
+
+        // 2x & 3x scale identically in proportion
+        let l2 = layout_for_scale(2000, 1200, &opts, 2.0);
+        assert_eq!(l2.padding, l1.padding * 2);
+        assert_eq!(l2.radius, l1.radius * 2);
+        assert_eq!(l2.inset, l1.inset * 2);
+        assert_eq!(l2.shadow_margin, l1.shadow_margin * 2);
+        assert_eq!(l2.titlebar_height, l1.titlebar_height * 2);
+        assert_eq!(l2.output_width, l1.output_width * 2);
+        assert_eq!(l2.output_height, l1.output_height * 2);
+
+        let l3 = layout_for_scale(3000, 1800, &opts, 3.0);
+        assert_eq!(l3.padding, l1.padding * 3);
+        assert_eq!(l3.radius, l1.radius * 3);
+        assert_eq!(l3.inset, l1.inset * 3);
+        assert_eq!(l3.shadow_margin, l1.shadow_margin * 3);
+        assert_eq!(l3.titlebar_height, l1.titlebar_height * 3);
+        assert_eq!(l3.output_width, l1.output_width * 3);
+        assert_eq!(l3.output_height, l1.output_height * 3);
+
+        // Apply on 1x vs 2x frames scales output and retains frame.scale
+        let f1 = sample_frame(160, 100);
+        let mut f2 = sample_frame(320, 200);
+        f2.scale = 2.0;
+        let out1 = apply(&f1, &opts).expect("apply 1x");
+        let out2 = apply(&f2, &opts).expect("apply 2x");
+        assert_eq!(out1.scale, 1.0);
+        assert_eq!(out2.scale, 2.0);
+        assert_eq!(out2.width, out1.width * 2);
+        assert_eq!(out2.height, out1.height * 2);
     }
 }

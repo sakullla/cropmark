@@ -884,7 +884,10 @@ impl AnnotationEditor {
             Annotation::Rect { .. } => ToolId::Rect,
             Annotation::Ellipse { .. } => ToolId::Ellipse,
             Annotation::Highlighter { .. } | Annotation::Pen { .. } => ToolId::Highlighter,
-            Annotation::Mosaic { .. } | Annotation::Blur { .. } => ToolId::Mosaic,
+            Annotation::Mosaic { .. }
+            | Annotation::MosaicBrush { .. }
+            | Annotation::Blur { .. }
+            | Annotation::BlurBrush { .. } => ToolId::Mosaic,
             Annotation::Text { .. } => ToolId::Text,
             Annotation::Number { .. } => ToolId::Number,
             Annotation::Spotlight { .. } => ToolId::Spotlight,
@@ -1705,6 +1708,7 @@ impl AnnotationEditor {
                 stroke_width: settings.stroke_width,
                 filled: settings.rect_filled,
                 dashed: settings.shape_dashed,
+                corner_radius: 0.0,
             },
             DragKind::Ellipse => Annotation::Ellipse {
                 x,
@@ -1846,6 +1850,7 @@ impl AnnotationEditor {
                 size,
                 color,
                 background,
+                ..
             } => (
                 TextTarget::Text(index),
                 *x,
@@ -1912,6 +1917,8 @@ impl AnnotationEditor {
                     size: text.size,
                     color: text.color,
                     background: text.background,
+                    stroke: false,
+                    shadow: false,
                 };
                 if self.push(op) {
                     self.dirty = true;
@@ -2415,6 +2422,7 @@ fn resize_op(
             stroke_width,
             filled,
             dashed,
+            corner_radius,
         } => {
             let (nx, ny, nw, nh) =
                 resize_box((*x, *y, *width, *height), handle, target, shift, frame, (4.0, 4.0))?;
@@ -2427,6 +2435,7 @@ fn resize_op(
                 stroke_width: *stroke_width,
                 filled: *filled,
                 dashed: *dashed,
+                corner_radius: *corner_radius,
             })
         }
         Annotation::Ellipse {
@@ -2823,6 +2832,12 @@ pub fn bounds_of(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
             Some((*x - size / 2.0, *y - size / 2.0, *size, *size))
         }
         Annotation::Highlighter { points, .. } | Annotation::Pen { points, .. } => polyline(points),
+        Annotation::MosaicBrush { points, radius, .. }
+        | Annotation::BlurBrush { points, radius, .. } => {
+            let (bx, by, bw, bh) = polyline(points)?;
+            let r = radius.abs();
+            Some((bx - r, by - r, bw + r * 2.0, bh + r * 2.0))
+        }
     }
 }
 
@@ -2914,5 +2929,23 @@ mod tests {
         let before_del = editor.len();
         assert!(editor.delete_at(50.0, 60.0));
         assert_eq!(editor.len(), before_del - 1);
+
+        // 旧版 JSON 缺省字段反序列化兼容（Rect.corner_radius / Text.stroke / Text.shadow）
+        let legacy_rect: Annotation = serde_json::from_str(
+            r#"{"type":"rect","x":1,"y":2,"width":10,"height":20}"#,
+        )
+        .expect("legacy rect");
+        assert!(matches!(
+            legacy_rect,
+            Annotation::Rect { corner_radius, .. } if corner_radius == 0.0
+        ));
+        let legacy_text: Annotation = serde_json::from_str(
+            r#"{"type":"text","x":1,"y":2,"text":"hi"}"#,
+        )
+        .expect("legacy text");
+        assert!(matches!(
+            legacy_text,
+            Annotation::Text { stroke: false, shadow: false, .. }
+        ));
     }
 }

@@ -87,5 +87,30 @@ mod tests {
             substitute("hi {name}, {missing}", &[("name", "Cropmark")]),
             "hi Cropmark, {missing}"
         );
+
+        // Verify representative R1–R11 keys exist in both zh-CN and en
+        for key in [
+            "quick_access.action.keep",
+            "quick_access.action.ocr",
+            "preview.action.flip_h",
+            "preview.action.always_on_top",
+            "settings.preview.wheel_mode_label",
+            "preview.tool.mosaic_brush",
+            "preview.style.corner_radius",
+            "preview.beautify.border_color",
+            "settings.ocr.backend_label",
+            "pin.menu.close_group",
+            "settings.hotkeys.restore_closed_pin_label",
+            "selection.hint.nudge_edges",
+            "scroll.speed.label",
+            "record.preview.window_title",
+            "settings.export.export_1x_label",
+            "settings.hotkeys.conflict_system_hint",
+            "history.quicklook.title",
+        ] {
+            assert!(contains(key), "missing i18n key: {key}");
+            assert_ne!(lookup(Language::ZhCn, key), key);
+            assert_ne!(lookup(Language::En, key), key);
+        }
     }
 }

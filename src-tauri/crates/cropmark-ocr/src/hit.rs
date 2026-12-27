@@ -756,5 +756,19 @@ mod tests {
         );
         assert_eq!(remapped.full_text, "字");
         assert_eq!((remapped.spans[0].x, remapped.spans[0].y), (5.0, 10.0));
+
+        let flipped_h = crate::remap_document(
+            &doc,
+            cropmark_imaging::annotate::FrameTransform::FlipHorizontal { width: 100.0 },
+        );
+        assert_eq!((flipped_h.spans[0].x, flipped_h.spans[0].y), (60.0, 20.0));
+        assert_eq!((flipped_h.spans[0].width, flipped_h.spans[0].height), (30.0, 12.0));
+
+        let flipped_v = crate::remap_document(
+            &doc,
+            cropmark_imaging::annotate::FrameTransform::FlipVertical { height: 60.0 },
+        );
+        assert_eq!((flipped_v.spans[0].x, flipped_v.spans[0].y), (10.0, 28.0));
+        assert_eq!((flipped_v.spans[0].width, flipped_v.spans[0].height), (30.0, 12.0));
     }
 }

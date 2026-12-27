@@ -332,6 +332,73 @@ pub fn gaussian(
     }
 }
 
+/// 沿局部覆盖掩码执行自由路径高斯模糊（R3）：先在带边垫的包围盒上生成模糊缓冲，
+/// 再按路径掩码逐像素混合回原图，掩码外像素保持原样。
+#[allow(clippy::too_many_arguments)]
+pub fn gaussian_masked(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    bx0: u32,
+    by0: u32,
+    mw: u32,
+    mh: u32,
+    mask: &[u8],
+    sigma: f64,
+) {
+    if width == 0 || height == 0 || mw == 0 || mh == 0 || !sigma.is_finite() || sigma <= 0.0 {
+        return;
+    }
+    let expected = width as usize * height as usize * 4;
+    if rgba.len() < expected || mask.len() < mw as usize * mh as usize {
+        return;
+    }
+    if bx0.saturating_add(mw) > width || by0.saturating_add(mh) > height {
+        return;
+    }
+    let clamped_sigma = sigma.clamp(super::MIN_BLUR_SIGMA, super::MAX_BLUR_SIGMA);
+    let pad = (clamped_sigma.ceil() as u32).saturating_mul(2).min(64);
+    let ex0 = bx0.saturating_sub(pad);
+    let ey0 = by0.saturating_sub(pad);
+    let ex1 = bx0.saturating_add(mw).saturating_add(pad).min(width);
+    let ey1 = by0.saturating_add(mh).saturating_add(pad).min(height);
+    let ew = ex1.saturating_sub(ex0);
+    let eh = ey1.saturating_sub(ey0);
+    if ew < 2 || eh < 2 {
+        return;
+    }
+    let row_bytes = ew as usize * 4;
+    let mut temp = Vec::with_capacity(row_bytes * eh as usize);
+    for py in ey0..ey1 {
+        let start = ((py * width + ex0) * 4) as usize;
+        temp.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+    gaussian(&mut temp, ew, eh, 0, 0, ew, eh, clamped_sigma);
+    let ox = (bx0 - ex0) as usize;
+    let oy = (by0 - ey0) as usize;
+    for my in 0..mh as usize {
+        for mx in 0..mw as usize {
+            let cover = mask[my * mw as usize + mx];
+            if cover == 0 {
+                continue;
+            }
+            let si = ((oy + my) * ew as usize + (ox + mx)) * 4;
+            let di = ((by0 as usize + my) * width as usize + (bx0 as usize + mx)) * 4;
+            if cover == 255 {
+                rgba[di..di + 4].copy_from_slice(&temp[si..si + 4]);
+            } else {
+                let a = f32::from(cover) / 255.0;
+                for c in 0..3 {
+                    let s = f32::from(temp[si + c]);
+                    let d = f32::from(rgba[di + c]);
+                    rgba[di + c] = (d * (1.0 - a) + s * a).round() as u8;
+                }
+                rgba[di + 3] = rgba[di + 3].max(temp[si + 3]);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -36,6 +36,14 @@ pub const DEFAULT_SPOTLIGHT_DIM: f64 = 0.55;
 /// R5:擦除周边取样的采样环带宽（物理像素）。
 pub const ERASE_SAMPLE_RING: u32 = 2;
 
+/// R3:自由画笔马赛克/模糊的默认半径与允许范围（物理像素）。
+pub const DEFAULT_BRUSH_RADIUS: f64 = 16.0;
+pub const MIN_BRUSH_RADIUS: f64 = 4.0;
+pub const MAX_BRUSH_RADIUS: f64 = 96.0;
+
+/// R3:矩形圆角半径上限（物理像素）。
+pub const MAX_RECT_CORNER_RADIUS: f64 = 128.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64,
@@ -77,12 +85,23 @@ pub enum Annotation {
         filled: bool,
         #[serde(default)]
         dashed: bool,
+        /// R3:矩形圆角半径（物理像素），0 表示直角。
+        #[serde(default)]
+        corner_radius: f64,
     },
     Mosaic {
         x: f64,
         y: f64,
         width: f64,
         height: f64,
+        #[serde(default = "default_block")]
+        block: u32,
+    },
+    /// R3:自由画笔马赛克涂抹路径。
+    MosaicBrush {
+        points: Vec<Point>,
+        #[serde(default = "default_brush_radius")]
+        radius: f64,
         #[serde(default = "default_block")]
         block: u32,
     },
@@ -96,6 +115,12 @@ pub enum Annotation {
         color: String,
         #[serde(default)]
         background: bool,
+        /// R3:高对比文字外描边开关。
+        #[serde(default)]
+        stroke: bool,
+        /// R3:文字柔和投影开关。
+        #[serde(default)]
+        shadow: bool,
     },
     Ellipse {
         x: f64,
@@ -149,6 +174,14 @@ pub enum Annotation {
         y: f64,
         width: f64,
         height: f64,
+        #[serde(default = "default_sigma")]
+        sigma: f64,
+    },
+    /// R3:自由画笔高斯模糊涂抹路径。
+    BlurBrush {
+        points: Vec<Point>,
+        #[serde(default = "default_brush_radius")]
+        radius: f64,
         #[serde(default = "default_sigma")]
         sigma: f64,
     },
@@ -226,6 +259,10 @@ fn default_block() -> u32 {
     12
 }
 
+fn default_brush_radius() -> f64 {
+    DEFAULT_BRUSH_RADIUS
+}
+
 fn default_text_size() -> f64 {
     22.0
 }
@@ -267,6 +304,29 @@ impl Annotation {
             Self::Number { value, .. } => *value > 0,
             Self::Highlighter { points, .. } | Self::Pen { points, .. } => {
                 points.len() >= 2 && polyline_length(points) >= 1.0
+            }
+            Self::MosaicBrush {
+                points,
+                radius,
+                block,
+            } => {
+                !points.is_empty()
+                    && radius.is_finite()
+                    && *radius >= 1.0
+                    && *block >= 2
+                    && (points.len() == 1 || polyline_length(points) >= 0.5)
+            }
+            Self::BlurBrush {
+                points,
+                radius,
+                sigma,
+            } => {
+                !points.is_empty()
+                    && radius.is_finite()
+                    && *radius >= 1.0
+                    && sigma.is_finite()
+                    && *sigma > 0.0
+                    && (points.len() == 1 || polyline_length(points) >= 0.5)
             }
             Self::Blur {
                 width,
@@ -358,6 +418,7 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             stroke_width,
             filled,
             dashed,
+            corner_radius,
         } => Annotation::Rect {
             x: x + dx,
             y: y + dy,
@@ -367,6 +428,7 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             stroke_width: *stroke_width,
             filled: *filled,
             dashed: *dashed,
+            corner_radius: *corner_radius,
         },
         Annotation::Mosaic {
             x,
@@ -381,6 +443,15 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             height: *height,
             block: *block,
         },
+        Annotation::MosaicBrush {
+            points: polyline,
+            radius,
+            block,
+        } => Annotation::MosaicBrush {
+            points: points(polyline),
+            radius: *radius,
+            block: *block,
+        },
         Annotation::Text {
             x,
             y,
@@ -388,6 +459,8 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             size,
             color,
             background,
+            stroke,
+            shadow,
         } => Annotation::Text {
             x: x + dx,
             y: y + dy,
@@ -395,6 +468,8 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             size: *size,
             color: color.clone(),
             background: *background,
+            stroke: *stroke,
+            shadow: *shadow,
         },
         Annotation::Ellipse {
             x,
@@ -470,6 +545,15 @@ pub fn translated(op: &Annotation, dx: f64, dy: f64) -> Annotation {
             y: y + dy,
             width: *width,
             height: *height,
+            sigma: *sigma,
+        },
+        Annotation::BlurBrush {
+            points: polyline,
+            radius,
+            sigma,
+        } => Annotation::BlurBrush {
+            points: points(polyline),
+            radius: *radius,
             sigma: *sigma,
         },
         Annotation::Spotlight {
@@ -574,6 +658,8 @@ pub fn translated_all(ops: &[Annotation], dx: f64, dy: f64) -> Vec<Annotation> {
 pub enum FrameTransform {
     RotateCw { height: f64 },
     RotateCcw { width: f64 },
+    FlipHorizontal { width: f64 },
+    FlipVertical { height: f64 },
     Crop { dx: f64, dy: f64 },
 }
 
@@ -582,6 +668,8 @@ impl FrameTransform {
         match self {
             Self::RotateCw { height } => (height - y, x),
             Self::RotateCcw { width } => (y, width - x),
+            Self::FlipHorizontal { width } => (width - x, y),
+            Self::FlipVertical { height } => (x, height - y),
             Self::Crop { dx, dy } => (x + dx, y + dy),
         }
     }
@@ -594,11 +682,13 @@ impl FrameTransform {
         let top = y0.min(y1);
         (left, top, (x1 - x0).abs(), (y1 - y0).abs())
     }
-    /// 向量（相对位移）的旋转映射：用于弯曲箭头 `curve_offset` 跟随旋转/裁剪。
+    /// 向量（相对位移）的旋转/翻转映射：用于弯曲箭头 `curve_offset` 跟随变换。
     pub fn map_vector(self, vx: f64, vy: f64) -> (f64, f64) {
         match self {
             Self::RotateCw { .. } => (-vy, vx),
             Self::RotateCcw { .. } => (vy, -vx),
+            Self::FlipHorizontal { .. } => (-vx, vy),
+            Self::FlipVertical { .. } => (vx, -vy),
             Self::Crop { .. } => (vx, vy),
         }
     }
@@ -639,6 +729,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
             stroke_width,
             filled,
             dashed,
+            corner_radius,
         } => {
             let (x, y, width, height) = bounds(*x, *y, *width, *height);
             Annotation::Rect {
@@ -650,6 +741,7 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
                 stroke_width: *stroke_width,
                 filled: *filled,
                 dashed: *dashed,
+                corner_radius: *corner_radius,
             }
         }
         Annotation::Mosaic {
@@ -668,6 +760,15 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
                 block: *block,
             }
         }
+        Annotation::MosaicBrush {
+            points: polyline,
+            radius,
+            block,
+        } => Annotation::MosaicBrush {
+            points: points(polyline),
+            radius: *radius,
+            block: *block,
+        },
         Annotation::Text {
             x,
             y,
@@ -675,6 +776,8 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
             size,
             color,
             background,
+            stroke,
+            shadow,
         } => {
             let (x, y) = transform.map_point(*x, *y);
             Annotation::Text {
@@ -684,6 +787,8 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
                 size: *size,
                 color: color.clone(),
                 background: *background,
+                stroke: *stroke,
+                shadow: *shadow,
             }
         }
         Annotation::Ellipse {
@@ -771,6 +876,15 @@ pub fn transformed(op: &Annotation, transform: FrameTransform) -> Annotation {
                 sigma: *sigma,
             }
         }
+        Annotation::BlurBrush {
+            points: polyline,
+            radius,
+            sigma,
+        } => Annotation::BlurBrush {
+            points: points(polyline),
+            radius: *radius,
+            sigma: *sigma,
+        },
         Annotation::Spotlight {
             x,
             y,
@@ -906,6 +1020,16 @@ pub fn text_background_color(fg: [u8; 4]) -> [u8; 4] {
         [0x11, 0x18, 0x27, 228]
     } else {
         [0xff, 0xff, 0xff, 236]
+    }
+}
+
+/// R3:计算文字描边的高对比色（深字配白描边，浅字配深墨描边），预览与导出同源。
+pub fn text_stroke_color(fg: [u8; 4]) -> [u8; 4] {
+    let luma = 0.299 * f32::from(fg[0]) + 0.587 * f32::from(fg[1]) + 0.114 * f32::from(fg[2]);
+    if luma > 135.0 {
+        [0x11, 0x18, 0x27, fg[3]]
+    } else {
+        [0xff, 0xff, 0xff, fg[3]]
     }
 }
 
@@ -1237,6 +1361,7 @@ mod tests {
             stroke_width: None,
             filled: false,
             dashed: false,
+            corner_radius: 8.0,
         };
         let empty_text = Annotation::Text {
             x: 5.0,
@@ -1245,6 +1370,8 @@ mod tests {
             size: 20.0,
             color: DEFAULT_COLOR.into(),
             background: false,
+            stroke: false,
+            shadow: false,
         };
         assert!(arrow.is_exportable());
         assert!(rect.is_exportable());
@@ -1252,7 +1379,54 @@ mod tests {
 
         let cw = transformed_all(&[arrow.clone(), rect.clone()], FrameTransform::RotateCw { height: 100.0 });
         let back = transformed_all(&cw, FrameTransform::RotateCcw { width: 100.0 });
-        assert_eq!(back, vec![arrow, rect.clone()]);
+        assert_eq!(back, vec![arrow.clone(), rect.clone()]);
+
+        let fh = transformed_all(
+            &[arrow.clone(), rect.clone()],
+            FrameTransform::FlipHorizontal { width: 200.0 },
+        );
+        if let Annotation::Rect { x, y, width, height, corner_radius, .. } = &fh[1] {
+            assert_eq!((*x, *y, *width, *height, *corner_radius), (160.0, 20.0, 30.0, 40.0, 8.0));
+        } else {
+            panic!("expected Rect");
+        }
+        assert_eq!(
+            transformed_all(&fh, FrameTransform::FlipHorizontal { width: 200.0 }),
+            vec![arrow.clone(), rect.clone()]
+        );
+
+        let fv = transformed_all(
+            &[arrow.clone(), rect.clone()],
+            FrameTransform::FlipVertical { height: 100.0 },
+        );
+        if let Annotation::Rect { x, y, width, height, .. } = &fv[1] {
+            assert_eq!((*x, *y, *width, *height), (10.0, 40.0, 30.0, 40.0));
+        } else {
+            panic!("expected Rect");
+        }
+        assert_eq!(
+            transformed_all(&fv, FrameTransform::FlipVertical { height: 100.0 }),
+            vec![arrow, rect.clone()]
+        );
+
+        // Brush variants & flip transforms
+        let brush = Annotation::MosaicBrush {
+            points: vec![Point { x: 10.0, y: 10.0 }, Point { x: 30.0, y: 20.0 }],
+            radius: 12.0,
+            block: 10,
+        };
+        assert!(brush.is_exportable());
+        let brush_fh = transformed(&brush, FrameTransform::FlipHorizontal { width: 100.0 });
+        assert_eq!(transformed(&brush_fh, FrameTransform::FlipHorizontal { width: 100.0 }), brush);
+
+        let blur_brush = Annotation::BlurBrush {
+            points: vec![Point { x: 12.0, y: 16.0 }, Point { x: 40.0, y: 52.0 }],
+            radius: 14.0,
+            sigma: 8.0,
+        };
+        assert!(blur_brush.is_exportable());
+        let blur_fv = transformed(&blur_brush, FrameTransform::FlipVertical { height: 100.0 });
+        assert_eq!(transformed(&blur_fv, FrameTransform::FlipVertical { height: 100.0 }), blur_brush);
 
         let cropped = transformed(&rect, FrameTransform::Crop { dx: -5.0, dy: -10.0 });
         if let Annotation::Rect { x, y, width, height, .. } = cropped {

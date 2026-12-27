@@ -1462,7 +1462,9 @@ fn is_pixel_effect(op: &Annotation) -> bool {
     matches!(
         op,
         Annotation::Mosaic { .. }
+            | Annotation::MosaicBrush { .. }
             | Annotation::Blur { .. }
+            | Annotation::BlurBrush { .. }
             | Annotation::Magnifier { .. }
             | Annotation::Erase { .. }
     )
@@ -1492,17 +1494,13 @@ fn pixel_bake_plan_ex(
 
 fn render_committed_bake_rgba(source: &Frame, committed_ops: &[Annotation]) -> Vec<u8> {
     let mut rgba = source.rgba.clone();
-    for op in committed_ops {
-        if op.is_exportable() {
-            let _ = crate::annotate::raster::apply_annotation(
-                &mut rgba,
-                source.width,
-                source.height,
-                source.scale,
-                op,
-            );
-        }
-    }
+    let _ = crate::annotate::raster::apply_annotations(
+        &mut rgba,
+        source.width,
+        source.height,
+        source.scale,
+        committed_ops,
+    );
     rgba
 }
 
@@ -1647,6 +1645,24 @@ pub(crate) fn annotation_dirty_rect(
             let (min_x, min_y, max_x, max_y) = polyline_bounds(points)?;
             let thickness = crate::annotate::raster::resolve_stroke(scale, *stroke_width);
             let pad = f64::from(thickness) * 0.5 + 4.0;
+            PixelDirtyRect::from_bounds(min_x, min_y, max_x, max_y, pad, frame_w, frame_h)
+        }
+        Annotation::MosaicBrush {
+            points,
+            radius,
+            block,
+        } => {
+            let (min_x, min_y, max_x, max_y) = polyline_bounds(points)?;
+            let pad = radius.abs() + f64::from((*block).max(2)) + 4.0;
+            PixelDirtyRect::from_bounds(min_x, min_y, max_x, max_y, pad, frame_w, frame_h)
+        }
+        Annotation::BlurBrush {
+            points,
+            radius,
+            sigma,
+        } => {
+            let (min_x, min_y, max_x, max_y) = polyline_bounds(points)?;
+            let pad = radius.abs() + sigma.clamp(0.5, 64.0) + 4.0;
             PixelDirtyRect::from_bounds(min_x, min_y, max_x, max_y, pad, frame_w, frame_h)
         }
         Annotation::Number { x, y, size, .. } => {
@@ -1869,6 +1885,12 @@ fn inverse_transform(forward: FrameTransform, width: u32, height: u32) -> FrameT
             width: f64::from(width),
         },
         FrameTransform::RotateCcw { .. } => FrameTransform::RotateCw {
+            height: f64::from(height),
+        },
+        FrameTransform::FlipHorizontal { .. } => FrameTransform::FlipHorizontal {
+            width: f64::from(width),
+        },
+        FrameTransform::FlipVertical { .. } => FrameTransform::FlipVertical {
             height: f64::from(height),
         },
         FrameTransform::Crop { dx, dy } => FrameTransform::Crop { dx: -dx, dy: -dy },

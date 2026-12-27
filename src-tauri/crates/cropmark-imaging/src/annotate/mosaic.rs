@@ -61,6 +61,72 @@ pub fn pixelate(
     }
 }
 
+/// 沿局部覆盖掩码执行自由路径马赛克（R3）：掩码值为 0 的像素保持原样，
+/// 非零像素按覆盖度与网格对齐的马赛克缓冲混合。
+#[allow(clippy::too_many_arguments)]
+pub fn pixelate_masked(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    bx0: u32,
+    by0: u32,
+    mw: u32,
+    mh: u32,
+    mask: &[u8],
+    block: u32,
+) {
+    if width == 0 || height == 0 || mw == 0 || mh == 0 {
+        return;
+    }
+    let expected = width as usize * height as usize * 4;
+    if rgba.len() < expected || mask.len() < mw as usize * mh as usize {
+        return;
+    }
+    if bx0.saturating_add(mw) > width || by0.saturating_add(mh) > height {
+        return;
+    }
+    let blk = block.max(2);
+    let gx0 = (bx0 / blk) * blk;
+    let gy0 = (by0 / blk) * blk;
+    let gx1 = (bx0 + mw).div_ceil(blk).saturating_mul(blk).min(width);
+    let gy1 = (by0 + mh).div_ceil(blk).saturating_mul(blk).min(height);
+    let gw = gx1.saturating_sub(gx0);
+    let gh = gy1.saturating_sub(gy0);
+    if gw == 0 || gh == 0 {
+        return;
+    }
+    let row_bytes = gw as usize * 4;
+    let mut temp = Vec::with_capacity(row_bytes * gh as usize);
+    for py in gy0..gy1 {
+        let start = ((py * width + gx0) * 4) as usize;
+        temp.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+    pixelate(&mut temp, gw, gh, 0, 0, gw, gh, blk);
+    let ox = (bx0 - gx0) as usize;
+    let oy = (by0 - gy0) as usize;
+    for my in 0..mh as usize {
+        for mx in 0..mw as usize {
+            let cover = mask[my * mw as usize + mx];
+            if cover == 0 {
+                continue;
+            }
+            let si = ((oy + my) * gw as usize + (ox + mx)) * 4;
+            let di = ((by0 as usize + my) * width as usize + (bx0 as usize + mx)) * 4;
+            if cover == 255 {
+                rgba[di..di + 4].copy_from_slice(&temp[si..si + 4]);
+            } else {
+                let a = f32::from(cover) / 255.0;
+                for c in 0..3 {
+                    let s = f32::from(temp[si + c]);
+                    let d = f32::from(rgba[di + c]);
+                    rgba[di + c] = (d * (1.0 - a) + s * a).round() as u8;
+                }
+                rgba[di + 3] = rgba[di + 3].max(temp[si + 3]);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
