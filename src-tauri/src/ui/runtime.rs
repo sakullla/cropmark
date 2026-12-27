@@ -270,6 +270,11 @@ enum PinJob {
         label: String,
         result: Result<Option<PinSaveOutcome>, String>,
     },
+    /// R6: 贴图原地离线 OCR 识别完成结果（不跳转预览窗）。
+    Ocr {
+        label: String,
+        result: Result<crate::ocr::OcrDocument, String>,
+    },
     DroppedFile {
         result: Result<(crate::pin::NativePin, bool), String>,
         physical_scale: Option<f64>,
@@ -284,6 +289,11 @@ enum RecordJob {
         last_dir: Option<String>,
         /// 预览裁剪导出成功后保留原始临时录像供二次裁剪。
         kept_preview: Option<crate::record::RecordingOutput>,
+    },
+    /// R9: 录屏宽屏剪辑窗异步复制为文件结果。
+    CopiedFile {
+        kept_preview: crate::record::RecordingOutput,
+        error: Option<String>,
     },
     Cancelled {
         output: crate::record::RecordingOutput,
@@ -847,10 +857,10 @@ pub fn run(options: NativeOptions) -> Result<(), NativeError> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let dispatcher = Arc::new(MainThreadDispatch::new(proxy.clone()));
-    // R1:单实例闸门先于任何窗口/热键创建。已有实例时转发后直接退出。
+    // R1/R6: 单实例闸门先于任何窗口/热键创建；重复启动默认唤起主中心 Hub。
     let launch_dispatch = dispatcher.clone();
     let handler = crate::single_instance::settings_handler(move || {
-        let _ = launch_dispatch.dispatch(UiCommand::Open(WindowKey::Settings));
+        let _ = launch_dispatch.dispatch(UiCommand::Open(WindowKey::Hub));
     });
     let _primary =
         match crate::single_instance::acquire(crate::single_instance::INSTANCE_ID, handler) {
@@ -948,6 +958,8 @@ struct NativeApp {
     silent_ocr_cancel: Option<Arc<AtomicBool>>,
     silent_ocr_jobs: Arc<Mutex<Vec<SilentOcrJob>>>,
     last_silent_ocr: Option<(crate::capture::buffer::Frame, crate::ocr::OcrDocument)>,
+    /// R1: 持久化保留的 QuickAccess 卡片队列（截屏隐藏销毁浮窗时仅释放纹理，不丢弃卡片队列）。
+    quick_access_queue: Option<super::quick_access::QuickAccessView>,
     /// R6: 历史库空闲低优先级后台 OCR 索引器状态（遇截屏/录屏/前台 OCR 立即让路取消）。
     history_ocr_indexer: HistoryOcrIndexerState,
     history_ocr_steps: Arc<Mutex<Vec<HistoryOcrStep>>>,
@@ -1036,6 +1048,8 @@ impl NativeApp {
                 wake_event_loop(&update_proxy);
             }
         }));
+        // R5: 启动即同步离线 OCR 引擎偏好设置（默认 Auto 优先启用平台本地加速）。
+        crate::ocr::sync_backend_preference(super::ocr::runtime(), settings.ocr.backend);
         Self {
             hotkeys: hotkeys::NativeHotkeys::new(move |id| {
                 let _ = hotkey_proxy.send_event(NativeEvent::Hotkey(id));
@@ -1062,6 +1076,7 @@ impl NativeApp {
             silent_ocr_cancel: None,
             silent_ocr_jobs: Arc::new(Mutex::new(Vec::new())),
             last_silent_ocr: None,
+            quick_access_queue: None,
             history_ocr_indexer: HistoryOcrIndexerState::default(),
             history_ocr_steps: Arc::new(Mutex::new(Vec::new())),
             history_pending_deadline: None,
@@ -1637,11 +1652,24 @@ impl NativeApp {
     }
 
     fn apply_hotkeys(&mut self) {
-        let errors = self.hotkeys.apply(&self.settings.hotkeys);
-        // 注册失败进入设置窗口/主中心（OS 占用/权限），不再只写日志。
-        let hotkeys = self.settings.hotkeys.clone();
+        // R11: 允许尝试接管系统截图热键并在失败时回滚先前可用绑定，回写实际生效快照。
+        let outcome = self.hotkeys.apply_with_rollback(&self.settings.hotkeys);
+        if outcome.effective != self.settings.hotkeys {
+            self.settings.hotkeys = outcome.effective.clone();
+            if let Some(context) = crate::context::get() {
+                context.replace_settings(self.settings.clone());
+                let _ = crate::settings::save_to_path(
+                    &context.paths.settings_file(),
+                    &self.settings,
+                );
+            }
+            for view in self.views.values_mut() {
+                view.sync(&self.settings);
+            }
+        }
+        let hotkeys = outcome.effective;
         if let Some(view) = self.settings_view_mut() {
-            view.set_hotkey_errors(hotkeys, errors);
+            view.set_hotkey_errors(hotkeys, outcome.errors);
         }
         self.redraw_settings_host();
     }
@@ -2008,6 +2036,16 @@ impl NativeApp {
             }
             self.sync_hub_pins();
             self.refresh_history_summary_async();
+        } else if key == WindowKey::QuickAccess {
+            // R1: 恢复截屏隐藏前持久化的卡片队列（仅释放了纹理），实现连续截屏多张堆叠。
+            let restored = self.quick_access_queue.take();
+            self.views.entry(key).or_insert_with(|| match restored {
+                Some(mut qa) => {
+                    qa.sync(self.settings.quick_access);
+                    WindowView::QuickAccess(qa)
+                }
+                None => WindowView::new(key, &self.settings),
+            });
         } else {
             self.views
                 .entry(key)
@@ -2055,6 +2093,9 @@ impl NativeApp {
             self.sync_record_view(key);
             let desired_height = self.record_control_desired_height();
             place_record_control(&window, desired_height);
+        }
+        if key == WindowKey::RecordPreview {
+            self.sync_record_preview_view(key);
         }
         if key == WindowKey::RecordOverlay {
             window_effects::set_content_protected(&window, true);
@@ -2167,7 +2208,7 @@ impl NativeApp {
         }
     }
 
-    /// 同步主中心「活跃贴图」管理面板摘要。
+    /// 同步主中心「活跃贴图」管理面板摘要（R6: 为每张贴图附带小尺寸缩略图预览）。
     fn sync_hub_pins(&mut self) {
         let pins = crate::pin::native_pins();
         let summaries: Vec<super::hub::HubPinSummary> = pins
@@ -2175,13 +2216,35 @@ impl NativeApp {
             .map(|pin| {
                 let key = WindowKey::from_label(pin.label());
                 let hidden = key.is_some_and(|k| self.hidden_pins.contains(&k))
-                    || (self.pins_user_hidden && key.is_some_and(|k| !self.capture_hidden_pins.contains(&k)));
+                    || (self.pins_user_hidden
+                        && key.is_some_and(|k| !self.capture_hidden_pins.contains(&k)));
                 let zoom_percent = (pin.state.window_width
                     / pin.state.logical_width.max(f64::EPSILON)
                     * 100.0)
                     .round()
                     .clamp(1.0, 999.0) as u32;
                 let opacity_percent = (pin.state.opacity * 100.0).round().clamp(1.0, 100.0) as u32;
+                let thumb = crate::pin::native_frame(&pin.state.label).ok().map(|frame| {
+                    let (tw, th) =
+                        crate::capture::buffer::fit_display(frame.width, frame.height, 88);
+                    let resized = if (tw, th) == (frame.width, frame.height) {
+                        frame
+                    } else {
+                        crate::capture::buffer::resize_rgba(&frame, tw, th).unwrap_or(frame)
+                    };
+                    let revision = (u64::from(resized.width) << 32)
+                        ^ (u64::from(resized.height) << 16)
+                        ^ u64::from(pin.state.rotation)
+                        ^ ((pin.state.flip_h as u64) << 10)
+                        ^ ((pin.state.flip_v as u64) << 11)
+                        ^ (resized.rgba.first().copied().unwrap_or(0) as u64);
+                    super::hub::HubPinThumb {
+                        width: resized.width,
+                        height: resized.height,
+                        revision,
+                        rgba: Arc::new(resized.rgba),
+                    }
+                });
                 super::hub::HubPinSummary {
                     label: pin.state.label,
                     width: pin.state.logical_width.round().max(1.0) as u32,
@@ -2194,6 +2257,7 @@ impl NativeApp {
                     hidden,
                     group_number: pin.state.group_number,
                     grouped: pin.state.grouped,
+                    thumb,
                 }
             })
             .collect();
@@ -2751,14 +2815,14 @@ impl NativeApp {
         }
         if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay) {
             self.disarm_record_escape();
-            if key == WindowKey::RecordControl
-                && !session::recording_active(&crate::capture::CaptureHost)
-            {
-                self.record_export_cancel.store(true, Ordering::SeqCst);
-                crate::ui::record::clear_parked_preview();
-            }
             if self.sync_tray_recording_state() && key == WindowKey::RecordOverlay {
                 self.request_redraw(WindowKey::RecordControl);
+            }
+        }
+        if key == WindowKey::RecordPreview {
+            self.record_export_cancel.store(true, Ordering::SeqCst);
+            if !session::recording_active(&crate::capture::CaptureHost) {
+                crate::ui::record::clear_parked_preview();
             }
         }
         #[cfg(target_os = "macos")]
@@ -2774,7 +2838,18 @@ impl NativeApp {
         if let Some(renderer) = self.renderers.remove(&key) {
             self.window_modifiers.remove(&renderer.window().id());
         }
-        self.views.remove(&key);
+        let removed_view = self.views.remove(&key);
+        // R1: QuickAccess 销毁窗口（如截屏隐藏）时仅释放 GPU 纹理，将非空卡片队列持久化保留在 NativeApp。
+        if key == WindowKey::QuickAccess {
+            if let Some(WindowView::QuickAccess(mut qa)) = removed_view {
+                if !qa.is_empty() {
+                    qa.release_textures();
+                    self.quick_access_queue = Some(qa);
+                } else {
+                    self.quick_access_queue = None;
+                }
+            }
+        }
         self.window_keys.retain(|window_id, value| {
             if *value == key {
                 self.window_modifiers.remove(window_id);
@@ -2847,9 +2922,19 @@ impl NativeApp {
                 }
             }
         }
+        let desired_h = view.desired_window_height();
         // 控制窗首次拿到状态即视为可交互；核心据此开始自动滚动宽限计时。
         if view.take_ready_signal() {
             crate::capture::scroll::scroll_control_ready();
+        }
+        if let Some(renderer) = self.renderers.get(&key) {
+            let scale = renderer.window().scale_factor().max(f64::EPSILON);
+            let cur = renderer.window().inner_size().to_logical::<f64>(scale);
+            if (cur.height - f64::from(desired_h)).abs() > 2.0 {
+                let _ = renderer
+                    .window()
+                    .request_inner_size(LogicalSize::new(cur.width.max(320.0), f64::from(desired_h)));
+            }
         }
     }
 
@@ -2949,6 +3034,24 @@ impl NativeApp {
         }
     }
 
+    fn sync_record_preview_view(&mut self, key: WindowKey) {
+        let pending = crate::ui::record::pending_views(&crate::record::pending_recordings());
+        let parked = crate::ui::record::parked_preview();
+        let export_progress = self.record_saving.then(|| {
+            self.record_export_progress.load(Ordering::Relaxed) as f32 / 1000.0
+        });
+        let Some(view) = self.views.get_mut(&key).and_then(WindowView::record_preview) else {
+            return;
+        };
+        view.set_exporting_progress(export_progress);
+        view.set_pending(pending);
+        if let Some(output) = parked {
+            view.set_preview(crate::ui::record::preview_info(&output));
+        } else {
+            view.clear_preview();
+        }
+    }
+
     /// worker 到达 Finished/Failed 时没有任何回调；控制条轮询负责收尾。
     /// Finished 带产物 → 暂存为预览、提示自动停止或中断；Failed → 取出
     /// 会话、显示错误并允许关闭。临时文件由预览丢弃/保存链路处理。
@@ -2986,7 +3089,7 @@ impl NativeApp {
                             tone,
                         );
                     }
-                    crate::ui::record::park_preview(output);
+                    crate::host::present_recording_preview(output);
                 }
                 Err(error) => self.record_note(error.user_message(), true),
             },
@@ -3051,6 +3154,14 @@ impl NativeApp {
     }
 
     fn record_note(&mut self, text: impl Into<String>, is_error: bool) {
+        let text = text.into();
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::RecordPreview)
+            .and_then(WindowView::record_preview)
+        {
+            view.note(text.clone(), is_error);
+        }
         if let Some(view) = self
             .views
             .get_mut(&WindowKey::RecordControl)
@@ -3058,10 +3169,18 @@ impl NativeApp {
         {
             view.note(text, is_error);
         }
+        self.request_redraw(WindowKey::RecordPreview);
         self.request_redraw(WindowKey::RecordControl);
     }
 
     fn record_clear_notice(&mut self) {
+        if let Some(view) = self
+            .views
+            .get_mut(&WindowKey::RecordPreview)
+            .and_then(WindowView::record_preview)
+        {
+            view.clear_notice();
+        }
         if let Some(view) = self
             .views
             .get_mut(&WindowKey::RecordControl)
@@ -3069,6 +3188,7 @@ impl NativeApp {
         {
             view.clear_notice();
         }
+        self.request_redraw(WindowKey::RecordPreview);
         self.request_redraw(WindowKey::RecordControl);
     }
 
@@ -3098,6 +3218,10 @@ impl NativeApp {
                     crate::capture::scroll::set_auto_scroll_enabled(enabled);
                     Ok(())
                 }
+                ScrollCommand::SetAutoScrollSpeed(speed) => {
+                    crate::capture::scroll::set_auto_scroll_speed(speed);
+                    Ok(())
+                }
                 ScrollCommand::SetAutoFinish(enabled) => {
                     crate::capture::scroll::set_auto_finish_enabled(enabled);
                     Ok(())
@@ -3117,6 +3241,7 @@ impl NativeApp {
                         | ScrollCommand::Resume
                         | ScrollCommand::StartDrag
                         | ScrollCommand::SetAutoScroll(_)
+                        | ScrollCommand::SetAutoScrollSpeed(_)
                         | ScrollCommand::SetAutoFinish(_) => "scroll.action.start_failed",
                         ScrollCommand::Undo => "scroll.action.undo_failed",
                         ScrollCommand::Finish
@@ -3209,25 +3334,19 @@ impl NativeApp {
                 }
                 RecordCommand::CancelExport => {
                     self.record_export_cancel.store(true, Ordering::SeqCst);
+                    self.request_redraw(WindowKey::RecordPreview);
                     self.request_redraw(WindowKey::RecordControl);
                 }
                 RecordCommand::SavePreview => {
                     if self.record_saving {
                         continue;
                     }
-                    let export_opts = self
-                        .views
-                        .get(&WindowKey::RecordControl)
-                        .and_then(|view| match view {
-                            WindowView::Record(record) => record.preview_export_options(),
-                            _ => None,
-                        });
+                    let export_opts = self.current_record_export_options();
                     if let Some(output) = crate::ui::record::take_parked_preview() {
                         self.save_record_output(output, false, export_opts);
                     } else if let Some(recording) =
                         crate::capture::session::take_recording_session(&crate::capture::CaptureHost)
                     {
-                        // 自动停止后状态已是 Finished：stop() 立即取回产物。
                         match recording.stop() {
                             Ok(output) => self.save_record_output(output, false, export_opts),
                             Err(error) => self.record_note(error.user_message(), true),
@@ -3237,11 +3356,40 @@ impl NativeApp {
                     }
                     self.sync_tray_recording_state();
                 }
+                RecordCommand::QuickSavePreview => {
+                    if self.record_saving {
+                        continue;
+                    }
+                    let export_opts = self.current_record_export_options();
+                    if let Some(output) = crate::ui::record::take_parked_preview() {
+                        self.quick_save_record_output(output, export_opts);
+                    } else {
+                        self.record_note(i18n::t("error.record.not_running"), true);
+                    }
+                }
+                RecordCommand::CopyPreviewFile => {
+                    if self.record_saving {
+                        continue;
+                    }
+                    let export_opts = self.current_record_export_options();
+                    if let Some(output) = crate::ui::record::take_parked_preview() {
+                        self.copy_record_output_file(output, export_opts);
+                    } else {
+                        self.record_note(i18n::t("error.record.not_running"), true);
+                    }
+                }
+                RecordCommand::DragOutPreview => {
+                    if self.record_saving {
+                        continue;
+                    }
+                    let export_opts = self.current_record_export_options();
+                    if let Some(output) = crate::ui::record::parked_preview() {
+                        self.drag_out_record_output(event_loop, output, export_opts);
+                    }
+                }
                 RecordCommand::DiscardPreview => {
                     self.record_export_cancel.store(true, Ordering::SeqCst);
                     let parked = crate::ui::record::take_parked_preview().or_else(|| {
-                        // 自动停止刚完成、控制条还没轮询到预览时，丢弃也要能
-                        // 取到会话里的产物并删除临时文件。
                         crate::capture::session::take_recording_session(
                             &crate::capture::CaptureHost,
                         )
@@ -3249,6 +3397,14 @@ impl NativeApp {
                     });
                     if let Some(output) = parked {
                         crate::record::discard_recording(&output);
+                    }
+                    if let Some(view) = self
+                        .views
+                        .get_mut(&WindowKey::RecordPreview)
+                        .and_then(WindowView::record_preview)
+                    {
+                        view.clear_preview();
+                        view.clear_notice();
                     }
                     if let Some(view) = self
                         .views
@@ -3464,8 +3620,269 @@ impl NativeApp {
         self.request_redraw(WindowKey::RecordOverlay);
     }
 
-    /// 异步原生保存对话框与流式裁剪重编码导出（R6/R7）：
-    /// - 预览导出走 `export_trimmed_recording`，支持取消并保留原始临时录像供二次裁剪；
+    fn current_record_export_options(&self) -> Option<crate::record::RecordExportOptions> {
+        self.views
+            .get(&WindowKey::RecordPreview)
+            .and_then(|view| match view {
+                WindowView::RecordPreview(preview) => preview.preview_export_options(),
+                _ => None,
+            })
+            .or_else(|| {
+                self.views
+                    .get(&WindowKey::RecordControl)
+                    .and_then(|view| match view {
+                        WindowView::Record(record) => record.preview_export_options(),
+                        _ => None,
+                    })
+            })
+    }
+
+    /// R9: 录屏宽屏剪辑窗一键快存（按保存目录、文件名模板与跨格式选项静默落盘）。
+    fn quick_save_record_output(
+        &mut self,
+        output: crate::record::RecordingOutput,
+        export_opts: Option<crate::record::RecordExportOptions>,
+    ) {
+        let export = self.settings.export.clone();
+        let dir = match crate::export::resolve_quick_save_dir(&export) {
+            Ok(dir) => dir,
+            Err(message) => {
+                crate::ui::record::park_preview(output);
+                self.record_note(message, true);
+                return;
+            }
+        };
+        let opts = export_opts.unwrap_or_else(|| {
+            crate::record::RecordExportOptions::untrimmed(output.duration_ms, export.quality)
+        });
+        let target_format = opts.resolved_format(output.format);
+        let (out_w, out_h) = opts
+            .scale
+            .scaled_dimensions(output.width, output.height, target_format);
+        let meta = crate::export::ExportSourceMeta::default().with_dimensions(out_w, out_h);
+        let relative = crate::export::suggested_relative_path(
+            Some(&dir),
+            &export,
+            Some(crate::hotkeys::CaptureMode::Recording),
+            crate::export::FileNaming::Preview,
+            Some(&meta),
+            target_format.extension(),
+        );
+        let candidate = crate::filename_template::safe_join_relative(&dir, &relative)
+            .unwrap_or_else(|| {
+                dir.join(crate::export::default_capture_file_name(
+                    target_format.extension(),
+                ))
+            });
+        if let Some(parent) = candidate.parent() {
+            if parent != dir {
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    crate::ui::record::park_preview(output);
+                    self.record_note(error.to_string(), true);
+                    return;
+                }
+            }
+        }
+        let target = crate::filename_template::unique_path(&candidate);
+        self.record_saving = true;
+        self.record_export_cancel.store(false, Ordering::SeqCst);
+        self.record_export_progress.store(0, Ordering::Relaxed);
+        let jobs = Arc::clone(&self.record_jobs);
+        let cancel = Arc::clone(&self.record_export_cancel);
+        let progress_slot = Arc::clone(&self.record_export_progress);
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let progress_proxy = proxy.clone();
+            let outcome = crate::host::spawn_blocking(move || {
+                match crate::record::export_trimmed_recording(
+                    &output,
+                    &target,
+                    opts,
+                    &cancel,
+                    |p| {
+                        let scaled = (p.clamp(0.0, 1.0) * 1000.0).round() as u32;
+                        progress_slot.store(scaled, Ordering::Relaxed);
+                        wake_event_loop(&progress_proxy);
+                    },
+                ) {
+                    Ok(_) => {
+                        let name = target
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("cropmark")
+                            .to_owned();
+                        Ok(RecordJob::Saved {
+                            name,
+                            path: target,
+                            last_dir: None,
+                            kept_preview: Some(output),
+                        })
+                    }
+                    Err(crate::record::RecordExportError::Cancelled) => Ok(RecordJob::Cancelled {
+                        output,
+                        retry: false,
+                    }),
+                    Err(crate::record::RecordExportError::Failed(message)) => {
+                        Err((output, message))
+                    }
+                }
+            })
+            .await;
+            let job = match outcome {
+                Ok(Ok(job)) => job,
+                Ok(Err((output, message))) => RecordJob::Failed {
+                    output,
+                    message,
+                    retry: false,
+                },
+                Err(()) => RecordJob::Failed {
+                    output: crate::record::RecordingOutput {
+                        format: crate::record::RecordFormat::Mp4,
+                        temp_path: std::path::PathBuf::new(),
+                        width: 0,
+                        height: 0,
+                        frame_count: 0,
+                        duration_ms: 0,
+                        fps: 0,
+                        auto_stopped: false,
+                        interrupted: None,
+                    },
+                    message: i18n::t("error.capture.export"),
+                    retry: false,
+                },
+            };
+            if let Ok(mut guard) = jobs.lock() {
+                guard.push(job);
+            }
+            wake_event_loop(&proxy);
+        });
+    }
+
+    /// R9: 录屏宽屏剪辑窗复制为文件至系统剪贴板（按需裁剪/跨格式转码至临时文件）。
+    fn copy_record_output_file(
+        &mut self,
+        output: crate::record::RecordingOutput,
+        export_opts: Option<crate::record::RecordExportOptions>,
+    ) {
+        let default_quality = self.settings.export.quality;
+        let opts = export_opts.unwrap_or_else(|| {
+            crate::record::RecordExportOptions::untrimmed(output.duration_ms, default_quality)
+        });
+        let target_format = opts.resolved_format(output.format);
+        self.record_saving = true;
+        self.record_export_cancel.store(false, Ordering::SeqCst);
+        self.record_export_progress.store(0, Ordering::Relaxed);
+        let jobs = Arc::clone(&self.record_jobs);
+        let cancel = Arc::clone(&self.record_export_cancel);
+        let progress_slot = Arc::clone(&self.record_export_progress);
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let progress_proxy = proxy.clone();
+            let outcome = crate::host::spawn_blocking(move || {
+                let target = if opts.needs_reencode_for(output.format, output.duration_ms) {
+                    let temp = std::env::temp_dir().join(crate::export::default_capture_file_name(
+                        target_format.extension(),
+                    ));
+                    match crate::record::export_trimmed_recording(
+                        &output,
+                        &temp,
+                        opts,
+                        &cancel,
+                        |p| {
+                            let scaled = (p.clamp(0.0, 1.0) * 1000.0).round() as u32;
+                            progress_slot.store(scaled, Ordering::Relaxed);
+                            wake_event_loop(&progress_proxy);
+                        },
+                    ) {
+                        Ok(_) => temp,
+                        Err(crate::record::RecordExportError::Cancelled) => {
+                            return RecordJob::Cancelled {
+                                output,
+                                retry: false,
+                            };
+                        }
+                        Err(crate::record::RecordExportError::Failed(message)) => {
+                            return RecordJob::CopiedFile {
+                                kept_preview: output,
+                                error: Some(message),
+                            };
+                        }
+                    }
+                } else {
+                    output.temp_path.clone()
+                };
+                let error = crate::clipboard::copy_file(&target)
+                    .err()
+                    .map(|err| err.user_message());
+                RecordJob::CopiedFile {
+                    kept_preview: output,
+                    error,
+                }
+            })
+            .await;
+            let job = match outcome {
+                Ok(job) => job,
+                Err(()) => RecordJob::Failed {
+                    output: crate::record::RecordingOutput {
+                        format: crate::record::RecordFormat::Mp4,
+                        temp_path: std::path::PathBuf::new(),
+                        width: 0,
+                        height: 0,
+                        frame_count: 0,
+                        duration_ms: 0,
+                        fps: 0,
+                        auto_stopped: false,
+                        interrupted: None,
+                    },
+                    message: i18n::t("error.capture.export"),
+                    retry: false,
+                },
+            };
+            if let Ok(mut guard) = jobs.lock() {
+                guard.push(job);
+            }
+            wake_event_loop(&proxy);
+        });
+    }
+
+    /// R9: 录屏宽屏剪辑窗原生文件拖出（DragOut）。
+    fn drag_out_record_output(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        output: crate::record::RecordingOutput,
+        export_opts: Option<crate::record::RecordExportOptions>,
+    ) {
+        let default_quality = self.settings.export.quality;
+        let opts = export_opts.unwrap_or_else(|| {
+            crate::record::RecordExportOptions::untrimmed(output.duration_ms, default_quality)
+        });
+        let target_format = opts.resolved_format(output.format);
+        let path = if opts.needs_reencode_for(output.format, output.duration_ms) {
+            let temp = std::env::temp_dir().join(crate::export::default_capture_file_name(
+                target_format.extension(),
+            ));
+            let cancel = AtomicBool::new(false);
+            match crate::record::export_trimmed_recording(&output, &temp, opts, &cancel, |_| {}) {
+                Ok(_) => temp,
+                Err(crate::record::RecordExportError::Cancelled) => return,
+                Err(crate::record::RecordExportError::Failed(message)) => {
+                    self.record_note(message, true);
+                    return;
+                }
+            }
+        } else {
+            output.temp_path
+        };
+        let source_key = if self.renderers.contains_key(&WindowKey::RecordPreview) {
+            WindowKey::RecordPreview
+        } else {
+            WindowKey::RecordControl
+        };
+        self.run_native_drag_out(event_loop, source_key, path);
+    }
+
+    /// 异步原生保存对话框与流式裁剪重编码导出（R6/R7/R9）：
+    /// - 预览导出走 `export_trimmed_recording`，支持 MP4 跨格式导出 GIF/WebP 与取消并保留原始临时录像；
     /// - 失败待保存重试走 `move_output_atomic`。
     fn save_record_output(
         &mut self,
@@ -3476,9 +3893,16 @@ impl NativeApp {
         self.record_saving = true;
         self.record_export_cancel.store(false, Ordering::SeqCst);
         self.record_export_progress.store(0, Ordering::Relaxed);
+        let target_format = if retry {
+            output.format
+        } else {
+            export_opts
+                .map(|o| o.resolved_format(output.format))
+                .unwrap_or(output.format)
+        };
         let filter_label = i18n::t("dialog.recordings_filter");
         let title = i18n::t("dialog.save_recording_title");
-        let default_name = crate::export::default_capture_file_name(output.format.extension());
+        let default_name = crate::export::default_capture_file_name(target_format.extension());
         let initial_dir = self
             .settings
             .export
@@ -3491,7 +3915,7 @@ impl NativeApp {
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
             let mut dialog = rfd::AsyncFileDialog::new()
-                .add_filter(filter_label, &[output.format.extension()])
+                .add_filter(filter_label, &[target_format.extension()])
                 .set_file_name(default_name)
                 .set_title(title);
             if let Some(directory) = initial_dir {
@@ -3503,7 +3927,8 @@ impl NativeApp {
                     let chosen = file.path().to_path_buf();
                     let progress_proxy = proxy.clone();
                     let outcome = crate::host::spawn_blocking(move || {
-                        let target = crate::record::resolve_recording_target(chosen, output.format);
+                        let target =
+                            crate::record::resolve_recording_target(chosen, target_format);
                         if retry {
                             match crate::record::move_output_atomic(&output, &target) {
                                 Ok(()) => {
@@ -3613,7 +4038,8 @@ impl NativeApp {
             return;
         }
         let control_open =
-            self.manager.status(WindowKey::RecordControl) == Some(WindowStatus::Created);
+            self.manager.status(WindowKey::RecordControl) == Some(WindowStatus::Created)
+                || self.manager.status(WindowKey::RecordPreview) == Some(WindowStatus::Created);
         for job in jobs {
             self.record_saving = false;
             self.record_export_progress.store(0, Ordering::Relaxed);
@@ -3643,10 +4069,17 @@ impl NativeApp {
                                 false,
                             );
                         } else {
-                            // 导出期间用户已关闭预览控制条，彻底清理临时录像避免落盘泄漏。
+                            // 导出期间用户已关闭预览窗，彻底清理临时录像避免落盘泄漏。
                             crate::record::discard_recording(&output);
                         }
                     } else {
+                        if let Some(view) = self
+                            .views
+                            .get_mut(&WindowKey::RecordPreview)
+                            .and_then(WindowView::record_preview)
+                        {
+                            view.clear_preview();
+                        }
                         if let Some(view) = self
                             .views
                             .get_mut(&WindowKey::RecordControl)
@@ -3655,6 +4088,32 @@ impl NativeApp {
                             view.clear_preview();
                         }
                         self.close_record_if_idle(event_loop);
+                    }
+                }
+                RecordJob::CopiedFile {
+                    kept_preview,
+                    error,
+                } => {
+                    if control_open {
+                        crate::ui::record::park_preview(kept_preview);
+                    } else {
+                        crate::record::discard_recording(&kept_preview);
+                    }
+                    match error {
+                        None => {
+                            crate::capture::ui::show_toast_key(
+                                &crate::capture::CaptureHost,
+                                "toast.copied_file",
+                            );
+                            if control_open {
+                                self.record_note(i18n::t("toast.copied_file"), false);
+                            }
+                        }
+                        Some(message) => {
+                            if control_open {
+                                self.record_note(message, true);
+                            }
+                        }
                     }
                 }
                 RecordJob::Cancelled { output, retry } => {
@@ -3687,6 +4146,7 @@ impl NativeApp {
             }
         }
         if control_open {
+            self.request_redraw(WindowKey::RecordPreview);
             self.request_redraw(WindowKey::RecordControl);
         }
     }
@@ -3711,6 +4171,7 @@ impl NativeApp {
         self.sync_tray_recording_state();
         self.close_window(event_loop, WindowKey::RecordOverlay);
         self.close_window(event_loop, WindowKey::RecordControl);
+        self.close_window(event_loop, WindowKey::RecordPreview);
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop, key: WindowKey) {
@@ -3720,6 +4181,7 @@ impl NativeApp {
         match key {
             WindowKey::Scroll => self.sync_scroll_view(key),
             WindowKey::RecordControl => self.sync_record_view(key),
+            WindowKey::RecordPreview => self.sync_record_preview_view(key),
             WindowKey::RecordOverlay => self.sync_record_border(key),
             _ => {}
         }
@@ -3812,7 +4274,7 @@ impl NativeApp {
                     }
                 }
                 ViewRequest::Record(commands) => match key {
-                    WindowKey::RecordControl => {
+                    WindowKey::RecordControl | WindowKey::RecordPreview => {
                         self.handle_record_commands(event_loop, commands);
                     }
                     WindowKey::RecordOverlay => {
@@ -4296,6 +4758,19 @@ impl NativeApp {
             PinCommand::Ocr => {
                 self.begin_pin_ocr(label);
             }
+            PinCommand::CopyOcrText(text) => match crate::clipboard::copy_text(&text) {
+                Ok(()) => {
+                    self.pin_note(label, i18n::t("toast.copied"), false);
+                    self.show_pin_toast(i18n::t("toast.copied"), super::toast::ToastTone::Success);
+                }
+                Err(_) => {
+                    self.pin_note(label, i18n::t("toast.copy_failed"), true);
+                    self.show_pin_toast(
+                        i18n::t("toast.copy_failed"),
+                        super::toast::ToastTone::Danger,
+                    );
+                }
+            },
             PinCommand::ToggleColorPicker => {
                 if let Some(key) = WindowKey::from_label(label) {
                     if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
@@ -4486,6 +4961,23 @@ impl NativeApp {
                 if let Some(key) = WindowKey::from_label(label) {
                     self.close_pin_window(event_loop, key);
                 }
+                return true;
+            }
+            PinCommand::CloseGroup => {
+                let closed = crate::pin::native_close_pin_group(label);
+                for closed_label in closed {
+                    if self.pin_menu_target.as_deref() == Some(closed_label.as_str()) {
+                        self.close_window(event_loop, WindowKey::PinMenu);
+                    }
+                    if let Some(closed_key) = WindowKey::from_label(&closed_label) {
+                        self.destroy_window(event_loop, closed_key);
+                    }
+                }
+                if crate::pin::native_pin_count() == 0 {
+                    self.pins_user_hidden = false;
+                }
+                self.refresh_all_pin_views();
+                self.refresh_tray_click_through();
                 return true;
             }
         }
@@ -4755,13 +5247,24 @@ impl NativeApp {
             }
         };
         let mode = session::current_capture_mode(&crate::capture::CaptureHost);
+        let source_meta = session::current_source_meta(&crate::capture::CaptureHost);
         let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
             let result = match crate::host::spawn_blocking(move || {
                 let composited = super::preview::composite_overlays(&frame, &overlays);
                 let rendered = crate::export::annotated_frame(composited, &annotations)?;
-                let outcome = crate::export::quick_save_frame(rendered, &export, mode, true)?;
+                let meta = crate::export::ExportSourceMeta::from_frame(&rendered).with_source(
+                    source_meta.as_ref().and_then(|m| m.app_name.clone()),
+                    source_meta.as_ref().and_then(|m| m.title.clone()),
+                );
+                let outcome = crate::export::quick_save_frame_with_meta(
+                    rendered,
+                    &export,
+                    mode,
+                    Some(&meta),
+                    true,
+                )?;
                 session::mark_preview_file_written_for_generation(
                     &crate::capture::CaptureHost,
                     generation,
@@ -4851,6 +5354,7 @@ impl NativeApp {
             }
         };
         let capture_mode = session::current_capture_mode(&crate::capture::CaptureHost);
+        let source_meta = session::current_source_meta(&crate::capture::CaptureHost);
         let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
@@ -4864,8 +5368,12 @@ impl NativeApp {
             } else {
                 (frame.width, frame.height)
             };
-            let dialog_meta =
-                crate::export::ExportSourceMeta::default().with_dimensions(out_w, out_h);
+            let dialog_meta = crate::export::ExportSourceMeta::default()
+                .with_source(
+                    source_meta.as_ref().and_then(|m| m.app_name.clone()),
+                    source_meta.as_ref().and_then(|m| m.title.clone()),
+                )
+                .with_dimensions(out_w, out_h);
             let (dialog_dir, dialog_name) = crate::export::suggested_dialog_target(
                 &export,
                 capture_mode,
@@ -6008,7 +6516,7 @@ impl NativeApp {
         }
     }
 
-    /// 贴图异步保存（R4/R5）：遵循全局导出设置（默认目录、格式、质量与文件名模板），
+    /// 贴图异步保存（R4/R5/R10）：遵循全局导出设置（默认目录、格式、质量、1× 逻辑缩放与文件名模板含相对子目录），
     /// 使用 `rfd::AsyncFileDialog` + `spawn_blocking` 编码写盘，不阻塞 UI 交互。
     fn start_pin_save(&mut self, label: &str) {
         let frame = match crate::pin::native_frame(label) {
@@ -6024,20 +6532,23 @@ impl NativeApp {
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
             let fallback = export.last_format;
-            let default_name = if export.use_filename_template {
-                crate::export::suggested_file_name(
-                    &export,
-                    None,
-                    crate::export::FileNaming::Preview,
-                    fallback.extension(),
+            let (out_w, out_h) = if export.export_1x && frame.scale.is_finite() && frame.scale > 1.0
+            {
+                (
+                    ((f64::from(frame.width) / frame.scale).round() as u32).max(1),
+                    ((f64::from(frame.height) / frame.scale).round() as u32).max(1),
                 )
             } else {
-                format!(
-                    "Cropmark_pin_{}.{}",
-                    crate::filename_template::local_stamp(),
-                    fallback.extension()
-                )
+                (frame.width, frame.height)
             };
+            let meta = crate::export::ExportSourceMeta::default().with_dimensions(out_w, out_h);
+            let (dialog_dir, default_name) = crate::export::suggested_dialog_target(
+                &export,
+                None,
+                crate::export::FileNaming::Pin,
+                Some(&meta),
+                fallback.extension(),
+            );
             let mut dialog = rfd::AsyncFileDialog::new()
                 .add_filter(
                     i18n::t("dialog.images_filter"),
@@ -6045,15 +6556,16 @@ impl NativeApp {
                 )
                 .set_file_name(default_name)
                 .set_title(i18n::t("dialog.save_pin_title"));
-            if let Some(directory) = export.existing_directory() {
+            if let Some(directory) = dialog_dir {
                 dialog = dialog.set_directory(directory);
             }
             let result = if let Some(file) = dialog.save_file().await {
                 let target = file.path().to_path_buf();
                 let quality = export.quality.value();
                 match crate::host::spawn_blocking(move || {
+                    let output = crate::export::prepare_export_frame(frame, &export, false)?;
                     let (resolved, format) = crate::export::resolve_target(target, fallback);
-                    crate::export::write_export(&resolved, &frame, format, quality)?;
+                    crate::export::write_export(&resolved, &output, format, quality)?;
                     let name = resolved
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
@@ -6134,6 +6646,17 @@ impl NativeApp {
                         self.show_pin_toast(error, super::toast::ToastTone::Danger);
                     }
                 },
+                PinJob::Ocr { label, result } => {
+                    if let Some(key) = WindowKey::from_label(&label) {
+                        if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
+                            match result {
+                                Ok(doc) => view.apply_ocr_result(doc),
+                                Err(error) => view.fail_ocr(error),
+                            }
+                        }
+                        self.request_redraw(key);
+                    }
+                }
                 PinJob::DroppedFile {
                     result,
                     physical_scale,
@@ -6171,20 +6694,69 @@ impl NativeApp {
         }
     }
 
-    /// 贴图离线 OCR（R4）：提取当前贴图变换后帧，保留原贴图并直接打开离线 OCR 检视器。
+    /// 贴图原地离线 OCR（R6）：在贴图窗口表面直接异步识别并叠加可选文字框，不跳预览窗；
+    /// 再次触发或按 Esc 即退出取字模式恢复正常拖动/缩放。
     fn begin_pin_ocr(&mut self, label: &str) {
+        let Some(key) = WindowKey::from_label(label) else {
+            return;
+        };
+        let already_active = self
+            .views
+            .get_mut(&key)
+            .and_then(WindowView::pin)
+            .is_some_and(|view| view.ocr_active);
+        if already_active {
+            if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
+                view.exit_in_place_ocr();
+            }
+            self.request_redraw(key);
+            return;
+        }
+        let has_cached = self
+            .views
+            .get_mut(&key)
+            .and_then(WindowView::pin)
+            .is_some_and(|view| view.ocr_doc.is_some());
+        if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
+            view.start_in_place_ocr();
+        }
+        self.request_redraw(key);
+        if has_cached {
+            return;
+        }
         let frame = match crate::pin::native_frame(label) {
             Ok(frame) => frame,
             Err(error) => {
-                self.pin_note(label, error, true);
+                if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
+                    view.fail_ocr(error);
+                }
+                self.request_redraw(key);
                 return;
             }
         };
-        if let Err(error) =
-            crate::capture::open_pin_ocr_preview(&crate::capture::CaptureHost, frame)
-        {
-            self.pin_note(label, error.user_message(), true);
-        }
+        let label_owned = label.to_owned();
+        let queue = Arc::clone(&self.pin_jobs);
+        let proxy = self.proxy.clone();
+        crate::host::spawn(async move {
+            let cancel = AtomicBool::new(false);
+            let result = match crate::host::spawn_blocking(move || {
+                super::ocr::recognize_detached_with_progress(&frame, &mut |_| {}, &cancel)
+                    .map_err(|err| err.user_message())
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(()) => Err(crate::ocr::OcrError::Failed.user_message()),
+            };
+            Self::push_pin_job(
+                &queue,
+                &proxy,
+                PinJob::Ocr {
+                    label: label_owned,
+                    result,
+                },
+            );
+        });
     }
 
     /// 小贴图右键/更多唤出独立浮层菜单 `WindowKey::PinMenu`（锚定点击点并钳制到屏幕工作区）。
@@ -6197,9 +6769,10 @@ impl NativeApp {
         let Some(pin) = crate::pin::native_pin(label) else {
             return;
         };
-        let color_picker_active = WindowKey::from_label(label)
+        let (color_picker_active, ocr_active) = WindowKey::from_label(label)
             .and_then(|key| self.views.get_mut(&key).and_then(WindowView::pin))
-            .is_some_and(|view| view.color_picker_active);
+            .map(|view| (view.color_picker_active, view.ocr_active))
+            .unwrap_or((false, false));
         let anchor = (
             pin.position.0 + f64::from(local_pos.x),
             pin.position.1 + f64::from(local_pos.y),
@@ -6249,6 +6822,7 @@ impl NativeApp {
                 options,
                 count,
                 color_picker_active,
+                ocr_active,
                 has_closed,
             );
         }
@@ -7318,9 +7892,13 @@ impl NativeApp {
         let next = next.sanitized();
         let language_changed = next.language != self.settings.language;
         let hotkeys_changed = next.hotkeys != self.settings.hotkeys;
+        let ocr_backend_changed = next.ocr.backend != self.settings.ocr.backend;
         let ocr_index_enabled = next.history.ocr_index_enabled;
         let ocr_index_prev = self.settings.history.ocr_index_enabled;
         self.settings = next;
+        if ocr_backend_changed {
+            crate::ocr::sync_backend_preference(super::ocr::runtime(), self.settings.ocr.backend);
+        }
         if !ocr_index_enabled {
             self.cancel_history_ocr_indexer();
         } else if !ocr_index_prev && ocr_index_enabled {
@@ -7454,7 +8032,7 @@ impl NativeApp {
                 if let Some(key) = self.foremost_product_window() {
                     self.reveal_window(event_loop, key);
                 } else {
-                    let _ = self.open_window(event_loop, WindowKey::Settings);
+                    let _ = self.open_hub(event_loop, HubTab::History);
                 }
             }
             MenuCommand::Quit => event_loop.exit(),
@@ -7489,6 +8067,12 @@ impl NativeApp {
                     == crate::settings::DirectOcrMode::SilentCopy;
                 self.sync_monitors_if_changed(event_loop);
                 crate::capture::dispatch_direct_ocr(self.settings.capture.delay_ms());
+            }
+            MenuCommand::ColorPicker => {
+                self.pending_silent_direct_ocr = false;
+                self.cancel_history_ocr_indexer();
+                self.sync_monitors_if_changed(event_loop);
+                crate::capture::dispatch_color_picker();
             }
             MenuCommand::Fullscreen(choice) => {
                 self.pending_silent_direct_ocr = false;
@@ -7880,7 +8464,44 @@ impl NativeApp {
                     }
                 }
                 QuickAccessCommand::DismissAll => {
+                    if let Some(qa) = self
+                        .views
+                        .get_mut(&WindowKey::QuickAccess)
+                        .and_then(WindowView::quick_access)
+                    {
+                        qa.dismiss_all();
+                    }
+                    self.quick_access_queue = None;
                     self.close_window(event_loop, WindowKey::QuickAccess);
+                }
+                QuickAccessCommand::TogglePin { .. } => {
+                    self.request_redraw(WindowKey::QuickAccess);
+                }
+                QuickAccessCommand::Ocr { id } => {
+                    let Some(frame) = self
+                        .views
+                        .get_mut(&WindowKey::QuickAccess)
+                        .and_then(WindowView::quick_access)
+                        .and_then(|qa| qa.card(id))
+                        .map(|card| card.frame.clone())
+                    else {
+                        continue;
+                    };
+                    if self.settings.capture.direct_ocr_mode
+                        == crate::settings::DirectOcrMode::SilentCopy
+                    {
+                        self.start_silent_direct_ocr(frame);
+                    } else if let Err(error) =
+                        crate::capture::open_pin_ocr_preview(&crate::capture::CaptureHost, frame)
+                    {
+                        self.show_toast_payload(
+                            event_loop,
+                            super::toast::ToastPayload::new(
+                                error.user_message(),
+                                super::toast::ToastTone::Danger,
+                            ),
+                        );
+                    }
                 }
                 QuickAccessCommand::Copy { id } => {
                     let Some(frame) = self
@@ -8334,6 +8955,24 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                     }
                 }
             }
+            if key == WindowKey::RecordPreview
+                && input.state.is_pressed()
+                && !input.repeat
+                && matches!(
+                    &input.logical_key,
+                    winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+                )
+            {
+                let cancelled = self
+                    .views
+                    .get_mut(&WindowKey::RecordPreview)
+                    .and_then(WindowView::record_preview)
+                    .is_some_and(|view| view.cancel_discard_confirm());
+                if cancelled {
+                    self.request_redraw(WindowKey::RecordPreview);
+                    return;
+                }
+            }
             if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay)
                 && input.state.is_pressed()
                 && !input.repeat
@@ -8590,6 +9229,12 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 if key == WindowKey::CaptureDelay {
                     self.disarm_delay_escape();
                 }
+                if key == WindowKey::RecordPreview {
+                    self.record_export_cancel.store(true, Ordering::SeqCst);
+                    if !session::recording_active(&crate::capture::CaptureHost) {
+                        crate::ui::record::clear_parked_preview();
+                    }
+                }
                 if matches!(key, WindowKey::RecordControl | WindowKey::RecordOverlay) {
                     self.disarm_record_escape();
                     if self.sync_tray_recording_state() && key == WindowKey::RecordOverlay {
@@ -8712,10 +9357,7 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                     }
                     HotkeyTarget::ExitClickThrough => MenuCommand::ExitClickThrough,
                     HotkeyTarget::OpenHub => MenuCommand::OpenHub,
-                    HotkeyTarget::ColorPicker => MenuCommand::Capture {
-                        mode: crate::hotkeys::CaptureMode::Region,
-                        delay: crate::system::menu::DelayChoice::Once(0),
-                    },
+                    HotkeyTarget::ColorPicker => MenuCommand::ColorPicker,
                 };
                 self.handle_menu_command(event_loop, command);
             }

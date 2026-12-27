@@ -768,7 +768,7 @@ pub fn batch_export_entries(
             continue;
         };
         frame.scale = entry.scale;
-        let output = crate::export::compose_output(frame, export)?;
+        let output = crate::export::prepare_export_frame(frame, export, true)?;
         let mode = match entry.mode.as_deref() {
             Some("region") => Some(crate::hotkeys::CaptureMode::Region),
             Some("window") => Some(crate::hotkeys::CaptureMode::Window),
@@ -776,13 +776,22 @@ pub fn batch_export_entries(
             Some("long") => Some(crate::hotkeys::CaptureMode::LongCapture),
             _ => None,
         };
-        let name = crate::export::suggested_file_name(
+        let meta = crate::export::ExportSourceMeta::from_frame(&output);
+        let relative = crate::export::suggested_relative_path(
+            Some(target_dir),
             export,
             mode,
             crate::export::FileNaming::Preview,
+            Some(&meta),
             format.extension(),
         );
-        let candidate = target_dir.join(name);
+        let candidate = crate::filename_template::safe_join_relative(target_dir, &relative)
+            .unwrap_or_else(|| target_dir.join(crate::export::default_capture_file_name(format.extension())));
+        if let Some(parent) = candidate.parent() {
+            if parent != target_dir {
+                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+        }
         let path = crate::filename_template::unique_path(&candidate);
         crate::export::write_export(&path, &output, format, quality)?;
         exported += 1;
@@ -1207,5 +1216,34 @@ mod tests {
         assert!(!undo_pending_delete(root).unwrap());
         assert!(load_index(root).0.is_empty());
         assert!(!root.join(&entry.file_name).exists());
+    }
+
+    #[test]
+    fn batch_export_entries_honors_export_1x_and_relative_subdir_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let mut retina = solid(80, 60, [40, 120, 220, 255]);
+        retina.scale = 2.0;
+        let entry = record_frame(dir.path(), &retina, 20, 100, Some("region"), None).unwrap();
+
+        let export = crate::settings::ExportSettings {
+            last_format: crate::settings::ExportFormat::Png,
+            export_1x: true,
+            use_filename_template: true,
+            filename_template: "sub/{mode}_{width}x{height}".into(),
+            ..Default::default()
+        };
+        let count = batch_export_entries(
+            dir.path(),
+            std::slice::from_ref(&entry.id),
+            out_dir.path(),
+            &export,
+        )
+        .expect("batch export 1x");
+        assert_eq!(count, 1);
+        let exported = out_dir.path().join("sub").join("region_40x30.png");
+        assert!(exported.is_file());
+        let decoded = decode_png(&fs::read(&exported).unwrap()).unwrap();
+        assert_eq!((decoded.width, decoded.height), (40, 30));
     }
 }

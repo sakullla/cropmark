@@ -382,9 +382,12 @@ pub fn open_recording_hud(region: RecordRegion, monitor: MonitorGeom) {
 }
 
 pub fn present_recording_preview(output: crate::record::RecordingOutput) {
-    // 停止线程不碰窗口：暂存临时成片，UI 线程唤起控制条后按需解码播放。
+    // R9: 停止线程不碰窗口；暂存临时成片并关闭窄控制条/边框，由 UI 线程打开独立宽屏剪辑窗。
     crate::ui::record::park_preview(output);
-    dispatch_ui(UiCommand::Open(WindowKey::RecordControl));
+    crate::ui::record::clear_hud_context();
+    dispatch_ui(UiCommand::Close(WindowKey::RecordOverlay));
+    dispatch_ui(UiCommand::Close(WindowKey::RecordControl));
+    dispatch_ui(UiCommand::Open(WindowKey::RecordPreview));
 }
 
 pub fn reset_recording_hud() {
@@ -441,10 +444,12 @@ pub fn auto_save_capture(frame: Frame, mode: Option<CaptureMode>) {
     if !export.auto_save {
         return;
     }
+    let meta = current_export_source_meta(&frame);
     spawn(async move {
-        let result =
-            spawn_blocking(move || crate::export::quick_save_frame(frame, &export, mode, true))
-                .await;
+        let result = spawn_blocking(move || {
+            crate::export::quick_save_frame_with_meta(frame, &export, mode, Some(&meta), true)
+        })
+        .await;
         match result {
             Ok(Ok(outcome)) => {
                 log::info!("auto_save wrote path={}", outcome.path.display());
@@ -464,6 +469,14 @@ pub fn auto_save_capture(frame: Frame, mode: Option<CaptureMode>) {
     });
 }
 
+fn current_export_source_meta(frame: &Frame) -> crate::export::ExportSourceMeta {
+    let src = crate::capture::session::current_source_meta(&crate::capture::CaptureHost);
+    crate::export::ExportSourceMeta::from_frame(frame).with_source(
+        src.as_ref().and_then(|m| m.app_name.clone()),
+        src.as_ref().and_then(|m| m.title.clone()),
+    )
+}
+
 /// 一键快存静默保留帧：按默认目录/格式/模板自动避重名静默落盘，弹出带「打开目录」动作的 Toast。
 async fn quick_save_quiet_frame() {
     let app = &crate::capture::CaptureHost;
@@ -478,9 +491,12 @@ async fn quick_save_quiet_frame() {
     let export = crate::context::get()
         .map(|context| context.settings().export)
         .unwrap_or_default();
+    let meta = current_export_source_meta(&frame);
     let qa_frame = frame.clone();
-    let result =
-        spawn_blocking(move || crate::export::quick_save_frame(frame, &export, mode, true)).await;
+    let result = spawn_blocking(move || {
+        crate::export::quick_save_frame_with_meta(frame, &export, mode, Some(&meta), true)
+    })
+    .await;
     match result {
         Ok(Ok(outcome)) => {
             crate::capture::session::mark_preview_file_written(app);
@@ -511,19 +527,31 @@ async fn save_quiet_frame() {
         .map(|context| context.settings().export)
         .unwrap_or_default();
     let fallback = export.last_format;
+    let mode = crate::capture::session::current_capture_mode(app);
+    let (out_w, out_h) = if export.export_1x && frame.scale.is_finite() && frame.scale > 1.0 {
+        (
+            ((frame.width as f64 / frame.scale).round() as u32).max(1),
+            ((frame.height as f64 / frame.scale).round() as u32).max(1),
+        )
+    } else {
+        (frame.width, frame.height)
+    };
+    let meta = current_export_source_meta(&frame).with_dimensions(out_w, out_h);
+    let (start_dir, suggested_name) = crate::export::suggested_dialog_target(
+        &export,
+        mode,
+        crate::export::FileNaming::Quiet,
+        Some(&meta),
+        fallback.extension(),
+    );
     let mut dialog = rfd::AsyncFileDialog::new()
         .add_filter(
             crate::i18n::t("dialog.images_filter"),
             &["png", "jpg", "jpeg", "webp"],
         )
-        .set_file_name(crate::export::suggested_file_name(
-            &export,
-            crate::capture::session::current_capture_mode(app),
-            crate::export::FileNaming::Quiet,
-            fallback.extension(),
-        ))
+        .set_file_name(suggested_name)
         .set_title(crate::i18n::t("dialog.save_capture_title"));
-    if let Some(directory) = export.existing_directory() {
+    if let Some(directory) = start_dir {
         dialog = dialog.set_directory(directory);
     }
     let Some(file) = dialog.save_file().await else {
@@ -531,7 +559,6 @@ async fn save_quiet_frame() {
     };
     let target = file.path().to_path_buf();
     let quality = export.quality;
-    let mode = crate::capture::session::current_capture_mode(app);
     let qa_frame = frame.clone();
     let result = spawn_blocking(move || save_quiet_frame_to_path(frame, &export, target)).await;
     match result {
@@ -554,14 +581,14 @@ async fn save_quiet_frame() {
     }
 }
 
-/// 保存动作的可测试核心：美化/编码/解析格式/原子写盘。
+/// 保存动作的可测试核心：1× 逻辑缩放/美化/编码/解析格式/原子写盘（R10）。
 /// 系统「另存为」对话框返回的路径已由用户明确确认，尊重同名覆盖语义不再强制改名。
 pub(crate) fn save_quiet_frame_to_path(
     frame: crate::capture::buffer::Frame,
     export: &crate::settings::ExportSettings,
     target: std::path::PathBuf,
 ) -> Result<(std::path::PathBuf, crate::settings::ExportFormat), String> {
-    let output = crate::export::compose_output(frame, export)?;
+    let output = crate::export::prepare_export_frame(frame, export, true)?;
     let (path, format) = crate::export::resolve_target(target, export.last_format);
     crate::export::write_export(&path, &output, format, export.quality.value())?;
     Ok((path, format))
@@ -637,4 +664,29 @@ pub trait UiHost: Send + Sync {
         self.show_toast(&payload.message);
     }
     fn run_on_ui(&self, task: Box<dyn FnOnce() + Send>);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_quiet_frame_to_path_honors_export_1x_downscale() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = Frame {
+            width: 80,
+            height: 60,
+            rgba: vec![120; 80 * 60 * 4],
+            scale: 2.0,
+        };
+        let export = crate::settings::ExportSettings {
+            export_1x: true,
+            ..Default::default()
+        };
+        let target = dir.path().join("quiet.png");
+        let (path, fmt) = save_quiet_frame_to_path(frame, &export, target).expect("quiet save 1x");
+        assert_eq!(fmt, crate::settings::ExportFormat::Png);
+        let decoded = crate::capture::buffer::decode_png(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((decoded.width, decoded.height), (40, 30));
+    }
 }

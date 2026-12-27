@@ -115,3 +115,88 @@ fn video_decode_seek_trim_async_drop_and_error_contract() {
         Err(VideoError::Unsupported(_))
     ));
 }
+
+#[test]
+fn animated_webp_diff_frames_roundtrip_without_ghosting_and_cross_format_options() {
+    // R9: 构造局部移动色块序列（旧位置恢复背景色，新位置绘制亮色），验证
+    // AnimatedWebpWriter 的偶数对齐差分 ANMF 经 image-webp 0.2.4 完整解码往返零残影。
+    const W: u32 = 160;
+    const H: u32 = 120;
+    let bg = [24u8, 32, 48, 255];
+    let fg = [235u8, 60, 40, 255];
+    let make_frame = |box_x: u32, box_y: u32| -> Frame {
+        let mut rgba = bg.repeat((W * H) as usize);
+        for y in box_y..(box_y + 18).min(H) {
+            for x in box_x..(box_x + 18).min(W) {
+                let idx = (y * W + x) as usize * 4;
+                rgba[idx..idx + 4].copy_from_slice(&fg);
+            }
+        }
+        Frame {
+            width: W,
+            height: H,
+            rgba,
+            scale: 1.0,
+        }
+    };
+
+    let boxes = [(11u32, 13u32), (53, 27), (97, 61), (19, 81)];
+    let config = RecordConfig {
+        format: RecordFormat::Webp,
+        fps: 10,
+        quality: 90,
+        max_duration_ms: 2_000,
+        ..RecordConfig::default()
+    };
+    let mut encoder = open(&config, RecordRegion::new(0, 0, W, H)).expect("open webp encoder");
+    let path = encoder.temp_path().to_path_buf();
+    for (idx, &(bx, by)) in boxes.iter().enumerate() {
+        encoder
+            .push(&make_frame(bx, by), idx as u64 * 100)
+            .expect("push diff webp frame");
+    }
+    encoder.finish(400).expect("finish diff webp");
+
+    let mut clip = VideoClip::open(&path).expect("decode animated webp via image-webp");
+    assert_eq!(clip.format(), VideoFormat::Webp);
+    assert_eq!(clip.frame_count(), boxes.len());
+
+    let pixel_at = |frame: &Frame, x: u32, y: u32| -> [u8; 3] {
+        let idx = (y * frame.width + x) as usize * 4;
+        [frame.rgba[idx], frame.rgba[idx + 1], frame.rgba[idx + 2]]
+    };
+
+    for (idx, &(bx, by)) in boxes.iter().enumerate() {
+        let decoded = clip.frame(idx).expect("decoded diff frame");
+        let inside = pixel_at(&decoded, bx + 9, by + 9);
+        assert!(
+            inside[0] > 170 && inside[2] < 110,
+            "frame {idx}: expected bright red box at ({bx},{by}), got {inside:?}"
+        );
+        // 核对前一帧色块所在区域已完全恢复背景色，绝无差分残影。
+        if idx > 0 {
+            let (prev_x, prev_y) = boxes[idx - 1];
+            let cleared = pixel_at(&decoded, prev_x + 9, prev_y + 9);
+            assert!(
+                cleared[0] < 80 && cleared[2] < 110,
+                "frame {idx}: ghosting detected at previous box ({prev_x},{prev_y}), got {cleared:?}"
+            );
+        }
+    }
+    drop(clip);
+    let _ = std::fs::remove_file(&path);
+
+    // 验证 MP4 VideoView 跨格式目标选择会同步到 RecordExportOptions。
+    let mp4_path = encode_clip(RecordFormat::Mp4);
+    let mut view = VideoView::open(&mp4_path, "MP4").expect("open mp4 view");
+    assert_eq!(view.target_format(), RecordFormat::Mp4);
+    assert_eq!(view.export_options().target_format, None);
+    view.set_target_format(Some(RecordFormat::Gif));
+    assert_eq!(view.target_format(), RecordFormat::Gif);
+    assert_eq!(view.export_options().target_format, Some(RecordFormat::Gif));
+    view.set_target_format(Some(RecordFormat::Webp));
+    assert_eq!(view.target_format(), RecordFormat::Webp);
+    assert_eq!(view.export_options().target_format, Some(RecordFormat::Webp));
+    drop(view);
+    let _ = std::fs::remove_file(&mp4_path);
+}

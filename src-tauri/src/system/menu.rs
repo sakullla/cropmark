@@ -91,6 +91,8 @@ pub enum MenuCommand {
     Fullscreen(FullscreenMenuChoice),
     LastRegion,
     DirectOcr,
+    /// R6: 独立屏幕取色（放大镜取色并复制后退出）。
+    ColorPicker,
     RecordingStart,
     RecordingStop,
     OpenHub,
@@ -458,7 +460,10 @@ pub fn tray_menu(state: &MenuState) -> Vec<MenuNode> {
     if state.has_closed_pins {
         items.push(item(
             RESTORE_CLOSED_PIN_ID,
-            i18n::t("tray.restore_closed_pin"),
+            hotkeys::menu_item_title(
+                &i18n::t("tray.restore_closed_pin"),
+                hotkeys.restore_closed_pin(),
+            ),
             true,
         ));
     }
@@ -479,13 +484,20 @@ pub fn tray_menu(state: &MenuState) -> Vec<MenuNode> {
     if state.click_through {
         items.push(item(
             EXIT_CLICK_THROUGH_ID,
-            i18n::t("tray.exit_click_through"),
+            hotkeys::menu_item_title(
+                &i18n::t("tray.exit_click_through"),
+                hotkeys.exit_click_through(),
+            ),
             true,
         ));
     }
 
     items.push(separator());
-    items.push(item(OPEN_HUB_ID, i18n::t("tray.open_hub"), true));
+    items.push(item(
+        OPEN_HUB_ID,
+        hotkeys::menu_item_title(&i18n::t("tray.open_hub"), hotkeys.open_hub()),
+        true,
+    ));
     items.push(item("history", i18n::t("tray.history"), true));
     items.push(item("settings", i18n::t("tray.settings"), true));
     items.push(item(CHECK_UPDATES_ID, i18n::t("updates.tray_check"), true));

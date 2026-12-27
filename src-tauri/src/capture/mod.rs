@@ -23,14 +23,14 @@ pub mod scroll {
 
     #[allow(unused_imports)]
     pub use cropmark_capture::scroll::{
-        auto_finish_enabled, auto_scroll_enabled, auto_scroll_fallback_notice,
+        auto_finish_enabled, auto_scroll_enabled, auto_scroll_fallback_notice, auto_scroll_speed,
         auto_scroll_supported, cancel_scroll_capture, finish_scroll_capture,
         finish_scroll_capture_with, get_scroll_preview, get_scroll_preview_if_newer,
         get_scroll_status, pause_scroll_capture, resume_scroll_capture, scroll_control_ready,
-        scroll_session_started, set_auto_finish_enabled, set_auto_scroll_enabled, set_scroll_axis,
-        start_scroll_capture, stitch_cap_height, stitch_cap_width, undo_scroll_segment,
-        CaptureAxis, ControlPlacement, ScrollFinishAction, ScrollHost, ScrollPreviewThumbnail,
-        ScrollStatus, WINDOW,
+        scroll_session_started, set_auto_finish_enabled, set_auto_scroll_enabled,
+        set_auto_scroll_speed, set_scroll_axis, start_scroll_capture, stitch_cap_height,
+        stitch_cap_width, undo_scroll_segment, AutoScrollSpeed, CaptureAxis, ControlPlacement,
+        ScrollFinishAction, ScrollHost, ScrollPreviewThumbnail, ScrollStatus, WINDOW,
     };
 
     use super::buffer::Frame;
@@ -120,6 +120,10 @@ pub mod scroll {
 
         fn show_toast_key_params(&self, key: &str, params: &[(&str, &str)]) {
             super::ui::show_toast_key_params(&CaptureHost, key, params);
+        }
+
+        fn control_window_protected(&self) -> bool {
+            crate::platform::window_effects::content_protection_supported()
         }
     }
 
@@ -249,6 +253,13 @@ pub fn dispatch_direct_ocr(delay_ms: u64) {
     crate::host::finish_pin_edit();
     scroll::interrupt(&CaptureHost);
     session::begin_direct_ocr(&CaptureHost, delay_ms);
+}
+
+/// R6: 独立屏幕取色调度入口（直接进入放大镜取色态，点击/按 C 复制色值后自动退出）。
+pub fn dispatch_color_picker() {
+    crate::host::finish_pin_edit();
+    scroll::interrupt(&CaptureHost);
+    session::begin_color_picker(&CaptureHost);
 }
 
 /// R3 托盘录屏入口:受录屏开关门控(关闭时不产生任何行为);延时与热键/

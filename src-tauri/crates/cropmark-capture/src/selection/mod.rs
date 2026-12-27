@@ -645,6 +645,8 @@ pub struct FeatureFlags {
     pub allow_window_switch: bool,
     /// R1/R2/R4:窗口截图默认阴影开关（初始由用户设置注入，运行中可按 `S` 切换）。
     pub window_shadow: bool,
+    /// R6: 独立屏幕取色模式（启动即激活放大镜取色态，左键点击或按 C 直接复制色值）。
+    pub start_eyedropper: bool,
 }
 
 impl Default for FeatureFlags {
@@ -675,6 +677,7 @@ impl Default for FeatureFlags {
             workspace_bar: false,
             allow_window_switch: true,
             window_shadow: true,
+            start_eyedropper: false,
         }
     }
 }
@@ -1485,7 +1488,7 @@ impl SelectionEngine {
             ruler_active: false,
             ruler_line: None,
             ruler_dragging: false,
-            eyedropper_active: false,
+            eyedropper_active: flags.start_eyedropper,
         }
     }
 
@@ -5628,5 +5631,19 @@ mod tests {
             engine.selection(),
             Some(PhysicalRect { x: 200, y: 120, width: 300, height: 200 })
         );
+
+        // R6: 独立屏幕取色模式（start_eyedropper = true）启动即处于取色态，左键点击即发出 CopyColor。
+        let mut picker = SelectionEngine::new(
+            400,
+            300,
+            FeatureFlags {
+                start_eyedropper: true,
+                ..FeatureFlags::default()
+            },
+        );
+        assert!(picker.eyedropper_active());
+        picker.handle_event(InputEvent::PointerMove { x: 120, y: 90 });
+        let click_outcome = picker.handle_event(InputEvent::LeftDown { x: 120, y: 90 });
+        assert_eq!(click_outcome, EngineOutcome::Action(SelectionAction::CopyColor));
     }
 }

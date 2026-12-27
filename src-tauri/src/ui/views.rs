@@ -15,7 +15,9 @@ use super::pin::{self as pin_view, PinCommand, PinMenuOutcome, PinMenuView, PinO
 use super::preview::{self as preview_view, PreviewCommand, PreviewOutcome, PreviewView};
 use super::quick_access::{QuickAccessCommand, QuickAccessOutcome, QuickAccessView};
 use super::record::border::{self as record_border, BorderView};
-use super::record::{self as record_view, RecordCommand, RecordOutcome, RecordView};
+use super::record::{
+    self as record_view, RecordCommand, RecordOutcome, RecordPreviewView, RecordView,
+};
 use super::scroll::{self as scroll_view, ScrollCommand, ScrollOutcome, ScrollView};
 use super::settings::{self, SettingsCommand, SettingsOutcome, SettingsView};
 use super::toast::{ToastOutcome, ToastView};
@@ -63,6 +65,7 @@ pub enum WindowView {
     Preview(PreviewView),
     Scroll(ScrollView),
     Record(RecordView),
+    RecordPreview(RecordPreviewView),
     RecordBorder(BorderView),
 }
 
@@ -96,6 +99,7 @@ impl WindowView {
             WindowKey::Preview => Self::Preview(PreviewView::new(settings)),
             WindowKey::Scroll => Self::Scroll(ScrollView::new()),
             WindowKey::RecordControl => Self::Record(RecordView::new(settings.recording)),
+            WindowKey::RecordPreview => Self::RecordPreview(RecordPreviewView::new()),
             WindowKey::RecordOverlay => Self::RecordBorder(BorderView::new()),
         }
     }
@@ -118,7 +122,7 @@ impl WindowView {
             Self::Preview(view) => view.sync(settings),
             Self::Record(view) => view.set_settings(settings.recording),
             Self::QuickAccess(view) => view.sync(settings.quick_access),
-            Self::Scroll(_) | Self::RecordBorder(_) => {}
+            Self::Scroll(_) | Self::RecordPreview(_) | Self::RecordBorder(_) => {}
             // 提示窗口的文案每帧从 i18n 解析，不需要快照；主题由 egui 上下文提供。
             Self::Toast(_) | Self::Delay(_) | Self::Error(_) => {}
         }
@@ -139,6 +143,7 @@ impl WindowView {
             Self::Preview(view) => view.take_dirty(),
             Self::Scroll(view) => view.take_dirty(),
             Self::Record(view) => view.take_dirty(),
+            Self::RecordPreview(view) => view.take_dirty(),
             Self::RecordBorder(view) => view.take_dirty(),
         }
     }
@@ -225,6 +230,13 @@ impl WindowView {
     pub fn record(&mut self) -> Option<&mut RecordView> {
         match self {
             Self::Record(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn record_preview(&mut self) -> Option<&mut RecordPreviewView> {
+        match self {
+            Self::RecordPreview(view) => Some(view),
             _ => None,
         }
     }
@@ -344,6 +356,17 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
                 RecordOutcome::None => None,
                 RecordOutcome::Commands(commands) => Some(ViewRequest::Record(commands)),
                 RecordOutcome::Close => Some(ViewRequest::Close(WindowKey::RecordControl)),
+            }
+        }
+        WindowView::RecordPreview(view) => {
+            match egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(root, |ui| record_view::record_preview_ui(ui, view))
+                .inner
+            {
+                RecordOutcome::None => None,
+                RecordOutcome::Commands(commands) => Some(ViewRequest::Record(commands)),
+                RecordOutcome::Close => Some(ViewRequest::Close(WindowKey::RecordPreview)),
             }
         }
         WindowView::RecordBorder(view) => egui::CentralPanel::default()

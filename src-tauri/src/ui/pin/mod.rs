@@ -71,6 +71,8 @@ pub enum PinCommand {
     Save,
     QuickSave,
     Ocr,
+    /// R6: 贴图原地 OCR 划词/点击复制文本（不跳预览窗）。
+    CopyOcrText(String),
     ToggleColorPicker,
     CopyColor(String),
     ToggleThumbnail,
@@ -107,7 +109,10 @@ pub enum PinCommand {
     Resize {
         size: Vec2,
     },
+    /// R6: 单张关闭默认（Esc / 双击 / 菜单「关闭贴图」）。
     Close,
+    /// R6: 显式「关闭整组」菜单项（仅在已编组贴图上展示）。
+    CloseGroup,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -171,6 +176,13 @@ pub struct PinView {
     pub color_picker_active: bool,
     pub color_format: ColorFormat,
     pub last_picked_color: Option<String>,
+    /// R6: 贴图原地离线 OCR 划词模式（不跳预览窗）。
+    pub ocr_active: bool,
+    pub ocr_loading: bool,
+    pub ocr_doc: Option<crate::ocr::OcrDocument>,
+    ocr_drag_start: Option<Pos2>,
+    ocr_drag_current: Option<Pos2>,
+    ocr_selected_indices: Vec<usize>,
     pub notice: Option<PinNotice>,
     pub focused: Option<Id>,
     texture: Option<egui::TextureHandle>,
@@ -202,6 +214,12 @@ impl PinView {
             color_picker_active: false,
             color_format: ColorFormat::Hex,
             last_picked_color: None,
+            ocr_active: false,
+            ocr_loading: false,
+            ocr_doc: None,
+            ocr_drag_start: None,
+            ocr_drag_current: None,
+            ocr_selected_indices: Vec::new(),
             notice: None,
             focused: None,
             texture: None,
@@ -282,6 +300,10 @@ impl PinView {
         self.state = state;
         if self.state.collapsed {
             self.color_picker_active = false;
+            self.ocr_active = false;
+            self.ocr_loading = false;
+            self.ocr_drag_start = None;
+            self.ocr_drag_current = None;
             self.menu_open = false;
             self.resizing_handle = false;
         }
@@ -319,10 +341,61 @@ impl PinView {
         } else {
             self.color_picker_active = !self.color_picker_active;
             if self.color_picker_active {
+                self.ocr_active = false;
+                self.ocr_drag_start = None;
+                self.ocr_drag_current = None;
                 self.menu_open = false;
                 self.resizing_handle = false;
             }
         }
+        self.dirty = true;
+    }
+
+    /// R6: 进入贴图原地离线 OCR 取字态（正在识别中或复用已缓存结果）。
+    pub fn start_in_place_ocr(&mut self) {
+        if self.state.collapsed {
+            return;
+        }
+        self.color_picker_active = false;
+        self.menu_open = false;
+        self.resizing_handle = false;
+        self.ocr_active = true;
+        self.ocr_loading = self.ocr_doc.is_none();
+        self.ocr_drag_start = None;
+        self.ocr_drag_current = None;
+        self.ocr_selected_indices.clear();
+        self.dirty = true;
+    }
+
+    /// R6: 写入后台离线 OCR 识别结果（空结果给出明确提示并退出取字态）。
+    pub fn apply_ocr_result(&mut self, doc: crate::ocr::OcrDocument) {
+        self.ocr_loading = false;
+        if doc.spans.is_empty() {
+            self.ocr_doc = None;
+            self.ocr_active = false;
+            self.note(i18n::t("pin.ocr.empty"), false);
+        } else {
+            self.ocr_doc = Some(doc);
+        }
+        self.dirty = true;
+    }
+
+    /// R6: 后台离线 OCR 失败时回退至正常贴图态并提示原因。
+    pub fn fail_ocr(&mut self, message: impl Into<String>) {
+        self.ocr_loading = false;
+        self.ocr_active = false;
+        self.ocr_drag_start = None;
+        self.ocr_drag_current = None;
+        self.note(message, true);
+    }
+
+    /// R6: 退出贴图原地取字态，恢复正常拖动、缩放与双击行为。
+    pub fn exit_in_place_ocr(&mut self) {
+        self.ocr_active = false;
+        self.ocr_loading = false;
+        self.ocr_drag_start = None;
+        self.ocr_drag_current = None;
+        self.ocr_selected_indices.clear();
         self.dirty = true;
     }
 
@@ -333,10 +406,17 @@ impl PinView {
         self.dirty = true;
     }
 
-    /// 换图：下一次绘制时上传为纹理并保留像素副本供贴图取色采样。
+    /// 换图：下一次绘制时上传为纹理并保留像素副本供贴图取色与原地 OCR 采样；
+    /// 内容变换后清空旧 OCR 坐标缓存避免错位。
     pub fn set_frame(&mut self, frame: CaptureFrame) {
         self.source_frame = Some(frame.clone());
         self.pending_frame = Some(frame);
+        self.ocr_doc = None;
+        self.ocr_active = false;
+        self.ocr_loading = false;
+        self.ocr_drag_start = None;
+        self.ocr_drag_current = None;
+        self.ocr_selected_indices.clear();
         self.dirty = true;
     }
 
@@ -446,6 +526,7 @@ pub struct PinMenuView {
     pub options: PinOptions,
     pub pin_count: usize,
     pub color_picker_active: bool,
+    pub ocr_active: bool,
     pub has_closed_pins: bool,
     drag_out: DragOutState,
     requested_size: Option<Vec2>,
@@ -482,6 +563,7 @@ impl PinMenuView {
             options,
             pin_count: 0,
             color_picker_active: false,
+            ocr_active: false,
             has_closed_pins: false,
             drag_out: DragOutState::default(),
             requested_size: None,
@@ -489,6 +571,7 @@ impl PinMenuView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         &mut self,
         target_label: String,
@@ -496,6 +579,7 @@ impl PinMenuView {
         options: PinOptions,
         pin_count: usize,
         color_picker_active: bool,
+        ocr_active: bool,
         has_closed_pins: bool,
     ) {
         self.target_label = target_label;
@@ -503,6 +587,7 @@ impl PinMenuView {
         self.options = options;
         self.pin_count = pin_count;
         self.color_picker_active = color_picker_active;
+        self.ocr_active = ocr_active;
         self.has_closed_pins = has_closed_pins;
         self.drag_out = DragOutState::default();
         self.requested_size = None;
@@ -562,6 +647,7 @@ struct MenuContext<'a> {
     state: &'a PinState,
     pin_count: usize,
     color_picker_active: bool,
+    ocr_active: bool,
     has_closed_pins: bool,
     is_default_zoom: bool,
     effective_nearest: bool,
@@ -575,6 +661,7 @@ impl<'a> MenuContext<'a> {
             state: &view.state,
             pin_count: view.pin_count,
             color_picker_active: view.color_picker_active,
+            ocr_active: view.ocr_active,
             has_closed_pins: view.has_closed_pins,
             is_default_zoom: view.is_default_zoom(),
             effective_nearest: view.effective_nearest(),
@@ -588,6 +675,7 @@ impl<'a> MenuContext<'a> {
             state: &view.state,
             pin_count: view.pin_count,
             color_picker_active: view.color_picker_active,
+            ocr_active: view.ocr_active,
             has_closed_pins: view.has_closed_pins,
             is_default_zoom: view.is_default_zoom(),
             effective_nearest: view.effective_nearest(),
@@ -707,6 +795,13 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
     if !view.state.collapsed && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::C)) {
         view.toggle_color_picker();
     }
+    if !view.state.collapsed && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::T)) {
+        if view.ocr_active {
+            view.exit_in_place_ocr();
+        } else {
+            commands.push(PinCommand::Ocr);
+        }
+    }
     if view.color_picker_active
         && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F))
     {
@@ -804,6 +899,8 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
             view.menu_open = false;
             view.drag_out = DragOutState::default();
             view.dirty = true;
+        } else if view.ocr_active {
+            view.exit_in_place_ocr();
         } else if view.color_picker_active {
             view.color_picker_active = false;
             view.dirty = true;
@@ -821,9 +918,11 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
             let palette = Palette::from_ui(ui);
             let rect = ui.max_rect();
             // 右下角缩放手柄：无边框窗口在 macOS 上没有系统缩放手势，这里
-            // 提供一个跨平台一致的拖拽入口（缩略图折叠态、锁定态与取色态禁用）。
-            let handle_enabled =
-                !view.state.collapsed && !view.color_picker_active && !view.state.locked;
+            // 提供一个跨平台一致的拖拽入口（缩略图折叠态、锁定态、取色态与原地取字态禁用）。
+            let handle_enabled = !view.state.collapsed
+                && !view.color_picker_active
+                && !view.ocr_active
+                && !view.state.locked;
             let handle = Rect::from_min_max(
                 Pos2::new(
                     (rect.right() - RESIZE_HANDLE).max(rect.left()),
@@ -874,7 +973,178 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
             }
             let handle_claimed = view.resizing_handle || press_on_handle;
 
-            if view.color_picker_active && !view.state.collapsed {
+            if view.ocr_active && !view.state.collapsed {
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::Text);
+                }
+                let frame_dims = view
+                    .source_frame
+                    .as_ref()
+                    .map(|f| (f.width.max(1) as f64, f.height.max(1) as f64));
+                if let (Some(doc), Some((fw, fh))) = (view.ocr_doc.as_ref(), frame_dims) {
+                    let screen_to_img = |pos: Pos2| -> (f64, f64) {
+                        let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                        let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                        (f64::from(nx) * fw, f64::from(ny) * fh)
+                    };
+                    let img_to_screen = |x: f64, y: f64, w: f64, h: f64| -> Rect {
+                        let min = Pos2::new(
+                            rect.left() + (x / fw) as f32 * rect.width(),
+                            rect.top() + (y / fh) as f32 * rect.height(),
+                        );
+                        let max = Pos2::new(
+                            rect.left() + ((x + w) / fw) as f32 * rect.width(),
+                            rect.top() + ((y + h) / fh) as f32 * rect.height(),
+                        );
+                        Rect::from_min_max(min, max)
+                    };
+
+                    if response.drag_started_by(egui::PointerButton::Primary) {
+                        if let Some(pos) =
+                            ui.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()))
+                        {
+                            view.ocr_drag_start = Some(pos);
+                            view.ocr_drag_current = Some(pos);
+                        }
+                    }
+                    if response.dragged_by(egui::PointerButton::Primary) {
+                        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                            view.ocr_drag_current = Some(pos);
+                        }
+                    }
+
+                    let drag_marquee_indices: Vec<usize> =
+                        if let (Some(a), Some(b)) = (view.ocr_drag_start, view.ocr_drag_current) {
+                            let ia = screen_to_img(a);
+                            let ib = screen_to_img(b);
+                            crate::ocr::hit::hit_rect(
+                                &doc.spans,
+                                crate::ocr::hit::Rect {
+                                    x: ia.0.min(ib.0),
+                                    y: ia.1.min(ib.1),
+                                    width: (ib.0 - ia.0).abs(),
+                                    height: (ib.1 - ia.1).abs(),
+                                },
+                            )
+                        } else {
+                            Vec::new()
+                        };
+
+                    let hovered_idx = pointer_hover
+                        .filter(|pos| rect.contains(*pos))
+                        .and_then(|pos| {
+                            let (ix, iy) = screen_to_img(pos);
+                            crate::ocr::hit::hit_point(&doc.spans, ix, iy)
+                        });
+
+                    for (idx, span) in doc.spans.iter().enumerate() {
+                        let span_rect = img_to_screen(span.x, span.y, span.width, span.height);
+                        let is_selected = drag_marquee_indices.contains(&idx)
+                            || view.ocr_selected_indices.contains(&idx);
+                        let is_hovered = hovered_idx == Some(idx);
+                        let fill = if is_selected {
+                            palette.accent.gamma_multiply(0.38)
+                        } else if is_hovered {
+                            palette.accent.gamma_multiply(0.28)
+                        } else {
+                            palette.accent.gamma_multiply(0.14)
+                        };
+                        let stroke_color = if is_selected || is_hovered {
+                            palette.accent
+                        } else {
+                            palette.accent.gamma_multiply(0.65)
+                        };
+                        ui.painter().rect(
+                            span_rect,
+                            CornerRadius::same(3),
+                            fill,
+                            Stroke::new(1.0, stroke_color),
+                            StrokeKind::Inside,
+                        );
+                    }
+
+                    if let (Some(a), Some(b)) = (view.ocr_drag_start, view.ocr_drag_current) {
+                        let marquee = Rect::from_two_pos(a, b);
+                        ui.painter().rect(
+                            marquee,
+                            CornerRadius::same(2),
+                            palette.accent.gamma_multiply(0.18),
+                            Stroke::new(1.5, palette.accent),
+                            StrokeKind::Inside,
+                        );
+                    }
+
+                    if response.drag_stopped_by(egui::PointerButton::Primary) {
+                        if let (Some(a), Some(b)) =
+                            (view.ocr_drag_start.take(), view.ocr_drag_current.take())
+                        {
+                            let ia = screen_to_img(a);
+                            let ib = screen_to_img(b);
+                            let hits = crate::ocr::hit::hit_rect(
+                                &doc.spans,
+                                crate::ocr::hit::Rect {
+                                    x: ia.0.min(ib.0),
+                                    y: ia.1.min(ib.1),
+                                    width: (ib.0 - ia.0).abs(),
+                                    height: (ib.1 - ia.1).abs(),
+                                },
+                            );
+                            if !hits.is_empty() {
+                                let text = crate::ocr::hit::join_spans(&doc.spans, &hits);
+                                if !text.trim().is_empty() {
+                                    view.ocr_selected_indices = hits;
+                                    commands.push(PinCommand::CopyOcrText(text));
+                                }
+                            }
+                        }
+                    } else if response.clicked() {
+                        view.ocr_drag_start = None;
+                        view.ocr_drag_current = None;
+                        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                            let (ix, iy) = screen_to_img(pos);
+                            if let Some(idx) = crate::ocr::hit::hit_point(&doc.spans, ix, iy) {
+                                let text = doc.spans[idx].text.clone();
+                                if !text.trim().is_empty() {
+                                    view.ocr_selected_indices = vec![idx];
+                                    commands.push(PinCommand::CopyOcrText(text));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 顶部轻量提示胶囊（识别中 / 划词复制提示 + 退出取字按钮）
+                let banner_text = if view.ocr_loading {
+                    i18n::t("pin.ocr.running")
+                } else {
+                    i18n::t("pin.ocr.hint")
+                };
+                egui::Area::new(Id::unique(("pin-ocr-banner", view.state.label.as_str())))
+                    .order(Order::Foreground)
+                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -EDGE_MARGIN))
+                    .show(ui.ctx(), |ui| {
+                        design::floating_island(ui)
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new(banner_text)
+                                            .size(11.5)
+                                            .color(palette.ink),
+                                    );
+                                    if ui
+                                        .small_button(i18n::t("pin.menu.ocr_exit"))
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        view.exit_in_place_ocr();
+                                    }
+                                });
+                            });
+                    });
+            } else if view.color_picker_active && !view.state.collapsed {
                 if response.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                 }
@@ -1556,11 +1826,8 @@ fn toolbar_ui(
                     }
 
                     if max_width >= 84.0 {
-                        let close_tip = i18n::t(if view.state.grouped {
-                            "pin.toolbar.close_group_title"
-                        } else {
-                            "pin.toolbar.close_title"
-                        });
+                        // R6: 工具栏关闭按钮默认仅关闭当前单张贴图，防止误关整组。
+                        let close_tip = i18n::t("pin.toolbar.close_title");
                         let close = design::icon_button_with_tip(
                             ui,
                             "close",
@@ -1722,10 +1989,15 @@ fn output_actions(
         PinCommand::QuickSave,
         commands,
     );
+    let ocr_label = i18n::t(if ctx.ocr_active {
+        "pin.menu.ocr_exit"
+    } else {
+        "pin.menu.ocr"
+    });
     menu_button(
         ui,
-        &i18n::t("pin.menu.ocr"),
-        true,
+        &ocr_label,
+        !ctx.state.collapsed,
         None,
         row_height,
         PinCommand::Ocr,
@@ -2074,20 +2346,27 @@ fn window_actions(
         );
     }
 
-    let close_label = i18n::t(if ctx.state.grouped {
-        "pin.menu.close_group"
-    } else {
-        "pin.menu.close"
-    });
+    // R6: 关闭已编组贴图默认仅关闭当前焦点单张，并额外提供独立的「关闭整组」菜单项。
     menu_button(
         ui,
-        &close_label,
+        &i18n::t("pin.menu.close"),
         true,
         None,
         row_height,
         PinCommand::Close,
         commands,
     );
+    if ctx.state.grouped {
+        menu_button(
+            ui,
+            &i18n::t("pin.menu.close_group"),
+            true,
+            None,
+            row_height,
+            PinCommand::CloseGroup,
+            commands,
+        );
+    }
 }
 
 /// 菜单内「拖出文件」行：视觉与 `design::nav_with_shortcut` 对齐，保留键盘焦点环与
@@ -2227,7 +2506,7 @@ fn menu_button(
                 "Ctrl+Shift+S"
             }),
         ),
-        PinCommand::Ocr => ("ocr", None),
+        PinCommand::Ocr => ("ocr", Some("T")),
         PinCommand::ToggleColorPicker => ("eyedropper", Some("C")),
         PinCommand::ToggleThumbnail => ("crop", None),
         PinCommand::TogglePixelGrid => ("mosaic", Some("G")),
@@ -2244,6 +2523,7 @@ fn menu_button(
         PinCommand::Annotate => ("edit", None),
         PinCommand::ResetZoom => ("magnifier", Some("0")),
         PinCommand::Close => ("close", Some("Esc")),
+        PinCommand::CloseGroup => ("close", None),
         _ => unreachable!("not a menu action"),
     };
     let mut response = ui

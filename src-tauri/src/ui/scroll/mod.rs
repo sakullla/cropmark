@@ -10,7 +10,9 @@ use egui::{CornerRadius, CursorIcon, FontId, Frame, Id, Margin, RichText, Sense,
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::capture::scroll::{self, CaptureAxis, ScrollPreviewThumbnail, ScrollStatus};
+use crate::capture::scroll::{
+    self, AutoScrollSpeed, CaptureAxis, ScrollPreviewThumbnail, ScrollStatus,
+};
 use crate::i18n;
 
 use super::design;
@@ -31,6 +33,7 @@ pub enum ScrollCommand {
     Cancel,
     SetAxis(CaptureAxis),
     SetAutoScroll(bool),
+    SetAutoScrollSpeed(AutoScrollSpeed),
     SetAutoFinish(bool),
     /// 用户拖动长截图控制卡标题区移动窗口位置。
     StartDrag,
@@ -80,9 +83,11 @@ pub struct ScrollView {
     status: Option<ScrollStatus>,
     axis: CaptureAxis,
     auto_scroll: bool,
+    auto_scroll_speed: AutoScrollSpeed,
     auto_scroll_supported: bool,
     auto_scroll_notice: Option<&'static str>,
     auto_finish: bool,
+    preview_expanded: bool,
     notice: Option<ScrollNotice>,
     /// 实时降采样拼接缩略图快照。
     preview: Option<ScrollPreviewThumbnail>,
@@ -100,9 +105,11 @@ impl Default for ScrollView {
             status: None,
             axis: CaptureAxis::Vertical,
             auto_scroll: scroll::auto_scroll_enabled(),
+            auto_scroll_speed: scroll::auto_scroll_speed(),
             auto_scroll_supported: scroll::auto_scroll_supported(),
             auto_scroll_notice: scroll::auto_scroll_fallback_notice(),
             auto_finish: scroll::auto_finish_enabled(),
+            preview_expanded: false,
             notice: None,
             preview: None,
             preview_texture: None,
@@ -131,6 +138,7 @@ impl ScrollView {
         if let Some(status) = status.as_ref() {
             self.axis = status.axis;
             self.auto_scroll = scroll::auto_scroll_enabled();
+            self.auto_scroll_speed = scroll::auto_scroll_speed();
             self.auto_scroll_supported = scroll::auto_scroll_supported();
             self.auto_scroll_notice = scroll::auto_scroll_fallback_notice();
             self.auto_finish = scroll::auto_finish_enabled();
@@ -152,6 +160,34 @@ impl ScrollView {
         if self.auto_scroll != enabled {
             self.auto_scroll = enabled;
             self.dirty = true;
+        }
+    }
+
+    pub fn set_auto_scroll_speed(&mut self, speed: AutoScrollSpeed) {
+        if self.auto_scroll_speed != speed {
+            self.auto_scroll_speed = speed;
+            self.dirty = true;
+        }
+    }
+
+    pub fn auto_scroll_speed(&self) -> AutoScrollSpeed {
+        self.auto_scroll_speed
+    }
+
+    pub fn preview_expanded(&self) -> bool {
+        self.preview_expanded
+    }
+
+    /// 供宿主按实时预览展开状态动态调整控制窗高度（保持清晰尾部视口）。
+    pub fn desired_window_height(&self) -> f32 {
+        if self.preview.is_some() {
+            if self.preview_expanded {
+                396.0
+            } else {
+                308.0
+            }
+        } else {
+            232.0
         }
     }
 
@@ -423,6 +459,38 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                                 view.dirty = true;
                                 commands.push(ScrollCommand::SetAutoScroll(view.auto_scroll));
                             }
+                            if view.auto_scroll_supported {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(view.t("scroll.speed.label"))
+                                        .small()
+                                        .color(palette.muted),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for candidate in AutoScrollSpeed::ALL {
+                                        let selected = view.auto_scroll_speed == candidate;
+                                        let resp = ui
+                                            .add_enabled_ui(!finishing && view.auto_scroll, |ui| {
+                                                design::choice(
+                                                    ui,
+                                                    &view.t(candidate.i18n_key()),
+                                                    selected,
+                                                    None,
+                                                )
+                                            })
+                                            .inner;
+                                        if resp.clicked() && !selected {
+                                            view.auto_scroll_speed = candidate;
+                                            view.dirty = true;
+                                            commands.push(ScrollCommand::SetAutoScrollSpeed(
+                                                candidate,
+                                            ));
+                                        }
+                                    }
+                                });
+                                ui.add_space(2.0);
+                            }
                             let mut auto_finish = view.auto_finish;
                             let finish_resp = ui
                                 .add_enabled(
@@ -586,23 +654,66 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                                 );
                                 view.preview_texture = Some((thumb.revision, handle));
                             }
-                            if let Some((_, handle)) = view.preview_texture.as_ref() {
-                                let max_w = ui.available_width().max(40.0);
-                                let max_h = 72.0_f32;
-                                let aspect = thumb.width as f32 / thumb.height as f32;
-                                let (draw_w, draw_h) = if max_w / max_h > aspect {
-                                    ((max_h * aspect).max(8.0), max_h)
-                                } else {
-                                    (max_w, (max_w / aspect).max(8.0))
-                                };
-                                ui.vertical_centered(|ui| {
-                                    ui.add(
-                                        egui::Image::from_texture(handle)
-                                            .fit_to_exact_size(Vec2::new(draw_w, draw_h))
-                                            .corner_radius(CornerRadius::same(6)),
-                                    )
-                                    .on_hover_text(view.t("scroll.preview.title"));
+                            if let Some(handle) =
+                                view.preview_texture.as_ref().map(|(_, h)| h.clone())
+                            {
+                                // R8: 固定合理宽度的尾部切片视口，彻底告别 72px 压扁细线；支持展开/收起预览高度。
+                                let viewport_h: f32 = if view.preview_expanded { 200.0 } else { 118.0 };
+                                let aspect = (thumb.width as f32 / thumb.height as f32).max(0.05);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(view.t("scroll.preview.title"))
+                                            .small()
+                                            .color(palette.muted),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let toggle_key = if view.preview_expanded {
+                                                "scroll.preview.collapse"
+                                            } else {
+                                                "scroll.preview.expand"
+                                            };
+                                            if ui
+                                                .small_button(view.t(toggle_key))
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                view.preview_expanded = !view.preview_expanded;
+                                                view.dirty = true;
+                                            }
+                                        },
+                                    );
                                 });
+                                if view.axis == CaptureAxis::Horizontal {
+                                    let draw_h = (viewport_h - 8.0).max(56.0);
+                                    let draw_w = (draw_h * aspect).max(64.0);
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt("cropmark-scroll-preview-h")
+                                        .max_height(viewport_h)
+                                        .stick_to_right(true)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Image::from_texture(&handle)
+                                                    .fit_to_exact_size(Vec2::new(draw_w, draw_h))
+                                                    .corner_radius(CornerRadius::same(6)),
+                                            );
+                                        });
+                                } else {
+                                    let draw_w = ui.available_width().max(120.0);
+                                    let draw_h = (draw_w / aspect).max(36.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("cropmark-scroll-preview-v")
+                                        .max_height(viewport_h)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Image::from_texture(&handle)
+                                                    .fit_to_exact_size(Vec2::new(draw_w, draw_h))
+                                                    .corner_radius(CornerRadius::same(6)),
+                                            );
+                                        });
+                                }
                             }
                         }
                     }

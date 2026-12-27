@@ -22,6 +22,7 @@ pub enum WindowKey {
     Guide,
     Scroll,
     RecordControl,
+    RecordPreview,
     RecordOverlay,
     Toast,
     QuickAccess,
@@ -33,7 +34,7 @@ pub enum WindowKey {
 
 impl WindowKey {
     /// 非贴图窗口，按现有入口顺序排列。
-    pub const STANDARD: [Self; 13] = [
+    pub const STANDARD: [Self; 14] = [
         Self::Hub,
         Self::Settings,
         Self::Preview,
@@ -41,6 +42,7 @@ impl WindowKey {
         Self::Guide,
         Self::Scroll,
         Self::RecordControl,
+        Self::RecordPreview,
         Self::RecordOverlay,
         Self::Toast,
         Self::QuickAccess,
@@ -59,6 +61,7 @@ impl WindowKey {
             Self::Guide => Cow::Borrowed("guide"),
             Self::Scroll => Cow::Borrowed("scroll"),
             Self::RecordControl => Cow::Borrowed("record-control"),
+            Self::RecordPreview => Cow::Borrowed("record-preview"),
             Self::RecordOverlay => Cow::Borrowed("record-overlay"),
             Self::Toast => Cow::Borrowed("toast"),
             Self::QuickAccess => Cow::Borrowed("quick-access"),
@@ -79,6 +82,7 @@ impl WindowKey {
             "guide" => Self::Guide,
             "scroll" => Self::Scroll,
             "record-control" => Self::RecordControl,
+            "record-preview" => Self::RecordPreview,
             "record-overlay" => Self::RecordOverlay,
             "toast" => Self::Toast,
             "quick-access" => Self::QuickAccess,
@@ -101,6 +105,7 @@ impl WindowKey {
             Self::History => i18n::t("history.title"),
             Self::Guide => i18n::t("guide.title"),
             Self::Scroll => i18n::t("scroll.title"),
+            Self::RecordPreview => i18n::t("record.preview.window_title"),
             Self::PinMenu => i18n::t("pin.menu_label"),
             Self::Preview
             | Self::RecordControl
@@ -204,6 +209,18 @@ impl WindowKey {
                 always_on_top: true,
                 skip_taskbar: true,
                 focus_on_create: false,
+                visible_on_all_workspaces: false,
+                close_behavior: CloseBehavior::Destroy,
+            },
+            Self::RecordPreview => WindowSpec {
+                initial_size: (880.0, 620.0),
+                min_size: Some((640.0, 440.0)),
+                resizable: true,
+                decorations: true,
+                transparent: false,
+                always_on_top: false,
+                skip_taskbar: false,
+                focus_on_create: true,
                 visible_on_all_workspaces: false,
                 close_behavior: CloseBehavior::Destroy,
             },
@@ -322,7 +339,9 @@ impl WindowKey {
             Self::History => "history",
             Self::Guide => "guide",
             Self::Preview | Self::CaptureDelay | Self::CaptureError => "capture",
-            Self::Scroll | Self::RecordControl | Self::RecordOverlay => "capture",
+            Self::Scroll | Self::RecordControl | Self::RecordPreview | Self::RecordOverlay => {
+                "capture"
+            }
             Self::Toast | Self::QuickAccess | Self::PinMenu | Self::Pin(_) => "alert",
         }
     }

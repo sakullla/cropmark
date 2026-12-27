@@ -5,9 +5,10 @@
 //! 内部按需初始化历史视图并在切离历史页或关窗时及时释放缩略图 GPU 纹理，
 //! 保留系统原生标题栏与明暗标题栏同步。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use egui::{Align, Frame, Key, Layout, RichText, Stroke, Ui, Vec2};
+use egui::{Align, Color32, ColorImage, CornerRadius, Frame, Key, Layout, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
 
 use crate::autostart::AutostartState;
 use crate::i18n;
@@ -65,7 +66,24 @@ impl HubTab {
     }
 }
 
-/// 主中心「活跃贴图」管理面板展示的单张贴图摘要（R5）。
+/// 主中心「活跃贴图」缩略图载荷（按 `(width, height, revision)` 判等，避免每帧对比像素）。
+#[derive(Debug, Clone)]
+pub struct HubPinThumb {
+    pub width: u32,
+    pub height: u32,
+    pub revision: u64,
+    pub rgba: Arc<Vec<u8>>,
+}
+
+impl PartialEq for HubPinThumb {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.revision == other.revision
+    }
+}
+
+impl Eq for HubPinThumb {}
+
+/// 主中心「活跃贴图」管理面板展示的单张贴图摘要（R5/R6）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubPinSummary {
     pub label: String,
@@ -79,6 +97,7 @@ pub struct HubPinSummary {
     pub hidden: bool,
     pub group_number: Option<u32>,
     pub grouped: bool,
+    pub thumb: Option<HubPinThumb>,
 }
 
 /// 主中心「活跃贴图」面板发给运行时的管理动作（R5）。
@@ -117,6 +136,7 @@ pub struct HubView {
     settings_snapshot: StoredSettings,
     history_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     pub active_pins: Vec<HubPinSummary>,
+    pin_textures: HashMap<String, (u64, TextureHandle)>,
     pub has_closed_pins: bool,
     pub pins_panel_open: bool,
     pub hovered_file_drop: bool,
@@ -145,6 +165,7 @@ impl HubView {
             settings_snapshot: settings,
             history_waker: None,
             active_pins: Vec::new(),
+            pin_textures: HashMap::new(),
             has_closed_pins: false,
             pins_panel_open: false,
             hovered_file_drop: false,
@@ -174,6 +195,7 @@ impl HubView {
             settings_snapshot: settings,
             history_waker: None,
             active_pins: Vec::new(),
+            pin_textures: HashMap::new(),
             has_closed_pins: false,
             pins_panel_open: false,
             hovered_file_drop: false,
@@ -199,6 +221,12 @@ impl HubView {
             } else if pins.is_empty() {
                 self.pins_panel_open = false;
             }
+            self.pin_textures.retain(|label, (rev, _)| {
+                pins.iter().any(|p| {
+                    p.label == *label
+                        && p.thumb.as_ref().is_some_and(|t| t.revision == *rev)
+                })
+            });
             self.active_pins = pins;
             self.has_closed_pins = has_closed_pins;
             self.dirty = true;
@@ -566,13 +594,86 @@ fn active_pins_panel_ui(ui: &mut Ui, view: &mut HubView) -> Option<HubPinAction>
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt("hub-active-pins-scroll")
-                    .max_height(156.0)
+                    .max_height(188.0)
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        let ctx = ui.ctx().clone();
                         for pin in &view.active_pins {
+                            // R6: 按版本号懒上传活跃贴图缩略图纹理。
+                            if let Some(thumb) = pin.thumb.as_ref() {
+                                let expected = (thumb.width as usize) * (thumb.height as usize) * 4;
+                                if thumb.width > 0
+                                    && thumb.height > 0
+                                    && thumb.rgba.len() >= expected
+                                    && view
+                                        .pin_textures
+                                        .get(&pin.label)
+                                        .is_none_or(|(rev, _)| *rev != thumb.revision)
+                                {
+                                    let image = ColorImage::from_rgba_unmultiplied(
+                                        [thumb.width as usize, thumb.height as usize],
+                                        &thumb.rgba[..expected],
+                                    );
+                                    let handle = ctx.load_texture(
+                                        format!("hub-pin-thumb-{}-{}", pin.label, thumb.revision),
+                                        image,
+                                        TextureOptions::LINEAR,
+                                    );
+                                    view.pin_textures
+                                        .insert(pin.label.clone(), (thumb.revision, handle));
+                                }
+                            }
+                            let texture = view
+                                .pin_textures
+                                .get(&pin.label)
+                                .map(|(_, handle)| handle.clone());
                             ui.push_id(&pin.label, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                                    let (thumb_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(44.0, 30.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        thumb_rect,
+                                        CornerRadius::same(6),
+                                        palette.card,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        thumb_rect,
+                                        CornerRadius::same(6),
+                                        Stroke::new(1.0, palette.line),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if let Some(tex) = texture {
+                                        let tex_size = tex.resolution_vec2();
+                                        let aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.1);
+                                        let avail_w = (thumb_rect.width() - 4.0).max(1.0);
+                                        let avail_h = (thumb_rect.height() - 4.0).max(1.0);
+                                        let (dw, dh) = if avail_w / avail_h > aspect {
+                                            (avail_h * aspect, avail_h)
+                                        } else {
+                                            (avail_w, avail_w / aspect)
+                                        };
+                                        let img_rect = Rect::from_center_size(
+                                            thumb_rect.center(),
+                                            Vec2::new(dw, dh),
+                                        );
+                                        ui.painter().image(
+                                            tex.id(),
+                                            img_rect,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        design::paint(
+                                            ui,
+                                            "pin",
+                                            thumb_rect.center(),
+                                            Vec2::splat(13.0),
+                                            palette.muted,
+                                        );
+                                    }
                                     let slot_tag = pin
                                         .label
                                         .strip_prefix(crate::pin::PIN_LABEL_PREFIX)

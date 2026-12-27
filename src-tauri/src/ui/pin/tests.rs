@@ -120,3 +120,243 @@ fn pin_and_record_windows_smoke_interactions_and_commands() {
     rec_harness.run();
     assert!(rec_harness.state().1.contains(&RecordCommand::Pause));
 }
+
+#[test]
+fn pin_in_place_ocr_copy_esc_exit_and_grouped_single_vs_group_close() {
+    let mut state = pin_state();
+    state.grouped = true;
+    state.group_size = 3;
+    state.group = Some("g1".into());
+    state.group_number = Some(1);
+
+    let mut view = PinView::new(state, pin_options());
+    view.pin_count = 3;
+    view.set_frame(CaptureFrame {
+        width: 200,
+        height: 120,
+        rgba: vec![240; 200 * 120 * 4],
+        scale: 1.0,
+    });
+    view.open_menu();
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(400.0, 560.0))
+        .with_step_dt(0.05)
+        .with_context_setup(|ctx| ctx.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, st: &mut (PinView, Vec<PinCommand>)| {
+                if let PinOutcome::Commands(cmds) = pin_ui(ui, &mut st.0) {
+                    st.1.extend(cmds);
+                }
+            },
+            (view, Vec::new()),
+        );
+    harness.run();
+    // R6: 编组菜单同时呈现单张关闭与独立「关闭整组」菜单项。
+    assert!(harness.query_by_label(&i18n::t("pin.menu.close")).is_some());
+    assert!(harness.query_by_label(&i18n::t("pin.menu.close_group")).is_some());
+    harness.get_by_label(&i18n::t("pin.menu.close_group")).click();
+    harness.run();
+    assert!(harness.state().1.contains(&PinCommand::CloseGroup));
+
+    // R6: 原地离线 OCR 模式——点击文字框原地复制，按 Esc 退出取字而非关闭贴图。
+    harness.state_mut().1.clear();
+    harness.state_mut().0.start_in_place_ocr();
+    harness.state_mut().0.apply_ocr_result(crate::ocr::OcrDocument {
+        spans: vec![crate::ocr::hit::TextSpan {
+            text: "Cropmark OCR".into(),
+            x: 20.0,
+            y: 20.0,
+            width: 160.0,
+            height: 80.0,
+        }],
+        full_text: "Cropmark OCR".into(),
+    });
+    harness.run();
+    assert!(harness.state().0.ocr_active);
+    let click_pos = Pos2::new(200.0, 280.0);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(click_pos));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run();
+    assert!(harness
+        .state()
+        .1
+        .contains(&PinCommand::CopyOcrText("Cropmark OCR".into())));
+
+    // 按 Esc 先退出原地取字模式，不触发 PinCommand::Close。
+    harness.state_mut().1.clear();
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(!harness.state().0.ocr_active);
+    assert!(!harness.state().1.contains(&PinCommand::Close));
+
+    // 再次按 Esc 触发默认单张关闭 PinCommand::Close。
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(harness.state().1.contains(&PinCommand::Close));
+}
+
+#[test]
+fn record_preview_widescreen_window_delivery_commands_and_scroll_speed_selector() {
+    use crate::capture::scroll::{AutoScrollSpeed, CaptureAxis, ScrollPreviewThumbnail, ScrollStatus};
+    use crate::ui::record::{preview_info, record_preview_ui, RecordPreviewView};
+    use crate::ui::scroll::{scroll_ui, ScrollCommand, ScrollOutcome, ScrollView};
+
+    // 1. R8: ScrollView 展示清晰尾部切片预览并支持展开切换与三档调速
+    let mut scroll_view = ScrollView::new();
+    scroll_view.apply_status(Some(ScrollStatus {
+        state: "running".into(),
+        axis: CaptureAxis::Vertical,
+        width: 800,
+        height: 4000,
+        appended: 12,
+        segment_count: 13,
+        can_undo: true,
+    }));
+    scroll_view.apply_preview(Some(ScrollPreviewThumbnail {
+        revision: 1,
+        width: 280,
+        height: 420,
+        rgba: vec![180; 280 * 420 * 4],
+    }));
+    assert!(scroll_view.desired_window_height() > 260.0);
+
+    let mut scroll_harness = Harness::builder()
+        .with_size(Vec2::new(320.0, 340.0))
+        .with_step_dt(0.05)
+        .with_context_setup(|ctx| ctx.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, st: &mut (ScrollView, Vec<ScrollCommand>)| {
+                if let ScrollOutcome::Commands(cmds) = scroll_ui(ui, &mut st.0) {
+                    st.1.extend(cmds);
+                }
+            },
+            (scroll_view, Vec::new()),
+        );
+    scroll_harness.run();
+    assert!(!scroll_harness.state().0.preview_expanded());
+    scroll_harness
+        .get_by_label(&i18n::t("scroll.preview.expand"))
+        .click();
+    scroll_harness.run();
+    assert!(scroll_harness.state().0.preview_expanded());
+    assert!(scroll_harness.state().0.desired_window_height() > 360.0);
+    // 打开选项弹层并切换自动滚动速度
+    scroll_harness.get_by_label(&i18n::t("scroll.options")).click();
+    scroll_harness.run();
+    if let Some(fast_btn) = scroll_harness.query_by_label(&i18n::t("scroll.speed.fast")) {
+        fast_btn.click();
+        scroll_harness.run();
+        assert!(scroll_harness
+            .state()
+            .1
+            .contains(&ScrollCommand::SetAutoScrollSpeed(AutoScrollSpeed::Fast)));
+    }
+
+    // 2. R9: RecordPreviewView 在 880×620 独立宽屏窗下呈现快存/复制文件/拖出/另存为与快捷键
+    let cfg = crate::record::RecordConfig {
+        format: RecordFormat::Gif,
+        fps: 10,
+        quality: 80,
+        max_duration_ms: 2_000,
+        ..crate::record::RecordConfig::default()
+    };
+    let mut enc = crate::record::encoder::open(&cfg, crate::record::RecordRegion::new(0, 0, 64, 48))
+        .expect("open gif");
+    let path = enc.temp_path().to_path_buf();
+    let frame = CaptureFrame {
+        width: 64,
+        height: 48,
+        rgba: vec![90; 64 * 48 * 4],
+        scale: 1.0,
+    };
+    enc.push(&frame, 0).expect("push 0");
+    enc.push(&frame, 100).expect("push 1");
+    enc.finish(200).expect("finish");
+    let output = crate::record::RecordingOutput {
+        format: RecordFormat::Gif,
+        temp_path: path.clone(),
+        width: 64,
+        height: 48,
+        frame_count: 2,
+        duration_ms: 200,
+        fps: 10,
+        auto_stopped: false,
+        interrupted: None,
+    };
+    let mut preview_view = RecordPreviewView::new();
+    preview_view.set_preview(preview_info(&output));
+
+    let mut preview_harness = Harness::builder()
+        .with_size(Vec2::new(880.0, 620.0))
+        .with_step_dt(0.05)
+        .with_context_setup(|ctx| ctx.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, st: &mut (RecordPreviewView, Vec<RecordCommand>)| {
+                if let RecordOutcome::Commands(cmds) = record_preview_ui(ui, &mut st.0) {
+                    st.1.extend(cmds);
+                }
+            },
+            (preview_view, Vec::new()),
+        );
+    preview_harness.run();
+    preview_harness
+        .get_by_label(&i18n::t("record.preview.quick_save"))
+        .click();
+    preview_harness.run();
+    assert!(preview_harness
+        .state()
+        .1
+        .contains(&RecordCommand::QuickSavePreview));
+
+    preview_harness
+        .get_by_label(&i18n::t("record.preview.copy_file"))
+        .click();
+    preview_harness.run();
+    assert!(preview_harness
+        .state()
+        .1
+        .contains(&RecordCommand::CopyPreviewFile));
+
+    // Space 暂停/恢复播放
+    assert!(preview_harness
+        .state()
+        .0
+        .preview()
+        .unwrap()
+        .video
+        .as_ref()
+        .unwrap()
+        .playback()
+        .is_playing());
+    preview_harness.key_press(egui::Key::Space);
+    preview_harness.run();
+    assert!(!preview_harness
+        .state()
+        .0
+        .preview()
+        .unwrap()
+        .video
+        .as_ref()
+        .unwrap()
+        .playback()
+        .is_playing());
+
+    drop(preview_harness);
+    let _ = std::fs::remove_file(&path);
+}

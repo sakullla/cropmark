@@ -6,15 +6,17 @@ use egui::{
 };
 
 use crate::annotate::parse_hex_color;
-use crate::beautify::{MAX_PADDING, MAX_RADIUS};
+use crate::beautify::{WatermarkPosition, MAX_PADDING, MAX_RADIUS};
 use crate::filename_template::NameParts;
 use crate::hotkeys::Hotkeys;
 use crate::i18n;
+use crate::ocr::OcrBackendPreference;
 use crate::record::RecordFormat;
 use crate::settings::{
     sanitize_language, DirectOcrMode, ExportFormat, ExportQuality, PinDoubleClickAction,
-    PinPixelMode, PinSettings, PinTextSize, PinTextTheme, RegionTools, TrayLeftClickAction,
-    MAX_DELAY_SECONDS, MAX_HISTORY_LIMIT, MAX_NUMBER_START, MIN_HISTORY_LIMIT, MIN_NUMBER_START,
+    PinPixelMode, PinSettings, PinTextSize, PinTextTheme, PreviewWheelMode, RegionTools,
+    TrayLeftClickAction, MAX_DELAY_SECONDS, MAX_HISTORY_LIMIT, MAX_NUMBER_START,
+    MIN_HISTORY_LIMIT, MIN_NUMBER_START,
 };
 use crate::ui::annotation::registry;
 use crate::ui::design::{self, BadgeTone};
@@ -26,7 +28,17 @@ use super::{
     TEMPLATE_MAX,
 };
 
-const TEMPLATE_TOKENS: [&str; 5] = ["{date}", "{time}", "{datetime}", "{mode}", "{seq}"];
+const TEMPLATE_TOKENS: [&str; 9] = [
+    "{date}",
+    "{time}",
+    "{datetime}",
+    "{mode}",
+    "{seq}",
+    "{app}",
+    "{title}",
+    "{width}",
+    "{height}",
+];
 
 const REGION_TOOL_FIELDS: [(&str, &str, &str); 15] = [
     ("arrow", "arrow", "selection.tool.arrow"),
@@ -73,6 +85,14 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
             (
                 "settings.capture.direct_ocr_mode_label",
                 "settings.capture.direct_ocr_mode_hint",
+            ),
+            (
+                "settings.ocr.backend_label",
+                "settings.ocr.backend_hint",
+            ),
+            (
+                "settings.preview.wheel_mode_label",
+                "settings.preview.wheel_mode_hint",
             ),
             (
                 "settings.annotation_defaults.title",
@@ -143,6 +163,22 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
                 "settings.hotkeys.toggle_pins_label",
                 "settings.hotkeys.hint",
             ),
+            (
+                "settings.hotkeys.restore_closed_pin_label",
+                "settings.hotkeys.hint",
+            ),
+            (
+                "settings.hotkeys.exit_click_through_label",
+                "settings.hotkeys.hint",
+            ),
+            (
+                "settings.hotkeys.open_hub_label",
+                "settings.hotkeys.hint",
+            ),
+            (
+                "settings.hotkeys.color_picker_label",
+                "settings.hotkeys.hint",
+            ),
         ],
         Section::Recording => &[
             (
@@ -200,6 +236,10 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
                 "settings.export.quality_hint",
             ),
             (
+                "settings.export.export_1x_label",
+                "settings.export.export_1x_hint",
+            ),
+            (
                 "settings.export.auto_save_label",
                 "settings.export.auto_save_hint",
             ),
@@ -248,11 +288,23 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
                 "settings.export.frame_hint",
             ),
             (
+                "settings.export.border_color_label",
+                "settings.export.frame_hint",
+            ),
+            (
                 "settings.export.shadow_label",
                 "settings.export.shadow_hint",
             ),
             (
                 "settings.export.watermark_label",
+                "settings.export.watermark_hint",
+            ),
+            (
+                "settings.export.watermark_color_label",
+                "settings.export.watermark_hint",
+            ),
+            (
+                "settings.export.watermark_pos_label",
                 "settings.export.watermark_hint",
             ),
             (
@@ -432,6 +484,7 @@ fn labeled_row_with_hint(
                 | "export-shadow"
                 | "export-apply-beautify"
                 | "export-watermark"
+                | "export-1x"
                 | "export-auto-save"
                 | "export-auto-copy"
                 | "quick-access-enabled"
@@ -671,16 +724,29 @@ impl SettingsView {
             "settings.capture.direct_ocr_mode_label",
             "settings.capture.direct_ocr_mode_hint",
         );
+        let show_ocr_backend = filter.row(
+            "settings.ocr.backend_label",
+            "settings.ocr.backend_hint",
+        );
+        let show_wheel_mode = filter.row(
+            "settings.preview.wheel_mode_label",
+            "settings.preview.wheel_mode_hint",
+        );
         if !(show_delay
             || show_cursor
             || show_multi
             || show_long
             || show_window_shadow
-            || show_direct_ocr_mode)
+            || show_direct_ocr_mode
+            || show_ocr_backend
+            || show_wheel_mode)
         {
             return false;
         }
         let mut capture = self.settings.capture;
+        let mut ocr = self.settings.ocr;
+        let mut preview = self.settings.preview;
+        let palette = Palette::from_ui(ui);
         section_group(ui, |ui| {
             let mut drew = false;
 
@@ -866,10 +932,101 @@ impl SettingsView {
                     capture.direct_ocr_mode = mode;
                 }
             }
+
+            if show_ocr_backend {
+                if drew || show_direct_ocr_mode {
+                    ui.separator();
+                }
+                drew = true;
+                let mut backend = ocr.backend;
+                let options = [
+                    (
+                        OcrBackendPreference::Auto,
+                        i18n::t("settings.ocr.backend.auto"),
+                    ),
+                    (
+                        OcrBackendPreference::CpuOnnx,
+                        i18n::t("settings.ocr.backend.cpu_onnx"),
+                    ),
+                ];
+                tooltip_row(
+                    ui,
+                    "capture-ocr-backend",
+                    "settings.ocr.backend_label",
+                    "settings.ocr.backend_hint",
+                    |ui, _label| {
+                        radio_group(
+                            ui,
+                            "capture-ocr-backend-group",
+                            &mut backend,
+                            &options,
+                            true,
+                        );
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
+                if backend != ocr.backend {
+                    ocr.backend = backend;
+                    crate::ocr::sync_backend_preference(crate::ui::ocr::runtime(), backend);
+                }
+                let active_engine = crate::ocr::active_backend_label(crate::ui::ocr::runtime());
+                ui.label(
+                    RichText::new(i18n::tp(
+                        "settings.ocr.backend_active",
+                        &[("engine", &active_engine)],
+                    ))
+                    .size(12.5)
+                    .color(palette.muted),
+                );
+            }
+
+            if show_wheel_mode {
+                if drew || show_direct_ocr_mode || show_ocr_backend {
+                    ui.separator();
+                }
+                let mut wheel_mode = preview.wheel_mode;
+                let options = [
+                    (
+                        PreviewWheelMode::Pan,
+                        i18n::t("settings.preview.wheel_mode.pan"),
+                    ),
+                    (
+                        PreviewWheelMode::Zoom,
+                        i18n::t("settings.preview.wheel_mode.zoom"),
+                    ),
+                ];
+                tooltip_row(
+                    ui,
+                    "capture-preview-wheel-mode",
+                    "settings.preview.wheel_mode_label",
+                    "settings.preview.wheel_mode_hint",
+                    |ui, _label| {
+                        radio_group(
+                            ui,
+                            "capture-preview-wheel-mode-group",
+                            &mut wheel_mode,
+                            &options,
+                            true,
+                        );
+                        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
+                    },
+                );
+                if wheel_mode != preview.wheel_mode {
+                    preview.wheel_mode = wheel_mode;
+                }
+            }
         });
 
         if capture != self.settings.capture {
             self.settings.capture = capture.sanitized();
+            self.mark_dirty();
+        }
+        if ocr != self.settings.ocr {
+            self.settings.ocr = ocr;
+            self.mark_dirty();
+        }
+        if preview != self.settings.preview {
+            self.settings.preview = preview;
             self.mark_dirty();
         }
         true
@@ -1308,8 +1465,8 @@ impl SettingsView {
                             .color(palette.ink),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if slot.optional()
-                            && bound
+                        // R11: 允许清空任何捕获/全局热键（含 Region/Window/Fullscreen），仅保留托盘/主中心入口。
+                        if bound
                             && !recording
                             && ui
                                 .add(
@@ -1320,6 +1477,7 @@ impl SettingsView {
                                     )
                                     .corner_radius(7),
                                 )
+                                .on_hover_text(i18n::t("settings.hotkeys.clear_title"))
                                 .clicked()
                         {
                             clear = true;
@@ -1821,7 +1979,11 @@ impl SettingsView {
             "settings.export.quality_label",
             "settings.export.quality_hint",
         );
-        if show_dir || show_format || show_quality {
+        let show_export_1x = filter.row(
+            "settings.export.export_1x_label",
+            "settings.export.export_1x_hint",
+        );
+        if show_dir || show_format || show_quality || show_export_1x {
             drew_group = true;
             section_group(ui, |ui| {
                 group_heading(ui, &palette, "settings.export.defaults_title", "");
@@ -1947,6 +2109,27 @@ impl SettingsView {
                     );
                     if quality != export.quality {
                         export.quality = quality;
+                    }
+                }
+
+                if show_export_1x {
+                    if drew || show_quality {
+                        ui.separator();
+                    }
+                    let mut export_1x = export.export_1x;
+                    let response = tooltip_row(
+                        ui,
+                        "export-1x",
+                        "settings.export.export_1x_label",
+                        "settings.export.export_1x_hint",
+                        |ui, label| {
+                            let name = i18n::t("settings.export.export_1x_label");
+                            ui.add(design::toggle_labeled(&mut export_1x, &name))
+                                .labelled_by(label)
+                        },
+                    );
+                    if response.changed() {
+                        export.export_1x = export_1x;
                     }
                 }
             });
@@ -2114,30 +2297,21 @@ impl SettingsView {
                         crate::beautify::BeautifyBackgroundMode::Solid { color } => {
                             ui.horizontal_wrapped(|ui| {
                                 ui.add_enabled_ui(beautify_on, |ui| {
-                                    let lbl = ui.label(
+                                    ui.label(
                                         RichText::new(i18n::t("preview.beautify.solid_color"))
                                             .size(12.5)
                                             .color(palette.muted),
                                     );
-                                    let edit = input_field(ui, |ui| {
-                                        ui.add(
-                                            TextEdit::singleline(&mut self.beautify_solid_draft)
-                                                .desired_width(92.0)
-                                                .char_limit(9),
-                                        )
-                                        .labelled_by(lbl.id)
-                                    });
-                                    if edit.changed() {
-                                        let trimmed = self.beautify_solid_draft.trim();
-                                        if parse_hex_color(trimmed).is_some() {
-                                            *color = trimmed.to_string();
-                                            non_slider_export_changed = true;
-                                        }
-                                    } else if edit.lost_focus()
-                                        && parse_hex_color(self.beautify_solid_draft.trim())
-                                            .is_none()
-                                    {
-                                        self.beautify_solid_draft = color.clone();
+                                    if let Some(next_hex) = crate::ui::color_picker::color_swatch_button(
+                                        ui,
+                                        Id::unique("settings-beautify-solid-picker"),
+                                        color,
+                                        &i18n::t("preview.beautify.solid_color"),
+                                        false,
+                                    ) {
+                                        *color = next_hex.clone();
+                                        self.beautify_solid_draft = next_hex;
+                                        non_slider_export_changed = true;
                                     }
                                 });
                             });
@@ -2149,59 +2323,37 @@ impl SettingsView {
                         } => {
                             ui.horizontal_wrapped(|ui| {
                                 ui.add_enabled_ui(beautify_on, |ui| {
-                                    let s_lbl = ui.label(
+                                    ui.label(
                                         RichText::new(i18n::t("preview.beautify.gradient_start"))
                                             .size(12.5)
                                             .color(palette.muted),
                                     );
-                                    let s_edit = input_field(ui, |ui| {
-                                        ui.add(
-                                            TextEdit::singleline(
-                                                &mut self.beautify_grad_start_draft,
-                                            )
-                                            .desired_width(82.0)
-                                            .char_limit(9),
-                                        )
-                                        .labelled_by(s_lbl.id)
-                                    });
-                                    if s_edit.changed() {
-                                        let trimmed = self.beautify_grad_start_draft.trim();
-                                        if parse_hex_color(trimmed).is_some() {
-                                            *start = trimmed.to_string();
-                                            non_slider_export_changed = true;
-                                        }
-                                    } else if s_edit.lost_focus()
-                                        && parse_hex_color(self.beautify_grad_start_draft.trim())
-                                            .is_none()
-                                    {
-                                        self.beautify_grad_start_draft = start.clone();
+                                    if let Some(next_hex) = crate::ui::color_picker::color_swatch_button(
+                                        ui,
+                                        Id::unique("settings-beautify-grad-start-picker"),
+                                        start,
+                                        &i18n::t("preview.beautify.gradient_start"),
+                                        false,
+                                    ) {
+                                        *start = next_hex.clone();
+                                        self.beautify_grad_start_draft = next_hex;
+                                        non_slider_export_changed = true;
                                     }
-                                    let e_lbl = ui.label(
+                                    ui.label(
                                         RichText::new(i18n::t("preview.beautify.gradient_end"))
                                             .size(12.5)
                                             .color(palette.muted),
                                     );
-                                    let e_edit = input_field(ui, |ui| {
-                                        ui.add(
-                                            TextEdit::singleline(
-                                                &mut self.beautify_grad_end_draft,
-                                            )
-                                            .desired_width(82.0)
-                                            .char_limit(9),
-                                        )
-                                        .labelled_by(e_lbl.id)
-                                    });
-                                    if e_edit.changed() {
-                                        let trimmed = self.beautify_grad_end_draft.trim();
-                                        if parse_hex_color(trimmed).is_some() {
-                                            *end = trimmed.to_string();
-                                            non_slider_export_changed = true;
-                                        }
-                                    } else if e_edit.lost_focus()
-                                        && parse_hex_color(self.beautify_grad_end_draft.trim())
-                                            .is_none()
-                                    {
-                                        self.beautify_grad_end_draft = end.clone();
+                                    if let Some(next_hex) = crate::ui::color_picker::color_swatch_button(
+                                        ui,
+                                        Id::unique("settings-beautify-grad-end-picker"),
+                                        end,
+                                        &i18n::t("preview.beautify.gradient_end"),
+                                        false,
+                                    ) {
+                                        *end = next_hex.clone();
+                                        self.beautify_grad_end_draft = next_hex;
+                                        non_slider_export_changed = true;
                                     }
                                     let a_lbl = ui.label(
                                         RichText::new(i18n::t("preview.beautify.gradient_angle"))
@@ -2572,6 +2724,22 @@ impl SettingsView {
                             } else if bw_resp.changed() {
                                 slider_commit = true;
                             }
+
+                            ui.label(
+                                RichText::new(i18n::t("settings.export.border_color_label"))
+                                    .size(12.5)
+                                    .color(palette.muted),
+                            );
+                            if let Some(next_hex) = crate::ui::color_picker::color_swatch_button(
+                                ui,
+                                Id::unique("settings-beautify-border-color-picker"),
+                                &export.beautify.border_color,
+                                &i18n::t("settings.export.border_color_label"),
+                                true,
+                            ) {
+                                export.beautify.border_color = next_hex;
+                                non_slider_export_changed = true;
+                            }
                         });
                     });
                 }
@@ -2768,6 +2936,63 @@ impl SettingsView {
                                 } else if op_resp.changed() {
                                     slider_commit = true;
                                 }
+
+                                ui.label(
+                                    RichText::new(i18n::t("settings.export.watermark_color_label"))
+                                        .size(12.5)
+                                        .color(palette.muted),
+                                );
+                                if let Some(next_hex) = crate::ui::color_picker::color_swatch_button(
+                                    ui,
+                                    Id::unique("settings-beautify-watermark-color-picker"),
+                                    &export.beautify.watermark.color,
+                                    &i18n::t("settings.export.watermark_color_label"),
+                                    false,
+                                ) {
+                                    export.beautify.watermark.color = next_hex;
+                                    non_slider_export_changed = true;
+                                }
+                            });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(beautify_on, |ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                ui.label(
+                                    RichText::new(i18n::t("settings.export.watermark_pos_label"))
+                                        .size(12.5)
+                                        .color(palette.muted),
+                                );
+                                for (pos, key) in [
+                                    (
+                                        WatermarkPosition::TopLeft,
+                                        "settings.quick_access.corner.top_left",
+                                    ),
+                                    (
+                                        WatermarkPosition::TopRight,
+                                        "settings.quick_access.corner.top_right",
+                                    ),
+                                    (
+                                        WatermarkPosition::BottomLeft,
+                                        "settings.quick_access.corner.bottom_left",
+                                    ),
+                                    (
+                                        WatermarkPosition::BottomRight,
+                                        "settings.quick_access.corner.bottom_right",
+                                    ),
+                                    (
+                                        WatermarkPosition::Center,
+                                        "preview.beautify.watermark_pos.center",
+                                    ),
+                                ] {
+                                    let selected = export.beautify.watermark.position == pos;
+                                    if design::pill_filter(ui, &i18n::t(key), selected, None)
+                                        .clicked()
+                                        && !selected
+                                    {
+                                        export.beautify.watermark.position = pos;
+                                        non_slider_export_changed = true;
+                                    }
+                                }
                             });
                         });
                     }
@@ -2881,11 +3106,20 @@ impl SettingsView {
                             }
                         });
 
+                        ui.label(
+                            RichText::new(i18n::t("settings.export.template_vars_hint"))
+                                .size(12.0)
+                                .color(palette.muted),
+                        );
+
+                        let sample_parts = NameParts::now("region")
+                            .with_source(Some("Cropmark"), Some("Preview"))
+                            .with_dimensions(1920, 1080);
                         let example = crate::filename_template::suggest_with(
                             None,
                             true,
                             &self.template_draft,
-                            &NameParts::now("region"),
+                            &sample_parts,
                             "png",
                         );
                         ui.label(
@@ -3279,7 +3513,8 @@ impl SettingsView {
             "settings.pin.text_size_label",
             "settings.pin.text_size_hint",
         );
-        let show_pin_extra = show_pin_double_click
+        let show_pin_group = show_pin_restore
+            || show_pin_double_click
             || show_pin_pixel_mode
             || show_pin_text_theme
             || show_pin_text_size;
@@ -3290,7 +3525,7 @@ impl SettingsView {
             "settings.tray_left_click.region",
             "settings.tray_left_click.hub",
         ]);
-        if show_autostart || show_update_startup || show_pin_restore || show_tray_left_click {
+        if show_autostart || show_update_startup || show_tray_left_click {
             if drew_group {
                 group_divider(ui);
             }
@@ -3353,31 +3588,6 @@ impl SettingsView {
                     }
                 }
 
-                if show_pin_restore {
-                    if drew {
-                        ui.separator();
-                    }
-                    drew = true;
-                    let mut pin: PinSettings = self.settings.pin;
-                    let mut value = pin.restore;
-                    let response = tooltip_row(
-                        ui,
-                        "general-pin-restore",
-                        "settings.pin.restore_label",
-                        "settings.pin.restore_hint",
-                        |ui, label| {
-                            let name = i18n::t("settings.pin.restore_label");
-                            ui.add(design::toggle_labeled(&mut value, &name))
-                                .labelled_by(label)
-                        },
-                    );
-                    if response.changed() {
-                        pin.restore = value;
-                        self.settings.pin = pin;
-                        self.mark_dirty();
-                    }
-                }
-
                 if show_tray_left_click {
                     if drew {
                         ui.separator();
@@ -3429,16 +3639,42 @@ impl SettingsView {
             });
         }
 
-        if show_pin_extra {
+        if show_pin_group {
             if drew_group {
                 group_divider(ui);
             }
             drew_group = true;
             section_group(ui, |ui| {
-                group_heading(ui, &palette, "hub.quick.pin_clipboard", "");
+                // R6: 独立命名清晰的「贴图」分组，合并归入全部贴图配置项。
+                group_heading(ui, &palette, "settings.pin.section_title", "");
                 let mut drew = false;
 
+                if show_pin_restore {
+                    drew = true;
+                    let mut pin: PinSettings = self.settings.pin;
+                    let mut value = pin.restore;
+                    let response = tooltip_row(
+                        ui,
+                        "general-pin-restore",
+                        "settings.pin.restore_label",
+                        "settings.pin.restore_hint",
+                        |ui, label| {
+                            let name = i18n::t("settings.pin.restore_label");
+                            ui.add(design::toggle_labeled(&mut value, &name))
+                                .labelled_by(label)
+                        },
+                    );
+                    if response.changed() {
+                        pin.restore = value;
+                        self.settings.pin = pin;
+                        self.mark_dirty();
+                    }
+                }
+
                 if show_pin_double_click {
+                    if drew {
+                        ui.separator();
+                    }
                     drew = true;
                     let mut action = self.settings.pin.double_click_action;
                     let options = [
@@ -4521,7 +4757,8 @@ fn region_tools_at_defaults(tools: &RegionTools) -> bool {
         .all(|(field, _, _)| region_tool_get(tools, field) == region_tool_get(&defaults, field))
 }
 
-/// 与 legacy `settings/index.ts` 相同的顺序：非法字符、保留名、首尾空白、超长。
+/// R10 文件名模板实时提示：允许相对 `/` 子目录，拒绝绝对路径与 `..` 路径穿越，
+/// 仍对非法字符、保留名、首尾空白与超长给出明确提示。
 fn template_notice(template: &str) -> Option<String> {
     if template.chars().count() >= TEMPLATE_MAX {
         return Some(i18n::tp(
@@ -4529,9 +4766,21 @@ fn template_notice(template: &str) -> Option<String> {
             &[("max", &TEMPLATE_MAX.to_string())],
         ));
     }
+    let trimmed = template.trim();
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Some(i18n::t("settings.export.template_err_abs"));
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Some(i18n::t("settings.export.template_err_traversal"));
+    }
     if template
         .chars()
-        .any(|ch| matches!(ch, '\\' | '/' | ':' | '*' | '?' | '<' | '>' | '|' | '"'))
+        .any(|ch| matches!(ch, '\\' | ':' | '*' | '?' | '<' | '>' | '|' | '"'))
     {
         return Some(i18n::t("settings.export.template_unsafe"));
     }
@@ -4607,3 +4856,103 @@ fn insert_template_token(ctx: &egui::Context, id: Id, draft: &mut String, token:
 }
 
 // 模板占位符插入后把光标停在插入内容之后，保持连续输入的位置。
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::StoredSettings;
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    #[test]
+    fn template_notice_hotkeys_and_settings_sections_regression() {
+        assert_eq!(template_notice("{date}/{app}_{width}x{height}_{seq}"), None);
+        assert_eq!(template_notice("2026/captures/{title}_{mode}"), None);
+        assert_eq!(
+            template_notice("/etc/passwd"),
+            Some(i18n::t("settings.export.template_err_abs"))
+        );
+        assert_eq!(
+            template_notice("C:/evil/file"),
+            Some(i18n::t("settings.export.template_err_abs"))
+        );
+        assert_eq!(
+            template_notice("../escape/{date}"),
+            Some(i18n::t("settings.export.template_err_traversal"))
+        );
+        assert_eq!(
+            template_notice("sub/../escape"),
+            Some(i18n::t("settings.export.template_err_traversal"))
+        );
+        assert_eq!(
+            template_notice("bad:name"),
+            Some(i18n::t("settings.export.template_unsafe"))
+        );
+        assert_eq!(HotkeySlot::ALL.len(), 13);
+        assert_eq!(TEMPLATE_TOKENS.len(), 9);
+
+        // R6/R11: 设置页 Shortcuts 区支持清空默认捕获热键（含 Region）并呈现 4 个新热键槽位，
+        // General 区使用独立清晰的「贴图」分组标题。
+        let mut settings = StoredSettings::default();
+        settings.export.apply_beautify = true;
+        settings.export.beautify.watermark.enabled = true;
+        let mut view = SettingsView::new(settings, crate::autostart::current_state());
+        view.section = Section::Shortcuts;
+
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(920.0, 720.0))
+            .with_context_setup(|ctx| ctx.set_fonts(crate::ui::fonts::font_definitions().0))
+            .build_ui_state(
+                |ui, view: &mut SettingsView| {
+                    let _ = crate::ui::settings::settings_ui(ui, view);
+                },
+                view,
+            );
+        harness.run();
+        assert!(harness
+            .query_by_label(&i18n::t("settings.hotkeys.restore_closed_pin_label"))
+            .is_some());
+        assert!(harness
+            .query_by_label(&i18n::t("settings.hotkeys.color_picker_label"))
+            .is_some());
+        // 默认 3 个捕获热键均可点击清空
+        assert!(
+            harness
+                .query_all_by_label(&i18n::t("settings.hotkeys.clear"))
+                .count()
+                >= 3
+        );
+
+        // 切到 General 分组，验证独立「贴图」分组标题存在
+        harness.state_mut().section = Section::General;
+        harness.run();
+        assert!(harness
+            .query_by_label(&i18n::t("settings.pin.section_title"))
+            .is_some());
+
+        // 切到 Export 分组，验证 1× 逻辑导出开关与边框色/水印色/水印位置存在
+        harness.state_mut().section = Section::Export;
+        harness.run();
+        assert!(harness
+            .query_by_label(&i18n::t("settings.export.export_1x_label"))
+            .is_some());
+        assert!(harness
+            .query_by_label(&i18n::t("settings.export.border_color_label"))
+            .is_some());
+        assert!(harness
+            .query_by_label(&i18n::t("settings.export.watermark_color_label"))
+            .is_some());
+        assert!(harness
+            .query_by_label(&i18n::t("settings.export.watermark_pos_label"))
+            .is_some());
+
+        // 切到 Capture 分组，验证预览滚轮模式与 OCR 离线后端设置存在
+        harness.state_mut().section = Section::Capture;
+        harness.run();
+        assert!(harness
+            .query_by_label(&i18n::t("settings.preview.wheel_mode_label"))
+            .is_some());
+        assert!(harness
+            .query_by_label(&i18n::t("settings.ocr.backend_label"))
+            .is_some());
+    }
+}

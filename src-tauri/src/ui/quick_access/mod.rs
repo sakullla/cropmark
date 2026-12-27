@@ -64,6 +64,8 @@ pub struct QuickAccessCard {
     pub frame: Frame,
     pub mode: Option<CaptureMode>,
     pub saved_path: Option<PathBuf>,
+    /// R1: 钉住态——开启后暂停该卡片的自动消失倒计时，超上限时优先保留。
+    pub pinned: bool,
     remaining: Duration,
     total_duration: Duration,
     texture: Option<TextureHandle>,
@@ -119,6 +121,10 @@ pub enum QuickAccessCommand {
     CopyFile { id: u64 },
     QuickSave { id: u64 },
     Pin { id: u64 },
+    /// R1: 切换卡片「钉住（暂停自动消失倒计时）」状态。
+    TogglePin { id: u64 },
+    /// R1: 一键「取字（离线 OCR）」，按 R5 `DirectOcrMode` 静默直出或打开预览 OCR。
+    Ocr { id: u64 },
     OpenPreview { id: u64 },
     Dismiss { id: u64 },
     DismissAll,
@@ -199,6 +205,28 @@ impl QuickAccessView {
         self.cards.iter().find(|card| card.id == id)
     }
 
+    pub fn cards(&self) -> &VecDeque<QuickAccessCard> {
+        &self.cards
+    }
+
+    /// R1: 截屏隐藏销毁浮窗时仅释放 GPU 纹理，持久化保留卡片队列供连续截屏堆叠。
+    pub fn release_textures(&mut self) {
+        for card in &mut self.cards {
+            card.texture = None;
+        }
+        self.hovered = false;
+        self.drag_origin = None;
+        self.drag_triggered = false;
+    }
+
+    /// 切换指定卡片的钉住状态（暂停/恢复自动消失倒计时），返回切换后的状态。
+    pub fn toggle_pin(&mut self, id: u64) -> Option<bool> {
+        let card = self.cards.iter_mut().find(|card| card.id == id)?;
+        card.pinned = !card.pinned;
+        self.dirty = true;
+        Some(card.pinned)
+    }
+
     pub fn set_card_saved_path(&mut self, id: u64, path: PathBuf) {
         if let Some(card) = self.cards.iter_mut().find(|card| card.id == id) {
             card.saved_path = Some(path);
@@ -217,20 +245,25 @@ impl QuickAccessView {
         std::mem::take(&mut self.dirty)
     }
 
-    /// 推入一张新卡片；先按经过时间扣减既有卡片倒计时（避免过期旧卡被重置复活），
-    /// 超过 [`MAX_CARDS`] 时淘汰最旧的一张。
+    /// 推入一张新卡片；先按经过时间扣减既有未钉住卡片倒计时（避免过期旧卡被重置复活），
+    /// 超过 [`MAX_CARDS`] 时优先淘汰最早的未钉住卡片；全部钉住时再淘汰最早一张。
     pub fn push(&mut self, item: QuickAccessItem, now: Instant) -> u64 {
         let _ = self.tick(now, self.hovered);
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         while self.cards.len() >= MAX_CARDS {
-            self.cards.pop_front();
+            if let Some(pos) = self.cards.iter().position(|card| !card.pinned) {
+                self.cards.remove(pos);
+            } else {
+                self.cards.pop_front();
+            }
         }
         self.cards.push_back(QuickAccessCard {
             id,
             frame: item.frame,
             mode: item.mode,
             saved_path: item.saved_path,
+            pinned: false,
             remaining: self.duration,
             total_duration: self.duration,
             texture: None,
@@ -259,8 +292,8 @@ impl QuickAccessView {
         self.dirty = true;
     }
 
-    /// 推进倒计时状态机：悬停期间暂停所有卡片倒计时，非悬停期间扣减并清理已到期卡片。
-    /// 返回 `true` 表示队列已清空。
+    /// 推进倒计时状态机：悬停期间暂停全部倒计时，非悬停期间仅扣减未钉住卡片并清理到期卡片。
+    /// 已钉住卡片永不自动过期。返回 `true` 表示队列已清空。
     pub fn tick(&mut self, now: Instant, hovered: bool) -> bool {
         self.hovered = hovered;
         if let Some(prev) = self.last_tick {
@@ -269,9 +302,12 @@ impl QuickAccessView {
                 if !elapsed.is_zero() {
                     let before = self.cards.len();
                     for card in &mut self.cards {
-                        card.remaining = card.remaining.saturating_sub(elapsed);
+                        if !card.pinned {
+                            card.remaining = card.remaining.saturating_sub(elapsed);
+                        }
                     }
-                    self.cards.retain(|card| !card.remaining.is_zero());
+                    self.cards
+                        .retain(|card| card.pinned || !card.remaining.is_zero());
                     if self.cards.len() != before {
                         self.update_size();
                         self.dirty = true;
@@ -363,15 +399,18 @@ impl QuickAccessView {
         if !commands.is_empty() {
             return QuickAccessOutcome::Commands(commands);
         }
-        if !self.hovered {
-            // 倒计时条平滑刷新并在到期后立即关闭。
+        if !self.hovered && self.cards.iter().any(|c| !c.pinned) {
+            // 仅存在未钉住卡片时平滑刷新倒计时条，全钉住态零空转。
             let min_rem = self
                 .cards
                 .iter()
+                .filter(|c| !c.pinned)
                 .map(|c| c.remaining)
                 .min()
                 .unwrap_or(Duration::from_millis(80));
-            let step = min_rem.min(Duration::from_millis(80)).max(Duration::from_millis(16));
+            let step = min_rem
+                .min(Duration::from_millis(80))
+                .max(Duration::from_millis(16));
             root.ctx().request_repaint_after(step);
         }
         QuickAccessOutcome::None
@@ -450,7 +489,77 @@ fn render_card(
                 );
             }
 
-            // 右上角关闭按钮（在缩略图之上独立命中）。
+            // 右上角：钉住开关 + 关闭按钮（在缩略图之上独立命中）。
+            let keep_rect = Rect::from_min_size(
+                Pos2::new(thumb_rect.right() - 48.0, thumb_rect.top() + 5.0),
+                Vec2::splat(20.0),
+            );
+            let keep_label = i18n::t(if card.pinned {
+                "quick_access.action.unkeep"
+            } else {
+                "quick_access.action.keep"
+            });
+            let keep_resp = ui.interact(
+                keep_rect,
+                ui.scope_id().with(("qa-keep", card_id)),
+                Sense::click(),
+            );
+            keep_resp.widget_info(|| {
+                WidgetInfo::selected(Role::Button, true, card.pinned, keep_label.clone())
+            });
+            let keep_bg = if card.pinned {
+                palette.accent
+            } else if keep_resp.hovered() || keep_resp.has_focus() {
+                Color32::from_black_alpha(190)
+            } else {
+                Color32::from_black_alpha(135)
+            };
+            ui.painter()
+                .circle_filled(keep_rect.center(), 10.0, keep_bg);
+            if keep_resp.has_focus() {
+                ui.painter().circle_stroke(
+                    keep_rect.center(),
+                    10.5,
+                    Stroke::new(1.5, palette.accent),
+                );
+            }
+            design::paint(
+                ui,
+                "pin",
+                keep_rect.center(),
+                Vec2::splat(11.0),
+                if card.pinned {
+                    palette.on_accent
+                } else {
+                    Color32::WHITE
+                },
+            );
+            let keep_tip = format!("{keep_label} · {}", i18n::t("quick_access.action.keep_title"));
+            let keep_clicked = keep_resp
+                .on_hover_text(keep_tip)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+
+            if card.pinned {
+                let badge_text = i18n::t("quick_access.badge.kept");
+                let badge_rect = Rect::from_min_size(
+                    Pos2::new(thumb_rect.left() + 6.0, thumb_rect.top() + 6.0),
+                    Vec2::new(46.0, 18.0),
+                );
+                ui.painter().rect_filled(
+                    badge_rect,
+                    CornerRadius::same(9),
+                    palette.accent.gamma_multiply(0.9),
+                );
+                ui.painter().text(
+                    badge_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    badge_text,
+                    egui::FontId::proportional(10.5),
+                    palette.on_accent,
+                );
+            }
+
             let close_rect = Rect::from_min_size(
                 Pos2::new(thumb_rect.right() - 24.0, thumb_rect.top() + 5.0),
                 Vec2::splat(20.0),
@@ -492,7 +601,10 @@ fn render_card(
                 .on_hover_text(i18n::t("quick_access.action.dismiss"))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked();
-            if close_clicked {
+            if keep_clicked {
+                card.pinned = !card.pinned;
+                commands.push(QuickAccessCommand::TogglePin { id: card_id });
+            } else if close_clicked {
                 commands.push(QuickAccessCommand::Dismiss { id: card_id });
             } else {
                 // 处理缩略图拖出与点击进预览。
@@ -523,16 +635,20 @@ fn render_card(
                     .on_hover_cursor(egui::CursorIcon::Grab);
             }
 
-            // 极细倒计时进度条。
+            // 极细倒计时进度条（已钉住或悬停时柔和暂停显示）。
             let (bar_rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), Sense::hover());
             ui.painter()
                 .rect_filled(bar_rect, CornerRadius::same(2), palette.line);
-            let fill_w = (bar_rect.width() * progress).max(0.0);
+            let fill_w = if card.pinned {
+                bar_rect.width()
+            } else {
+                (bar_rect.width() * progress).max(0.0)
+            };
             if fill_w > 0.5 {
                 let fill_rect =
                     Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
-                let bar_color = if paused {
+                let bar_color = if card.pinned || paused {
                     palette.accent.gamma_multiply(0.55)
                 } else {
                     palette.accent
@@ -541,7 +657,7 @@ fn render_card(
                     .rect_filled(fill_rect, CornerRadius::same(2), bar_color);
             }
 
-            // 底部快捷动作条：复制、贴图、更多（收纳快存与复制为文件）与编辑主按钮；缩略图本体支持直接拖出文件。
+            // 底部快捷动作条：复制、取字（R1）、贴图、更多（快存与复制为文件）与编辑主按钮。
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
@@ -549,6 +665,17 @@ fn render_card(
                     .clicked()
                 {
                     commands.push(QuickAccessCommand::Copy { id: card_id });
+                }
+                if qa_icon_button(
+                    ui,
+                    palette,
+                    "ocr",
+                    &i18n::t("quick_access.action.ocr"),
+                )
+                .on_hover_text(i18n::t("quick_access.action.ocr_title"))
+                .clicked()
+                {
+                    commands.push(QuickAccessCommand::Ocr { id: card_id });
                 }
                 if qa_icon_button(ui, palette, "pin", &i18n::t("quick_access.action.pin"))
                     .clicked()
@@ -648,5 +775,99 @@ pub fn quick_access_origin(
         QuickAccessCorner::TopRight => (right_x, top_y),
         QuickAccessCorner::BottomLeft => (left_x, bottom_y),
         QuickAccessCorner::BottomRight => (right_x, bottom_y),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_item(width: u32, height: u32) -> QuickAccessItem {
+        QuickAccessItem {
+            frame: Frame {
+                width,
+                height,
+                rgba: vec![120; (width * height * 4) as usize],
+                scale: 1.0,
+            },
+            mode: Some(CaptureMode::Region),
+            saved_path: None,
+        }
+    }
+
+    #[test]
+    fn quick_access_stacking_pin_countdown_pause_eviction_and_texture_release() {
+        let settings = QuickAccessSettings {
+            enabled: true,
+            corner: QuickAccessCorner::BottomRight,
+            duration_secs: 5,
+        };
+        let mut view = QuickAccessView::new(settings);
+        let t0 = Instant::now();
+        let id1 = view.push(sample_item(100, 80), t0);
+        let id2 = view.push(sample_item(120, 80), t0 + Duration::from_secs(1));
+        let id3 = view.push(sample_item(140, 80), t0 + Duration::from_secs(2));
+        assert_eq!(view.len(), 3);
+
+        // 钉住第 1 张卡片后推进超过 5 秒：第 1 张存活，未钉住的第 2/3 张过期消失。
+        assert_eq!(view.toggle_pin(id1), Some(true));
+        assert!(!view.tick(t0 + Duration::from_secs(10), false));
+        assert_eq!(view.len(), 1);
+        assert!(view.card(id1).is_some());
+        assert!(view.card(id2).is_none());
+        assert!(view.card(id3).is_none());
+
+        // 连续再压入 3 张（总数超 3）：优先淘汰最早未钉住卡片，已钉住的 id1 保留！
+        let t1 = t0 + Duration::from_secs(10);
+        let id4 = view.push(sample_item(160, 80), t1);
+        let id5 = view.push(sample_item(180, 80), t1 + Duration::from_millis(200));
+        assert_eq!(view.len(), 3);
+        let id6 = view.push(sample_item(200, 80), t1 + Duration::from_millis(400));
+        assert_eq!(view.len(), 3);
+        assert!(view.card(id1).is_some(), "pinned card must survive eviction");
+        assert!(view.card(id4).is_none(), "oldest unpinned card evicted first");
+        assert!(view.card(id5).is_some());
+        assert!(view.card(id6).is_some());
+
+        // 截屏隐藏释放纹理时保留队列与钉住状态。
+        view.release_textures();
+        assert_eq!(view.len(), 3);
+        assert!(view.card(id1).unwrap().pinned);
+
+        // 取消钉住后恢复自动倒计时退出。
+        assert_eq!(view.toggle_pin(id1), Some(false));
+        assert!(view.tick(t1 + Duration::from_secs(20), false));
+        assert!(view.is_empty());
+
+        // R1 无头 UI 交互：卡片「钉住」与一键「取字」按钮可点击并发出对应命令。
+        use egui_kittest::{kittest::Queryable, Harness};
+        let mut qa = QuickAccessView::new(settings);
+        let card_id = qa.push(sample_item(160, 100), Instant::now());
+        let mut harness = Harness::builder()
+            .with_size(qa.size())
+            .with_context_setup(|ctx| ctx.set_fonts(crate::ui::fonts::font_definitions().0))
+            .build_ui_state(
+                |ui, st: &mut (QuickAccessView, Vec<QuickAccessCommand>)| {
+                    if let QuickAccessOutcome::Commands(cmds) = st.0.ui(ui, Instant::now()) {
+                        st.1.extend(cmds);
+                    }
+                },
+                (qa, Vec::new()),
+            );
+        harness.run();
+        harness.get_by_label(&i18n::t("quick_access.action.keep")).click();
+        harness.run();
+        assert!(harness
+            .state()
+            .1
+            .contains(&QuickAccessCommand::TogglePin { id: card_id }));
+        assert!(harness.state().0.card(card_id).unwrap().pinned);
+
+        harness.get_by_label(&i18n::t("quick_access.action.ocr")).click();
+        harness.run();
+        assert!(harness
+            .state()
+            .1
+            .contains(&QuickAccessCommand::Ocr { id: card_id }));
     }
 }

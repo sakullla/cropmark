@@ -80,7 +80,8 @@ impl Section {
     }
 }
 
-/// 可编辑的热键槽位。前三个是必填采集模式，后六个为可选全局效率热键（R8）。
+/// 可编辑的热键槽位。前三个是默认采集模式，后十个为可选全局效率热键（R6/R8/R11）；
+/// 所有槽位均支持清空解绑。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeySlot {
     Region,
@@ -92,10 +93,14 @@ pub enum HotkeySlot {
     LongCapture,
     Recording,
     TogglePins,
+    RestoreClosedPin,
+    ExitClickThrough,
+    OpenHub,
+    ColorPicker,
 }
 
 impl HotkeySlot {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 13] = [
         Self::Region,
         Self::Window,
         Self::Fullscreen,
@@ -105,6 +110,10 @@ impl HotkeySlot {
         Self::LongCapture,
         Self::Recording,
         Self::TogglePins,
+        Self::RestoreClosedPin,
+        Self::ExitClickThrough,
+        Self::OpenHub,
+        Self::ColorPicker,
     ];
 
     pub fn label_key(self) -> &'static str {
@@ -118,6 +127,10 @@ impl HotkeySlot {
             Self::LongCapture => "settings.hotkeys.long_capture_label",
             Self::Recording => "settings.hotkeys.recording_label",
             Self::TogglePins => "settings.hotkeys.toggle_pins_label",
+            Self::RestoreClosedPin => "settings.hotkeys.restore_closed_pin_label",
+            Self::ExitClickThrough => "settings.hotkeys.exit_click_through_label",
+            Self::OpenHub => "settings.hotkeys.open_hub_label",
+            Self::ColorPicker => "settings.hotkeys.color_picker_label",
         }
     }
 
@@ -136,6 +149,10 @@ impl HotkeySlot {
             Self::LongCapture => hotkeys.long_capture(),
             Self::Recording => hotkeys.recording(),
             Self::TogglePins => hotkeys.toggle_pins(),
+            Self::RestoreClosedPin => hotkeys.restore_closed_pin(),
+            Self::ExitClickThrough => hotkeys.exit_click_through(),
+            Self::OpenHub => hotkeys.open_hub(),
+            Self::ColorPicker => hotkeys.color_picker(),
         }
     }
 
@@ -150,6 +167,10 @@ impl HotkeySlot {
             Self::LongCapture => hotkeys.set_long_capture(accelerator),
             Self::Recording => hotkeys.set_recording(accelerator),
             Self::TogglePins => hotkeys.set_toggle_pins(accelerator),
+            Self::RestoreClosedPin => hotkeys.set_restore_closed_pin(accelerator),
+            Self::ExitClickThrough => hotkeys.set_exit_click_through(accelerator),
+            Self::OpenHub => hotkeys.set_open_hub(accelerator),
+            Self::ColorPicker => hotkeys.set_color_picker(accelerator),
         }
     }
 
@@ -164,6 +185,10 @@ impl HotkeySlot {
             Self::LongCapture => errors.long_capture.as_ref(),
             Self::Recording => errors.recording.as_ref(),
             Self::TogglePins => errors.toggle_pins.as_ref(),
+            Self::RestoreClosedPin => errors.restore_closed_pin.as_ref(),
+            Self::ExitClickThrough => errors.exit_click_through.as_ref(),
+            Self::OpenHub => errors.open_hub.as_ref(),
+            Self::ColorPicker => errors.color_picker.as_ref(),
         }
     }
 }

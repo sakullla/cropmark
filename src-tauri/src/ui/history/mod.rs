@@ -506,8 +506,10 @@ pub struct HistoryView {
     /// 记录当前处于 IME 组合态的历史条目 ID，切换条目或取消选中时立即复位。
     note_ime_entry: Option<String>,
     thumbs: ThumbCache,
-    /// R7: 详情抽屉单槽位全分辨率原图纹理，切走条目或关窗立即释放避免显存堆积。
+    /// R7/R11: 单槽位全分辨率原图纹理，仅在 QuickLook 大图预览打开时加载，关闭浮层、切走条目或切离历史页立即释放。
     detail_full: Option<(String, ThumbSlot)>,
+    /// R11: Space 触发的大图快速预览浮层开关。
+    pub quicklook_open: bool,
     requested_thumb_ids: HashSet<String>,
     requested_full_ids: HashSet<String>,
     /// 原生文件拖出手柄拖拽起点与触发标记（R2）。
@@ -560,6 +562,7 @@ impl HistoryView {
             note_ime_entry: None,
             thumbs: ThumbCache::new(THUMB_CACHE_CAPACITY),
             detail_full: None,
+            quicklook_open: false,
             requested_thumb_ids: HashSet::new(),
             requested_full_ids: HashSet::new(),
             drag_out_origin: None,
@@ -616,6 +619,7 @@ impl HistoryView {
             note_ime_entry: None,
             thumbs: ThumbCache::new(THUMB_CACHE_CAPACITY),
             detail_full: None,
+            quicklook_open: false,
             requested_thumb_ids: HashSet::new(),
             requested_full_ids: HashSet::new(),
             drag_out_origin: None,
@@ -643,6 +647,7 @@ impl HistoryView {
     /// 切离历史页签或关闭主中心时主动释放所有缩略图与详情原图 GPU 纹理，下次按需加载。
     #[allow(dead_code)]
     pub fn release_thumbnails(&mut self) {
+        self.quicklook_open = false;
         self.thumbs.clear();
         self.detail_full = None;
         self.requested_thumb_ids.clear();
@@ -764,6 +769,7 @@ impl HistoryView {
 
     /// 切离历史页或窗口闲置时主动释放缩略图与详情原图 GPU 纹理，回到历史页后按需透明重载。
     pub fn release_textures(&mut self) {
+        self.quicklook_open = false;
         self.thumbs.clear();
         self.detail_full = None;
         self.requested_thumb_ids.clear();
@@ -774,17 +780,34 @@ impl HistoryView {
         }
     }
 
+    /// 关闭 QuickLook 大图浮层并立即释放全分辨率 GPU 纹理（R11）。
+    pub fn close_quicklook(&mut self) {
+        self.quicklook_open = false;
+        self.release_detail_full();
+        self.dirty = true;
+    }
+
+    fn release_detail_full(&mut self) {
+        self.detail_full = None;
+        if let Some(io) = self.io.as_mut() {
+            io.clear_pending_full();
+        }
+    }
+
     fn reconcile_detail_full(&mut self) {
-        let keep = self.selected.as_deref();
+        let keep = self
+            .quicklook_open
+            .then_some(self.selected.as_deref())
+            .flatten();
+        if self.selected.is_none() {
+            self.quicklook_open = false;
+        }
         if self
             .detail_full
             .as_ref()
             .is_some_and(|(id, _)| Some(id.as_str()) != keep)
         {
-            self.detail_full = None;
-            if let Some(io) = self.io.as_mut() {
-                io.clear_pending_full();
-            }
+            self.release_detail_full();
         }
     }
 
@@ -1315,6 +1338,9 @@ fn handle_keys(
     if ui.input(|input| input.key_pressed(Key::Escape)) {
         if view.had_text_edit_focus {
             let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+        } else if view.quicklook_open {
+            let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+            view.close_quicklook();
         } else if view.confirm.take().is_some() {
             let _ = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
             view.dirty = true;
@@ -1337,6 +1363,41 @@ fn handle_keys(
     }
 
     if ui.ctx().text_edit_focused() || view.confirm.is_some() {
+        return close;
+    }
+
+    // R11: Cmd/Ctrl+Z 在撤销条存活期间一键恢复刚删除/清空的记录。
+    if view.pending_undo.is_some()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Z))
+    {
+        commands.push(HistoryCommand::Undo);
+        return close;
+    }
+
+    // R11: Space 弹出/关闭当前选中记录的 QuickLook 大图预览（关闭时释放全分辨率纹理）。
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Space)) {
+        if view.quicklook_open {
+            view.close_quicklook();
+            return close;
+        } else if let Some(idx) = selected_visible_idx {
+            if !view.entries[idx].image_missing {
+                view.quicklook_open = true;
+                view.ensure_detail_full(idx);
+                view.dirty = true;
+                return close;
+            }
+        }
+    }
+
+    // R11: Cmd/Ctrl+A 全选当前筛选结果（QuickLook 打开时不抢占）。
+    if !view.quicklook_open
+        && !view.filtered_cache.indices.is_empty()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::A))
+    {
+        for &idx in &view.filtered_cache.indices {
+            view.selected_ids.insert(view.entries[idx].id.clone());
+        }
+        view.dirty = true;
         return close;
     }
 
@@ -1561,7 +1622,11 @@ fn content(
 
     if let Some(idx) = selected_idx {
         view.ensure_thumbnail_for_index(idx);
-        view.ensure_detail_full(idx);
+        if view.quicklook_open {
+            view.ensure_detail_full(idx);
+        }
+    } else if view.quicklook_open {
+        view.close_quicklook();
     }
 
     let total_w = ui.available_width();
@@ -1605,10 +1670,103 @@ fn content(
         },
     );
 
+    if view.quicklook_open {
+        if let Some(idx) = selected_idx {
+            quicklook_overlay(ui, view, idx);
+        } else {
+            view.close_quicklook();
+        }
+    }
+
     if view.pending_undo.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
     false
+}
+
+/// R11: Space 触发的大图快速预览浮层（复用 `detail_full` 全分辨率纹理，关闭时立即释放）。
+fn quicklook_overlay(ui: &mut Ui, view: &mut HistoryView, idx: usize) {
+    let Some(entry) = view.entries.get(idx).cloned() else {
+        view.close_quicklook();
+        return;
+    };
+    let palette = Palette::from_ui(ui);
+    let screen = ui.ctx().content_rect();
+    let mut should_close = false;
+
+    egui::Area::new(Id::unique("cropmark-history-quicklook"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ui.ctx(), |ui| {
+            ui.set_min_size(screen.size());
+            ui.set_max_size(screen.size());
+            let backdrop_resp = ui.allocate_response(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(196));
+
+            let panel_w = (screen.width() * 0.88).clamp(360.0, 1280.0);
+            let panel_h = (screen.height() * 0.86).clamp(280.0, 860.0);
+            let panel_rect = Rect::from_center_size(screen.center(), vec2(panel_w, panel_h));
+
+            ui.painter().rect(
+                panel_rect,
+                CornerRadius::same(14),
+                palette.elevated,
+                Stroke::new(1.0, palette.line_strong),
+                StrokeKind::Inside,
+            );
+
+            let inner = panel_rect.shrink2(vec2(16.0, 12.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+            child.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("history.quicklook.title"))
+                        .size(15.0)
+                        .strong()
+                        .color(palette.ink),
+                );
+                ui.label(
+                    RichText::new(format!("{} × {}", entry.width, entry.height))
+                        .font(egui::FontId::monospace(12.0))
+                        .color(palette.muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if design::icon_button(ui, "close", &i18n::t("preview.close")).clicked() {
+                        should_close = true;
+                    }
+                    ui.label(
+                        RichText::new(i18n::t("history.quicklook.hint"))
+                            .small()
+                            .color(palette.muted),
+                    );
+                });
+            });
+            child.add_space(8.0);
+            let stage_size = child.available_size().max(vec2(120.0, 120.0));
+            let (stage_rect, _) = child.allocate_exact_size(stage_size, Sense::hover());
+            child
+                .painter()
+                .rect_filled(stage_rect, CornerRadius::same(10), palette.panel);
+            let full_slot = view
+                .detail_full
+                .as_ref()
+                .filter(|(id, slot)| id == &entry.id && matches!(slot, ThumbSlot::Ready(_)))
+                .map(|(_, slot)| slot.clone());
+            let slot = full_slot.or_else(|| view.thumbs.get_and_touch(&entry.id));
+            paint_thumbnail_stage(&mut child, stage_rect.shrink(8.0), &entry, slot);
+
+            if backdrop_resp.clicked() {
+                if let Some(pos) = backdrop_resp.interact_pointer_pos() {
+                    if !panel_rect.contains(pos) {
+                        should_close = true;
+                    }
+                }
+            }
+        });
+
+    if should_close {
+        view.close_quicklook();
+    }
 }
 
 fn batch_bar(ui: &mut Ui, view: &mut HistoryView, commands: &mut Vec<HistoryCommand>) {
@@ -3314,6 +3472,96 @@ fn note_editor(
             ))
             .small()
             .color(palette.warning),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+
+    fn sample_payload() -> HistoryListPayload {
+        HistoryListPayload {
+            entries: vec![
+                HistoryEntryView {
+                    id: "h-1".into(),
+                    created_at: 1_700_000_100_000,
+                    width: 800,
+                    height: 600,
+                    thumb_missing: false,
+                    image_missing: false,
+                    mode: Some("region".into()),
+                    favorite: false,
+                    note: String::new(),
+                    file_size: Some(4096),
+                    ocr_text: None,
+                    ocr_indexed: true,
+                },
+                HistoryEntryView {
+                    id: "h-2".into(),
+                    created_at: 1_700_000_200_000,
+                    width: 640,
+                    height: 480,
+                    thumb_missing: false,
+                    image_missing: false,
+                    mode: Some("window".into()),
+                    favorite: false,
+                    note: String::new(),
+                    file_size: Some(2048),
+                    ocr_text: None,
+                    ocr_indexed: true,
+                },
+            ],
+            notice: None,
+            tools_enabled: true,
+            pending_undo: Some(PendingUndoPayload {
+                kind: "delete".into(),
+                count: 1,
+                expires_at: u64::MAX,
+            }),
+        }
+    }
+
+    #[test]
+    fn history_shortcuts_select_all_undo_and_space_quicklook_releases_full_texture() {
+        let mut view = HistoryView::from_payload(sample_payload(), 20);
+        view.selected = Some("h-1".into());
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(960.0, 640.0))
+            .with_step_dt(0.05)
+            .with_context_setup(|ctx| ctx.set_fonts(crate::ui::fonts::font_definitions().0))
+            .build_ui_state(
+                |ui, st: &mut (HistoryView, Vec<HistoryCommand>)| {
+                    if let HistoryOutcome::Commands(cmds) = history_ui(ui, &mut st.0) {
+                        st.1.extend(cmds);
+                    }
+                },
+                (view, Vec::new()),
+            );
+        harness.run_steps(2);
+
+        // 1. Cmd/Ctrl+A 全选当前筛选结果
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+        harness.run_steps(2);
+        assert_eq!(harness.state().0.selected_ids.len(), 2);
+
+        // 2. Cmd/Ctrl+Z 在撤销条存活期间发出 HistoryCommand::Undo
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::Z);
+        harness.run_steps(2);
+        assert!(harness.state().1.contains(&HistoryCommand::Undo));
+
+        // 3. Space 打开 QuickLook 大图预览，再按 Space 关闭并立即释放 detail_full 纹理
+        harness.key_press(Key::Space);
+        harness.run_steps(2);
+        assert!(harness.state().0.quicklook_open);
+        harness.state_mut().0.detail_full = Some(("h-1".into(), ThumbSlot::Pending));
+        harness.key_press(Key::Space);
+        harness.run_steps(2);
+        assert!(!harness.state().0.quicklook_open);
+        assert!(
+            harness.state().0.detail_full.is_none(),
+            "closing QuickLook must release full-resolution texture slot"
         );
     }
 }

@@ -1336,7 +1336,7 @@ enum TrimDragHandle {
 }
 
 /// 预览窗口里的播放与裁剪导出面板：后台解码画面、播放/暂停、单帧步进、
-/// 可视化首尾裁剪条、分辨率缩放、画质档位与实时预估文件体积。
+/// 可视化首尾裁剪条、分辨率缩放、画质档位、MP4 跨格式导出与实时预估文件体积。
 pub struct VideoView {
     playback: VideoPlayback,
     texture: Option<egui::TextureHandle>,
@@ -1346,6 +1346,7 @@ pub struct VideoView {
     scale: ExportScale,
     quality: ExportQuality,
     source_quality: ExportQuality,
+    target_format: Option<RecordFormat>,
     dragging_trim: Option<TrimDragHandle>,
 }
 
@@ -1364,6 +1365,7 @@ impl VideoView {
             scale: ExportScale::Original,
             quality: default_quality,
             source_quality: default_quality,
+            target_format: None,
             dragging_trim: None,
         })
     }
@@ -1396,6 +1398,14 @@ impl VideoView {
         self.quality = quality;
     }
 
+    pub fn target_format(&self) -> RecordFormat {
+        self.target_format.unwrap_or_else(|| self.record_format())
+    }
+
+    pub fn set_target_format(&mut self, format: Option<RecordFormat>) {
+        self.target_format = format.filter(|&f| f != self.record_format());
+    }
+
     fn record_format(&self) -> RecordFormat {
         match self.playback.format() {
             VideoFormat::Gif => RecordFormat::Gif,
@@ -1412,7 +1422,7 @@ impl VideoView {
             scale: self.scale,
             quality: self.quality,
             source_quality: self.source_quality,
-            target_format: None,
+            target_format: self.target_format,
         }
     }
 
@@ -1436,10 +1446,38 @@ impl VideoView {
         }
         let palette = Palette::from_ui(ui);
         let size = ui.available_size();
-        // 为裁剪轨（22）+ 播放步进行（32）+ 换行裁剪/缩放/画质/体积读数（最多 3 行 ~96）+ 内边距留足空间。
-        let controls = 168.0;
-        let image_height = (size.y - controls).clamp(84.0, 148.0);
+        // R9: 解除旧 84..148px 窄条钳制，在独立宽屏剪辑窗内充分展示录屏舞台。
+        let controls = 136.0;
+        let image_height = (size.y - controls).max(160.0);
         let mut toggle = false;
+
+        // R9: 播放器快捷键：Space 播放/暂停、←/→ 单帧步进、I/O 设定裁剪首尾。
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let (space, left, right, key_i, key_o) = ui.input_mut(|input| {
+                (
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Space),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::I),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::O),
+                )
+            });
+            if space {
+                toggle = true;
+            }
+            if left {
+                self.playback.step_frame(-1);
+            }
+            if right {
+                self.playback.step_frame(1);
+            }
+            if key_i {
+                self.playback.set_trim_start_to_current();
+            }
+            if key_o {
+                self.playback.set_trim_end_to_current();
+            }
+        }
 
         let loading_text = self.t("record.preview.loading");
         EguiFrame::new()
@@ -1579,18 +1617,44 @@ impl VideoView {
                     self.quality = *q;
                 }
             }
+            // R9: 源为 MP4 时支持在剪辑窗直接跨格式导出为 GIF 或动画 WebP。
+            if self.playback.format() == VideoFormat::Mp4 {
+                ui.separator();
+                ui.label(
+                    RichText::new(self.t("record.preview.export_format"))
+                        .small()
+                        .color(palette.muted),
+                );
+                let active_fmt = self.target_format();
+                for candidate in [RecordFormat::Mp4, RecordFormat::Gif, RecordFormat::Webp] {
+                    if design::pill_filter(ui, candidate.label(), active_fmt == candidate, None)
+                        .clicked()
+                    {
+                        self.set_target_format(Some(candidate));
+                    }
+                }
+            }
             let est = crate::record::save::format_file_size(self.estimated_bytes());
             let (out_w, out_h) = self.scale.scaled_dimensions(
                 self.playback.width(),
                 self.playback.height(),
-                self.record_format(),
+                self.target_format(),
             );
             ui.label(
-                RichText::new(format!("{out_w}×{out_h} · ~{est}"))
-                    .font(FontId::monospace(10.5))
-                    .color(palette.muted),
+                RichText::new(format!(
+                    "{} · {out_w}×{out_h} · ~{est}",
+                    self.target_format().label()
+                ))
+                .font(FontId::monospace(10.5))
+                .color(palette.muted),
             );
         });
+
+        ui.label(
+            RichText::new(self.t("record.preview.shortcuts_hint"))
+                .small()
+                .color(palette.muted),
+        );
 
         if toggle {
             self.playback.toggle_playing();

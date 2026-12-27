@@ -413,6 +413,12 @@ pub enum RecordCommand {
     /// 录制中再标注的完整图元（物理像素，相对录制区域）。
     SetAnnotations(Vec<crate::annotate::Annotation>),
     SavePreview,
+    /// R9: 宽屏剪辑窗一键快存（遵循默认保存目录与文件名模板）。
+    QuickSavePreview,
+    /// R9: 宽屏剪辑窗复制当前录制/裁剪产物为文件至剪贴板。
+    CopyPreviewFile,
+    /// R9: 宽屏剪辑窗原生文件拖出（DragOut）。
+    DragOutPreview,
     /// 取消正在进行的裁剪重编码导出（保留原始临时录像）。
     CancelExport,
     DiscardPreview,
@@ -1476,4 +1482,444 @@ pub fn preview_info(output: &RecordingOutput) -> RecordingPreviewInfo {
 
 pub fn preview_path(info: &RecordingPreviewInfo) -> &Path {
     Path::new(&info.temp_path)
+}
+
+/// R9: 独立宽屏录屏预览与剪辑窗状态（`WindowKey::RecordPreview`）。
+/// 替代旧 420px 控制条内 84–148px 局促预览，充分展示视频舞台、裁剪条与完整交付链路。
+pub struct RecordPreviewView {
+    preview: Option<PreviewState>,
+    pending: Vec<PendingRecordingInfo>,
+    exporting_progress: Option<f32>,
+    notice: Option<RecordNotice>,
+    confirm: Option<DiscardTarget>,
+    drag_origin: Option<egui::Pos2>,
+    drag_triggered: bool,
+    dirty: bool,
+}
+
+impl Default for RecordPreviewView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecordPreviewView {
+    pub fn new() -> Self {
+        Self {
+            preview: None,
+            pending: Vec::new(),
+            exporting_progress: None,
+            notice: None,
+            confirm: None,
+            drag_origin: None,
+            drag_triggered: false,
+            dirty: true,
+        }
+    }
+
+    pub fn set_preview(&mut self, info: RecordingPreviewInfo) {
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.path == Path::new(&info.temp_path))
+        {
+            return;
+        }
+        let path = PathBuf::from(&info.temp_path);
+        let (video, error) = match VideoView::open(&path, "") {
+            Ok(video) => (Some(video), None),
+            Err(error) => (None, Some(error.message())),
+        };
+        self.preview = Some(PreviewState {
+            info,
+            path,
+            video,
+            error,
+        });
+        self.dirty = true;
+    }
+
+    pub fn clear_preview(&mut self) {
+        if self.preview.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn preview(&self) -> Option<&PreviewState> {
+        self.preview.as_ref()
+    }
+
+    pub fn preview_export_options(&self) -> Option<crate::record::RecordExportOptions> {
+        self.preview
+            .as_ref()
+            .and_then(|preview| preview.video.as_ref())
+            .map(VideoView::export_options)
+    }
+
+    pub fn set_pending(&mut self, pending: Vec<PendingRecordingInfo>) {
+        let changed = self.pending.len() != pending.len()
+            || self
+                .pending
+                .iter()
+                .zip(&pending)
+                .any(|(a, b)| a.temp_path != b.temp_path);
+        if changed {
+            self.pending = pending;
+            self.dirty = true;
+        }
+    }
+
+    pub fn pending(&self) -> &[PendingRecordingInfo] {
+        &self.pending
+    }
+
+    pub fn set_exporting_progress(&mut self, progress: Option<f32>) {
+        if self.exporting_progress != progress {
+            self.exporting_progress = progress;
+            self.dirty = true;
+        }
+    }
+
+    pub fn note(&mut self, text: impl Into<String>, is_error: bool) {
+        self.notice = Some(RecordNotice {
+            text: text.into(),
+            is_error,
+        });
+        self.dirty = true;
+    }
+
+    pub fn clear_notice(&mut self) {
+        if self.notice.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn confirming_discard(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    pub fn cancel_discard_confirm(&mut self) -> bool {
+        if self.confirm.take().is_some() {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub fn has_work(&self) -> bool {
+        self.preview.is_some() || !self.pending.is_empty()
+    }
+}
+
+pub(crate) fn preview_repaint_interval(view: &RecordPreviewView) -> Option<Duration> {
+    if view.exporting_progress.is_some() {
+        return Some(Duration::from_millis(60));
+    }
+    if let Some(video) = view
+        .preview
+        .as_ref()
+        .and_then(|preview| preview.video.as_ref())
+    {
+        if video.playback().is_playing() {
+            return Some(Duration::from_millis(33));
+        }
+        if video.playback().is_decoding() {
+            return Some(Duration::from_millis(16));
+        }
+    }
+    None
+}
+
+/// R9: 独立宽屏录屏预览与剪辑窗渲染入口。
+pub fn record_preview_ui(ui: &mut Ui, view: &mut RecordPreviewView) -> RecordOutcome {
+    let mut commands = Vec::new();
+    let mut close = false;
+    let now = Instant::now();
+    let palette = Palette::from_ui(ui);
+
+    Frame::new()
+        .fill(palette.bg)
+        .inner_margin(Margin::symmetric(18, 14))
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            // 顶栏：窗口标题 + 录屏元信息
+            ui.horizontal(|ui| {
+                design::panel_title(ui, "capture", i18n::t("record.preview.window_title"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(preview) = view.preview.as_ref() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {}×{} · {} fps",
+                                preview.info.format.label(),
+                                format_time(preview.info.duration_ms),
+                                preview.info.width,
+                                preview.info.height,
+                                preview.info.fps,
+                            ))
+                            .font(FontId::monospace(12.0))
+                            .color(palette.muted),
+                        );
+                    }
+                });
+            });
+
+            if let Some(notice) = view.notice.as_ref() {
+                let color = if notice.is_error {
+                    palette.danger
+                } else {
+                    palette.muted
+                };
+                ui.label(RichText::new(&notice.text).small().color(color));
+            } else if let Some(preview) = view.preview.as_ref() {
+                if preview.info.auto_stopped {
+                    ui.label(
+                        RichText::new(i18n::t("toast.recording_auto_stopped"))
+                            .small()
+                            .color(palette.warning),
+                    );
+                }
+            }
+
+            // 底部动作条高度预留
+            let footer_h = if view.pending.is_empty() { 46.0 } else { 108.0 };
+            let stage_h = (ui.available_height() - footer_h).max(220.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), stage_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    if let Some(preview) = view.preview.as_mut() {
+                        if let Some(video) = preview.video.as_mut() {
+                            video.ui(ui, now);
+                        } else if let Some(error) = preview.error.as_deref() {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(RichText::new(error).color(palette.danger));
+                            });
+                        }
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new(i18n::t("record.preview.loading"))
+                                    .color(palette.muted),
+                            );
+                        });
+                    }
+                },
+            );
+
+            // 待处理失败录像（若存在）
+            if !view.pending.is_empty() {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(i18n::tp(
+                            "record.pending.title",
+                            &[("count", &view.pending.len().to_string())],
+                        ))
+                        .small()
+                        .strong()
+                        .color(palette.ink),
+                    );
+                    let mut retry = None;
+                    for pending in view.pending.clone() {
+                        ui.label(
+                            RichText::new(&pending.file_name)
+                                .small()
+                                .color(palette.muted),
+                        );
+                        if ui.small_button(i18n::t("record.pending.retry")).clicked() {
+                            retry = Some(pending.temp_path.clone());
+                        }
+                        if ui.small_button(i18n::t("record.pending.discard")).clicked() {
+                            view.confirm = Some(DiscardTarget::Pending(pending.temp_path.clone()));
+                            view.dirty = true;
+                        }
+                    }
+                    if let Some(path) = retry {
+                        commands.push(RecordCommand::RetrySave(path));
+                    }
+                });
+            }
+
+            ui.separator();
+            // 底部交付动作条：放弃 / 拖出文件 / 复制文件 / 一键快存 / 另存为
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(progress) = view.exporting_progress {
+                    let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                    ui.label(
+                        RichText::new(i18n::tp(
+                            "record.export.progress",
+                            &[("percent", &pct.to_string())],
+                        ))
+                        .strong()
+                        .color(palette.accent),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(i18n::t("record.bar.cancel"))
+                                        .color(palette.danger),
+                                )
+                                .fill(palette.danger_soft)
+                                .corner_radius(CornerRadius::same(9))
+                                .min_size(Vec2::new(76.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            commands.push(RecordCommand::CancelExport);
+                        }
+                    });
+                } else if view.preview.is_some() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(i18n::t("record.pending.discard"))
+                                    .color(palette.danger),
+                            )
+                            .fill(palette.danger_soft)
+                            .corner_radius(CornerRadius::same(9))
+                            .min_size(Vec2::new(72.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        view.confirm = Some(DiscardTarget::Preview);
+                        view.dirty = true;
+                    }
+
+                    // 拖出文件（按住拖拽发起原生文件拖出，也支持点击触发）
+                    let drag_btn = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(i18n::t("record.preview.drag_out"))
+                                    .color(palette.ink),
+                            )
+                            .corner_radius(CornerRadius::same(9))
+                            .min_size(Vec2::new(82.0, 32.0))
+                            .sense(egui::Sense::click_and_drag()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::Grab);
+                    if drag_btn.drag_started() {
+                        view.drag_origin =
+                            ui.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()));
+                        view.drag_triggered = false;
+                    }
+                    if drag_btn.dragged() && !view.drag_triggered {
+                        if let (Some(origin), Some(curr)) =
+                            (view.drag_origin, ui.input(|i| i.pointer.interact_pos()))
+                        {
+                            if origin.distance(curr) >= 6.0 {
+                                view.drag_triggered = true;
+                                commands.push(RecordCommand::DragOutPreview);
+                            }
+                        }
+                    } else if drag_btn.clicked() && !view.drag_triggered {
+                        commands.push(RecordCommand::DragOutPreview);
+                    }
+                    if !ui.input(|i| i.pointer.primary_down()) {
+                        view.drag_origin = None;
+                        view.drag_triggered = false;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui
+                            .add(design::primary(ui, i18n::t("record.bar.save")))
+                            .on_hover_text(i18n::t("record.bar.save_title"))
+                            .clicked()
+                        {
+                            commands.push(RecordCommand::SavePreview);
+                        }
+                        if design::action(
+                            ui,
+                            "save",
+                            &i18n::t("record.preview.quick_save"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            commands.push(RecordCommand::QuickSavePreview);
+                        }
+                        if design::action(
+                            ui,
+                            "copy",
+                            &i18n::t("record.preview.copy_file"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            commands.push(RecordCommand::CopyPreviewFile);
+                        }
+                    });
+                } else if ui.button(i18n::t("record.bar.close")).clicked() {
+                    close = true;
+                }
+            });
+        });
+
+    if let Some(target) = view.confirm.clone() {
+        let modal = egui::Modal::new(Id::unique("cropmark-record-preview-discard")).show(
+            ui.ctx(),
+            |ui| {
+                ui.set_width(300.0);
+                ui.heading(i18n::t("record.pending.discard_title"));
+                ui.label(
+                    RichText::new(i18n::t("record.pending.discard_confirm_title"))
+                        .color(palette.muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let on_danger = Palette::on_accent_for(palette.danger, palette.is_dark);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(i18n::t("record.pending.discard_confirm"))
+                                    .strong()
+                                    .color(on_danger),
+                            )
+                            .fill(palette.danger)
+                            .corner_radius(CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        match target.clone() {
+                            DiscardTarget::Preview => commands.push(RecordCommand::DiscardPreview),
+                            DiscardTarget::Pending(path) => {
+                                commands.push(RecordCommand::DiscardPending(path))
+                            }
+                        }
+                        view.confirm = None;
+                        view.dirty = true;
+                    }
+                    if ui.button(i18n::t("record.bar.cancel")).clicked() {
+                        view.confirm = None;
+                        view.dirty = true;
+                    }
+                });
+            },
+        );
+        if modal.should_close() {
+            view.confirm = None;
+            view.dirty = true;
+        }
+    }
+
+    if let Some(interval) = preview_repaint_interval(view) {
+        ui.ctx().request_repaint_after(interval);
+    }
+    if close {
+        return RecordOutcome::Close;
+    }
+    if commands.is_empty() {
+        RecordOutcome::None
+    } else {
+        RecordOutcome::Commands(commands)
+    }
 }

@@ -125,6 +125,10 @@ struct ActiveSession {
     pending_qr: bool,
     /// R8: 通过「直接区域 OCR」热键/入口启动时，选区确认后自动进入预览离线 OCR。
     direct_ocr: bool,
+    /// R6: 通过「独立屏幕取色」热键启动时，直接进入放大镜取色态并在复制色值后自动退出。
+    color_picker: bool,
+    /// R10: 捕获来源窗口的应用名与窗口标题，供 `{app}` / `{title}` 文件名模板消费。
+    source_meta: Option<super::windows_list::SourceWindowMeta>,
     /// R6:预览会话级旋转/裁剪快照(帧由基准帧重放,标注与取字随步保存)。
     preview_transforms: PreviewTransforms,
     /// 全屏目标;非全屏会话保持指针屏。
@@ -159,6 +163,8 @@ impl ActiveSession {
             pending_ocr: false,
             pending_qr: false,
             direct_ocr: false,
+            color_picker: false,
+            source_meta: None,
             preview_transforms: PreviewTransforms::default(),
             fullscreen_target: FullscreenTarget::Pointer,
             is_last_region: false,
@@ -269,7 +275,7 @@ pub enum FinishDisposition {
 pub const DEFAULT_FRAME_TTL: Duration = Duration::from_secs(30);
 
 pub fn begin(app: &CaptureHost, mode: CaptureMode, delay_ms: u64, target: FullscreenTarget) {
-    begin_inner(app, mode, delay_ms, target, false);
+    begin_inner(app, mode, delay_ms, target, false, false);
 }
 
 /// R8: 直接区域 OCR 入口：框选确认后自动直达预览离线 OCR 检视器。
@@ -280,6 +286,19 @@ pub fn begin_direct_ocr(app: &CaptureHost, delay_ms: u64) {
         delay_ms,
         FullscreenTarget::Pointer,
         true,
+        false,
+    );
+}
+
+/// R6: 独立屏幕取色入口：零延时直接进入放大镜取色态，点击或按 C 复制色值后自动退出。
+pub fn begin_color_picker(app: &CaptureHost) {
+    begin_inner(
+        app,
+        CaptureMode::Region,
+        0,
+        FullscreenTarget::Pointer,
+        false,
+        true,
     );
 }
 
@@ -289,6 +308,7 @@ fn begin_inner(
     delay_ms: u64,
     target: FullscreenTarget,
     direct_ocr: bool,
+    color_picker: bool,
 ) {
     let app = app.clone();
     let fallback_retry = super::error::RetryRequest::Capture {
@@ -297,7 +317,9 @@ fn begin_inner(
         target: target.clone(),
     };
     host::spawn(async move {
-        if let Err(mut error) = run(app.clone(), mode, delay_ms, target, direct_ocr).await {
+        if let Err(mut error) =
+            run(app.clone(), mode, delay_ms, target, direct_ocr, color_picker).await
+        {
             if !error.is_cancelled() {
                 if error.retry.is_none() {
                     error.retry = Some(fallback_retry);
@@ -369,14 +391,16 @@ async fn run(
     delay_ms: u64,
     target: FullscreenTarget,
     direct_ocr: bool,
+    color_picker: bool,
 ) -> Result<(), CaptureError> {
     let Some(generation) = try_begin_with_delay(&app, mode, delay_ms, target).await else {
         return Ok(());
     };
-    if direct_ocr {
+    if direct_ocr || color_picker {
         with_session_mut(&app, |session| {
             if let Some(current) = session.as_mut().filter(|s| s.generation == generation) {
-                current.direct_ocr = true;
+                current.direct_ocr = direct_ocr;
+                current.color_picker = color_picker;
             }
         });
     }
@@ -898,6 +922,14 @@ fn copy_color_feedback(text: &str, hex: &str) {
         Ok(()) => toast("toast.color_copied", &[("hex", hex)]),
         Err(_) => toast("toast.color_copy_failed", &[]),
     }
+    let standalone_picker = with_session(&CaptureHost, |session| {
+        session
+            .as_ref()
+            .is_some_and(|current| current.busy && current.color_picker)
+    });
+    if standalone_picker {
+        super::native_overlay::request_shell_close();
+    }
 }
 
 /// 选区壳还开着时的说明(录屏区域放不进格式)。不取消会话。
@@ -1067,10 +1099,12 @@ async fn capture_region_native_with(
         // 常开语义移除;R9:长截图与全部标注工具去门控常开,普通区域选区固定
         // 传入全开的能力集;R3:录屏动作由设置开关门控,录屏模式只保留「录屏」
         // 确认路径(与长截图同构,避免选区内标注的屏幕坐标与录制区域错位)。
-        let mode = with_session(&handle, |session| {
-            session.as_ref().map(|current| current.mode)
+        let (mode, color_picker) = with_session(&handle, |session| {
+            session
+                .as_ref()
+                .map(|current| (current.mode, current.color_picker))
         })
-        .unwrap_or(CaptureMode::Region);
+        .unwrap_or((CaptureMode::Region, false));
         let mut flags = recording_selection_flags(
             mode,
             super::recording_settings().enabled,
@@ -1088,7 +1122,15 @@ async fn capture_region_native_with(
         flags.mode_line = flags.tools.arrow;
         flags.mode_blur = flags.tools.mosaic;
         flags.window_shadow = super::capture_settings().window_shadow;
-        flags.allow_window_switch = matches!(mode, CaptureMode::Region | CaptureMode::Window);
+        flags.allow_window_switch =
+            !color_picker && matches!(mode, CaptureMode::Region | CaptureMode::Window);
+        if color_picker {
+            flags.start_eyedropper = true;
+            flags.magnifier = true;
+            flags.inline_annotation = false;
+            flags.long_capture = false;
+            flags.recording = false;
+        }
         let recording_format = super::recording_settings().format;
         if mode == CaptureMode::Recording {
             flags.record_even = recording_format == crate::record::RecordFormat::Mp4;
@@ -2074,6 +2116,7 @@ async fn capture_fullscreen(app: &CaptureHost, generation: u64) -> Result<(), Ca
             FullscreenTarget::Monitor(key) => capture_keyed_monitor(&handle, &key)?,
             FullscreenTarget::All => capture_all_monitors(&handle)?,
         };
+        remember_monitor_source_meta(&handle, &monitor);
         open_workspace_preview_on(&handle, frame, Vec::new(), Some(monitor), Some(generation))
     })
     .await
@@ -2491,6 +2534,67 @@ fn current_capture_mode_core(app: &CaptureHost) -> Option<CaptureMode> {
     with_session(app, |session| session.as_ref().map(|current| current.mode))
 }
 
+/// 当前预览/静默会话的来源窗口元数据，供文件名模板 `{app}` / `{title}` 使用（R10）。
+pub fn current_source_meta(host: &impl HostArg) -> Option<super::windows_list::SourceWindowMeta> {
+    let app = host.capture_host();
+    with_session(&app, |session| {
+        session.as_ref().and_then(|current| current.source_meta.clone())
+    })
+}
+
+fn set_session_source_meta(
+    app: &CaptureHost,
+    meta: Option<super::windows_list::SourceWindowMeta>,
+) {
+    with_session_mut(app, |session| {
+        if let Some(current) = session.as_mut() {
+            current.source_meta = meta;
+        }
+    });
+}
+
+fn remember_window_source_meta(app: &CaptureHost, window_id: &str) {
+    let meta = with_session(app, |session| {
+        session.as_ref().and_then(|current| {
+            current
+                .windows
+                .iter()
+                .find(|w| w.id == window_id)
+                .map(ListedWindow::source_meta)
+                .filter(|m| !m.is_empty())
+        })
+    });
+    set_session_source_meta(app, meta);
+}
+
+fn remember_region_source_meta(app: &CaptureHost, selection: &RegionSelection) {
+    let (monitor, mut windows) = with_session(app, |session| {
+        session
+            .as_ref()
+            .map(|current| (current.monitor.clone(), current.windows.clone()))
+            .unwrap_or((None, Vec::new()))
+    });
+    let Some(monitor) = monitor else {
+        return;
+    };
+    if windows.is_empty() {
+        if let Ok(listed) = platform::list_windows(std::process::id()) {
+            windows = super::windows_list::selectable_windows(&listed, std::process::id());
+        }
+    }
+    let meta = super::windows_list::source_meta_for_region(&windows, &monitor, selection);
+    set_session_source_meta(app, meta);
+}
+
+fn remember_monitor_source_meta(app: &CaptureHost, monitor: &MonitorGeom) {
+    let Ok(listed) = platform::list_windows(std::process::id()) else {
+        return;
+    };
+    let windows = super::windows_list::selectable_windows(&listed, std::process::id());
+    let meta = super::windows_list::source_meta_for_monitor(&windows, monitor);
+    set_session_source_meta(app, meta);
+}
+
 /// R7:预览帧的前端镜像载荷:当前会话的采集模式 + 长截图功能开关。
 /// 前端据此决定是否提供「再来一次」入口(功能关闭或本次不是长截图时隐藏)。
 #[derive(Debug, Clone, Serialize)]
@@ -2831,6 +2935,7 @@ fn finish_selection(
         crop_selection_with_annotations(freeze, &selection, &annotations)
     })?;
     remember_selection_region(app, &selection);
+    remember_region_source_meta(app, &selection);
     deliver_fixed_frame(app, frame, annotations, None, expected)
 }
 
@@ -2922,6 +3027,7 @@ pub fn confirm_window(app: &CaptureHost, window_id: String) -> Result<(), Captur
     let (frame, outcome) =
         platform::capture_window_with_options(&window_id, cursor, include_shadow)?;
     note_cursor(app, outcome);
+    remember_window_source_meta(app, &window_id);
     // 窗口截图的工作区覆盖层放在窗口所在显示器:落到指针屏会与用户刚选的
     // 窗口分屏错位。列表里找不到该窗口(理论外数据)时退回会话显示器。
     let monitor = window_monitor(app, &window_id);
@@ -3062,6 +3168,7 @@ where
         return Err(CaptureError::cancelled());
     }
     note_cursor(app, outcome);
+    remember_window_source_meta(app, &request.window_id);
     with_session_mut(app, |session| {
         if let Some(current) = session.as_mut() {
             if !current.cancelled && !generation_mismatch(current, expected) {
@@ -3490,6 +3597,8 @@ fn finish_region_quiet_opts(
     // 复制/贴图属于显式动作，不受 autoCopy 设置影响；显式「保存/快存」由
     // `quiet_action_copies_clipboard` 传 false，只写目标文件。
     // 即时标注在 `finish_with_ttl_opts` 内先合并进像素再执行动作。
+    // R10: 在自动保存或静默保存前记录来源窗口元数据供 {app}/{title} 使用。
+    remember_region_source_meta(app, &selection);
     let summary = finish_with_ttl_opts(
         app,
         frame,
