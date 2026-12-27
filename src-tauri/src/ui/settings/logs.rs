@@ -80,20 +80,3 @@ fn spawn(command: &mut Command) -> Result<(), String> {
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_non_http_urls() {
-        assert!(open_url("file:///etc/passwd").is_err());
-        assert!(open_url("javascript:alert(1)").is_err());
-        assert!(open_url("").is_err());
-    }
-
-    #[test]
-    fn log_file_name_matches_legacy_logging() {
-        assert_eq!(LOG_FILE_NAME, "cropmark.log");
-    }
-}

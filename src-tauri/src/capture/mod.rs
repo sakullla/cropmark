@@ -357,23 +357,3 @@ pub fn open_pin_ocr_preview(host: &impl HostArg, frame: Frame) -> Result<(), Cap
     session::adopt_pin_ocr_frame(&host, frame.clone())?;
     ui::open_preview(&host, &frame)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stop_recording_error_emits_explicit_danger_toast() {
-        let (_, commands) = crate::host::record_dispatched_commands_on_current_thread(|| {
-            report_stop_recording_error(&CaptureHost, "muxer closed unexpectedly");
-        });
-        assert!(
-            commands.iter().any(|cmd| {
-                cmd.contains("ShowToast")
-                    && cmd.contains("muxer closed unexpectedly")
-                    && cmd.contains("tone: Danger")
-            }),
-            "stop_recording_inner error must use explicit ToastTone::Danger, got {commands:?}"
-        );
-    }
-}

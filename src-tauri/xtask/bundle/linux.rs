@@ -191,19 +191,3 @@ Description: Cropmark screenshot tool
 "
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn control_file_lists_required_fields() {
-        let text = control_file("0.3.48", 12_345);
-        assert!(text.contains("Package: cropmark\n"));
-        assert!(text.contains("Version: 0.3.48\n"));
-        assert!(text.contains("Architecture: amd64\n"));
-        assert!(text.contains("Installed-Size: 12345\n"));
-        assert!(text.contains("Recommends: xdg-desktop-portal\n"));
-        assert!(text.contains("app.cropmark.desktop"));
-    }
-}

@@ -181,7 +181,6 @@ pub struct PinView {
     pending_frame: Option<CaptureFrame>,
     badge: Option<PinBadge>,
     hover_pinned: bool,
-    toolbar_visible: bool,
     toolbar_focused: bool,
     /// 右下角缩放手柄持续拖拽态：跨帧窗口尺寸变化导致手柄矩形位移时保持不中断。
     resizing_handle: bool,
@@ -212,7 +211,6 @@ impl PinView {
             pending_frame: None,
             badge: None,
             hover_pinned: false,
-            toolbar_visible: false,
             toolbar_focused: false,
             resizing_handle: false,
             drag_out: DragOutState::default(),
@@ -333,16 +331,6 @@ impl PinView {
     pub fn set_hover_pinned(&mut self, pinned: bool) {
         self.hover_pinned = pinned;
         self.dirty = true;
-    }
-
-    #[cfg(test)]
-    pub fn toolbar_visible(&self) -> bool {
-        self.toolbar_visible
-    }
-
-    #[cfg(test)]
-    pub fn badge_text(&self) -> Option<&str> {
-        self.badge.as_ref().map(|badge| badge.text.as_str())
     }
 
     /// 换图：下一次绘制时上传为纹理并保留像素副本供贴图取色采样。
@@ -1073,7 +1061,6 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                 want_toolbar,
                 0.14,
             );
-            view.toolbar_visible = toolbar_alpha > 0.01 && rect.height() >= 42.0;
 
             if toolbar_alpha > 0.01 && rect.width() >= 48.0 && rect.height() >= 42.0 {
                 if !view.state.locked {

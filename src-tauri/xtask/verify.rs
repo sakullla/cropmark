@@ -135,58 +135,53 @@ mod tests {
     ];
 
     #[test]
-    fn complete_release_passes() {
+    fn verify_release_completeness_and_rejections() {
         let names = verify(&release(&COMPLETE), "v0.3.48").expect("verify");
         assert_eq!(names.len(), COMPLETE.len());
-    }
 
-    #[test]
-    fn rejects_wrong_tag_and_published_release() {
+        let mut with_other = COMPLETE.to_vec();
+        with_other.push(("other_0.3.48_amd64.deb", 42));
+        assert_eq!(
+            verify(&release(&with_other), "v0.3.48").expect("verify").len(),
+            with_other.len()
+        );
+
         assert!(verify(&release(&COMPLETE), "v0.3.49").is_err());
         let published = release(&COMPLETE).replace("\"draft\":true", "\"draft\":false");
         assert!(verify(&published, "v0.3.48").is_err());
-    }
 
-    #[test]
-    fn rejects_missing_duplicate_and_empty_assets() {
         let missing: Vec<(&str, u64)> = COMPLETE
             .into_iter()
             .filter(|(name, _)| !name.ends_with(".dmg"))
             .collect();
-        let error = verify(&release(&missing), "v0.3.48").expect_err("missing dmg");
-        assert!(error.contains(".dmg"), "{error}");
+        assert!(verify(&release(&missing), "v0.3.48")
+            .expect_err("missing dmg")
+            .contains(".dmg"));
 
         let mut duplicate = COMPLETE.to_vec();
         duplicate.push(("Cropmark_0.3.48_amd64.deb", 42));
-        let error = verify(&release(&duplicate), "v0.3.48").expect_err("duplicate");
-        assert!(error.contains("恰好一个"), "{error}");
+        assert!(verify(&release(&duplicate), "v0.3.48")
+            .expect_err("duplicate")
+            .contains("恰好一个"));
 
         let mut empty = COMPLETE;
         empty[0].1 = 0;
-        let error = verify(&release(&empty), "v0.3.48").expect_err("empty");
-        assert!(error.contains("资产为空"), "{error}");
-    }
+        assert!(verify(&release(&empty), "v0.3.48")
+            .expect_err("empty")
+            .contains("资产为空"));
 
-    #[test]
-    fn ignores_other_projects_assets() {
-        let mut names = COMPLETE.to_vec();
-        names.push(("other_0.3.48_amd64.deb", 42));
-        let verified = verify(&release(&names), "v0.3.48").expect("verify");
-        assert_eq!(verified.len(), names.len());
-    }
-
-    #[test]
-    fn requires_latest_json() {
-        let missing: Vec<(&str, u64)> = COMPLETE
+        let missing_manifest: Vec<(&str, u64)> = COMPLETE
             .into_iter()
             .filter(|(name, _)| *name != MANIFEST)
             .collect();
-        let error = verify(&release(&missing), "v0.3.48").expect_err("missing manifest");
-        assert!(error.contains(MANIFEST), "{error}");
+        assert!(verify(&release(&missing_manifest), "v0.3.48")
+            .expect_err("missing manifest")
+            .contains(MANIFEST));
 
-        let mut empty = COMPLETE.to_vec();
-        empty.push((MANIFEST, 0));
-        let error = verify(&release(&empty), "v0.3.48").expect_err("duplicate manifest");
-        assert!(error.contains("恰好一个"), "{error}");
+        let mut dup_manifest = COMPLETE.to_vec();
+        dup_manifest.push((MANIFEST, 0));
+        assert!(verify(&release(&dup_manifest), "v0.3.48")
+            .expect_err("duplicate manifest")
+            .contains("恰好一个"));
     }
 }

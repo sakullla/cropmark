@@ -169,25 +169,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_conventional_commits() {
+    fn notes_classify_escape_format_and_reject_invalid_tags() {
         assert_eq!(classify("feat(capture): add window mode"), Group::Feature);
         assert_eq!(classify("perf(ocr): faster"), Group::Feature);
         assert_eq!(classify("fix: crash on exit"), Group::Fix);
         assert_eq!(classify("docs: update readme"), Group::Other);
         assert_eq!(classify("feat!: breaking"), Group::Feature);
         assert_eq!(classify("random subject"), Group::Other);
-    }
 
-    #[test]
-    fn escapes_markdown_and_html() {
         assert_eq!(
             escape("fix(ui): <b>*bold*_x_</b> & `code`"),
             "fix\\(ui\\): &lt;b&gt;\\*bold\\*\\_x\\_&lt;/b&gt; &amp; \\`code\\`"
         );
-    }
 
-    #[test]
-    fn formats_groups_and_platform_section() {
         let subjects = vec![
             "feat(ui): native settings".to_string(),
             "fix: tray icon".to_string(),
@@ -197,10 +191,7 @@ mod tests {
         assert!(notes.starts_with("本版本变更（自 v0.3.47）：\n\n### 新特性\n\n- feat\\(ui\\): native settings\n\n### 修复\n\n- fix: tray icon\n\n### 其他\n\n- chore: bump\n"));
         assert!(notes.contains("Windows x64：NSIS EXE"));
         assert!(notes.contains("安装包包含离线 OCR 模型"));
-    }
 
-    #[test]
-    fn rejects_invalid_tags() {
         let dir = tempfile::tempdir().expect("temp dir");
         assert!(generate(dir.path(), "0.3.48", None).is_err());
         assert!(generate(dir.path(), "v", None).is_err());

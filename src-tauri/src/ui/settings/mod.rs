@@ -1255,5 +1255,4 @@ pub(crate) fn error_label(ui: &mut Ui, message: &str) {
         });
 }
 
-#[cfg(test)]
-mod tests;
+

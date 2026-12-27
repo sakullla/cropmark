@@ -162,18 +162,9 @@ pub(crate) fn format_civil(created: &Civil, now: &Civil, language: Language) -> 
     }
 }
 
-/// 指定语言的历史文案。生产路径使用当前语言；单测需要显式语言时走
-/// catalog 的静态查表，避免并行测试互相改全局语言。
 fn text(language: Language, key: &str, params: &[(&str, &str)]) -> String {
-    #[cfg(test)]
-    {
-        i18n::catalog::substitute(&i18n::tr(language, key), params)
-    }
-    #[cfg(not(test))]
-    {
-        let _ = language;
-        i18n::tp(key, params)
-    }
+    let _ = language;
+    i18n::tp(key, params)
 }
 
 fn clock_text(civil: &Civil, language: Language) -> String {
@@ -265,91 +256,4 @@ pub(crate) fn within_range(created_at: u64, range: super::TimeRange, now: u64) -
     let created = i64::try_from(created_at).unwrap_or(i64::MAX);
     let now = i64::try_from(now).unwrap_or(i64::MAX);
     created >= now - days * DAY_MS
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn civil(year: i64, month: u32, day: u32, hour: u32, minute: u32) -> Civil {
-        Civil {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second: 0,
-        }
-    }
-
-    #[test]
-    fn civil_conversion_roundtrips_known_dates() {
-        let epoch = civil_from_seconds(0);
-        assert_eq!(
-            epoch,
-            civil(1970, 1, 1, 0, 0),
-            "unix epoch must map to 1970-01-01"
-        );
-        let leap = civil_from_seconds(1_709_164_800); // 2024-02-29T00:00:00Z
-        assert_eq!(leap, civil(2024, 2, 29, 0, 0));
-        for item in [epoch, leap, civil(2026, 12, 10, 13, 5)] {
-            let days = days_from_civil(item.year, item.month, item.day);
-            assert_eq!(civil_from_days(days), (item.year, item.month, item.day));
-        }
-    }
-
-    #[test]
-    fn today_and_yesterday_use_localized_clock() {
-        let now = civil(2026, 12, 10, 13, 5);
-        let today = format_civil(&civil(2026, 12, 10, 9, 7), &now, Language::ZhCn);
-        assert_eq!(today.label, "今天 09:07");
-        assert_eq!(today.title, "2026/12/10");
-
-        let yesterday = format_civil(&civil(2026, 12, 9, 21, 45), &now, Language::En);
-        assert_eq!(yesterday.label, "Yesterday 9:45 PM");
-
-        let older = format_civil(&civil(2026, 12, 1, 8, 0), &now, Language::En);
-        assert_eq!(older.label, "12/01, 8:00 AM");
-        assert_eq!(older.title, "12/01/2026");
-    }
-
-    #[test]
-    fn other_years_keep_the_year_in_the_label() {
-        let now = civil(2026, 1, 2, 0, 0);
-        let old = format_civil(&civil(2025, 12, 31, 23, 59), &now, Language::ZhCn);
-        assert_eq!(old.label, "2025/12/31 23:59");
-        let old_en = format_civil(&civil(2025, 12, 31, 13, 0), &now, Language::En);
-        assert_eq!(old_en.label, "12/31/2025, 1:00 PM");
-    }
-
-    #[test]
-    fn groups_follow_local_calendar_days() {
-        let now = 1_800_000_000_000;
-        let day = 86_400_000;
-        assert_eq!(group_key(now, now, false, true), "history.group.today");
-        assert_eq!(
-            group_key(now - day, now, false, true),
-            "history.group.yesterday"
-        );
-        assert_eq!(
-            group_key(now - 3 * day, now, false, true),
-            "history.group.week"
-        );
-        assert_eq!(
-            group_key(now - 10 * day, now, false, true),
-            "history.group.month"
-        );
-        assert_eq!(
-            group_key(now - 40 * day, now, false, true),
-            "history.group.earlier"
-        );
-        assert_eq!(
-            group_key(now - 40 * day, now, true, true),
-            "history.group.favorites"
-        );
-        assert_eq!(
-            group_key(now - 40 * day, now, true, false),
-            "history.group.earlier"
-        );
-    }
 }

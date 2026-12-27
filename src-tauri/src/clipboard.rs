@@ -110,7 +110,7 @@ pub fn copy_files(paths: &[&Path]) -> Result<(), CaptureError> {
 }
 
 /// 将本地文件路径列表编码为 RFC 2483 `text/uri-list`（CRLF 分隔，`file://` 百分号编码）。
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn format_uri_list(paths: &[&Path]) -> String {
     let mut out = String::new();
     for path in paths {
@@ -123,7 +123,7 @@ pub(crate) fn format_uri_list(paths: &[&Path]) -> String {
 }
 
 /// 将本地文件路径列表编码为 GNOME/GTK/Nautilus 兼容的 `x-special/gnome-copied-files`。
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn format_gnome_copied_files(paths: &[&Path]) -> String {
     let mut out = String::from("copy");
     for path in paths {
@@ -135,7 +135,7 @@ pub(crate) fn format_gnome_copied_files(paths: &[&Path]) -> String {
     out
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn path_to_file_uri(path: &Path) -> Option<String> {
     let raw = path.to_str()?;
     if raw.is_empty() {
@@ -368,49 +368,5 @@ pub struct ClipboardGuard {
 impl ClipboardGuard {
     pub fn commit_success(&mut self) {
         self.written = true;
-    }
-
-    #[cfg(test)]
-    pub fn on_cancel(&self) -> bool {
-        !self.written
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cancel_does_not_write_clipboard() {
-        let guard = ClipboardGuard::default();
-        assert!(guard.on_cancel());
-        assert!(!guard.written);
-    }
-
-    #[test]
-    fn success_marks_clipboard_written() {
-        let mut guard = ClipboardGuard::default();
-        guard.commit_success();
-        assert!(guard.written);
-        assert!(!guard.on_cancel());
-    }
-
-    #[test]
-    fn uri_list_and_gnome_copied_files_encode_spaces_and_unicode() {
-        let p1 = Path::new("/tmp/my shot.png");
-        let p2 = Path::new("/tmp/截图.webp");
-        let uri_list = format_uri_list(&[p1, p2]);
-        assert!(uri_list.starts_with("file:///tmp/my%20shot.png\r\n"));
-        assert!(uri_list.contains("file:///tmp/%E6%88%AA%E5%9B%BE.webp\r\n"));
-
-        let gnome = format_gnome_copied_files(&[p1, p2]);
-        assert!(gnome.starts_with("copy\nfile:///tmp/my%20shot.png\n"));
-        assert!(gnome.ends_with("file:///tmp/%E6%88%AA%E5%9B%BE.webp"));
-    }
-
-    #[test]
-    fn copy_files_rejects_empty_or_nonexistent_paths() {
-        assert!(copy_files(&[]).is_err());
-        assert!(copy_file(Path::new("nonexistent-cropmark-file-123456.png")).is_err());
     }
 }

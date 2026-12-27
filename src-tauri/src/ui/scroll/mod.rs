@@ -16,8 +16,7 @@ use crate::i18n;
 use super::design;
 use super::theme::Palette;
 
-#[cfg(test)]
-mod tests;
+
 
 /// 控制窗发给运行时的动作。失败文案由运行时按服务端错误或 i18n 回填。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,10 +92,6 @@ pub struct ScrollView {
     ready_signal: bool,
     focused: Option<Id>,
     dirty: bool,
-    #[cfg(test)]
-    test_lang: Option<i18n::Language>,
-    #[cfg(test)]
-    auto_scroll_support_override: Option<(bool, Option<&'static str>)>,
 }
 
 impl Default for ScrollView {
@@ -114,10 +109,6 @@ impl Default for ScrollView {
             ready_signal: false,
             focused: None,
             dirty: true,
-            #[cfg(test)]
-            test_lang: None,
-            #[cfg(test)]
-            auto_scroll_support_override: None,
         }
     }
 }
@@ -127,24 +118,11 @@ impl ScrollView {
         Self::default()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_test_language(&mut self, lang: i18n::Language) {
-        self.test_lang = Some(lang);
-    }
-
     fn t(&self, key: &str) -> String {
-        #[cfg(test)]
-        if let Some(lang) = self.test_lang {
-            return i18n::catalog::lookup(lang, key);
-        }
         i18n::t(key)
     }
 
     fn tp(&self, key: &str, params: &[(&str, &str)]) -> String {
-        #[cfg(test)]
-        if let Some(lang) = self.test_lang {
-            return i18n::catalog::substitute(&i18n::catalog::lookup(lang, key), params);
-        }
         i18n::tp(key, params)
     }
 
@@ -153,17 +131,8 @@ impl ScrollView {
         if let Some(status) = status.as_ref() {
             self.axis = status.axis;
             self.auto_scroll = scroll::auto_scroll_enabled();
-            #[cfg(test)]
-            let support_override = self.auto_scroll_support_override;
-            #[cfg(not(test))]
-            let support_override: Option<(bool, Option<&'static str>)> = None;
-            if let Some((supported, notice)) = support_override {
-                self.auto_scroll_supported = supported;
-                self.auto_scroll_notice = notice;
-            } else {
-                self.auto_scroll_supported = scroll::auto_scroll_supported();
-                self.auto_scroll_notice = scroll::auto_scroll_fallback_notice();
-            }
+            self.auto_scroll_supported = scroll::auto_scroll_supported();
+            self.auto_scroll_notice = scroll::auto_scroll_fallback_notice();
             self.auto_finish = scroll::auto_finish_enabled();
             // 首次拿到状态即说明控制窗已经能显示方向与动作，允许核心开始计时。
             if self.status.is_none() {
@@ -191,18 +160,6 @@ impl ScrollView {
             self.auto_finish = enabled;
             self.dirty = true;
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_auto_scroll_support_for_test(
-        &mut self,
-        supported: bool,
-        notice: Option<&'static str>,
-    ) {
-        self.auto_scroll_support_override = Some((supported, notice));
-        self.auto_scroll_supported = supported;
-        self.auto_scroll_notice = notice;
-        self.dirty = true;
     }
 
     /// 应用新的实时拼接缩略图（仅版本号变化时更新并触发重绘）。

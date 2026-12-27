@@ -268,7 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_formats() {
+    fn bundle_formats_templates_and_platform_packaging_contracts() {
         for (value, expected) in [
             ("app", Format::App),
             ("dmg", Format::Dmg),
@@ -280,16 +280,10 @@ mod tests {
             assert_eq!(Format::parse(value).expect("format"), expected);
         }
         assert!(Format::parse("msi").is_err());
-    }
 
-    #[test]
-    fn default_binary_is_cropmark() {
         let dir = tempfile::tempdir().expect("temp dir");
         assert_eq!(default_binary(dir.path()), CUTOVER_BINARY);
-    }
 
-    #[test]
-    fn renders_template_and_rejects_leftovers() {
         let rendered = render_template(
             "v{{VERSION}}/{{NAME}}",
             &[("VERSION", "0.3.48"), ("NAME", "Cropmark")],
@@ -299,5 +293,43 @@ mod tests {
         let error =
             render_template("{{VERSION}} {{MISSING}}", &[("VERSION", "1")]).expect_err("leftover");
         assert!(error.contains("{{MISSING}}"), "{error}");
+
+        // Linux deb control 字段契约
+        let control = linux::control_file("0.3.48", 12_345);
+        assert!(control.contains("Package: cropmark\n"));
+        assert!(control.contains("Version: 0.3.48\n"));
+        assert!(control.contains("Architecture: amd64\n"));
+        assert!(control.contains("Installed-Size: 12345\n"));
+        assert!(control.contains("Recommends: xdg-desktop-portal\n"));
+        assert!(control.contains("app.cropmark.desktop"));
+
+        // Windows DirectML.dll 邻接校验
+        let binary = dir.path().join("cropmark-native.exe");
+        std::fs::write(&binary, b"exe").expect("binary");
+        let missing = windows::directml_dll(&binary).expect_err("missing dll");
+        assert!(missing.contains("DirectML.dll"), "{missing}");
+        std::fs::write(dir.path().join("DirectML.dll"), b"dll").expect("dll");
+        assert_eq!(
+            windows::directml_dll(&binary).expect("dll"),
+            dir.path().join("DirectML.dll")
+        );
+        std::fs::write(dir.path().join("DirectML.dll"), b"").expect("empty dll");
+        assert!(windows::directml_dll(&binary).is_err());
+
+        // macOS .app 相对路径推导
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                macos::relative_path(
+                    Path::new("/a/Cropmark.app/Contents/MacOS/models"),
+                    Path::new("/a/Cropmark.app/Contents/Resources/models"),
+                ),
+                PathBuf::from("../Resources/models")
+            );
+            assert_eq!(
+                macos::relative_path(Path::new("/a/b/link"), Path::new("/a/b/target")),
+                PathBuf::from("target")
+            );
+        }
     }
 }

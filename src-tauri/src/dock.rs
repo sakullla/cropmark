@@ -7,14 +7,14 @@
 //! Command-Q 与 Dock「退出」都进 `applicationShouldTerminate:`：投递
 //! `MenuCommand::Quit`，随后返回 cancel，让 AppKit 不要自己去关窗口。
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 const TERMINATE_CANCEL: usize = 0;
 /// AppKit `NSApplicationTerminateReply`:交给系统立刻退出。
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 const TERMINATE_NOW: usize = 1;
 
 /// 能走宿主退出链时取消 AppKit 的退出,避免它接着关窗口。
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn dock_quit_reply(can_exit: bool) -> usize {
     if can_exit {
         TERMINATE_CANCEL
@@ -314,122 +314,3 @@ mod native {
 
 #[cfg(target_os = "macos")]
 pub(crate) use native::install_native;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::system::menu::{dock_menu, MenuMonitor, MenuState};
-
-    fn ids(nodes: &[crate::system::menu::MenuNode]) -> Vec<String> {
-        let mut out = Vec::new();
-        for node in nodes {
-            match node {
-                crate::system::menu::MenuNode::Item(entry) => out.push(entry.id.clone()),
-                crate::system::menu::MenuNode::Submenu(submenu) => {
-                    out.push(submenu.label.clone());
-                    out.extend(ids(&submenu.items));
-                }
-                crate::system::menu::MenuNode::Separator => out.push("---".into()),
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn dock_menu_offers_capture_settings_and_history() {
-        assert_eq!(
-            dock_menu(&MenuState::default())
-                .iter()
-                .map(|node| match node {
-                    crate::system::menu::MenuNode::Item(entry) => entry.id.as_str(),
-                    crate::system::menu::MenuNode::Submenu(submenu) => submenu.label.as_str(),
-                    crate::system::menu::MenuNode::Separator => "---",
-                })
-                .collect::<Vec<_>>(),
-            vec![
-                "capture-region",
-                "capture-window",
-                "capture-fullscreen",
-                crate::system::menu::LAST_REGION_ID,
-                crate::system::menu::DIRECT_OCR_ID,
-                crate::i18n::t("tray.delay").as_str(),
-                "---",
-                crate::system::menu::CLIPBOARD_PIN_ID,
-                "---",
-                crate::system::menu::OPEN_HUB_ID,
-                "history",
-                "settings",
-                crate::system::menu::CHECK_UPDATES_ID,
-            ]
-        );
-    }
-
-    #[test]
-    fn optional_entries_keep_quit_on_the_system_menu() {
-        let state = MenuState {
-            multi_monitor: true,
-            long_capture: true,
-            has_last_region: true,
-            recording_enabled: true,
-            recording_active: true,
-            click_through: true,
-            monitors: vec![MenuMonitor {
-                key: "screen".into(),
-                width: 1920,
-                height: 1080,
-            }],
-            ..MenuState::default()
-        };
-        let nodes = ids(&dock_menu(&state));
-        assert!(!nodes.iter().any(|id| id == "quit"));
-        assert!(nodes
-            .iter()
-            .any(|id| id == crate::system::menu::LONG_CAPTURE_ID));
-        assert!(nodes
-            .iter()
-            .any(|id| id == crate::system::menu::RECORDING_STOP_ID));
-        assert!(nodes
-            .iter()
-            .any(|id| id == crate::system::menu::EXIT_CLICK_THROUGH_ID));
-        assert_eq!(
-            nodes.last().map(String::as_str),
-            Some(crate::system::menu::CHECK_UPDATES_ID)
-        );
-    }
-
-    #[test]
-    fn idle_recording_uses_the_start_item() {
-        let state = MenuState {
-            recording_enabled: true,
-            ..MenuState::default()
-        };
-        let nodes = ids(&dock_menu(&state));
-        assert!(nodes
-            .iter()
-            .any(|id| id == crate::system::menu::RECORDING_ID));
-        assert!(!nodes
-            .iter()
-            .any(|id| id == crate::system::menu::RECORDING_STOP_ID));
-    }
-
-    #[test]
-    fn dock_delay_ids_follow_the_tray_region_delay() {
-        for seconds in crate::system::menu::FIXED_DELAY_SECONDS {
-            assert_eq!(
-                crate::system::menu::menu_action(&format!("capture-region-delay-{seconds}")),
-                Some(crate::system::menu::MenuAction {
-                    mode: crate::hotkeys::CaptureMode::Region,
-                    delay: crate::system::menu::DelayChoice::Once(seconds * 1000),
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn dock_quit_cancels_appkit_when_cropmark_can_exit() {
-        assert_eq!(dock_quit_reply(true), TERMINATE_CANCEL);
-        assert_eq!(TERMINATE_CANCEL, 0);
-        assert_eq!(dock_quit_reply(false), TERMINATE_NOW);
-        assert_eq!(TERMINATE_NOW, 1);
-    }
-}

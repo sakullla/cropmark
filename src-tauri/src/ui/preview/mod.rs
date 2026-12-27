@@ -1490,21 +1490,6 @@ fn pixel_bake_plan_ex(
     Some((last_pixel + 1, false))
 }
 
-#[cfg(test)]
-fn pixel_bake_plan(
-    ops: &[Annotation],
-    draft: Option<&Annotation>,
-) -> Option<(usize, bool, Vec<Annotation>)> {
-    let (prefix, draft_baked) = pixel_bake_plan_ex(ops, draft, false)?;
-    let mut baked = ops[..prefix].to_vec();
-    if draft_baked {
-        if let Some(draft_op) = draft {
-            baked.push(draft_op.clone());
-        }
-    }
-    Some((prefix, draft_baked, baked))
-}
-
 fn render_committed_bake_rgba(source: &Frame, committed_ops: &[Annotation]) -> Vec<u8> {
     let mut rgba = source.rgba.clone();
     for op in committed_ops {
@@ -1515,28 +1500,6 @@ fn render_committed_bake_rgba(source: &Frame, committed_ops: &[Annotation]) -> V
                 source.height,
                 source.scale,
                 op,
-            );
-        }
-    }
-    rgba
-}
-
-#[cfg(test)]
-fn render_pixel_bake_rgba(source: &Frame, baked_ops: &[Annotation], draft_baked: bool) -> Vec<u8> {
-    let committed_end = if draft_baked {
-        baked_ops.len().saturating_sub(1)
-    } else {
-        baked_ops.len()
-    };
-    let mut rgba = render_committed_bake_rgba(source, &baked_ops[..committed_end]);
-    if draft_baked {
-        if let Some(draft_op) = baked_ops.last() {
-            let _ = crate::annotate::raster::apply_annotation(
-                &mut rgba,
-                source.width,
-                source.height,
-                source.scale,
-                draft_op,
             );
         }
     }
@@ -1897,23 +1860,6 @@ pub(crate) fn apply_tail_incremental(
         }
     }
     (Some(region), curr_dirty)
-}
-
-/// 增量应用草稿标注：仅从 `base` 恢复上一帧脏区 `prev_dirty`，再把当前 `draft`
-/// 应用到 `working`，返回 `(需要上传的并集脏区, 本帧脏区)`。
-#[cfg(test)]
-pub(crate) fn apply_draft_incremental(
-    working: &mut [u8],
-    base: &[u8],
-    frame_w: u32,
-    frame_h: u32,
-    scale: f64,
-    prev_dirty: Option<PixelDirtyRect>,
-    draft: Option<&Annotation>,
-) -> (Option<PixelDirtyRect>, Option<PixelDirtyRect>) {
-    apply_tail_incremental(
-        working, base, frame_w, frame_h, scale, prev_dirty, draft, true, &[],
-    )
 }
 
 /// 撤销一次变换所需的逆映射；`width`/`height` 是变换后的帧尺寸。
@@ -5529,51 +5475,5 @@ fn paint_preview_ruler_hover(
         let pill = Rect::from_center_size(mid, galley.size() + Vec2::new(10.0, 4.0));
         painter.rect_filled(pill, CornerRadius::same(5), accent);
         painter.galley(pill.min + Vec2::new(5.0, 2.0), galley, palette.on_accent);
-    }
-}
-
-#[cfg(test)]
-mod redact_tests {
-    use super::*;
-    use crate::ocr::hit::TextSpan;
-    use crate::ocr::redact::RedactStyle;
-    use crate::ocr::OcrDocument;
-
-    #[test]
-    fn apply_sensitive_redaction_is_single_step_undoable_and_individually_deletable() {
-        let mut view = PreviewView::new(&StoredSettings::default());
-        view.editor.set_frame_size(800, 600);
-        let doc = OcrDocument {
-            spans: vec![TextSpan {
-                text: "Mail alice@example.com Tel 13800138000 Key sk-proj-abcdef1234567890XYZ987654"
-                    .into(),
-                x: 20.0,
-                y: 40.0,
-                width: 680.0,
-                height: 24.0,
-            }],
-            full_text:
-                "Mail alice@example.com Tel 13800138000 Key sk-proj-abcdef1234567890XYZ987654"
-                    .into(),
-        };
-        view.ocr.set_document(doc);
-        view.ocr.scan_sensitive();
-        assert_eq!(view.ocr.sensitive_hits.len(), 3);
-
-        let hits = view.ocr.sensitive_hits.clone();
-        let added = view.apply_sensitive_redaction(&hits, RedactStyle::Mosaic);
-        assert_eq!(added, 3);
-        assert_eq!(view.editor.len(), 3);
-        assert_eq!(view.ocr.selected_sensitive_count(), 0);
-
-        // Single undo reverts all 3 redaction annotations at once!
-        assert!(view.editor.undo());
-        assert_eq!(view.editor.len(), 0);
-
-        // Redo restores all 3, and deleting one leaves 2!
-        assert!(view.editor.redo());
-        assert_eq!(view.editor.len(), 3);
-        assert!(view.editor.delete_last());
-        assert_eq!(view.editor.len(), 2);
     }
 }

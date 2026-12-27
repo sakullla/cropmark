@@ -350,24 +350,27 @@ mod tests {
     }
 
     #[test]
-    fn full_tree_passes() {
+    fn assets_tree_models_icons_nsis_and_signing_key_validation() {
+        assert_eq!(
+            extract_public_key("// comment\npub const PUBLIC_KEY_B64: &str = \"abc\";\n").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(extract_public_key("nothing"), None);
+
+        // 完整树通过
         let dir = tempfile::tempdir().expect("temp dir");
         build_tree(dir.path(), None);
         let count = check(dir.path()).expect("assets");
         assert!(count >= 20, "checked {count} assets");
-    }
 
-    #[test]
-    fn missing_model_fails() {
+        // 缺模型失败
         let dir = tempfile::tempdir().expect("temp dir");
         build_tree(dir.path(), None);
         fs::remove_file(dir.path().join("src-tauri/models").join(MODELS[1])).expect("remove");
         let error = check(dir.path()).expect_err("missing model");
         assert!(error.contains("OCR 模型"), "{error}");
-    }
 
-    #[test]
-    fn lfs_pointer_model_fails() {
+        // LFS 指针模型失败
         let dir = tempfile::tempdir().expect("temp dir");
         build_tree(dir.path(), None);
         let mut pointer = LFS_POINTER.to_vec();
@@ -379,10 +382,19 @@ mod tests {
         .expect("pointer");
         let error = check(dir.path()).expect_err("lfs pointer");
         assert!(error.contains("Git LFS"), "{error}");
-    }
 
-    #[test]
-    fn non_ascii_nsis_script_fails() {
+        // 图标魔数错误失败
+        let dir = tempfile::tempdir().expect("temp dir");
+        build_tree(dir.path(), None);
+        fs::write(
+            dir.path().join("src-tauri/icons/v2/icon.ico"),
+            b"not an icon",
+        )
+        .expect("bad ico");
+        let error = check(dir.path()).expect_err("icon magic");
+        assert!(error.contains("Windows 图标"), "{error}");
+
+        // NSIS 非 ASCII 与缺失 DirectML 失败
         let dir = tempfile::tempdir().expect("temp dir");
         build_tree(dir.path(), None);
         fs::write(
@@ -392,12 +404,7 @@ mod tests {
         .expect("nsi");
         let error = check(dir.path()).expect_err("non ascii");
         assert!(error.contains("必须是 ASCII"), "{error}");
-    }
 
-    #[test]
-    fn nsis_script_must_install_directml() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        build_tree(dir.path(), None);
         fs::write(
             dir.path().join("src-tauri/windows/cropmark.nsi"),
             "!include \"MUI2.nsh\"\n!define APP_ID \"app.cropmark.desktop\"\n",
@@ -405,10 +412,8 @@ mod tests {
         .expect("nsi");
         let error = check(dir.path()).expect_err("missing DirectML");
         assert!(error.contains("DirectML.dll"), "{error}");
-    }
 
-    #[test]
-    fn mismatched_signing_key_fails() {
+        // 公钥漂移失败
         let dir = tempfile::tempdir().expect("temp dir");
         build_tree(dir.path(), None);
         fs::write(
@@ -419,25 +424,5 @@ mod tests {
         .expect("updater key");
         let error = check(dir.path()).expect_err("key mismatch");
         assert!(error.contains("公钥不一致"), "{error}");
-    }
-
-    #[test]
-    fn public_key_is_extracted_from_updater_source() {
-        let source = "// comment\npub const PUBLIC_KEY_B64: &str = \"abc\";\n";
-        assert_eq!(extract_public_key(source).as_deref(), Some("abc"));
-        assert_eq!(extract_public_key("nothing"), None);
-    }
-
-    #[test]
-    fn wrong_icon_magic_fails() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        build_tree(dir.path(), None);
-        fs::write(
-            dir.path().join("src-tauri/icons/v2/icon.ico"),
-            b"not an icon",
-        )
-        .expect("bad ico");
-        let error = check(dir.path()).expect_err("icon magic");
-        assert!(error.contains("Windows 图标"), "{error}");
     }
 }

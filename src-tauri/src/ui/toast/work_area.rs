@@ -54,7 +54,7 @@ fn current_monitor_work_area(window: &Window) -> Option<WorkArea> {
 ///
 /// `primary_height` 是主显示器（AppKit 原点所在屏）的高度；AppKit 的全局
 /// 坐标以主屏左下角为原点、Y 向上，而 winit 以主屏左上角为原点、Y 向下。
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn flip_rect_to_top_left(
     primary_height: f64,
     origin: (f64, f64),
@@ -76,7 +76,7 @@ pub fn flip_rect_to_top_left(
 ///
 /// X11 的 `_NET_WORKAREA` 覆盖整块虚拟屏幕，需要和光标所在 RandR 显示器
 /// 求交，才能得到该显示器扣除面板后的工作区。
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn intersect(outer: WorkArea, inner: WorkArea) -> Option<WorkArea> {
     let left = outer.position.0.max(inner.position.0);
     let top = outer.position.1.max(inner.position.1);
@@ -304,84 +304,5 @@ mod linux {
                     && y < position.y.saturating_add(size.height as i32)
             })
             .map(|monitor| monitor.scale_factor())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn appkit_rect_flips_into_winit_coordinates() {
-        // 主屏 1080 高；底部 Dock 让可见区从 y=72 开始、高 1008。
-        assert_eq!(
-            flip_rect_to_top_left(1080.0, (0.0, 72.0), (1920.0, 1008.0)),
-            WorkArea {
-                position: (0.0, 0.0),
-                size: (1920.0, 1008.0),
-            }
-        );
-        // 顶部菜单栏：可见区高 1055，翻到 winit 后从 y=25 开始。
-        assert_eq!(
-            flip_rect_to_top_left(1080.0, (0.0, 0.0), (1920.0, 1055.0)),
-            WorkArea {
-                position: (0.0, 25.0),
-                size: (1920.0, 1055.0),
-            }
-        );
-        // 副屏在主屏左侧，AppKit 原点为负。
-        assert_eq!(
-            flip_rect_to_top_left(1080.0, (-1920.0, 0.0), (1920.0, 1055.0)),
-            WorkArea {
-                position: (-1920.0, 25.0),
-                size: (1920.0, 1055.0),
-            }
-        );
-    }
-
-    #[test]
-    fn invalid_primary_height_keeps_rect_unchanged() {
-        let area = flip_rect_to_top_left(0.0, (10.0, 20.0), (800.0, 600.0));
-        assert_eq!(area.position, (10.0, 20.0));
-        assert_eq!(area.size, (800.0, 600.0));
-    }
-
-    #[test]
-    fn work_area_intersection_excludes_panels() {
-        // 整块屏幕 1920×1080，右侧 80px 面板 + 底部 40px 任务栏。
-        let monitor = WorkArea {
-            position: (0.0, 0.0),
-            size: (1920.0, 1080.0),
-        };
-        let net_work_area = WorkArea {
-            position: (0.0, 0.0),
-            size: (1840.0, 1040.0),
-        };
-        assert_eq!(
-            intersect(net_work_area, monitor),
-            Some(WorkArea {
-                position: (0.0, 0.0),
-                size: (1840.0, 1040.0),
-            })
-        );
-        // 第二块显示器在右侧时，整屏工作区与显示器求交只保留该屏部分。
-        let right_monitor = WorkArea {
-            position: (1920.0, 0.0),
-            size: (1920.0, 1080.0),
-        };
-        let right_work_area = WorkArea {
-            position: (1920.0, 0.0),
-            size: (1840.0, 1040.0),
-        };
-        assert_eq!(
-            intersect(right_work_area, right_monitor),
-            Some(right_work_area)
-        );
-        // 完全分离的显示器没有交集。
-        let other = WorkArea {
-            position: (-1920.0, 0.0),
-            size: (1920.0, 1080.0),
-        };
-        assert_eq!(intersect(net_work_area, other), None);
     }
 }

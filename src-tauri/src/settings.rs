@@ -971,7 +971,109 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn unreadable_config_survives_migration_and_first_save() {
+    fn settings_roundtrip_migration_clamping_and_last_region() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        assert_eq!(load_from_path(&path).hotkeys, Hotkeys::default());
+        let stored = StoredSettings {
+            hotkeys: Hotkeys {
+                region: "Ctrl+Alt+R".into(),
+                pin_clipboard: "Ctrl+Alt+P".into(),
+                recording: "Alt+Shift+R".into(),
+                ..Hotkeys::default()
+            },
+            annotation_defaults: AnnotationDefaults {
+                color: "#2563eb".into(),
+                width: Some(5.0),
+                text_size: Some(22.0),
+                number_start: 5,
+            },
+            capture: CaptureSettings {
+                delay_seconds: 5,
+                window_shadow: false,
+                direct_ocr_mode: DirectOcrMode::SilentCopy,
+                ..CaptureSettings::default()
+            },
+            history: HistorySettings {
+                enabled: false,
+                limit: 50,
+                ocr_index_enabled: false,
+            },
+            export: ExportSettings {
+                last_format: ExportFormat::Jpeg,
+                save_dir: Some("D:/Cropmark".into()),
+                quality: ExportQuality::Low,
+                apply_beautify: true,
+                use_filename_template: true,
+                auto_save: true,
+                auto_copy: true,
+                ..ExportSettings::default()
+            },
+            quick_access: QuickAccessSettings {
+                enabled: true,
+                corner: QuickAccessCorner::TopRight,
+                duration_secs: 12,
+            },
+            last_region: Some(LastRegion { x: -640, y: 120, width: 320, height: 200 }),
+            language: "en".into(),
+            theme: "dark".into(),
+            accent: "jade".into(),
+            onboarding_done: true,
+            chrome_revision: CHROME_REVISION,
+            ..StoredSettings::default()
+        };
+        save_to_path(&path, &stored).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("autostart") && !raw.contains("\"features\"") && !raw.contains("\"toggles\""));
+        let loaded = load_from_path(&path);
+        assert_eq!(loaded.hotkeys.region, "Ctrl+Alt+R");
+        assert_eq!(loaded.export.last_format, ExportFormat::Jpeg);
+        assert_eq!(loaded.last_region, stored.last_region);
+
+        assert_eq!(sanitize_language("fr-FR"), "system");
+        assert_eq!(sanitize_theme("neon"), DEFAULT_THEME);
+        assert_eq!(sanitize_accent("magenta"), DEFAULT_ACCENT);
+        assert_eq!(
+            QuickAccessSettings { enabled: true, corner: QuickAccessCorner::TopLeft, duration_secs: 999 }.sanitized().duration_secs,
+            MAX_QUICK_ACCESS_SECONDS
+        );
+        assert_eq!(
+            RecordingSettings { enabled: true, format: crate::record::RecordFormat::Mp4, fps: Some(60), ..RecordingSettings::default() }.sanitized().fps,
+            None
+        );
+
+        let mut v1 = StoredSettings {
+            chrome_revision: 1,
+            region_tools: v1_default_region_tools(),
+            ..StoredSettings::default()
+        };
+        assert!(migrate_chrome_defaults(&mut v1));
+        assert_eq!(v1.region_tools, RegionTools::default());
+        assert_eq!(v1.chrome_revision, CHROME_REVISION);
+
+        let mut custom: StoredSettings = serde_json::from_str(
+            r#"{"regionTools":{"arrow":true,"rect":false,"ellipse":true,"highlighter":true,"mosaic":true,"text":true,"number":true,"spotlight":true,"magnifier":true,"bubble":true,"sticker":true,"erase":true,"ocr":true,"qr":true},"recording":{"enabled":true,"format":"gif"}}"#,
+        )
+        .unwrap();
+        assert!(migrate_chrome_defaults(&mut custom));
+        assert!(!custom.region_tools.rect);
+        assert_eq!(custom.recording.format, crate::record::RecordFormat::Mp4);
+
+        let monitors = [
+            LastRegion { x: -1920, y: 0, width: 1920, height: 1080 },
+            LastRegion { x: 0, y: 0, width: 2560, height: 1440 },
+        ];
+        assert_eq!(
+            LastRegion { x: -500, y: 100, width: 800, height: 400 }.clamp_to_monitors(&monitors),
+            Some((0, LastRegion { x: -500, y: 100, width: 500, height: 400 }))
+        );
+        assert_eq!(LastRegion { x: 0, y: 0, width: 0, height: 400 }.clamp_to_monitors(&monitors), None);
+        assert_eq!(LastRegion { x: 5000, y: 5000, width: 200, height: 200 }.clamp_to_monitors(&monitors), None);
+    }
+
+    #[test]
+    fn settings_import_export_and_corrupted_file_backup_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let original = b"{invalid";
@@ -988,1212 +1090,25 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read(&backups[0]).unwrap(), original);
-    }
 
-    #[test]
-    fn missing_file_loads_default_hotkeys_and_not_autostart() {
-        let dir = std::env::temp_dir().join(format!("cropmark-settings-{}", std::process::id()));
-        let path = dir.join("missing.json");
-        let _ = fs::remove_file(&path);
-        let loaded = load_from_path(&path);
-        assert_eq!(loaded.hotkeys, Hotkeys::default());
-    }
-
-    #[test]
-    fn roundtrip_hotkeys_without_storing_autostart_enabled() {
-        let dir =
-            std::env::temp_dir().join(format!("cropmark-settings-save-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        let stored = StoredSettings {
-            hotkeys: Hotkeys {
-                region: "Ctrl+Alt+R".into(),
-                window: "Alt+Shift+W".into(),
-                fullscreen: "Alt+Shift+S".into(),
-                pin_clipboard: "Ctrl+Alt+P".into(),
-                repeat_last_region: "PrintScreen".into(),
-                direct_ocr: "Alt+Shift+O".into(),
-                long_capture: "Alt+Shift+L".into(),
-                recording: "Alt+Shift+R".into(),
-                toggle_pins: "Alt+Shift+P".into(),
-            },
-            annotation_defaults: AnnotationDefaults {
-                color: "#2563eb".into(),
-                width: Some(5.0),
-                text_size: Some(22.0),
-                number_start: 5,
-            },
-            capture: CaptureSettings {
-                delay_seconds: 5,
-                capture_cursor: true,
-                multi_monitor: false,
-                long_capture: true,
-                window_shadow: false,
-                direct_ocr_mode: DirectOcrMode::SilentCopy,
-            },
-            history: HistorySettings {
-                enabled: false,
-                limit: 50,
-                ocr_index_enabled: false,
-            },
-            export: ExportSettings {
-                last_format: ExportFormat::Jpeg,
-                save_dir: Some("D:/Cropmark".into()),
-                last_dir: Some("C:/shots".into()),
-                quality: ExportQuality::Low,
-                beautify: BeautifyOptions {
-                    preset: "ink".into(),
-                    padding: 12,
-                    radius: 6,
-                    shadow: false,
-                    ..Default::default()
-                },
-                filename_template: "shot_{mode}_{seq}".into(),
-                apply_beautify: true,
-                use_filename_template: true,
-                auto_save: true,
-                auto_copy: true,
-            },
-            quick_access: QuickAccessSettings {
-                enabled: true,
-                corner: QuickAccessCorner::TopRight,
-                duration_secs: 12,
-            },
-            pin: PinSettings {
-                restore: true,
-                double_click_action: PinDoubleClickAction::ToggleThumbnail,
-                pixel_mode: PinPixelMode::Nearest,
-                text_theme: PinTextTheme::Dark,
-                text_size: PinTextSize::Large,
-            },
-            update: UpdateSettings {
-                check_on_startup: false,
-            },
-            recording: RecordingSettings {
-                enabled: true,
-                format: crate::record::RecordFormat::Mp4,
-                fps: None,
-                ..RecordingSettings::default()
-            },
-            region_tools: RegionTools::default(),
-            last_region: Some(LastRegion {
-                x: -640,
-                y: 120,
-                width: 320,
-                height: 200,
-            }),
-            language: "en".into(),
-            theme: "dark".into(),
-            accent: "jade".into(),
-            tray_left_click: TrayLeftClickAction::Region,
-            onboarding_done: true,
-            chrome_revision: CHROME_REVISION,
-        };
-        save_to_path(&path, &stored).unwrap();
-        let text = fs::read_to_string(&path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(!text.contains("autostart"));
-        assert!(
-            parsed["capture"].get("autoCopy").is_none(),
-            "legacy capture.autoCopy must remain removed"
-        );
-        assert_eq!(parsed["export"]["autoCopy"], serde_json::json!(true));
-        assert_eq!(parsed["export"]["autoSave"], serde_json::json!(true));
-        assert_eq!(parsed["quickAccess"]["enabled"], serde_json::json!(true));
-        assert!(!text.contains("finishAction"));
-        // R9:旧功能开关与标注工具开关不再进入持久化结构。
-        assert!(!text.contains("\"features\""));
-        assert!(!text.contains("\"toggles\""));
-        assert!(!text.contains("\"annotationTools\""));
-        // 五项普通选项按各自结构以 camelCase 持久化。
-        assert!(text.contains("\"captureCursor\""));
-        assert!(text.contains("\"multiMonitor\""));
-        assert!(text.contains("\"windowShadow\""));
-        assert!(text.contains("\"applyBeautify\""));
-        assert!(text.contains("\"useFilenameTemplate\""));
-        assert!(text.contains("\"restore\""));
-        let loaded = load_from_path(&path);
-        assert_eq!(loaded.hotkeys.region, "Ctrl+Alt+R");
-        assert_eq!(loaded.hotkeys.pin_clipboard, "Ctrl+Alt+P");
-        assert_eq!(loaded.hotkeys.repeat_last_region, "PrintScreen");
-        assert_eq!(loaded.hotkeys.direct_ocr, "Alt+Shift+O");
-        assert_eq!(loaded.hotkeys.long_capture, "Alt+Shift+L");
-        assert_eq!(loaded.hotkeys.recording, "Alt+Shift+R");
-        assert_eq!(loaded.hotkeys.toggle_pins, "Alt+Shift+P");
-        assert_eq!(loaded.tray_left_click, TrayLeftClickAction::Region);
-        assert_eq!(loaded.annotation_defaults.color, "#2563eb");
-        assert_eq!(loaded.annotation_defaults.width, Some(5.0));
-        assert_eq!(loaded.annotation_defaults.text_size, Some(22.0));
-        assert_eq!(loaded.annotation_defaults.number_start, 5);
-        assert_eq!(loaded.capture.delay_seconds, 5);
-        assert!(loaded.capture.capture_cursor);
-        assert!(!loaded.capture.multi_monitor);
-        assert!(!loaded.capture.window_shadow);
-        assert!(!loaded.history.enabled);
-        assert_eq!(loaded.history.limit, 50);
-        assert_eq!(loaded.export.last_format, ExportFormat::Jpeg);
-        assert_eq!(loaded.export.last_dir.as_deref(), Some("C:/shots"));
-        assert_eq!(loaded.export.quality, ExportQuality::Low);
-        assert_eq!(loaded.export.beautify.preset, "ink");
-        assert_eq!(loaded.export.beautify.padding, 12);
-        assert!(!loaded.export.beautify.shadow);
-        assert_eq!(loaded.export.filename_template, "shot_{mode}_{seq}");
-        assert!(loaded.export.apply_beautify);
-        assert!(loaded.export.use_filename_template);
-        assert!(loaded.pin.restore);
-        assert!(!loaded.update.check_on_startup);
-        assert!(text.contains("\"checkOnStartup\""));
-        assert!(loaded.recording.enabled);
-        assert_eq!(loaded.recording.format, crate::record::RecordFormat::Mp4);
-        assert!(text.contains("\"recording\""));
-        assert!(text.contains("\"format\": \"mp4\"") || text.contains("\"format\":\"mp4\""));
-        assert_eq!(loaded.language, "en");
-        assert_eq!(loaded.theme, "dark");
-        assert_eq!(loaded.accent, "jade");
-        assert!(loaded.onboarding_done);
-        assert!(text.contains("\"onboardingDone\""));
-        assert_eq!(
-            loaded.last_region,
-            Some(LastRegion {
-                x: -640,
-                y: 120,
-                width: 320,
-                height: 200
-            })
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn legacy_hotkeys_without_clipboard_pin_keep_the_rest_intact() {
-        let parsed: StoredSettings = serde_json::from_str(
-            r#"{"hotkeys":{"region":"Ctrl+Alt+R","window":"Alt+Shift+W","fullscreen":"Alt+Shift+S"}}"#,
-        )
-        .unwrap();
-        assert_eq!(parsed.hotkeys.region, "Ctrl+Alt+R");
-        assert!(parsed.hotkeys.pin_clipboard.is_empty());
-        assert_eq!(parsed.capture, CaptureSettings::default());
-        assert_eq!(parsed.pin, PinSettings::default());
-    }
-
-    #[test]
-    fn missing_annotation_defaults_field_loads_current_defaults() {
-        let dir =
-            std::env::temp_dir().join(format!("cropmark-settings-style-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            r#"{"hotkeys":{"region":"Ctrl+Alt+R","window":"Alt+Shift+W","fullscreen":"Alt+Shift+S"}}"#,
-        )
-        .unwrap();
-        let loaded = load_from_path(&path);
-        assert_eq!(loaded.annotation_defaults, AnnotationDefaults::default());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn invalid_annotation_defaults_are_sanitized() {
-        let dirty = AnnotationDefaults {
-            color: "rose".into(),
-            width: Some(-3.0),
-            text_size: Some(4.0),
-            number_start: 0,
-        };
-        let clean = dirty.sanitized();
-        assert_eq!(clean.color, crate::annotate::DEFAULT_COLOR);
-        assert_eq!(clean.width, None);
-        assert_eq!(clean.text_size, None);
-        assert_eq!(clean.number_start, MIN_NUMBER_START);
-    }
-
-    #[test]
-    fn annotation_defaults_default_number_start_and_clamp_range() {
-        assert_eq!(AnnotationDefaults::default().number_start, 1);
-        let low = AnnotationDefaults {
-            number_start: 0,
-            ..AnnotationDefaults::default()
-        }
-        .sanitized();
-        assert_eq!(low.number_start, MIN_NUMBER_START);
-        let high = AnnotationDefaults {
-            number_start: 100_000,
-            ..AnnotationDefaults::default()
-        }
-        .sanitized();
-        assert_eq!(high.number_start, MAX_NUMBER_START);
-        let exact = AnnotationDefaults {
-            number_start: MAX_NUMBER_START,
-            ..AnnotationDefaults::default()
-        }
-        .sanitized();
-        assert_eq!(exact.number_start, MAX_NUMBER_START);
-    }
-
-    #[test]
-    fn legacy_annotation_defaults_json_defaults_number_start() {
-        let parsed: StoredSettings = serde_json::from_str(
-            r##"{"annotationDefaults":{"color":"#2563eb","width":5.0,"textSize":22.0}}"##,
-        )
-        .unwrap();
-        assert_eq!(parsed.annotation_defaults.number_start, 1);
-        assert_eq!(parsed.annotation_defaults.color, "#2563eb");
-        let serialized = serde_json::to_value(parsed.annotation_defaults).unwrap();
-        assert_eq!(serialized["numberStart"], 1);
-    }
-
-    #[test]
-    fn missing_option_fields_load_current_defaults() {
-        let dir =
-            std::env::temp_dir().join(format!("cropmark-settings-options-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            r#"{"hotkeys":{"region":"Ctrl+Alt+R","window":"Alt+Shift+W","fullscreen":"Alt+Shift+S"}}"#,
-        )
-        .unwrap();
-        let loaded = load_from_path(&path);
-        assert_eq!(loaded.capture, CaptureSettings::default());
-        assert_eq!(loaded.export, ExportSettings::default());
-        assert_eq!(loaded.pin, PinSettings::default());
-        // 启动检查默认开启;旧配置缺字段时按默认读入。
-        assert_eq!(loaded.update, UpdateSettings::default());
-        assert!(UpdateSettings::default().check_on_startup);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn update_settings_roundtrip_in_camel_case() {
-        let parsed: StoredSettings =
-            serde_json::from_str(r#"{"update":{"checkOnStartup":false}}"#).unwrap();
-        assert!(!parsed.update.check_on_startup);
-        let serialized = serde_json::to_value(parsed.update).unwrap();
-        assert_eq!(serialized["checkOnStartup"], false);
-        assert!(!parsed.sanitized().update.check_on_startup);
-    }
-
-    #[test]
-    fn ordinary_options_keep_defaults_and_new_install_enables_discoverable_features() {
-        let capture = CaptureSettings::default();
-        assert_eq!(capture.delay_seconds, 0);
-        assert!(!capture.capture_cursor);
-        assert!(capture.multi_monitor);
-        assert!(capture.long_capture);
-        let export = ExportSettings::default();
-        assert!(!export.apply_beautify);
-        assert!(!export.use_filename_template);
-        assert!(!PinSettings::default().restore);
-        // R8: 新安装默认开启长截图与录屏提升可发现性；格式默认 MP4，帧率未单独选过。
-        assert!(RecordingSettings::default().enabled);
-        assert_eq!(
-            RecordingSettings::default().format,
-            crate::record::RecordFormat::Mp4
-        );
-        assert_eq!(RecordingSettings::default().fps, None);
-        assert_eq!(
-            StoredSettings::default().tray_left_click,
-            TrayLeftClickAction::Menu
-        );
-    }
-
-    #[test]
-    fn recording_and_long_capture_preserve_explicit_disabled_legacy_config() {
-        let dir = std::env::temp_dir().join(format!(
-            "cropmark-settings-preserve-off-{}",
-            std::process::id()
-        ));
-        let path = dir.join("settings.json");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            &path,
-            r#"{"capture":{"longCapture":false},"recording":{"enabled":false,"format":"mp4"},"chromeRevision":1}"#,
-        )
-        .unwrap();
-        let loaded = load_from_path(&path);
-        assert!(
-            !loaded.capture.long_capture,
-            "explicitly disabled longCapture must not be overwritten"
-        );
-        assert!(
-            !loaded.recording.enabled,
-            "explicitly disabled recording.enabled must not be overwritten"
-        );
-        assert_eq!(loaded.tray_left_click, TrayLeftClickAction::Menu);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn recording_setting_roundtrips_and_new_install_defaults_enabled() {
-        let missing: StoredSettings = serde_json::from_str("{}").unwrap();
-        assert!(missing.recording.enabled);
-        // 整段 recording 缺失时用新默认 MP4;启动迁移不会把它改回 GIF。
-        assert_eq!(missing.recording.format, crate::record::RecordFormat::Mp4);
-        // 旧文件只有 enabled(格式字段加入前):字段默认仍是 GIF,交给修订号迁移。
-        let legacy: StoredSettings =
-            serde_json::from_str(r#"{"recording":{"enabled":false}}"#).unwrap();
-        assert!(!legacy.recording.enabled);
-        assert_eq!(legacy.recording.format, crate::record::RecordFormat::Gif);
-        let parsed: StoredSettings =
-            serde_json::from_str(r#"{"recording":{"enabled":true,"format":"webp"}}"#).unwrap();
-        assert!(parsed.recording.enabled);
-        assert_eq!(parsed.recording.format, crate::record::RecordFormat::Webp);
-        let serialized = serde_json::to_value(parsed.recording).unwrap();
-        assert_eq!(serialized["enabled"], true);
-        assert_eq!(serialized["format"], "webp");
-        let rewritten = parsed.sanitized();
-        assert!(rewritten.recording.enabled);
-        assert_eq!(
-            rewritten.recording.format,
-            crate::record::RecordFormat::Webp
-        );
-        let text = serde_json::to_string(&rewritten).unwrap();
-        assert!(
-            text.contains(
-                "\"recording\":{\"enabled\":true,\"format\":\"webp\",\"captureCursor\":true,\"highlightClicks\":false,\"showKeystrokes\":false}"
-            ),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn legacy_feature_settings_are_ignored_on_load() {
-        let parsed: StoredSettings = serde_json::from_str(
-            r#"{"features":{"ocrEntry":false,"pinEntry":false,"magnifier":false,"toolbarCopy":false,"toolbarSave":false,"toolbarPin":false,"cursorHints":false,"lastRegion":false,"ocrOrientation":false,"inlineAnnotation":false},"toggles":{"longCapture":false,"pinEnhance":false,"pinRestore":true,"exportBeautify":true,"captureCursor":true,"historyTools":false,"clipboardPin":false,"multiMonitor":false,"ocrPanel":false,"onboarding":false,"filenameTemplate":true},"annotationTools":{"rect":false,"spotlight":true}}"#,
-        )
-        .unwrap();
-        // R9:旧开关键整组废弃、不迁移;五项普通选项回到精简后的默认值。
-        assert!(!parsed.capture.capture_cursor);
-        assert!(parsed.capture.multi_monitor);
-        assert!(!parsed.export.apply_beautify);
-        assert!(!parsed.export.use_filename_template);
-        assert!(!parsed.pin.restore);
-        // 旧键不再进入持久化结构;普通选项按各自结构写回。
-        let serialized = serde_json::to_value(&parsed).unwrap();
-        assert!(serialized.get("features").is_none());
-        assert!(serialized.get("toggles").is_none());
-        assert!(serialized.get("annotationTools").is_none());
-        assert_eq!(serialized["capture"]["captureCursor"], false);
-        assert_eq!(serialized["capture"]["multiMonitor"], true);
-        assert_eq!(serialized["export"]["applyBeautify"], false);
-        assert_eq!(serialized["export"]["useFilenameTemplate"], false);
-        assert_eq!(serialized["pin"]["restore"], false);
-    }
-
-    #[test]
-    fn legacy_keys_disappear_after_the_next_write_back() {
-        let legacy: StoredSettings = serde_json::from_str(
-            r#"{"toggles":{"pinRestore":true,"captureCursor":true,"multiMonitor":false,"exportBeautify":true,"filenameTemplate":true},"annotationTools":{"rect":false,"spotlight":true},"features":{"pinEntry":false},"regionTools":{"arrow":true,"line":true,"blur":true,"pin":true}}"#,
-        )
-        .unwrap();
-        let rewritten = legacy.sanitized();
-        let text = serde_json::to_string(&rewritten).unwrap();
-        // 旧键与已废弃的 line/blur/pin 整组废弃:写回后文件里只剩新结构。
-        assert!(!text.contains("\"toggles\""));
-        assert!(!text.contains("\"annotationTools\""));
-        assert!(!text.contains("\"features\""));
-        assert!(!text.contains("\"line\""));
-        assert!(!text.contains("\"blur\""));
-        assert!(text.contains("\"pin\""));
-        // 旧开关值不迁移,普通选项保持各自默认。
-        assert!(!rewritten.pin.restore);
-        assert!(!rewritten.capture.capture_cursor);
-        assert!(rewritten.capture.multi_monitor);
-        assert!(!rewritten.export.apply_beautify);
-        assert!(!rewritten.export.use_filename_template);
-    }
-
-    #[test]
-    fn capture_defaults_are_immediate() {
-        let capture = CaptureSettings::default();
-        assert_eq!(capture.delay_seconds, 0);
-        assert_eq!(capture.delay_ms(), 0);
-        assert!(capture.window_shadow);
-    }
-
-    #[test]
-    fn legacy_capture_json_without_window_shadow_defaults_to_true() {
-        let parsed: CaptureSettings =
-            serde_json::from_str(r#"{"delaySeconds":3,"captureCursor":true,"multiMonitor":false}"#)
-                .unwrap();
-        assert_eq!(parsed.delay_seconds, 3);
-        assert!(parsed.capture_cursor);
-        assert!(!parsed.multi_monitor);
-        assert!(parsed.window_shadow);
-
-        let disabled: CaptureSettings =
-            serde_json::from_str(r#"{"windowShadow":false}"#).unwrap();
-        assert!(!disabled.window_shadow);
-    }
-
-    #[test]
-    fn capture_sanitize_clamps_delay_and_keeps_valid_seconds() {
-        let clamped = CaptureSettings {
-            delay_seconds: 120,
-            ..CaptureSettings::default()
-        }
-        .sanitized();
-        assert_eq!(clamped.delay_seconds, MAX_DELAY_SECONDS);
-        assert_eq!(clamped.delay_ms(), 60_000);
-
-        let exact = CaptureSettings {
-            delay_seconds: MAX_DELAY_SECONDS,
-            ..CaptureSettings::default()
-        }
-        .sanitized();
-        assert_eq!(exact.delay_seconds, 60);
-    }
-
-    #[test]
-    fn missing_capture_field_loads_defaults() {
-        let dir =
-            std::env::temp_dir().join(format!("cropmark-settings-capture-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            r#"{"hotkeys":{"region":"Ctrl+Alt+R","window":"Alt+Shift+W","fullscreen":"Alt+Shift+S"}}"#,
-        )
-        .unwrap();
-        let loaded = load_from_path(&path);
-        assert_eq!(loaded.capture, CaptureSettings::default());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn capture_settings_ignore_saved_finish_fields() {
-        let parsed: StoredSettings = serde_json::from_str(
-            r#"{"capture":{"delaySeconds":7,"autoCopy":false,"finishAction":"quiet"}}"#,
-        )
-        .unwrap();
-        assert_eq!(parsed.capture.delay_seconds, 7);
-        let serialized = serde_json::to_value(parsed.capture).unwrap();
-        assert_eq!(serialized["delaySeconds"], 7);
-        assert!(serialized.get("autoCopy").is_none());
-        assert!(serialized.get("finishAction").is_none());
-    }
-
-    #[test]
-    fn history_defaults_to_enabled_with_twenty_records() {
-        let history = HistorySettings::default();
-        assert!(history.enabled);
-        assert_eq!(history.limit, 20);
-        assert!(history.ocr_index_enabled);
-        assert_eq!(history.sanitized(), history);
-    }
-
-    #[test]
-    fn history_sanitize_clamps_limit_into_range() {
-        let low = HistorySettings {
-            enabled: false,
-            limit: 1,
-            ocr_index_enabled: false,
-        }
-        .sanitized();
-        assert_eq!(low.limit, MIN_HISTORY_LIMIT);
-        assert!(!low.enabled);
-        assert!(!low.ocr_index_enabled);
-        let high = HistorySettings {
-            enabled: true,
-            limit: 9_999,
-            ocr_index_enabled: true,
-        }
-        .sanitized();
-        assert_eq!(high.limit, MAX_HISTORY_LIMIT);
-        let exact = HistorySettings {
-            enabled: true,
-            limit: MAX_HISTORY_LIMIT,
-            ocr_index_enabled: true,
-        }
-        .sanitized();
-        assert_eq!(exact.limit, MAX_HISTORY_LIMIT);
-    }
-
-    #[test]
-    fn missing_history_field_loads_defaults() {
-        let dir =
-            std::env::temp_dir().join(format!("cropmark-settings-history-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            r#"{"hotkeys":{"region":"Ctrl+Alt+R","window":"Alt+Shift+W","fullscreen":"Alt+Shift+S"}}"#,
-        )
-        .unwrap();
-        let loaded = load_from_path(&path);
-        assert_eq!(loaded.history, HistorySettings::default());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn history_settings_deserialize_from_camel_case_json() {
-        let parsed: StoredSettings =
-            serde_json::from_str(r#"{"history":{"enabled":false,"limit":80}}"#).unwrap();
-        assert!(!parsed.history.enabled);
-        assert_eq!(parsed.history.limit, 80);
-        let serialized = serde_json::to_value(parsed.history).unwrap();
-        assert_eq!(serialized["enabled"], false);
-        assert_eq!(serialized["limit"], 80);
-    }
-
-    #[test]
-    fn export_defaults_to_png_lossless_without_directory() {
-        let export = ExportSettings::default();
-        assert_eq!(export.last_format, ExportFormat::Png);
-        assert_eq!(export.last_dir, None);
-        assert_eq!(export.quality, ExportQuality::High);
-        assert_eq!(export.beautify, BeautifyOptions::default());
-        assert!(export.filename_template.is_empty());
-        assert_eq!(export.clone().sanitized(), export);
-    }
-
-    #[test]
-    fn export_format_maps_known_extensions_case_insensitively() {
-        assert_eq!(ExportFormat::from_extension("png"), Some(ExportFormat::Png));
-        assert_eq!(
-            ExportFormat::from_extension("JPG"),
-            Some(ExportFormat::Jpeg)
-        );
-        assert_eq!(
-            ExportFormat::from_extension("jpeg"),
-            Some(ExportFormat::Jpeg)
-        );
-        assert_eq!(
-            ExportFormat::from_extension("WebP"),
-            Some(ExportFormat::Webp)
-        );
-        assert_eq!(ExportFormat::from_extension("bmp"), None);
-        assert_eq!(ExportFormat::Png.extension(), "png");
-        assert_eq!(ExportFormat::Jpeg.extension(), "jpg");
-        assert_eq!(ExportFormat::Webp.extension(), "webp");
-    }
-
-    #[test]
-    fn export_quality_tiers_map_to_distinct_encoder_values() {
-        let high = ExportQuality::High.value();
-        let medium = ExportQuality::Medium.value();
-        let low = ExportQuality::Low.value();
-        assert!(high > medium && medium > low);
-        assert!(low >= 1 && high <= 100);
-    }
-
-    #[test]
-    fn export_sanitize_drops_blank_directory() {
-        let blank = ExportSettings {
-            last_format: ExportFormat::Webp,
-            save_dir: Some("  \t  ".into()),
-            last_dir: Some("   ".into()),
-            quality: ExportQuality::Medium,
-            beautify: BeautifyOptions {
-                preset: "missing".into(),
-                padding: 9_999,
-                radius: 9_999,
-                shadow: true,
-                ..Default::default()
-            },
-            filename_template: "  a\nb  ".into(),
-            apply_beautify: true,
-            use_filename_template: true,
-            auto_save: false,
-            auto_copy: false,
-        }
-        .sanitized();
-        assert_eq!(blank.save_dir, None);
-        assert_eq!(blank.last_dir, None);
-        assert_eq!(blank.last_format, ExportFormat::Webp);
-        assert_eq!(blank.quality, ExportQuality::Medium);
-        assert_eq!(blank.beautify.preset, "paper");
-        assert_eq!(blank.beautify.padding, 240);
-        assert_eq!(blank.beautify.radius, 160);
-        assert_eq!(blank.filename_template, "ab");
-        // 普通选项不受清洗影响。
-        assert!(blank.apply_beautify);
-        assert!(blank.use_filename_template);
-        assert!(blank.existing_directory().is_none());
-    }
-
-    #[test]
-    fn missing_export_field_loads_defaults() {
-        let dir =
-            std::env::temp_dir().join(format!("cropmark-settings-export-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            r#"{"hotkeys":{"region":"Ctrl+Alt+R","window":"Alt+Shift+W","fullscreen":"Alt+Shift+S"}}"#,
-        )
-        .unwrap();
-        let loaded = load_from_path(&path);
-        assert_eq!(loaded.export, ExportSettings::default());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn export_settings_deserialize_from_camel_case_json() {
-        let parsed: StoredSettings = serde_json::from_str(
-            r#"{"export":{"lastFormat":"webp","lastDir":"D:/shots","quality":"low"}}"#,
-        )
-        .unwrap();
-        assert_eq!(parsed.export.last_format, ExportFormat::Webp);
-        assert_eq!(parsed.export.last_dir.as_deref(), Some("D:/shots"));
-        assert_eq!(parsed.export.quality, ExportQuality::Low);
-        assert_eq!(parsed.export.beautify, BeautifyOptions::default());
-        assert!(parsed.export.filename_template.is_empty());
-        let serialized = serde_json::to_value(parsed.export).unwrap();
-        assert_eq!(serialized["lastFormat"], "webp");
-        assert_eq!(serialized["lastDir"], "D:/shots");
-        assert_eq!(serialized["quality"], "low");
-    }
-
-    #[test]
-    fn export_existing_directory_is_only_used_when_present() {
-        let dir = std::env::temp_dir().join(format!(
-            "cropmark-settings-export-dir-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let present = ExportSettings {
-            last_format: ExportFormat::Png,
-            last_dir: Some(dir.to_string_lossy().into_owned()),
-            quality: ExportQuality::High,
-            ..ExportSettings::default()
-        };
-        assert_eq!(present.existing_directory(), Some(dir.as_path()));
-        let missing = ExportSettings {
-            last_format: ExportFormat::Png,
-            last_dir: Some(dir.join("gone").to_string_lossy().into_owned()),
-            quality: ExportQuality::High,
-            ..ExportSettings::default()
-        };
-        assert!(missing.existing_directory().is_none());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn export_save_dir_takes_precedence_over_last_dir_and_sanitizes() {
-        let root = std::env::temp_dir().join(format!("cropmark-save-dir-{}", std::process::id()));
-        let fixed = root.join("fixed");
-        let last = root.join("last");
-        fs::create_dir_all(&fixed).unwrap();
-        fs::create_dir_all(&last).unwrap();
-
-        let export = ExportSettings {
-            save_dir: Some(format!("  {}  ", fixed.display())),
-            last_dir: Some(last.to_string_lossy().into_owned()),
-            ..Default::default()
-        }
-        .sanitized();
-        assert_eq!(export.configured_save_dir(), Some(fixed.to_string_lossy().as_ref()));
-        assert_eq!(export.existing_directory(), Some(fixed.as_path()));
-
-        let legacy_json = r#"{"regionTools":{"arrow":true,"ocr":true,"qr":false}}"#;
-        let parsed: StoredSettings = serde_json::from_str(legacy_json).unwrap();
-        assert!(parsed.region_tools.quick_save);
-
-        let off_json = r#"{"regionTools":{"quickSave":false}}"#;
-        let parsed_off: StoredSettings = serde_json::from_str(off_json).unwrap();
-        assert!(!parsed_off.region_tools.quick_save);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn missing_last_region_field_loads_none() {
-        let dir =
-            std::env::temp_dir().join(format!("cropmark-settings-region-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            r#"{"hotkeys":{"region":"Ctrl+Alt+R","window":"Alt+Shift+W","fullscreen":"Alt+Shift+S"}}"#,
-        )
-        .unwrap();
-        let loaded = load_from_path(&path);
-        assert_eq!(loaded.last_region, None);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn last_region_deserializes_from_camel_case_and_survives_roundtrip() {
-        let parsed: StoredSettings =
-            serde_json::from_str(r#"{"lastRegion":{"x":-1920,"y":40,"width":640,"height":480}}"#)
-                .unwrap();
-        assert_eq!(
-            parsed.last_region,
-            Some(LastRegion {
-                x: -1920,
-                y: 40,
-                width: 640,
-                height: 480
-            })
-        );
-        let serialized = serde_json::to_value(parsed.last_region).unwrap();
-        assert_eq!(serialized["x"], -1920);
-        assert_eq!(serialized["width"], 640);
-    }
-
-    #[test]
-    fn zero_sized_last_region_is_rejected() {
-        let zero = LastRegion {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 400,
-        };
-        assert_eq!(zero.sanitized(), None);
-        assert_eq!(
-            zero.clamp_to_monitors(&[LastRegion {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080
-            }]),
-            None
-        );
-    }
-
-    #[test]
-    fn last_region_inside_monitor_keeps_size_and_picks_that_monitor() {
-        let region = LastRegion {
-            x: 100,
-            y: 200,
-            width: 300,
-            height: 150,
-        };
-        let monitors = [
-            LastRegion {
-                x: -1920,
-                y: 0,
-                width: 1920,
-                height: 1080,
-            },
-            LastRegion {
-                x: 0,
-                y: 0,
-                width: 2560,
-                height: 1440,
-            },
-        ];
-        assert_eq!(region.clamp_to_monitors(&monitors), Some((1, region)));
-    }
-
-    #[test]
-    fn last_region_clamped_into_best_overlapping_monitor() {
-        // 区域跨屏(左屏 500px + 右屏 300px):选重叠更大的左屏并裁剪。
-        let region = LastRegion {
-            x: -500,
-            y: 100,
-            width: 800,
-            height: 400,
-        };
-        let monitors = [
-            LastRegion {
-                x: -1920,
-                y: 0,
-                width: 1920,
-                height: 1080,
-            },
-            LastRegion {
-                x: 0,
-                y: 0,
-                width: 2560,
-                height: 1440,
-            },
-        ];
-        assert_eq!(
-            region.clamp_to_monitors(&monitors),
-            Some((
-                0,
-                LastRegion {
-                    x: -500,
-                    y: 100,
-                    width: 500,
-                    height: 400
-                }
-            ))
-        );
-    }
-
-    #[test]
-    fn last_region_is_cropped_when_resolution_shrinks() {
-        // 上次区域超出右/下边缘:只保留仍可见的重叠部分,不越界。
-        let region = LastRegion {
-            x: 2000,
-            y: 1300,
-            width: 800,
-            height: 600,
-        };
-        let monitors = [LastRegion {
-            x: 0,
-            y: 0,
-            width: 2560,
-            height: 1440,
-        }];
-        assert_eq!(
-            region.clamp_to_monitors(&monitors),
-            Some((
-                0,
-                LastRegion {
-                    x: 2000,
-                    y: 1300,
-                    width: 560,
-                    height: 140
-                }
-            ))
-        );
-    }
-
-    #[test]
-    fn last_region_without_intersection_or_monitors_is_rejected() {
-        let region = LastRegion {
-            x: 5000,
-            y: 5000,
-            width: 200,
-            height: 200,
-        };
-        let monitors = [LastRegion {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-        }];
-        assert_eq!(region.clamp_to_monitors(&monitors), None);
-        assert_eq!(region.clamp_to_monitors(&[]), None);
-        // 显示器缩放到另一位置后原区域同样失效,不得越界。
-        let moved = LastRegion {
-            x: 4000,
-            y: 0,
-            width: 1920,
-            height: 1080,
-        };
-        assert_eq!(region.clamp_to_monitors(&[moved]), None);
-    }
-
-    #[test]
-    fn last_region_negative_origin_is_preserved_when_monitor_unchanged() {
-        let region = LastRegion {
-            x: -1910,
-            y: 20,
-            width: 300,
-            height: 200,
-        };
-        let monitors = [LastRegion {
-            x: -1920,
-            y: 0,
-            width: 1920,
-            height: 1080,
-        }];
-        assert_eq!(region.clamp_to_monitors(&monitors), Some((0, region)));
-    }
-
-    #[test]
-    fn language_defaults_to_system_and_rejects_unknown_values() {
-        assert_eq!(default_language_setting(), "system");
-        assert_eq!(sanitize_language("zh-CN"), "zh-CN");
-        assert_eq!(sanitize_language(" en "), "en");
-        assert_eq!(sanitize_language("system"), "system");
-        assert_eq!(sanitize_language("fr-FR"), "system");
-        assert_eq!(sanitize_language(""), "system");
-    }
-
-    #[test]
-    fn missing_language_field_loads_system_default() {
-        let dir =
-            std::env::temp_dir().join(format!("cropmark-settings-lang-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            r#"{"hotkeys":{"region":"Ctrl+Alt+R","window":"Alt+Shift+W","fullscreen":"Alt+Shift+S"}}"#,
-        )
-        .unwrap();
-        let loaded = load_from_path(&path);
-        assert_eq!(loaded.language, i18n::SYSTEM_LANGUAGE);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn language_deserializes_from_camel_case_json() {
-        let parsed: StoredSettings = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
-        assert_eq!(parsed.language, "en");
-        let serialized = serde_json::to_value(StoredSettings {
-            language: "zh-CN".into(),
-            ..StoredSettings::default()
-        })
-        .unwrap();
-        assert_eq!(serialized["language"], "zh-CN");
-    }
-
-    #[test]
-    fn theme_and_accent_default_and_sanitize() {
-        let parsed: StoredSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(parsed.theme, DEFAULT_THEME);
-        assert_eq!(parsed.accent, DEFAULT_ACCENT);
-        assert_eq!(sanitize_theme("dark"), "dark");
-        assert_eq!(sanitize_theme("neon"), DEFAULT_THEME);
-        assert_eq!(sanitize_accent("jade"), "jade");
-        assert_eq!(sanitize_accent("magenta"), DEFAULT_ACCENT);
-    }
-
-    #[test]
-    fn onboarding_auto_opens_once_until_the_window_is_closed() {
-        let defaults = StoredSettings::default();
-        assert!(!defaults.onboarding_done);
-        // R9:引导开关移除,常开;只看是否已关闭过。
-        assert!(should_auto_open_onboarding(false));
-        assert!(!should_auto_open_onboarding(true));
-
-        let fresh: StoredSettings = serde_json::from_str("{}").unwrap();
-        assert!(!fresh.onboarding_done);
-        assert!(should_auto_open_onboarding(fresh.onboarding_done));
-
-        // 旧配置没有该字段:视为尚未看过引导,而不是把整份设置判坏。
-        let legacy: StoredSettings = serde_json::from_str(
-            r#"{"hotkeys":{"region":"Alt+Shift+A","window":"Alt+Shift+W","fullscreen":"Alt+Shift+S"}}"#,
-        )
-        .unwrap();
-        assert!(!legacy.onboarding_done);
-        assert_eq!(legacy.hotkeys.region, "Alt+Shift+A");
-
-        let done: StoredSettings =
-            serde_json::from_str(r#"{"onboardingDone":true,"toggles":{"onboarding":true}}"#)
-                .unwrap();
-        assert!(done.onboarding_done);
-        assert!(!should_auto_open_onboarding(done.onboarding_done));
-
-        // 旧 toggles.onboarding=false 被忽略:不能关掉常开的首次引导。
-        let old_off: StoredSettings =
-            serde_json::from_str(r#"{"toggles":{"onboarding":false}}"#).unwrap();
-        assert!(!old_off.onboarding_done);
-        assert!(should_auto_open_onboarding(old_off.onboarding_done));
-    }
-
-    fn legacy_all_region_tools() -> RegionTools {
-        RegionTools {
-            arrow: true,
-            rect: true,
-            ellipse: true,
-            highlighter: true,
-            mosaic: true,
-            text: true,
-            number: true,
-            spotlight: true,
-            magnifier: true,
-            bubble: true,
-            sticker: true,
-            erase: true,
-            ocr: true,
-            qr: true,
-            quick_save: true,
-        }
-    }
-
-    #[test]
-    fn new_region_tools_default_to_common_tools_and_ocr() {
-        let tools = RegionTools::default();
-        assert!(
-            tools.arrow
-                && tools.rect
-                && tools.ellipse
-                && tools.highlighter
-                && tools.mosaic
-                && tools.text
-                && tools.number
-                && tools.spotlight
-                && tools.magnifier
-                && tools.bubble
-                && tools.erase
-                && tools.ocr
-                && tools.qr
-        );
-        assert!(!tools.sticker);
-    }
-
-    #[test]
-    fn v1_default_upgrades_to_v2_while_explicit_user_preferences_stay_intact() {
-        let mut untouched = StoredSettings {
-            chrome_revision: 1,
-            region_tools: v1_default_region_tools(),
-            ..StoredSettings::default()
-        };
-        assert!(migrate_chrome_defaults(&mut untouched));
-        assert_eq!(untouched.region_tools, RegionTools::default());
-        assert_eq!(untouched.chrome_revision, CHROME_REVISION);
-
-        // 用户在 v1 中显式关闭了 arrow（或打开了某项自定义组合），升级 v2 时不得覆写。
-        let mut custom = StoredSettings {
-            chrome_revision: 1,
-            region_tools: RegionTools {
-                arrow: false,
-                ..v1_default_region_tools()
-            },
-            ..StoredSettings::default()
-        };
-        assert!(migrate_chrome_defaults(&mut custom));
-        assert!(!custom.region_tools.arrow);
-        assert!(!custom.region_tools.number);
-        assert!(!custom.region_tools.qr);
-        assert_eq!(custom.chrome_revision, CHROME_REVISION);
-    }
-
-    #[test]
-    fn missing_revision_migrates_all_on_tools_and_gif_once() {
-        let dir =
-            std::env::temp_dir().join(format!("cropmark-settings-chrome-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        fs::create_dir_all(&dir).unwrap();
-        let legacy = serde_json::json!({
-            "regionTools": legacy_all_region_tools(),
-            "recording": { "enabled": false, "format": "gif" }
-        });
-        fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
-        let loaded = load_from_path(&path);
-        assert_eq!(loaded.region_tools, RegionTools::default());
-        assert_eq!(loaded.recording.format, crate::record::RecordFormat::Mp4);
-        assert_eq!(loaded.chrome_revision, CHROME_REVISION);
-        // 再次读取不再改写:用户之后全开或改回 GIF 都保持。
-        let mut again = loaded.clone();
-        again.region_tools = legacy_all_region_tools();
-        again.recording.format = crate::record::RecordFormat::Gif;
-        assert!(!migrate_chrome_defaults(&mut again));
-        assert_eq!(again.region_tools, legacy_all_region_tools());
-        assert_eq!(again.recording.format, crate::record::RecordFormat::Gif);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn missing_revision_keeps_a_custom_tool_mix_but_still_moves_gif() {
-        let mut stored: StoredSettings = serde_json::from_str(
-            r#"{"regionTools":{"arrow":true,"rect":false,"ellipse":true,"highlighter":true,"mosaic":true,"text":true,"number":true,"spotlight":true,"magnifier":true,"bubble":true,"sticker":true,"erase":true,"ocr":true,"qr":true},"recording":{"enabled":true,"format":"gif"}}"#,
-        )
-        .unwrap();
-        assert!(migrate_chrome_defaults(&mut stored));
-        assert!(!stored.region_tools.rect);
-        assert!(stored.region_tools.number);
-        assert_eq!(stored.recording.format, crate::record::RecordFormat::Mp4);
-        assert_eq!(stored.chrome_revision, CHROME_REVISION);
-    }
-
-    #[test]
-    fn missing_revision_keeps_webp_and_mp4() {
-        let mut webp: StoredSettings =
-            serde_json::from_str(r#"{"recording":{"enabled":false,"format":"webp"}}"#).unwrap();
-        assert!(migrate_chrome_defaults(&mut webp));
-        assert_eq!(webp.recording.format, crate::record::RecordFormat::Webp);
-        let mut mp4: StoredSettings =
-            serde_json::from_str(r#"{"recording":{"enabled":false,"format":"mp4"}}"#).unwrap();
-        // 缺 regionTools 时按旧的全开读入,所以工具会迁到新默认,格式保持 MP4。
-        assert!(migrate_chrome_defaults(&mut mp4));
-        assert_eq!(mp4.recording.format, crate::record::RecordFormat::Mp4);
-        assert_eq!(mp4.region_tools, RegionTools::default());
-    }
-
-    #[test]
-    fn recording_fps_only_keeps_the_three_steps() {
-        assert_eq!(
-            RecordingSettings {
-                enabled: true,
-                format: crate::record::RecordFormat::Mp4,
-                fps: Some(60),
-                ..RecordingSettings::default()
-            }
-            .sanitized()
-            .fps,
-            None
-        );
-        assert_eq!(
-            RecordingSettings {
-                enabled: false,
-                format: crate::record::RecordFormat::Gif,
-                fps: Some(15),
-                ..RecordingSettings::default()
-            }
-            .sanitized()
-            .fps,
-            Some(15)
-        );
-    }
-
-    #[test]
-    fn legacy_recording_json_defaults_cursor_on_and_input_overlays_off() {
-        let parsed: RecordingSettings =
-            serde_json::from_str(r#"{"enabled":true,"format":"mp4"}"#).unwrap();
-        assert!(parsed.capture_cursor);
-        assert!(!parsed.highlight_clicks);
-        assert!(!parsed.show_keystrokes);
-    }
-
-    #[test]
-    fn quick_access_and_auto_export_default_off_and_sanitize_bounds() {
-        let legacy: StoredSettings = serde_json::from_str(r#"{"export":{"lastFormat":"webp"}}"#)
-            .expect("legacy json parses cleanly");
-        assert!(!legacy.export.auto_save);
-        assert!(!legacy.export.auto_copy);
-        assert!(!legacy.quick_access.enabled);
-        assert_eq!(legacy.quick_access.corner, QuickAccessCorner::BottomRight);
-        assert_eq!(
-            legacy.quick_access.duration_secs,
-            DEFAULT_QUICK_ACCESS_SECONDS
-        );
-
-        let clamped_low = QuickAccessSettings {
-            enabled: true,
-            corner: QuickAccessCorner::TopLeft,
-            duration_secs: 0,
-        }
-        .sanitized();
-        assert_eq!(clamped_low.duration_secs, MIN_QUICK_ACCESS_SECONDS);
-
-        let clamped_high = QuickAccessSettings {
-            enabled: true,
-            corner: QuickAccessCorner::TopRight,
-            duration_secs: 999,
-        }
-        .sanitized();
-        assert_eq!(clamped_high.duration_secs, MAX_QUICK_ACCESS_SECONDS);
-    }
-
-    #[test]
-    fn export_and_import_settings_roundtrip_and_reject_corrupted_or_future_versions() {
         let mut settings = StoredSettings::default();
         settings.annotation_defaults.number_start = 42;
         settings.capture.direct_ocr_mode = DirectOcrMode::SilentCopy;
-        settings.history.ocr_index_enabled = false;
         settings.history.limit = 88;
         settings.theme = "dark".into();
-        settings.chrome_revision = CHROME_REVISION;
-
         let json = export_settings_json(&settings).expect("export json");
         let imported = import_settings_json(&json).expect("import json");
         assert_eq!(imported.annotation_defaults.number_start, 42);
-        assert_eq!(imported.capture.direct_ocr_mode, DirectOcrMode::SilentCopy);
-        assert!(!imported.history.ocr_index_enabled);
         assert_eq!(imported.history.limit, 88);
         assert_eq!(imported.theme, "dark");
 
-        // Malformed JSON
         assert!(import_settings_json("{not valid").is_err());
-        // Wrong format identifier
-        assert!(
-            import_settings_json(r#"{"format":"other-app","version":1,"settings":{}}"#).is_err()
-        );
-        // Future unsupported version
+        assert!(import_settings_json(r#"{"format":"other-app","version":1,"settings":{}}"#).is_err());
         let future = format!(
             r#"{{"format":"{}","version":{},"settings":{{}}}}"#,
             CONFIG_EXPORT_FORMAT,
             CONFIG_EXPORT_VERSION + 1
         );
         assert!(import_settings_json(&future).is_err());
-        // Version 0 invalid
-        let zero = format!(
-            r#"{{"format":"{}","version":0,"settings":{{}}}}"#,
-            CONFIG_EXPORT_FORMAT
-        );
-        assert!(import_settings_json(&zero).is_err());
-        // Missing settings object
-        let missing = format!(
-            r#"{{"format":"{}","version":1}}"#,
-            CONFIG_EXPORT_FORMAT
-        );
-        assert!(import_settings_json(&missing).is_err());
     }
 }

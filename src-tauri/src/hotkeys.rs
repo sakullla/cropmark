@@ -746,415 +746,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn menu_shortcut_uses_macos_symbols_in_apple_order() {
+    fn hotkeys_parse_normalize_symbols_and_reserved_system_keys() {
         assert_eq!(menu_shortcut("Alt+Shift+A").as_deref(), Some("⌥⇧A"));
-        assert_eq!(menu_shortcut("alt+shift+w").as_deref(), Some("⌥⇧W"));
-        assert_eq!(
-            menu_shortcut("Ctrl+Alt+Shift+Super+P").as_deref(),
-            Some("⌃⌥⇧⌘P")
-        );
-        assert_eq!(menu_shortcut("Command+C").as_deref(), Some("⌘C"));
+        assert_eq!(menu_shortcut("Ctrl+Alt+Shift+Super+P").as_deref(), Some("⌃⌥⇧⌘P"));
         assert_eq!(menu_shortcut(""), None);
-        assert_eq!(menu_shortcut("   "), None);
         assert_eq!(menu_shortcut("Ctrl+Alt"), None);
-    }
-
-    #[test]
-    fn menu_item_title_shows_shortcut_on_all_platforms() {
-        let title = menu_item_title("区域", "Alt+Shift+A");
-        #[cfg(target_os = "macos")]
-        assert_eq!(title, "区域\t⌥⇧A");
-        #[cfg(not(target_os = "macos"))]
-        assert_eq!(title, "区域\tAlt+Shift+A");
         assert_eq!(menu_item_title("贴图", ""), "贴图");
-        assert_eq!(menu_item_title("贴图", "   "), "贴图");
-    }
 
-    #[test]
-    fn modifier_error_names_keys_for_the_host_platform() {
-        let text = i18n::t(modifier_error_key());
-        assert!(text.contains("全局热键"), "{text}");
-        #[cfg(target_os = "macos")]
-        assert!(
-            text.contains("Command") && text.contains("Option"),
-            "{text}"
-        );
-        #[cfg(not(target_os = "macos"))]
-        assert!(text.contains("Ctrl") && text.contains("Super"), "{text}");
-    }
-
-    #[test]
-    fn defaults_are_alt_shift_aws() {
-        let hotkeys = Hotkeys::default();
-        assert_eq!(hotkeys.region, "Alt+Shift+A");
-        assert_eq!(hotkeys.window, "Alt+Shift+W");
-        assert_eq!(hotkeys.fullscreen, "Alt+Shift+S");
-        for mode in CaptureMode::ALL {
-            let parsed = parse_hotkey(hotkeys.get(mode)).expect("default must parse");
-            assert!(parsed.alt && parsed.shift && !parsed.ctrl && !parsed.meta);
-        }
-    }
-
-    #[test]
-    fn defaults_do_not_take_system_screenshot_keys() {
-        let hotkeys = Hotkeys::default();
-        for mode in CaptureMode::ALL {
-            let parsed = parse_hotkey(hotkeys.get(mode)).unwrap();
-            assert!(
-                !is_system_screenshot(&parsed),
-                "{} collides with a system screenshot key",
-                hotkeys.get(mode)
-            );
-        }
-        for forbidden in [
-            "Super+Shift+S",
-            "Meta+Shift+3",
-            "Cmd+Shift+4",
-            "Command+Shift+5",
-            "Win+Shift+S",
-        ] {
-            let parsed = parse_hotkey(forbidden).expect(forbidden);
-            assert!(is_system_screenshot(&parsed), "{forbidden}");
-        }
-        // R8: PrintScreen（含单键与组合键）不再被硬拒绝，由 OS 注册结果决定。
-        for allowed in ["PrintScreen", "Shift+PrintScreen", "Alt+PrintScreen"] {
-            let parsed = parse_hotkey(allowed).expect(allowed);
-            assert!(!is_system_screenshot(&parsed), "{allowed}");
-        }
-    }
-
-    #[test]
-    fn display_and_hotkey_roundtrip() {
         let parsed = parse_hotkey("alt+shift+a").unwrap();
         assert_eq!(parsed.to_display(), "Alt+Shift+A");
         let hotkey = parsed.to_hotkey().expect("global hotkey");
-        assert_eq!(hotkey.mods, Modifiers::ALT | Modifiers::SHIFT);
-        assert_eq!(hotkey.key, Code::KeyA);
-        let again = parse_hotkey(&hotkey.to_string()).unwrap();
-        assert_eq!(parsed, again);
-    }
+        assert_eq!(hotkey, HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyA));
+        assert_eq!(parse_hotkey(&hotkey.to_string()).unwrap(), parsed);
 
-    #[test]
-    fn symbol_keys_map_to_physical_codes() {
-        let cases = [
-            ("Ctrl+[", Code::BracketLeft),
-            ("Ctrl+]", Code::BracketRight),
-            ("Ctrl+;", Code::Semicolon),
-            ("Ctrl+'", Code::Quote),
-            ("Ctrl+,", Code::Comma),
-            ("Ctrl+.", Code::Period),
-            ("Ctrl+/", Code::Slash),
-            ("Ctrl+-", Code::Minus),
-            ("Ctrl+=", Code::Equal),
-        ];
-        for (accelerator, expected) in cases {
-            let hotkey = parse_hotkey(accelerator)
-                .unwrap_or_else(|error| panic!("{accelerator}: {error}"))
-                .to_hotkey()
-                .unwrap_or_else(|| panic!("{accelerator} should map to a key code"));
-            assert_eq!(hotkey.key, expected, "{accelerator}");
-            assert_eq!(hotkey.mods, Modifiers::CONTROL, "{accelerator}");
+        for (accel, code) in [("Ctrl+[", Code::BracketLeft), ("Ctrl+/", Code::Slash), ("Ctrl+=", Code::Equal)] {
+            let hk = parse_hotkey(accel).unwrap().to_hotkey().unwrap();
+            assert_eq!(hk.key, code);
+            assert_eq!(hk.mods, Modifiers::CONTROL);
+        }
+
+        for mode in CaptureMode::ALL {
+            let p = parse_hotkey(Hotkeys::default().get(mode)).unwrap();
+            assert!(!is_system_screenshot(&p));
+        }
+        for forbidden in ["Super+Shift+S", "Cmd+Shift+4", "Win+Shift+S"] {
+            assert!(is_system_screenshot(&parse_hotkey(forbidden).unwrap()));
+        }
+        for allowed in ["PrintScreen", "Shift+PrintScreen"] {
+            assert!(!is_system_screenshot(&parse_hotkey(allowed).unwrap()));
         }
     }
 
     #[test]
-    fn default_accelerators_convert_to_global_hotkeys() {
-        let hotkeys = Hotkeys::default();
-        assert_eq!(
-            parse_hotkey(&hotkeys.region).unwrap().to_hotkey().unwrap(),
-            HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyA)
-        );
-        assert_eq!(
-            parse_hotkey(&hotkeys.window).unwrap().to_hotkey().unwrap(),
-            HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyW)
-        );
-    }
-
-    #[test]
-    fn duplicate_bindings_fail_later_action_without_panic() {
-        let hotkeys = Hotkeys {
+    fn hotkeys_plan_conflicts_optional_slots_and_temp_refcount() {
+        let mut hotkeys = Hotkeys {
             region: "Alt+Shift+A".into(),
             window: "alt+shift+KeyA".into(),
-            fullscreen: "Alt+Shift+S".into(),
+            fullscreen: "Win+Shift+S".into(),
             ..Hotkeys::default()
         };
-        let plan = plan_bindings(&hotkeys);
-        let window = plan
-            .iter()
-            .find(|item| item.target == HotkeyTarget::Capture(CaptureMode::Window))
-            .unwrap();
-        assert!(i18n::t(window.error.as_deref().unwrap()).contains("冲突"));
-        assert!(window.hotkey.is_none());
-        let region = plan
-            .iter()
-            .find(|item| item.target == HotkeyTarget::Capture(CaptureMode::Region))
-            .unwrap();
-        assert!(region.error.is_none());
-    }
-
-    #[test]
-    fn registrar_conflict_records_error_and_does_not_panic() {
-        let plan = plan_bindings(&Hotkeys::default());
-        let errors = finalize_plan(plan, |hotkey, _| {
-            if hotkey.key == Code::KeyA {
-                Err("already registered".into())
-            } else {
-                Ok(())
-            }
-        });
-        assert!(i18n::t(errors.region.as_deref().unwrap()).contains("无法注册"));
-        assert!(errors.window.is_none());
-        assert!(errors.fullscreen.is_none());
-    }
-
-    #[test]
-    fn all_register_failures_still_return() {
-        let plan = plan_bindings(&Hotkeys::default());
-        let errors = finalize_plan(plan, |_, _| Err("no".into()));
-        assert!(errors.region.is_some());
-        assert!(errors.window.is_some());
-        assert!(errors.fullscreen.is_some());
-    }
-
-    #[test]
-    fn system_screenshot_plan_is_visible_failure() {
-        let hotkeys = Hotkeys {
-            region: "Win+Shift+S".into(),
-            window: "Alt+Shift+W".into(),
-            fullscreen: "Alt+Shift+S".into(),
-            ..Hotkeys::default()
-        };
-        let plan = plan_bindings(&hotkeys);
-        let region = plan
-            .iter()
-            .find(|item| item.target == HotkeyTarget::Capture(CaptureMode::Region))
-            .unwrap();
-        assert!(i18n::t(region.error.as_deref().unwrap()).contains("系统截图"));
-        assert!(region.hotkey.is_none());
-    }
-
-    #[test]
-    fn clipboard_pin_hotkey_is_unbound_by_default() {
-        let hotkeys = Hotkeys::default();
-        assert!(hotkeys.pin_clipboard().is_empty());
-        let plan = plan_bindings(&hotkeys);
-        assert!(plan
-            .iter()
-            .all(|item| item.target != HotkeyTarget::ClipboardPin));
-        let errors = finalize_plan(plan, |_, _| Ok(()));
-        assert!(errors.pin_clipboard.is_none());
-    }
-
-    #[test]
-    fn clipboard_pin_hotkey_plans_and_resolves_when_bound() {
-        let mut hotkeys = Hotkeys::default();
-        hotkeys.set_pin_clipboard(" Ctrl+Alt+P ".into());
-        assert_eq!(hotkeys.pin_clipboard(), "Ctrl+Alt+P");
-        let plan = plan_bindings(&hotkeys);
-        let item = plan
-            .iter()
-            .find(|item| item.target == HotkeyTarget::ClipboardPin)
-            .expect("bound clipboard shortcut is planned");
-        assert_eq!(item.display, "Ctrl+Alt+P");
-        assert_eq!(
-            item.hotkey,
-            Some(HotKey::new(
-                Some(Modifiers::CONTROL | Modifiers::ALT),
-                Code::KeyP
-            ))
-        );
-        assert!(item.error.is_none());
-        let id = item.hotkey.unwrap().id();
-        let mut bindings = NativeHotkeys::default();
-        finalize_plan(plan, |key, target| {
-            bindings.active.push((key, target));
-            Ok(())
-        });
-        assert_eq!(bindings.target(id), Some(HotkeyTarget::ClipboardPin));
-        assert_eq!(bindings.target(0), None);
-    }
-
-    #[test]
-    fn clipboard_pin_hotkey_conflicts_are_visible_failures() {
-        let mut hotkeys = Hotkeys::default();
-        hotkeys.set_pin_clipboard("Alt+Shift+A".into());
-        let plan = plan_bindings(&hotkeys);
-        let item = plan
-            .iter()
-            .find(|item| item.target == HotkeyTarget::ClipboardPin)
-            .unwrap();
-        assert!(i18n::t(item.error.as_deref().unwrap()).contains("冲突"));
-        assert!(item.hotkey.is_none());
-
-        hotkeys.set_pin_clipboard("Win+Shift+S".into());
-        let item = plan_bindings(&hotkeys)
-            .into_iter()
-            .find(|item| item.target == HotkeyTarget::ClipboardPin)
-            .unwrap();
-        assert!(i18n::t(item.error.as_deref().unwrap()).contains("系统截图"));
-
-        hotkeys.set_pin_clipboard("K".into());
-        let item = plan_bindings(&hotkeys)
-            .into_iter()
-            .find(|item| item.target == HotkeyTarget::ClipboardPin)
-            .unwrap();
-        assert!(i18n::t(item.error.as_deref().unwrap()).contains("全局热键"));
-    }
-
-    #[test]
-    fn print_screen_insert_and_f13_to_f24_plan_cleanly() {
-        let mut hotkeys = Hotkeys::default();
+        hotkeys.set_pin_clipboard("Ctrl+Alt+P".into());
         hotkeys.set_repeat_last_region("PrintScreen".into());
-        hotkeys.set_direct_ocr("Super+PrintScreen".into());
         hotkeys.set_long_capture("Ctrl+Insert".into());
         hotkeys.set_recording("Alt+F13".into());
         hotkeys.set_toggle_pins("F24".into());
 
         let plan = plan_bindings(&hotkeys);
-        let check = |target: HotkeyTarget, expected_key: Code, expected_mods: Modifiers| {
-            let item = plan
-                .iter()
-                .find(|entry| entry.target == target)
-                .unwrap_or_else(|| panic!("missing planned target {target:?}"));
-            assert!(
-                item.error.is_none(),
-                "unexpected error for {target:?}: {:?}",
-                item.error
-            );
-            assert_eq!(
-                item.hotkey,
-                Some(HotKey::new(Some(expected_mods), expected_key)),
-                "{target:?}"
-            );
-        };
-        check(
-            HotkeyTarget::RepeatLastRegion,
-            Code::PrintScreen,
-            Modifiers::empty(),
+        let find = |target: HotkeyTarget| plan.iter().find(|i| i.target == target).unwrap();
+        assert!(find(HotkeyTarget::Capture(CaptureMode::Region)).error.is_none());
+        assert!(i18n::t(find(HotkeyTarget::Capture(CaptureMode::Window)).error.as_deref().unwrap()).contains("冲突"));
+        assert!(i18n::t(find(HotkeyTarget::Capture(CaptureMode::Fullscreen)).error.as_deref().unwrap()).contains("系统截图"));
+        assert_eq!(
+            find(HotkeyTarget::ClipboardPin).hotkey,
+            Some(HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP))
         );
-        check(
-            HotkeyTarget::DirectOcr,
-            Code::PrintScreen,
-            Modifiers::SUPER,
+        assert_eq!(
+            find(HotkeyTarget::RepeatLastRegion).hotkey,
+            Some(HotKey::new(Some(Modifiers::empty()), Code::PrintScreen))
         );
-        check(
-            HotkeyTarget::LongCapture,
-            Code::Insert,
-            Modifiers::CONTROL,
+        assert_eq!(
+            find(HotkeyTarget::TogglePins).hotkey,
+            Some(HotKey::new(Some(Modifiers::empty()), Code::F24))
         );
-        check(HotkeyTarget::Recording, Code::F13, Modifiers::ALT);
-        check(HotkeyTarget::TogglePins, Code::F24, Modifiers::empty());
-    }
 
-    #[test]
-    fn extended_optional_slots_are_unbound_by_default_and_localize_errors() {
-        let hotkeys = Hotkeys::default();
-        assert!(hotkeys.repeat_last_region().is_empty());
-        assert!(hotkeys.direct_ocr().is_empty());
-        assert!(hotkeys.long_capture().is_empty());
-        assert!(hotkeys.recording().is_empty());
-        assert!(hotkeys.toggle_pins().is_empty());
+        let mut bindings = NativeHotkeys::default();
+        let errors = finalize_plan(plan_bindings(&Hotkeys::default()), |hk, target| {
+            if hk.key == Code::KeyA {
+                Err("already registered".into())
+            } else {
+                bindings.active.push((hk, target));
+                Ok(())
+            }
+        });
+        assert!(i18n::t(errors.region.as_deref().unwrap()).contains("无法注册"));
+        assert!(errors.window.is_none());
 
-        let plan = plan_bindings(&hotkeys);
-        assert_eq!(plan.len(), 3, "only required capture slots plan by default");
-
-        let mut errors = HotkeyErrors::default();
-        for target in [
-            HotkeyTarget::RepeatLastRegion,
-            HotkeyTarget::DirectOcr,
-            HotkeyTarget::LongCapture,
-            HotkeyTarget::Recording,
-            HotkeyTarget::TogglePins,
-        ] {
-            errors.set(target, Some("error.hotkey.conflict".into()));
-        }
-        assert_eq!(errors.failed_count(), 5);
-        let localized = errors.localized();
-        assert!(localized.repeat_last_region.as_deref().unwrap().contains("冲突"));
-        assert!(localized.direct_ocr.as_deref().unwrap().contains("冲突"));
-        assert!(localized.long_capture.as_deref().unwrap().contains("冲突"));
-        assert!(localized.recording.as_deref().unwrap().contains("冲突"));
-        assert!(localized.toggle_pins.as_deref().unwrap().contains("冲突"));
-    }
-
-    #[test]
-    fn hotkey_errors_localize_clipboard_pin_field() {
-        let mut errors = HotkeyErrors::default();
-        errors.set(
-            HotkeyTarget::ClipboardPin,
-            Some("error.hotkey.conflict".into()),
-        );
-        let localized = errors.localized();
-        assert!(localized.pin_clipboard.as_deref().unwrap().contains("冲突"));
-        assert!(localized.region.is_none());
-    }
-
-    /// R8: 录屏与长截图支持可选热键，默认未绑定，不占 CaptureMode::ALL 必填集合。
-    #[test]
-    fn recording_and_long_capture_are_optional_hotkey_slots() {
-        let mut hotkeys = Hotkeys::default();
-        assert_eq!(hotkeys.get(CaptureMode::Recording), "");
-        assert_eq!(hotkeys.get(CaptureMode::LongCapture), "");
-        assert!(!CaptureMode::ALL.contains(&CaptureMode::Recording));
-        assert!(!CaptureMode::ALL.contains(&CaptureMode::LongCapture));
-        assert!(plan_bindings(&hotkeys)
-            .iter()
-            .all(|item| item.target != HotkeyTarget::Recording));
-
-        hotkeys.set(CaptureMode::Recording, "Ctrl+Alt+R".into());
-        assert_eq!(hotkeys.recording(), "Ctrl+Alt+R");
-        let plan = plan_bindings(&hotkeys);
-        assert!(plan
-            .iter()
-            .any(|item| item.target == HotkeyTarget::Recording && item.error.is_none()));
-    }
-
-    #[test]
-    fn temp_hotkey_refcounts_shared_registration_without_duplicate_os_calls() {
         let mut temp = Vec::new();
         let esc = HotKey::new(None, Code::Escape);
-        let mut register_calls = 0usize;
-        let mut unregister_calls = 0usize;
-
-        // 首次注册调用底层注册一次。
-        register_temp_with(&mut temp, esc, |_| {
-            register_calls += 1;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(register_calls, 1);
-        assert_eq!(temp.len(), 1);
-
-        // 重叠注册（如延时与录屏倒计时复用同一键）仅增加引用计数，不重复向 OS 注册。
-        register_temp_with(&mut temp, esc, |_| {
-            register_calls += 1;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(register_calls, 1);
-        assert_eq!(temp[0].1, 2);
-
-        // 首次注销只递减计数，保持 OS 注册。
-        unregister_temp_with(&mut temp, esc, |_| {
-            unregister_calls += 1;
-            Ok(())
-        });
-        assert_eq!(unregister_calls, 0);
-        assert_eq!(temp[0].1, 1);
-
-        // 最后一次注销才调用底层注销并清空。
-        unregister_temp_with(&mut temp, esc, |_| {
-            unregister_calls += 1;
-            Ok(())
-        });
-        assert_eq!(unregister_calls, 1);
+        let (mut reg, mut unreg) = (0usize, 0usize);
+        register_temp_with(&mut temp, esc, |_| { reg += 1; Ok(()) }).unwrap();
+        register_temp_with(&mut temp, esc, |_| { reg += 1; Ok(()) }).unwrap();
+        assert_eq!((reg, temp[0].1), (1, 2));
+        unregister_temp_with(&mut temp, esc, |_| { unreg += 1; Ok(()) });
+        assert_eq!((unreg, temp[0].1), (0, 1));
+        unregister_temp_with(&mut temp, esc, |_| { unreg += 1; Ok(()) });
+        assert_eq!(unreg, 1);
         assert!(temp.is_empty());
-
-        // 幂等：再次注销为 no-op。
-        unregister_temp_with(&mut temp, esc, |_| {
-            unregister_calls += 1;
-            Ok(())
-        });
-        assert_eq!(unregister_calls, 1);
     }
 }

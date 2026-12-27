@@ -90,76 +90,66 @@ mod tests {
     }
 
     #[test]
-    fn unix_remap_sets_three_variants_per_prefix() {
-        let vars = env(false);
-        assert!(vars.contains(&(
+    fn remap_flags_order_and_platform_variants() {
+        let unix_vars = env(false);
+        assert!(unix_vars.contains(&(
             "CROPMARK_REMAP_REPO".to_string(),
             "/work/cropmark".to_string()
         )));
-        assert!(vars.contains(&(
+        assert!(unix_vars.contains(&(
             "CROPMARK_REMAP_REPO_ALT".to_string(),
             "/work/cropmark".to_string()
         )));
-        assert!(vars.contains(&(
+        assert!(unix_vars.contains(&(
             "CROPMARK_REMAP_REPO_VERBATIM".to_string(),
             UNSET.to_string()
         )));
-    }
 
-    #[test]
-    fn encoded_flags_remap_every_prefix() {
-        let flags = encoded(&env(false));
-        assert_eq!(flags[0], "--remap-path-scope=all");
+        let unix_flags = encoded(&unix_vars);
+        assert_eq!(unix_flags[0], "--remap-path-scope=all");
         for target in ["/home", "/rustup", "/cargo", "/cropmark"] {
             assert!(
-                flags
+                unix_flags
                     .iter()
                     .any(|flag| flag.ends_with(&format!("={target}"))),
-                "missing remap for {target}: {flags:?}"
+                "missing remap for {target}: {unix_flags:?}"
             );
         }
-        assert!(flags.contains(&"--remap-path-prefix=/work/cropmark=/cropmark".to_string()));
-        assert!(!flags.iter().any(|flag| flag.contains("PDBALTPATH")));
-    }
+        assert!(unix_flags.contains(&"--remap-path-prefix=/work/cropmark=/cropmark".to_string()));
+        assert!(!unix_flags.iter().any(|flag| flag.contains("PDBALTPATH")));
 
-    #[test]
-    fn windows_remap_adds_verbatim_and_pdb_alt_path() {
-        let vars = release_env(
+        let repo_alt = unix_flags
+            .iter()
+            .position(|flag| flag == "--remap-path-prefix=/work/cropmark=/cropmark")
+            .expect("repo plain");
+        let verbatim = unix_flags
+            .iter()
+            .position(|flag| flag.contains(UNSET))
+            .expect("verbatim");
+        assert!(verbatim < repo_alt, "specific prefixes must come last");
+
+        let win_vars = release_env(
             &PathBuf::from(r"C:\work\cropmark"),
             &PathBuf::from(r"C:\Users\runneradmin"),
             &PathBuf::from(r"C:\Users\runneradmin\.cargo"),
             &PathBuf::from(r"C:\Users\runneradmin\.rustup"),
             true,
         );
-        assert!(vars.contains(&(
+        assert!(win_vars.contains(&(
             "CROPMARK_REMAP_REPO_VERBATIM".to_string(),
             r"\\?\C:\work\cropmark".to_string()
         )));
-        assert!(vars.contains(&(
+        assert!(win_vars.contains(&(
             "CROPMARK_REMAP_REPO_ALT".to_string(),
             "C:/work/cropmark".to_string()
         )));
-        let flags = encoded(&vars);
-        assert!(flags
+        let win_flags = encoded(&win_vars);
+        assert!(win_flags
             .iter()
             .any(|flag| flag.contains(r"\\?\C:\work\cropmark") && flag.ends_with("=/cropmark")));
         assert_eq!(
-            flags.last().map(String::as_str),
+            win_flags.last().map(String::as_str),
             Some("-Clink-arg=/PDBALTPATH:%_PDB%")
         );
-    }
-
-    #[test]
-    fn remap_order_matches_rustc_last_match_wins() {
-        let flags = encoded(&env(false));
-        let repo_alt = flags
-            .iter()
-            .position(|flag| flag == "--remap-path-prefix=/work/cropmark=/cropmark")
-            .expect("repo plain");
-        let verbatim = flags
-            .iter()
-            .position(|flag| flag.contains(UNSET))
-            .expect("verbatim");
-        assert!(verbatim < repo_alt, "specific prefixes must come last");
     }
 }

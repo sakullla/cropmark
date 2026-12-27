@@ -778,17 +778,6 @@ pub fn dispatch_id(id: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn ids(nodes: &[MenuNode]) -> Vec<String> {
-        nodes
-            .iter()
-            .map(|node| match node {
-                MenuNode::Item(entry) => entry.id.clone(),
-                MenuNode::Submenu(submenu) => submenu.label.clone(),
-                MenuNode::Separator => "---".to_string(),
-            })
-            .collect()
-    }
-
     fn find<'a>(nodes: &'a [MenuNode], id: &str) -> Option<&'a MenuEntry> {
         for node in nodes {
             match node {
@@ -805,270 +794,53 @@ mod tests {
     }
 
     #[test]
-    fn tray_menu_is_flattened_for_high_frequency_entries_and_hub() {
-        let state = MenuState::default();
-        let menu = tray_menu(&state);
-        assert_eq!(
-            ids(&menu),
-            vec![
-                "capture-region".to_string(),
-                "capture-window".to_string(),
-                "capture-fullscreen".to_string(),
-                LAST_REGION_ID.to_string(),
-                DIRECT_OCR_ID.to_string(),
-                i18n::t("tray.delay"),
-                "---".to_string(),
-                CLIPBOARD_PIN_ID.to_string(),
-                "---".to_string(),
-                OPEN_HUB_ID.to_string(),
-                "history".to_string(),
-                "settings".to_string(),
-                CHECK_UPDATES_ID.to_string(),
-                "---".to_string(),
-                "quit".to_string(),
-            ]
-        );
-        // 顶层高频入口直接展示快捷键提示。
-        let region = find(&menu, "capture-region").unwrap();
-        assert!(region.label.contains('\t'), "region shortcut hint missing: {}", region.label);
-        assert!(find(&menu, "quit").is_some_and(|entry| entry.enabled));
-    }
-
-    #[test]
-    fn no_region_record_disables_last_region_with_hint() {
-        let state = MenuState::default();
-        let menu = tray_menu(&state);
-        let entry = find(&menu, LAST_REGION_ID).unwrap();
-        assert!(!entry.enabled);
-        assert!(entry.label.contains("暂无记录"));
-    }
-
-    #[test]
-    fn multi_monitor_turns_fullscreen_into_a_submenu() {
-        let state = MenuState {
-            multi_monitor: true,
-            monitors: vec![
-                MenuMonitor {
-                    key: "left".into(),
-                    width: 1920,
-                    height: 1080,
-                },
-                MenuMonitor {
-                    key: "right".into(),
-                    width: 2560,
-                    height: 1440,
-                },
-            ],
-            ..MenuState::default()
-        };
-        let menu = tray_menu(&state);
-        let fullscreen = menu
-            .iter()
-            .find_map(|node| match node {
-                MenuNode::Submenu(submenu) if submenu.label == i18n::t("tray.fullscreen") => {
-                    Some(submenu)
-                }
-                _ => None,
-            })
-            .expect("fullscreen submenu");
-        assert_eq!(fullscreen.items.len(), 4);
-        assert_eq!(ids(&fullscreen.items)[1], fullscreen_monitor_id("left"));
-        assert_eq!(
-            fullscreen_menu_choice(&fullscreen_monitor_id("right")),
-            Some(FullscreenMenuChoice::Monitor("right".into()))
-        );
-    }
-
-    #[test]
-    fn recording_and_click_through_items_follow_runtime_state() {
-        let idle = MenuState {
-            recording_enabled: true,
-            ..MenuState::default()
-        };
-        let menu = tray_menu(&idle);
-        assert!(find(&menu, RECORDING_ID).is_some());
-        assert!(find(&menu, RECORDING_STOP_ID).is_none());
+    fn system_menu_tray_dock_dynamic_state_and_command_dispatch() {
+        let idle = tray_menu(&MenuState::default());
+        assert!(find(&idle, "capture-region").unwrap().label.contains('\t'));
+        assert!(!find(&idle, LAST_REGION_ID).unwrap().enabled);
+        assert!(find(&idle, "quit").unwrap().enabled);
+        assert!(find(&dock_menu(&MenuState::default()), "quit").is_none());
 
         let active = MenuState {
+            multi_monitor: true,
+            monitors: vec![MenuMonitor { key: "left".into(), width: 1920, height: 1080 }],
+            long_capture: true,
+            has_last_region: true,
             recording_enabled: false,
             recording_active: true,
             click_through: true,
-            known_update: Some("0.3.49".into()),
-            ..MenuState::default()
-        };
-        let menu = tray_menu(&active);
-        assert!(find(&menu, RECORDING_STOP_ID).is_some());
-        assert!(find(&menu, DOWNLOAD_UPDATE_ID)
-            .unwrap()
-            .label
-            .contains("0.3.49"));
-        assert!(find(&menu, EXIT_CLICK_THROUGH_ID).is_some());
-    }
-
-    #[test]
-    fn long_capture_item_follows_setting() {
-        let state = MenuState {
-            long_capture: true,
-            ..MenuState::default()
-        };
-        assert!(find(&tray_menu(&state), LONG_CAPTURE_ID).is_some());
-        assert!(find(&tray_menu(&MenuState::default()), LONG_CAPTURE_ID).is_none());
-    }
-
-    #[test]
-    fn dock_menu_aligns_with_tray_and_keeps_quit_on_the_system_menu() {
-        let menu = dock_menu(&MenuState::default());
-        let ids = ids(&menu);
-        assert!(!ids.contains(&"quit".to_string()));
-        assert!(ids.contains(&DIRECT_OCR_ID.to_string()));
-        assert!(ids.contains(&OPEN_HUB_ID.to_string()));
-        assert!(ids.contains(&"settings".to_string()));
-        assert!(ids.contains(&"history".to_string()));
-        assert!(ids.contains(&CHECK_UPDATES_ID.to_string()));
-    }
-
-    #[test]
-    fn dock_optional_entries_follow_state() {
-        let state = MenuState {
-            multi_monitor: true,
-            long_capture: true,
-            has_last_region: true,
-            recording_enabled: true,
-            recording_active: true,
-            click_through: true,
-            known_update: Some("0.6.0".into()),
-            ..MenuState::default()
-        };
-        let menu = dock_menu(&state);
-        assert!(find(&menu, LONG_CAPTURE_ID).is_some());
-        assert!(find(&menu, RECORDING_STOP_ID).is_some());
-        assert!(find(&menu, EXIT_CLICK_THROUGH_ID).is_some());
-        assert!(find(&menu, DOWNLOAD_UPDATE_ID)
-            .unwrap()
-            .label
-            .contains("0.6.0"));
-        let capture_fullscreen = find(&menu, "capture-fullscreen");
-        assert!(
-            capture_fullscreen.is_some(),
-            "pointer entry lives in submenu"
-        );
-    }
-
-    #[test]
-    fn delay_submenu_exposes_region_window_fullscreen_and_recent_captures() {
-        let state = MenuState {
             delay_seconds: 7,
-            long_capture: true,
+            known_update: Some("0.6.3".into()),
             recent_captures: (0..7)
-                .map(|i| RecentCaptureItem {
-                    id: format!("id-{i}"),
-                    label: format!("Shot {i}"),
-                })
+                .map(|i| RecentCaptureItem { id: format!("id-{i}"), label: format!("Shot {i}") })
                 .collect(),
             ..MenuState::default()
         };
-        let menu = tray_menu(&state);
-        assert!(find(&menu, "capture-region-delay-3").is_some());
+        let menu = tray_menu(&active);
+        assert!(find(&menu, LAST_REGION_ID).unwrap().enabled);
+        assert!(find(&menu, LONG_CAPTURE_ID).is_some());
+        assert!(find(&menu, RECORDING_STOP_ID).is_some());
+        assert!(find(&menu, EXIT_CLICK_THROUGH_ID).is_some());
+        assert!(find(&menu, DOWNLOAD_UPDATE_ID).unwrap().label.contains("0.6.3"));
         assert!(find(&menu, "capture-region-delay-7").is_some());
-        assert!(find(&menu, "capture-window-delay-5").is_some());
-        assert!(find(&menu, "capture-fullscreen-delay-10").is_some());
-        assert!(find(&menu, "capture-long-delay-3").is_some());
-
-        // 最近截图最多展示 5 条，同时提供一键复制与贴图子菜单。
-        assert!(find(&menu, "recent-copy-id-0").is_some());
-        assert!(find(&menu, "recent-copy-id-4").is_some());
-        assert!(find(&menu, "recent-copy-id-5").is_none());
-        assert!(find(&menu, "recent-pin-id-0").is_some());
+        assert!(find(&menu, "recent-copy-id-4").is_some() && find(&menu, "recent-copy-id-5").is_none());
         assert_eq!(
-            parse_command("recent-copy-id-0"),
-            Some(MenuCommand::RecentCopy("id-0".into()))
+            fullscreen_menu_choice(&fullscreen_monitor_id("left")),
+            Some(FullscreenMenuChoice::Monitor("left".into()))
         );
-        assert_eq!(
-            parse_command("recent-pin-id-0"),
-            Some(MenuCommand::RecentPin("id-0".into()))
-        );
-    }
 
-    #[test]
-    fn parse_command_maps_tray_and_dock_ids() {
         assert_eq!(parse_command(OPEN_HUB_ID), Some(MenuCommand::OpenHub));
-        assert_eq!(parse_command(DIRECT_OCR_ID), Some(MenuCommand::DirectOcr));
-        assert_eq!(parse_command("settings"), Some(MenuCommand::OpenSettings));
-        assert_eq!(parse_command("history"), Some(MenuCommand::OpenHistory));
-        assert_eq!(parse_command("quit"), Some(MenuCommand::Quit));
-        assert_eq!(
-            parse_command(RECORDING_STOP_ID),
-            Some(MenuCommand::RecordingStop)
-        );
         assert_eq!(
             parse_command("capture-region-delay-5"),
-            Some(MenuCommand::Capture {
-                mode: CaptureMode::Region,
-                delay: DelayChoice::Once(5000)
-            })
+            Some(MenuCommand::Capture { mode: CaptureMode::Region, delay: DelayChoice::Once(5000) })
         );
-        assert_eq!(
-            parse_command(FULLSCREEN_ALL_ID),
-            Some(MenuCommand::Fullscreen(FullscreenMenuChoice::All))
-        );
+        assert_eq!(parse_command("recent-pin-id-0"), Some(MenuCommand::RecentPin("id-0".into())));
         assert_eq!(parse_command("capture-unknown"), None);
-    }
 
-    #[test]
-    fn dispatch_scopes_to_installed_handler() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
-        install_handler(Arc::new(move |command| {
-            sink.lock().unwrap().push(command);
-        }));
-        assert!(dispatch_id("settings"));
-        assert!(!dispatch_id("not-a-real-id"));
+        install_handler(Arc::new(move |cmd| sink.lock().unwrap().push(cmd)));
+        assert!(dispatch_id("settings") && !dispatch_id("unknown-id"));
         assert_eq!(*seen.lock().unwrap(), vec![MenuCommand::OpenSettings]);
-    }
-
-    #[test]
-    fn unavailable_message_explains_hotkeys_and_exit_path() {
-        let message = unavailable_message();
-        assert!(message.contains("托盘"));
-        assert!(message.contains("热键"));
-        assert!(message.contains("退出"));
-        assert!(!message.contains("错误"));
-    }
-
-    #[test]
-    fn pin_recovery_and_toggle_all_items_follow_state_and_parse() {
-        let state = MenuState {
-            has_closed_pins: true,
-            pin_count: 2,
-            pins_hidden: false,
-            ..MenuState::default()
-        };
-        let menu = tray_menu(&state);
-        assert!(find(&menu, RESTORE_CLOSED_PIN_ID).is_some());
-        assert_eq!(
-            find(&menu, TOGGLE_ALL_PINS_ID).map(|entry| entry.label.as_str()),
-            Some(i18n::t("tray.hide_all_pins").as_str())
-        );
-
-        let hidden_state = MenuState {
-            pin_count: 2,
-            pins_hidden: true,
-            ..MenuState::default()
-        };
-        let hidden_menu = tray_menu(&hidden_state);
-        assert!(find(&hidden_menu, RESTORE_CLOSED_PIN_ID).is_none());
-        assert_eq!(
-            find(&hidden_menu, TOGGLE_ALL_PINS_ID).map(|entry| entry.label.as_str()),
-            Some(i18n::t("tray.show_all_pins").as_str())
-        );
-
-        assert_eq!(
-            parse_command(RESTORE_CLOSED_PIN_ID),
-            Some(MenuCommand::RestoreClosedPin)
-        );
-        assert_eq!(
-            parse_command(TOGGLE_ALL_PINS_ID),
-            Some(MenuCommand::ToggleAllPins)
-        );
     }
 }

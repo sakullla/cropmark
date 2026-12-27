@@ -137,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn package_version_only_reads_package_section() {
+    fn version_parsing_validation_and_lockfile_check() {
         let manifest = r#"
 [workspace]
 version = "9.9.9"
@@ -151,10 +151,7 @@ edition = "2021"
 version = "1"
 "#;
         assert_eq!(package_version(manifest).as_deref(), Some("0.3.48"));
-    }
 
-    #[test]
-    fn lock_version_finds_named_block() {
         let lock = r#"
 [[package]]
 name = "anyhow"
@@ -166,43 +163,13 @@ version = "0.3.48"
 "#;
         assert_eq!(lock_version(lock, "cropmark").as_deref(), Some("0.3.48"));
         assert_eq!(lock_version(lock, "missing"), None);
-    }
 
-    #[test]
-    fn validate_rejects_build_metadata_and_garbage() {
         assert!(validate("0.3.48").is_ok());
         assert!(validate("0.3.49-rc.1").is_ok());
         assert!(validate("0.3.48+build").is_err());
         assert!(validate("v0.3.48").is_err());
         assert!(validate("").is_err());
-    }
 
-    #[test]
-    fn check_requires_the_lock_version_to_match() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let root = dir.path();
-        write(
-            &root.join("src-tauri/Cargo.toml"),
-            "[package]\nname = \"cropmark\"\nversion = \"0.3.48\"\n",
-        );
-        write(
-            &root.join("src-tauri/Cargo.lock"),
-            "[[package]]\nname = \"cropmark\"\nversion = \"0.3.48\"\n",
-        );
-        let report = check(root, Some("v0.3.48")).expect("check");
-        assert_eq!(report.version.to_string(), "0.3.48");
-        assert!(check(root, Some("v0.3.49")).is_err());
-
-        write(
-            &root.join("src-tauri/Cargo.lock"),
-            "[[package]]\nname = \"cropmark\"\nversion = \"0.3.47\"\n",
-        );
-        let error = check(root, None).expect_err("lock mismatch");
-        assert!(error.contains("Cargo.lock"), "{error}");
-    }
-
-    #[test]
-    fn check_accepts_missing_legacy_metadata_after_cutover() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path();
         write(
@@ -213,7 +180,8 @@ version = "0.3.48"
             &root.join("src-tauri/Cargo.lock"),
             "[[package]]\nname = \"cropmark\"\nversion = \"0.4.0\"\n",
         );
-        let report = check(root, None).expect("check");
+        let report = check(root, Some("v0.4.0")).expect("check");
+        assert_eq!(report.version.to_string(), "0.4.0");
         assert_eq!(
             report.sources,
             vec![
@@ -221,5 +189,13 @@ version = "0.3.48"
                 ("src-tauri/Cargo.lock".to_string(), "0.4.0".to_string()),
             ]
         );
+        assert!(check(root, Some("v0.4.1")).is_err());
+
+        write(
+            &root.join("src-tauri/Cargo.lock"),
+            "[[package]]\nname = \"cropmark\"\nversion = \"0.3.9\"\n",
+        );
+        let error = check(root, None).expect_err("lock mismatch");
+        assert!(error.contains("Cargo.lock"), "{error}");
     }
 }

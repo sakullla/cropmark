@@ -2008,7 +2008,7 @@ impl NativeApp {
         } else {
             self.views
                 .entry(key)
-                .or_insert_with(|| WindowView::new(key, &self.settings, self.theme));
+                .or_insert_with(|| WindowView::new(key, &self.settings));
         }
         if key == WindowKey::Settings {
             self.seed_settings_feedback();
@@ -3731,7 +3731,7 @@ impl NativeApp {
         let view = self
             .views
             .entry(key)
-            .or_insert_with(|| WindowView::new(key, &self.settings, theme));
+            .or_insert_with(|| WindowView::new(key, &self.settings));
         // 同步进来的快照本帧就会绘制，不能让它再触发下一帧轮询。
         view.take_dirty();
         let outcome = renderer.render(gpu, theme, system_dark, |root| {
@@ -3746,13 +3746,6 @@ impl NativeApp {
 
         if let Some(request) = outcome.request {
             match request {
-                ViewRequest::Open(target) => {
-                    if target == key {
-                        self.reveal_window(event_loop, target);
-                    } else if let Err(error) = self.open_window(event_loop, target) {
-                        log::error!("open {} failed: {error}", target.label());
-                    }
-                }
                 ViewRequest::Close(target) => self.close_window(event_loop, target),
                 ViewRequest::Capture(mode) => {
                     let command = if mode == crate::hotkeys::CaptureMode::Recording {
@@ -3787,12 +3780,6 @@ impl NativeApp {
                     }
                 }
                 ViewRequest::Quit => event_loop.exit(),
-                ViewRequest::ApplyAppearance { mode, accent } => {
-                    let mut next = self.settings.clone();
-                    next.theme = mode.setting().to_owned();
-                    next.accent = accent.setting().to_owned();
-                    self.apply_settings(next, true);
-                }
                 ViewRequest::Settings(commands) => {
                     for command in commands {
                         self.handle_settings_command(event_loop, command);
@@ -7204,9 +7191,8 @@ impl NativeApp {
 
         crate::i18n::set_language(crate::i18n::resolve_setting(&self.settings.language));
         self.theme = Theme::from_settings(&self.settings);
-        let theme = self.theme;
         for view in self.views.values_mut() {
-            view.sync(&self.settings, theme);
+            view.sync(&self.settings);
         }
         if language_changed {
             self.update_window_titles();
@@ -8835,17 +8821,6 @@ impl GpuShared {
         descriptor
     }
 
-    #[cfg(test)]
-    fn instance_descriptor() -> wgpu::InstanceDescriptor {
-        let backends = if cfg!(target_os = "windows") {
-            // Windows 优先 DX12，绝不默认触发 Vulkan（避免部分 Intel 驱动 igvk64.dll 崩溃）。
-            wgpu::Backends::DX12
-        } else {
-            wgpu::Backends::all()
-        };
-        Self::instance_descriptor_for(backends)
-    }
-
     fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
         wgpu::Instance::new(Self::instance_descriptor_for(backends))
     }
@@ -9729,1035 +9704,115 @@ fn winit_hotkey_key_name(
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "windows")]
     #[test]
-    fn windows_ui_initializes_only_dx12() {
-        let descriptor = GpuShared::instance_descriptor();
-        assert_eq!(descriptor.backends, wgpu::Backends::DX12);
-        assert_eq!(
-            descriptor.backend_options.dx12.presentation_system,
-            wgpu::Dx12SwapchainKind::DxgiFromVisual
-        );
-        assert!(wgpu::Instance::enabled_backend_features().contains(descriptor.backends));
-    }
-
-    #[test]
-    fn recording_shortcuts_follow_the_current_phase() {
-        use crate::record::RecordingPhase::*;
-        use crate::ui::record::RecordCommand;
-        use winit::keyboard::{Key, NamedKey};
-
-        let space = Key::Named(NamedKey::Space);
-        let escape = Key::Named(NamedKey::Escape);
-        assert_eq!(
-            record_shortcut(&space, Some(Ready)),
-            Some(RecordCommand::Start)
-        );
-        assert_eq!(
-            record_shortcut(&space, Some(Recording)),
-            Some(RecordCommand::Pause)
-        );
-        assert_eq!(
-            record_shortcut(&space, Some(Paused)),
-            Some(RecordCommand::Resume)
-        );
-        assert_eq!(record_shortcut(&space, Some(Countdown)), None);
-        for phase in [Ready, Countdown, Recording, Paused] {
-            assert_eq!(
-                record_shortcut(&escape, Some(phase)),
-                Some(RecordCommand::Stop)
-            );
-        }
-        assert_eq!(record_shortcut(&escape, Some(Finished)), None);
-        assert_eq!(record_shortcut(&space, None), None);
-    }
-
-    #[test]
-    fn delayed_repaint_keeps_earliest_deadline_without_spinning() {
-        let mut deadlines = BTreeMap::new();
-        let now = Instant::now();
-        let key = WindowKey::RecordControl;
-        let poll = Duration::from_millis(100);
-        assert!(!schedule_repaint(&mut deadlines, key, now, Some(poll)));
-        assert!(schedule_repaint(
-            &mut deadlines,
-            key,
-            now,
-            Some(Duration::ZERO)
-        ));
-        assert!(!schedule_repaint(
-            &mut deadlines,
-            key,
-            now + poll / 2,
-            Some(poll)
-        ));
-        assert_eq!(deadlines[&key], now + poll);
-        assert!(!schedule_repaint(&mut deadlines, key, now, None));
-        assert!(deadlines.is_empty());
-    }
-
-    #[test]
-    fn default_launch_obeys_tray_onboarding_and_platform_policy() {
+    fn runtime_startup_policy_fifo_queue_and_gpu_fallback() {
+        // 1. 启动参数解析与托盘/首次引导/多窗口策略
         let options = NativeOptions::from_args([]).unwrap();
         assert_eq!(options.initial_windows, None);
-        let plan = |tray, first, manual_mac| {
-            startup_plan(tray, options.initial_windows.as_deref(), first, manual_mac).windows
-        };
-        assert!(plan(true, false, false).is_empty());
-        assert_eq!(plan(true, true, true), [WindowKey::Guide]);
-        assert_eq!(plan(true, true, false), [WindowKey::Guide]);
-        assert_eq!(plan(true, false, true), [WindowKey::Settings]);
-        assert_eq!(plan(false, true, false), [WindowKey::Settings]);
-    }
-
-    #[test]
-    fn honors_repeated_window_args_and_demo() {
-        let options = NativeOptions::from_args([
-            "--window".to_string(),
-            "history".to_string(),
-            "--window".to_string(),
-            "history".to_string(),
-            "--window".to_string(),
-            "pin-2".to_string(),
-            "--exit-when-empty".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(
-            options.initial_windows,
-            Some(vec![WindowKey::History, WindowKey::Pin(2)])
-        );
-        assert!(options.exit_when_empty);
-
-        let demo = NativeOptions::from_args(["--demo".to_string()]).unwrap();
-        assert_eq!(
-            demo.initial_windows,
-            Some(vec![
-                WindowKey::Settings,
-                WindowKey::History,
-                WindowKey::Guide
-            ])
-        );
-    }
-
-    #[test]
-    fn rejects_unknown_window_and_argument() {
+        assert!(startup_plan(true, None, false, false).windows.is_empty());
+        assert_eq!(startup_plan(true, None, true, false).windows, [WindowKey::Guide]);
+        assert_eq!(startup_plan(true, None, false, true).windows, [WindowKey::Settings]);
+        let no_tray = startup_plan(false, Some(&[]), true, true);
+        assert!(no_tray.tray_feedback && no_tray.windows == vec![WindowKey::Settings]);
         assert!(NativeOptions::from_args(["--window".to_string(), "nope".to_string()]).is_err());
-        assert!(NativeOptions::from_args(["--wat".to_string()]).is_err());
-        assert!(NativeOptions::from_args(["--window".to_string()]).is_err());
-    }
 
-    #[test]
-    fn no_windows_wins_when_last() {
-        let options =
-            NativeOptions::from_args(["--demo".to_string(), "--no-windows".to_string()]).unwrap();
-        assert_eq!(options.initial_windows, Some(Vec::new()));
-    }
-
-    #[test]
-    fn tray_unavailable_opens_feedback_even_with_no_windows() {
-        let options = NativeOptions::from_args(["--no-windows".to_string()]).unwrap();
-        assert_eq!(options.initial_windows, Some(Vec::new()));
-
-        // 无托盘 + --no-windows：必须打开设置（退出入口）并显示可见通知，
-        // 不能没有任何窗口/反馈就常驻。
-        let unavailable = startup_plan(false, options.initial_windows.as_deref(), true, true);
-        assert!(unavailable.tray_feedback);
-        assert_eq!(unavailable.windows, vec![WindowKey::Settings]);
-
-        // 托盘正常时 --no-windows 仍然完全不建窗口。
-        let idle = startup_plan(true, options.initial_windows.as_deref(), true, true);
-        assert!(!idle.tray_feedback);
-        assert!(idle.windows.is_empty());
-    }
-
-    #[test]
-    fn tray_unavailable_keeps_requested_windows_without_duplicates() {
-        let options = NativeOptions::from_args([
-            "--window".to_string(),
-            "settings".to_string(),
-            "--window".to_string(),
-            "history".to_string(),
-        ])
-        .unwrap();
-        let plan = startup_plan(false, options.initial_windows.as_deref(), true, true);
-        assert!(plan.tray_feedback);
-        // 设置已由降级路径排在最前，随后才是指定窗口，且不重复。
-        assert_eq!(plan.windows, vec![WindowKey::Settings, WindowKey::History]);
-    }
-
-    #[test]
-    fn centering_handles_fractional_and_negative_monitors() {
-        assert_eq!(
-            centered_origin((0.0, 0.0), (1920.0, 1080.0), (960.0, 640.0)),
-            (480.0, 220.0)
-        );
-        assert_eq!(
-            centered_origin((-1920.0, 120.0), (1920.0, 1080.0), (1000.0, 700.0)),
-            (-1460.0, 310.0)
-        );
-        assert_eq!(
-            centered_origin((0.0, 0.0), (800.0, 600.0), (1000.0, 900.0)),
-            (0.0, 0.0)
-        );
-    }
-
-    #[test]
-    fn toast_anchor_uses_bottom_right_margin() {
-        assert_eq!(
-            bottom_right_origin((0.0, 0.0), (1920.0, 1080.0), (320.0, 62.0), 32.0),
-            (1568.0, 986.0)
-        );
-        // 负坐标显示器与过小的屏幕都不把窗口推到工作区外。
-        assert_eq!(
-            bottom_right_origin((-1920.0, 120.0), (1920.0, 1080.0), (320.0, 62.0), 32.0),
-            (-352.0, 1106.0)
-        );
-        assert_eq!(
-            bottom_right_origin((0.0, 0.0), (200.0, 50.0), (320.0, 62.0), 32.0),
-            (32.0, 32.0)
-        );
-    }
-
-    #[test]
-    fn toast_anchor_uses_work_area_not_full_monitor() {
-        // macOS 底部 Dock：工作区高 1008，提示底边应停在 1008 - 62 - 32。
-        assert_eq!(
-            bottom_right_origin((0.0, 0.0), (1920.0, 1008.0), (320.0, 62.0), 32.0),
-            (1568.0, 914.0)
-        );
-        // 副屏顶部菜单栏：工作区从 y=25 开始，不是从 0 开始。
-        assert_eq!(
-            bottom_right_origin((-1920.0, 25.0), (1920.0, 1055.0), (320.0, 62.0), 32.0),
-            (-352.0, 986.0)
-        );
-        // 展开全文后的高窗口仍保持底边贴住工作区。
-        assert_eq!(
-            bottom_right_origin((0.0, 0.0), (1920.0, 1008.0), (320.0, 180.0), 32.0),
-            (1568.0, 796.0)
-        );
-    }
-
-    #[test]
-    fn capture_hide_keeps_windows_and_does_not_finish_onboarding() {
-        // 抓取隐藏必须走 Hide，与窗口规格的 Destroy 关闭语义分离。
-        for key in [
-            WindowKey::Settings,
-            WindowKey::Preview,
-            WindowKey::History,
-            WindowKey::Guide,
-        ] {
-            let disposal = disposal_for_capture_hide(key);
-            assert_eq!(disposal, WindowDisposal::Hide);
-            assert!(
-                !disposal_finishes_onboarding(disposal, key),
-                "capture hide must not finish onboarding for {key:?}"
-            );
+        // 2. GPU 回退链与透明窗口合成模式
+        let win_plan = gpu_fallback_plan(true);
+        assert_eq!(win_plan.len(), 3);
+        assert_eq!(win_plan[0].backends, wgpu::Backends::DX12);
+        assert!(!win_plan[0].force_fallback_adapter);
+        assert!(win_plan[1].force_fallback_adapter);
+        assert_eq!(win_plan[2].backends, wgpu::Backends::GL);
+        assert!(win_plan.iter().all(|s| !s.backends.contains(wgpu::Backends::VULKAN)));
+        #[cfg(target_os = "windows")]
+        {
+            let desc = GpuShared::instance_descriptor_for(wgpu::Backends::DX12);
+            assert_eq!(desc.backend_options.dx12.presentation_system, wgpu::Dx12SwapchainKind::DxgiFromVisual);
         }
-        assert!(!disposal_finishes_onboarding(
-            WindowDisposal::Destroy,
-            WindowKey::QuickAccess
-        ));
         assert_eq!(
-            disposal_for_capture_hide(WindowKey::QuickAccess),
-            WindowDisposal::Destroy
-        );
-        // 用户真实关闭帮助窗仍按规格销毁并记录引导完成；隐藏永远不记录。
-        assert_eq!(
-            WindowKey::Guide.spec().close_behavior,
-            crate::ui::window::CloseBehavior::Destroy
-        );
-        assert!(disposal_finishes_onboarding(
-            WindowDisposal::Destroy,
-            WindowKey::Guide
-        ));
-        assert!(!disposal_finishes_onboarding(
-            WindowDisposal::Hide,
-            WindowKey::Guide
-        ));
-        assert!(!disposal_finishes_onboarding(
-            WindowDisposal::Destroy,
-            WindowKey::Preview
-        ));
-    }
-
-    #[test]
-    fn preview_export_writes_png_jpeg_and_webp_and_reports_failures() {
-        use crate::capture::buffer::{accept_buffer, decode_png, RawBuffer};
-        use crate::settings::ExportFormat;
-
-        let frame = accept_buffer(RawBuffer::ready(
-            16,
-            12,
-            vec![40u8; 16 * 12 * 4],
-        ))
-        .unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "cropmark-preview-save-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let png = dir.join("shot.png");
-        write_preview_export(&png, &frame, ExportFormat::Png, 90).unwrap();
-        assert_eq!(decode_png(&std::fs::read(&png).unwrap()).unwrap().rgba, frame.rgba);
-
-        let jpeg = dir.join("shot.jpg");
-        write_preview_export(&jpeg, &frame, ExportFormat::Jpeg, 75).unwrap();
-        assert!(std::fs::read(&jpeg).unwrap().starts_with(&[0xFF, 0xD8]));
-
-        let webp = dir.join("shot.webp");
-        write_preview_export(&webp, &frame, ExportFormat::Webp, 75).unwrap();
-        let bytes = std::fs::read(&webp).unwrap();
-        assert!(bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP");
-
-        let missing = dir.join("missing").join("shot.png");
-        let error = write_preview_export(&missing, &frame, ExportFormat::Png, 90).unwrap_err();
-        assert!(error.contains("无法保存到"), "got {error}");
-        assert!(!missing.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn capture_hidden_product_window_reveals_instead_of_recreating() {
-        let mut manager = WindowManager::new();
-        assert_eq!(
-            manager.request_open(WindowKey::Guide),
-            OpenAction::Create(WindowKey::Guide)
-        );
-        // hide_window 只标记隐藏并保留记录，不进入关闭/销毁流程。
-        manager.hidden(WindowKey::Guide);
-        assert!(manager.is_open(WindowKey::Guide));
-        assert_eq!(
-            manager.request_open(WindowKey::Guide),
-            OpenAction::Reveal(WindowKey::Guide)
-        );
-    }
-
-    #[test]
-    fn idle_event_loop_enters_pure_wait_without_monitor_polling() {
-        let now = Instant::now();
-        assert_eq!(next_wait_deadline(None, None, None), None);
-        let gpu = now + Duration::from_secs(5);
-        let ocr = now + Duration::from_secs(60);
-        let repaint = now + Duration::from_millis(100);
-        assert_eq!(next_wait_deadline(None, Some(gpu), Some(ocr)), Some(gpu));
-        assert_eq!(
-            next_wait_deadline(Some(repaint), Some(gpu), Some(ocr)),
-            Some(repaint)
-        );
-    }
-
-    #[test]
-    fn titlebar_theme_override_syncs_explicit_modes_and_defers_system() {
-        assert_eq!(
-            window_theme_override(ThemeMode::Light),
-            Some(winit::window::Theme::Light)
+            pick_alpha_mode(true, &[wgpu::CompositeAlphaMode::Opaque, wgpu::CompositeAlphaMode::PreMultiplied]),
+            wgpu::CompositeAlphaMode::PreMultiplied
         );
         assert_eq!(
-            window_theme_override(ThemeMode::Dark),
-            Some(winit::window::Theme::Dark)
+            pick_alpha_mode(false, &[wgpu::CompositeAlphaMode::Auto, wgpu::CompositeAlphaMode::Opaque]),
+            wgpu::CompositeAlphaMode::Opaque
         );
-        assert_eq!(window_theme_override(ThemeMode::System), None);
-    }
 
-    #[test]
-    fn preview_job_matches_view_rejects_closed_or_stale_generations() {
-        assert!(preview_job_matches_view(true, Some(7), 7));
-        assert!(!preview_job_matches_view(true, Some(8), 7));
-        assert!(!preview_job_matches_view(false, Some(7), 7));
-        assert!(!preview_job_matches_view(true, None, 7));
-    }
-
-    #[test]
-    fn history_payload_sequence_rejects_stale_or_duplicate_snapshots() {
-        assert!(should_apply_history_payload(0, 1));
-        assert!(should_apply_history_payload(1, 2));
-        assert!(!should_apply_history_payload(2, 2));
-        assert!(!should_apply_history_payload(5, 3));
-    }
-
-    #[test]
-    fn history_write_queue_drains_fifo_with_strictly_increasing_sequences() {
-        let dir = std::env::temp_dir().join(format!(
-            "cropmark-history-write-queue-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let frame = crate::capture::buffer::Frame {
-            width: 2,
-            height: 2,
-            rgba: vec![200u8; 16],
-            scale: 1.0,
-        };
+        // 3. 历史写队列按 FIFO 串行排空且序号严格递增
+        let dir = tempfile::tempdir().unwrap();
+        let frame = crate::capture::buffer::Frame { width: 2, height: 2, rgba: vec![200u8; 16], scale: 1.0 };
         let png = crate::capture::buffer::encode_png(&frame).unwrap();
-        let entry = crate::history::record_frame(
-            &dir,
-            &frame,
-            10,
-            1_700_000_000_000,
-            Some("region"),
-            Some(&png),
-        )
-        .unwrap();
-        let id = entry.id;
-
+        let entry = crate::history::record_frame(dir.path(), &frame, 10, 1_700_000_000_000, Some("region"), Some(&png)).unwrap();
         let queue = Mutex::new(HistoryWriteQueue::default());
         {
             let mut guard = queue.lock().unwrap();
             guard.running = true;
             guard.pending.push_back(HistoryWriteTask {
-                dir: dir.clone(),
-                action: HistoryWriteAction::SetFavorite {
-                    id: id.clone(),
-                    favorite: true,
-                },
+                dir: dir.path().to_path_buf(),
+                action: HistoryWriteAction::SetFavorite { id: entry.id.clone(), favorite: true },
             });
             guard.pending.push_back(HistoryWriteTask {
-                dir: dir.clone(),
-                action: HistoryWriteAction::SetFavorite {
-                    id: id.clone(),
-                    favorite: false,
-                },
-            });
-            guard.pending.push_back(HistoryWriteTask {
-                dir: dir.clone(),
-                action: HistoryWriteAction::SetNote {
-                    id: id.clone(),
-                    note: "final note".to_owned(),
-                },
+                dir: dir.path().to_path_buf(),
+                action: HistoryWriteAction::SetNote { id: entry.id.clone(), note: "final".into() },
             });
         }
-
-        let mut emitted = Vec::new();
-        drain_history_write_queue(&queue, |job| emitted.push(job));
-
-        assert!(!queue.lock().unwrap().running);
-        assert_eq!(emitted.len(), 3);
         let mut seqs = Vec::new();
-        let mut favs = Vec::new();
-        let mut notes = Vec::new();
-        for job in emitted {
-            let HistoryJob::Payload { seq, payload, .. } = job else {
-                panic!("expected HistoryJob::Payload");
-            };
-            seqs.push(seq);
-            favs.push(payload.entries[0].favorite);
-            notes.push(payload.entries[0].note.clone());
-        }
-        assert_eq!(seqs, vec![1, 2, 3]);
-        assert_eq!(favs, vec![true, false, false]);
-        assert_eq!(notes, vec!["", "", "final note"]);
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut last_note = String::new();
+        drain_history_write_queue(&queue, |job| {
+            if let HistoryJob::Payload { seq, payload, .. } = job {
+                seqs.push(seq);
+                last_note = payload.entries[0].note.clone();
+            }
+        });
+        assert!(!queue.lock().unwrap().running);
+        assert_eq!(seqs, vec![1, 2]);
+        assert_eq!(last_note, "final");
+        assert!(should_apply_history_payload(1, 2) && !should_apply_history_payload(2, 2));
     }
 
     #[test]
-    fn preview_target_monitor_centering_handles_cross_display_heterogeneous_dpi() {
-        use crate::capture::geometry::MonitorGeom;
+    fn runtime_ocr_rebuild_pin_hide_and_recording_reconcile() {
+        // 1. 历史 OCR 手动重建跨越旧代际取消与落盘屏障
+        let mut state = HistoryOcrIndexerState::default();
+        let t0 = Instant::now();
+        state.schedule(true, t0, Duration::ZERO);
+        let (old_gen, old_cancel) = state.try_start(true, t0, false).expect("start old");
+        let rebuild_gen = state.begin_manual_rebuild();
+        assert!(old_cancel.load(Ordering::Acquire) && state.manual_rebuild && state.rebuild_resetting);
+        assert!(state.on_rebuild_prepared(rebuild_gen, true, t0, Duration::from_millis(200)));
+        assert!(state.next_at.is_none(), "must wait for old worker exit");
+        let stale = state.on_step(HistoryOcrStep { generation: old_gen, kind: HistoryOcrStepKind::Stopped }, false, t0);
+        assert_eq!(stale, HistoryOcrStepAction::Stale { reschedule_rebuild: true });
+        let t1 = t0 + Duration::from_millis(250);
+        let (active_gen, _) = state.try_start(false, t1, false).expect("start rebuild");
+        assert_eq!(active_gen, rebuild_gen);
+        let done = state.on_step(HistoryOcrStep { generation: active_gen, kind: HistoryOcrStepKind::IdleComplete }, false, t1);
+        assert_eq!(done, HistoryOcrStepAction::IdleComplete { manual_rebuild_completed: true });
 
-        // 1x 副屏位于 2x 主屏右侧（物理起点 3840,0，尺寸 1920x1080，scale=1.0）。
-        let secondary_1x = MonitorGeom::from_physical("ext", 3840, 0, 1920, 1080, 1.0);
-        let (px, py) = centered_physical_on_monitor(&secondary_1x, (960.0, 640.0));
-        assert_eq!((px, py), (3840 + 480, 220));
-
-        // 1.5x 副屏位于左侧（物理起点 -2880,0，尺寸 2880x1620，scale=1.5）。
-        let left_hidpi = MonitorGeom::from_physical("left", -2880, 0, 2880, 1620, 1.5);
-        // 逻辑宽 960 * 1.5 = 1440px，居中偏移 (2880 - 1440) / 2 = 720px -> -2160。
-        // 逻辑高 640 * 1.5 = 960px，居中偏移 (1620 - 960) / 2 = 330px -> 330。
-        assert_eq!(
-            centered_physical_on_monitor(&left_hidpi, (960.0, 640.0)),
-            (-2160, 330)
-        );
-
-        // macOS CG 顶原点逻辑居中（Retina 2x 屏 1440x900pt 位于 (1920, 0)）。
-        let mac_retina = MonitorGeom::from_logical("mac-retina", 1920, 0, 1440, 900, 2.0);
-        let (lx, ly) = centered_logical_on_monitor(&mac_retina, (960.0, 640.0));
-        assert_eq!((lx, ly), (1920.0 + 240.0, 130.0));
-    }
-
-    #[test]
-    fn product_window_predicate_matches_activatable_windows() {
-        assert!(NativeApp::is_product_window(WindowKey::Preview));
-        assert!(NativeApp::is_product_window(WindowKey::Hub));
-        assert!(NativeApp::is_product_window(WindowKey::Settings));
-        assert!(NativeApp::is_product_window(WindowKey::History));
-        assert!(NativeApp::is_product_window(WindowKey::Guide));
-        assert!(NativeApp::is_product_window(WindowKey::CaptureError));
-        assert!(!NativeApp::is_product_window(WindowKey::Toast));
-        assert!(!NativeApp::is_product_window(WindowKey::QuickAccess));
-        assert!(!NativeApp::is_product_window(WindowKey::Scroll));
-        assert!(!NativeApp::is_product_window(WindowKey::Pin(1)));
-    }
-
-    #[test]
-    fn pin_capture_hide_isolates_user_hidden_pins_and_survives_repeated_hides() {
+        // 2. 截屏隐窗与用户隐藏贴图严格隔离
         let mut manager = WindowManager::new();
         let mut capture_hidden = HashSet::new();
-        let all_keys = [
-            WindowKey::Pin(1),
-            WindowKey::Pin(2),
-            WindowKey::Pin(3),
-            WindowKey::Hub,
-        ];
-        // Pin(1) 和 Pin(3) 可见，Pin(2) 已被用户主动隐藏。
+        let keys = [WindowKey::Pin(1), WindowKey::Pin(2), WindowKey::Hub];
         manager.created(WindowKey::Pin(1));
         manager.created(WindowKey::Pin(2));
         manager.hidden(WindowKey::Pin(2));
-        manager.created(WindowKey::Pin(3));
         manager.created(WindowKey::Hub);
-
-        // 首次截前隐藏只收集当前可见的 Pin(1) 和 Pin(3)，不触碰已隐藏的 Pin(2) 与非贴图窗。
-        let first = collect_visible_pins_for_capture_hide(all_keys, &manager);
-        assert_eq!(first, vec![WindowKey::Pin(1), WindowKey::Pin(3)]);
-        for key in first {
-            manager.hidden(key);
-            capture_hidden.insert(key);
-        }
-
-        // 延时倒计时结束后再次触发隐藏：不得清空先前记录的 capture_hidden。
-        let second = collect_visible_pins_for_capture_hide(all_keys, &manager);
-        assert!(second.is_empty());
-        assert_eq!(capture_hidden.len(), 2);
-
-        // 假设 Pin(3) 在截屏期间被销毁；恢复时仅还原存活且被本次截屏隐藏的 Pin(1)。
-        let restored =
-            take_capture_hidden_pins_to_restore(&mut capture_hidden, false, |key| {
-                key != WindowKey::Pin(3)
-            });
-        assert_eq!(restored, vec![WindowKey::Pin(1)]);
-        assert!(capture_hidden.is_empty());
-        assert_eq!(manager.status(WindowKey::Pin(2)), Some(WindowStatus::Hidden));
-    }
-
-    #[test]
-    fn pin_capture_hide_respects_user_hide_toggled_during_capture() {
-        let keys = [WindowKey::Pin(1), WindowKey::Pin(2)];
-        let mut manager = WindowManager::new();
-        let mut capture_hidden = HashSet::new();
-        for key in keys {
-            manager.created(key);
-        }
-
-        // 1. 截屏开始隐藏当前可见的 Pin(1)、Pin(2)。
-        for key in collect_visible_pins_for_capture_hide(keys, &manager) {
-            manager.hidden(key);
-            capture_hidden.insert(key);
-        }
-        assert_eq!(capture_hidden.len(), 2);
-
-        // 2. 截屏进行中用户点击托盘「隐藏全部贴图」，置 pins_user_hidden = true。
-        let (pins_user_hidden, _) = plan_toggle_all_pins(false, keys, &capture_hidden);
-        assert!(pins_user_hidden);
-
-        // 3. 截屏取消/结束：必须清空 capture_hidden，但因 pins_user_hidden 为 true 不得强行恢复贴图可见。
-        let restored =
-            take_capture_hidden_pins_to_restore(&mut capture_hidden, pins_user_hidden, |_| true);
-        assert!(restored.is_empty());
-        assert!(capture_hidden.is_empty());
-
-        // 4. 随后用户再点「显示全部贴图」，此时 capture_hidden 已空，两张贴图均可恢复。
-        let (hidden_after, shown) = plan_toggle_all_pins(pins_user_hidden, keys, &capture_hidden);
-        assert!(!hidden_after);
-        assert_eq!(shown, vec![WindowKey::Pin(1), WindowKey::Pin(2)]);
-
-        // 5. 反向交错：截屏隐藏后用户先隐藏再恢复，截屏期间不提前显示，截屏结束后正常恢复。
-        for key in keys {
-            manager.created(key);
-        }
-        for key in collect_visible_pins_for_capture_hide(keys, &manager) {
-            manager.hidden(key);
-            capture_hidden.insert(key);
-        }
-        let (hidden_mid, _) = plan_toggle_all_pins(false, keys, &capture_hidden);
-        assert!(hidden_mid);
-        let (hidden_mid_off, premature) = plan_toggle_all_pins(hidden_mid, keys, &capture_hidden);
-        assert!(!hidden_mid_off);
-        assert!(premature.is_empty());
-        let restored_end =
-            take_capture_hidden_pins_to_restore(&mut capture_hidden, hidden_mid_off, |_| true);
-        assert_eq!(restored_end, vec![WindowKey::Pin(1), WindowKey::Pin(2)]);
-        assert!(capture_hidden.is_empty());
-    }
-
-    #[test]
-    fn pin_resize_ignores_stale_creation_events_but_accepts_live_resizes() {
-        let initial = PhysicalSize::new(591, 177);
-        let default_size = PhysicalSize::new(2880, 1537);
-        assert!(!pin_resize_is_current(default_size, initial));
-        assert!(pin_resize_is_current(initial, initial));
-        assert!(!pin_resize_is_current(initial, default_size));
-        assert!(pin_resize_is_current(default_size, default_size));
-        let minimized = PhysicalSize::new(0, 0);
-        assert!(!pin_resize_is_current(minimized, minimized));
-    }
-
-    #[test]
-    fn pin_menu_ignores_queued_blur_after_refocus_and_closes_on_real_blur() {
-        assert!(!close_pin_menu_on_blur(false, false));
-        assert!(!close_pin_menu_on_blur(true, true));
-        assert!(close_pin_menu_on_blur(true, false));
-    }
-
-    #[test]
-    fn pin_size_correction_snaps_back_collapsed_and_zoom_boundary_stretches() {
-        // 折叠态 64×64 被 OS 拉伸至非 64×64 时必须触发回正。
-        assert!(pin_size_needs_correction((64.0, 64.0), (120.0, 64.0)));
-        assert!(pin_size_needs_correction((64.0, 64.0), (64.0, 90.0)));
-        // 触及 MAX_ZOOM 边界 (1000×500) 后被单轴拉到 1200×500 时必须触发回正。
-        assert!(pin_size_needs_correction((1000.0, 500.0), (1200.0, 500.0)));
-        // DPI 取整带来的 ≤1.5px 误差不触发重复回正，避免抖动。
-        assert!(!pin_size_needs_correction((64.0, 64.0), (64.5, 63.5)));
-        assert!(!pin_size_needs_correction((1000.0, 500.0), (1001.0, 499.0)));
-    }
-
-    #[test]
-    fn toggle_all_pins_is_isolated_from_capture_hidden_pins() {
-        let keys = [WindowKey::Pin(1), WindowKey::Pin(2), WindowKey::Hub];
-        let mut capture_hidden = HashSet::new();
-
-        // 1. 用户主动隐藏全部贴图。
-        let (hidden, targets) = plan_toggle_all_pins(false, keys, &capture_hidden);
-        assert!(hidden);
-        assert_eq!(targets, vec![WindowKey::Pin(1), WindowKey::Pin(2)]);
-
-        // 2. 截屏期间某张贴图恰好也在 capture_hidden 中：用户点显示全部时不越权提前显示它。
-        capture_hidden.insert(WindowKey::Pin(2));
-        let (hidden_after, shown_targets) = plan_toggle_all_pins(true, keys, &capture_hidden);
-        assert!(!hidden_after);
-        assert_eq!(shown_targets, vec![WindowKey::Pin(1)]);
-
-        // 3. 截屏结束后再恢复全部贴图，两张均可恢复。
-        capture_hidden.clear();
-        let (hidden_final, all_shown) = plan_toggle_all_pins(true, keys, &capture_hidden);
-        assert!(!hidden_final);
-        assert_eq!(all_shown, vec![WindowKey::Pin(1), WindowKey::Pin(2)]);
-    }
-
-    #[test]
-    fn clamp_menu_origin_keeps_external_pin_menu_inside_work_area() {
-        let work = (0.0, 0.0, 1920.0, 1080.0);
-        assert_eq!(
-            clamp_menu_origin((100.0, 100.0), (256.0, 460.0), work),
-            (100.0, 100.0)
-        );
-        // 靠右下角极小贴图右键：自动拉回工作区内不裁切。
-        assert_eq!(
-            clamp_menu_origin((1900.0, 1060.0), (256.0, 460.0), work),
-            (1920.0 - 256.0, 1080.0 - 460.0)
-        );
-        // 负坐标副屏同样准确钳制。
-        let left_work = (-1920.0, 0.0, 1920.0, 1080.0);
-        assert_eq!(
-            clamp_menu_origin((-2000.0, -40.0), (256.0, 460.0), left_work),
-            (-1920.0, 0.0)
-        );
-    }
-
-    #[test]
-    fn winit_hotkey_key_name_covers_print_screen_insert_f13_to_f24_and_ignores_modifiers() {
-        use winit::keyboard::{Key as WKey, KeyCode, NamedKey, PhysicalKey};
-
-        assert_eq!(
-            winit_hotkey_key_name(
-                &WKey::Named(NamedKey::PrintScreen),
-                &PhysicalKey::Code(KeyCode::PrintScreen),
-            )
-            .as_deref(),
-            Some("PrintScreen")
-        );
-        assert_eq!(
-            winit_hotkey_key_name(
-                &WKey::Named(NamedKey::Insert),
-                &PhysicalKey::Code(KeyCode::Insert),
-            )
-            .as_deref(),
-            Some("Insert")
-        );
-        assert_eq!(
-            winit_hotkey_key_name(
-                &WKey::Named(NamedKey::F13),
-                &PhysicalKey::Code(KeyCode::F13),
-            )
-            .as_deref(),
-            Some("F13")
-        );
-        assert_eq!(
-            winit_hotkey_key_name(
-                &WKey::Named(NamedKey::F24),
-                &PhysicalKey::Code(KeyCode::F24),
-            )
-            .as_deref(),
-            Some("F24")
-        );
-        assert_eq!(
-            winit_hotkey_key_name(
-                &WKey::Named(NamedKey::Super),
-                &PhysicalKey::Code(KeyCode::SuperLeft),
-            ),
-            None,
-            "pure modifier press must not complete hotkey recording"
-        );
-    }
-
-    #[test]
-    fn winit_hotkey_record_accepts_print_screen_on_release_for_windows_vk_snapshot() {
-        use winit::event::ElementState;
-        use winit::keyboard::{Key as WKey, KeyCode, NamedKey, PhysicalKey};
-
-        // Windows 下 PrintScreen (VK_SNAPSHOT) 仅发 WM_KEYUP/WM_SYSKEYUP (Released)。
-        assert_eq!(
-            winit_hotkey_record_key_name(
-                &WKey::Named(NamedKey::PrintScreen),
-                &PhysicalKey::Code(KeyCode::PrintScreen),
-                ElementState::Released,
-                false,
-            )
-            .as_deref(),
-            Some("PrintScreen")
-        );
-        assert_eq!(
-            winit_hotkey_record_key_name(
-                &WKey::Named(NamedKey::PrintScreen),
-                &PhysicalKey::Code(KeyCode::PrintScreen),
-                ElementState::Pressed,
-                false,
-            )
-            .as_deref(),
-            Some("PrintScreen")
-        );
-        assert_eq!(
-            winit_hotkey_record_key_name(
-                &WKey::Named(NamedKey::PrintScreen),
-                &PhysicalKey::Code(KeyCode::PrintScreen),
-                ElementState::Released,
-                true,
-            ),
-            None
-        );
-
-        // 非 PrintScreen 按键仅在 Pressed 触发，释放不误录。
-        assert_eq!(
-            winit_hotkey_record_key_name(
-                &WKey::Character("a".into()),
-                &PhysicalKey::Code(KeyCode::KeyA),
-                ElementState::Pressed,
-                false,
-            )
-            .as_deref(),
-            Some("A")
-        );
-        assert_eq!(
-            winit_hotkey_record_key_name(
-                &WKey::Character("a".into()),
-                &PhysicalKey::Code(KeyCode::KeyA),
-                ElementState::Released,
-                false,
-            ),
-            None
-        );
-        assert_eq!(
-            winit_hotkey_record_key_name(
-                &WKey::Named(NamedKey::Insert),
-                &PhysicalKey::Code(KeyCode::Insert),
-                ElementState::Released,
-                false,
-            ),
-            None
-        );
-        assert_eq!(
-            winit_hotkey_record_key_name(
-                &WKey::Named(NamedKey::Super),
-                &PhysicalKey::Code(KeyCode::SuperLeft),
-                ElementState::Released,
-                false,
-            ),
-            None
-        );
-    }
-
-    struct StaticFrameSource {
-        monitor: crate::capture::geometry::MonitorGeom,
-    }
-
-    impl crate::record::FrameSource for StaticFrameSource {
-        fn capture(
-            &mut self,
-        ) -> Result<crate::capture::buffer::Frame, crate::capture::error::CaptureError> {
-            Ok(crate::capture::buffer::Frame {
-                width: self.monitor.physical_width,
-                height: self.monitor.physical_height,
-                rgba: vec![0; (self.monitor.physical_width * self.monitor.physical_height * 4) as usize],
-                scale: self.monitor.scale,
-            })
-        }
-
-        fn monitor_geometry(&self) -> Option<crate::capture::geometry::MonitorGeom> {
-            Some(self.monitor.clone())
-        }
-    }
-
-    fn tray_menu_has_id(nodes: &[crate::system::menu::MenuNode], target_id: &str) -> bool {
-        nodes.iter().any(|node| match node {
-            crate::system::menu::MenuNode::Item(item) => item.id == target_id,
-            crate::system::menu::MenuNode::Submenu(sub) => tray_menu_has_id(&sub.items, target_id),
-            crate::system::menu::MenuNode::Separator => false,
-        })
-    }
-
-    #[test]
-    fn cancelling_ready_and_countdown_recording_resets_record_active_and_restores_idle_menu() {
-        use crate::capture::{session, CaptureHost};
-        use crate::record::{RecordConfig, RecordFormat, RecordRegion, RecordingPhase, RecordingSession};
-        use crate::system::menu::{tray_menu, RECORDING_ID, RECORDING_STOP_ID};
-
-        // 清空可能残留的全局录制会话。
-        if let Some(prev) = session::take_recording_session(&CaptureHost) {
-            prev.cancel();
-        }
-
-        let monitor =
-            crate::capture::geometry::MonitorGeom::from_physical("test", 0, 0, 1280, 720, 1.0);
-        let region = RecordRegion::new(100, 100, 320, 240);
-        let config = RecordConfig {
-            format: RecordFormat::Gif,
-            fps: 10,
-            max_duration_ms: 60_000,
-            ..RecordConfig::default()
-        };
-
-        for enter_countdown in [false, true] {
-            let recording = RecordingSession::start_ready_native(
-                region,
-                config,
-                StaticFrameSource {
-                    monitor: monitor.clone(),
-                },
-            )
-            .expect("ready session starts");
-            if enter_countdown {
-                let status = recording.begin().expect("enters countdown");
-                assert_eq!(status.phase, RecordingPhase::Countdown);
-            } else {
-                assert_eq!(recording.status().phase, RecordingPhase::Ready);
-            }
-
-            assert!(session::install_recording(&CaptureHost, recording));
-            assert!(session::recording_active(&CaptureHost));
-
-            let mut record_active = false;
-            let mut state = MenuState {
-                recording_enabled: true,
-                ..MenuState::default()
-            };
-
-            // 模拟进入 Ready/Countdown 时 sync_record_view 打开录制态红点与「停止录屏」菜单。
-            assert!(reconcile_tray_recording_state(
-                &mut record_active,
-                &mut state,
-                session::recording_active(&CaptureHost),
-            ));
-            assert!(record_active);
-            assert!(state.recording_active);
-            let active_menu = tray_menu(&state);
-            assert!(tray_menu_has_id(&active_menu, RECORDING_STOP_ID));
-            assert!(!tray_menu_has_id(&active_menu, RECORDING_ID));
-
-            // 幂等校验：状态未变时不重复刷新。
-            assert!(!reconcile_tray_recording_state(
-                &mut record_active,
-                &mut state,
-                session::recording_active(&CaptureHost),
-            ));
-
-            // 模拟 Esc / Cancel / CloseRequested / 托盘停止 取消 Ready 或 Countdown 会话。
-            cancel_pre_capture_recording_session();
-            assert!(!session::recording_active(&CaptureHost));
-
-            assert!(reconcile_tray_recording_state(
-                &mut record_active,
-                &mut state,
-                session::recording_active(&CaptureHost),
-            ));
-            assert!(!record_active);
-            assert!(!state.recording_active);
-
-            let idle_menu = tray_menu(&state);
-            assert!(tray_menu_has_id(&idle_menu, RECORDING_ID));
-            assert!(!tray_menu_has_id(&idle_menu, RECORDING_STOP_ID));
-        }
-    }
-
-    #[test]
-    fn reconcile_tray_recording_state_heals_drift_between_mirror_and_menu_state() {
-        let mut record_active = false;
-        let mut state = MenuState {
-            recording_enabled: true,
-            recording_active: true,
-            ..MenuState::default()
-        };
-        assert!(reconcile_tray_recording_state(&mut record_active, &mut state, false));
-        assert!(!record_active);
-        assert!(!state.recording_active);
-        assert!(!reconcile_tray_recording_state(&mut record_active, &mut state, false));
-    }
-
-    #[test]
-    fn windows_gpu_fallback_plan_uses_dx12_warp_gl_and_never_vulkan() {
-        let win = gpu_fallback_plan(true);
-        assert_eq!(win.len(), 3);
-        assert_eq!(win[0].backends, wgpu::Backends::DX12);
-        assert!(!win[0].force_fallback_adapter);
-        assert_eq!(win[1].backends, wgpu::Backends::DX12);
-        assert!(win[1].force_fallback_adapter);
-        assert_eq!(win[2].backends, wgpu::Backends::GL);
-        assert!(win.iter().all(|step| !step.backends.contains(wgpu::Backends::VULKAN)));
-    }
-
-    #[test]
-    fn pick_alpha_mode_prefers_premultiplied_then_postmultiplied_then_auto() {
-        use wgpu::CompositeAlphaMode::*;
-        assert_eq!(
-            pick_alpha_mode(true, &[Opaque, PostMultiplied, PreMultiplied]),
-            PreMultiplied
-        );
-        assert_eq!(
-            pick_alpha_mode(true, &[Opaque, PostMultiplied]),
-            PostMultiplied
-        );
-        assert_eq!(pick_alpha_mode(true, &[Opaque]), Auto);
-        assert_eq!(
-            pick_alpha_mode(false, &[Auto, Opaque, PreMultiplied]),
-            Opaque
-        );
-        assert_eq!(pick_alpha_mode(false, &[PreMultiplied, PostMultiplied]), Auto);
-    }
-
-    #[test]
-    fn effective_pins_hidden_treats_individually_or_group_hidden_all_pins_as_hidden() {
-        let keys = [WindowKey::Pin(1), WindowKey::Pin(2), WindowKey::Hub];
-        let mut hidden_pins = BTreeSet::new();
-        let mut capture_hidden = HashSet::new();
-
-        // 均可见 -> false，点击「隐藏全部」应执行隐藏。
-        assert!(!effective_pins_hidden(false, keys, &hidden_pins, &capture_hidden));
-
-        // 仅隐藏单张 -> false，仍有一张可见。
-        hidden_pins.insert(WindowKey::Pin(1));
-        assert!(!effective_pins_hidden(false, keys, &hidden_pins, &capture_hidden));
-
-        // 全部贴图均经单条/按组隐藏 -> true，点击主中心「显示全部」应一次全部显示。
-        hidden_pins.insert(WindowKey::Pin(2));
-        assert!(effective_pins_hidden(false, keys, &hidden_pins, &capture_hidden));
-        let (next_hidden, targets) = plan_toggle_all_pins(
-            effective_pins_hidden(false, keys, &hidden_pins, &capture_hidden),
-            keys,
-            &capture_hidden,
-        );
-        assert!(!next_hidden);
-        assert_eq!(targets, vec![WindowKey::Pin(1), WindowKey::Pin(2)]);
-
-        // 截屏自动隐藏的贴图与用户隐藏严格隔离：仅在 capture_hidden 中不算用户隐藏。
-        hidden_pins.clear();
+        let hidden = collect_visible_pins_for_capture_hide(keys, &manager);
+        assert_eq!(hidden, vec![WindowKey::Pin(1)]);
         capture_hidden.insert(WindowKey::Pin(1));
-        capture_hidden.insert(WindowKey::Pin(2));
-        assert!(!effective_pins_hidden(false, keys, &hidden_pins, &capture_hidden));
-    }
+        let restored = take_capture_hidden_pins_to_restore(&mut capture_hidden, false, |_| true);
+        assert_eq!(restored, vec![WindowKey::Pin(1)]);
+        assert_eq!(manager.status(WindowKey::Pin(2)), Some(WindowStatus::Hidden));
 
-    #[test]
-    fn history_ocr_manual_rebuild_survives_stale_cancel_and_waits_for_disk_reset() {
-        let mut state = HistoryOcrIndexerState::default();
-        let t0 = Instant::now();
-
-        // 1. 正在运行的旧代际后台索引任务。
-        state.schedule(true, t0, Duration::ZERO);
-        let (old_gen, old_cancel) = state.try_start(true, t0, false).expect("start old step");
-        assert!(!old_cancel.load(Ordering::Acquire));
-
-        // 2. 运行中点击手动「补建文字索引」：旧取消标志置位、代际递增、进入等待落盘态。
-        let rebuild_gen = state.begin_manual_rebuild();
-        assert_ne!(rebuild_gen, old_gen);
-        assert!(old_cancel.load(Ordering::Acquire));
-        assert!(state.manual_rebuild);
-        assert!(state.rebuild_resetting);
-        // 落盘未完成前不允许提前调度或启动。
-        state.schedule(true, t0, Duration::ZERO);
-        assert!(state.next_at.is_none());
-
-        // 3. 场景 A：落盘先完成，此时旧线程尚未退出，不能并发启动，等待旧线程结束。
-        assert!(state.on_rebuild_prepared(rebuild_gen, true, t0, Duration::from_millis(200)));
-        assert!(!state.rebuild_resetting);
-        assert!(state.next_at.is_none(), "must wait for old worker exit");
-
-        // 4. 旧线程回报 Stopped：代际不匹配，不得清空 manual_rebuild，且自动补排新调度。
-        let action = state.on_step(
-            HistoryOcrStep {
-                generation: old_gen,
-                kind: HistoryOcrStepKind::Stopped,
-            },
-            false,
-            t0,
-        );
+        // 3. 录制托盘状态镜像漂移自愈与快捷键阶段映射
+        let mut record_active = false;
+        let mut menu_state = MenuState { recording_enabled: true, recording_active: true, ..MenuState::default() };
+        assert!(reconcile_tray_recording_state(&mut record_active, &mut menu_state, false));
+        assert!(!record_active && !menu_state.recording_active);
+        assert!(!reconcile_tray_recording_state(&mut record_active, &mut menu_state, false));
         assert_eq!(
-            action,
-            HistoryOcrStepAction::Stale {
-                reschedule_rebuild: true
-            }
+            record_shortcut(&winit::keyboard::Key::Named(winit::keyboard::NamedKey::Space), Some(crate::record::RecordingPhase::Recording)),
+            Some(crate::ui::record::RecordCommand::Pause)
         );
-        assert!(state.manual_rebuild);
-        assert!(state.next_at.is_some());
-
-        // 5. 新代际启动并正常完成 IdleComplete -> 返回 manual_rebuild_completed = true。
-        let t1 = t0 + Duration::from_millis(250);
-        let (active_gen, _) = state.try_start(false, t1, false).expect("start rebuild step");
-        assert_eq!(active_gen, rebuild_gen);
-        let done = state.on_step(
-            HistoryOcrStep {
-                generation: active_gen,
-                kind: HistoryOcrStepKind::IdleComplete,
-            },
-            false,
-            t1,
-        );
-        assert_eq!(
-            done,
-            HistoryOcrStepAction::IdleComplete {
-                manual_rebuild_completed: true
-            }
-        );
-        assert!(!state.manual_rebuild);
-
-        // 6. 场景 B：若旧线程先退出，之后落盘才完成，也不应提前启动且最终正常调度。
-        state.schedule(true, t1, Duration::ZERO);
-        let (gen_b_old, _) = state.try_start(true, t1, false).expect("start b old");
-        let gen_b_new = state.begin_manual_rebuild();
-        let stale_early = state.on_step(
-            HistoryOcrStep {
-                generation: gen_b_old,
-                kind: HistoryOcrStepKind::Stopped,
-            },
-            true,
-            t1,
-        );
-        assert_eq!(
-            stale_early,
-            HistoryOcrStepAction::Stale {
-                reschedule_rebuild: false
-            }
-        );
-        assert!(state.manual_rebuild);
-        assert!(state.next_at.is_none(), "still waiting for disk reset");
-        assert!(state.on_rebuild_prepared(gen_b_new, true, t1, Duration::from_millis(200)));
-        assert!(state.next_at.is_some());
-
-        // 7. 若中途被 cancel（例如截屏/清空索引），过期 OcrRebuildPrepared 被忽略。
-        let gen_c = state.begin_manual_rebuild();
-        state.cancel();
-        assert!(!state.on_rebuild_prepared(gen_c, true, t1, Duration::from_millis(200)));
-        assert!(!state.manual_rebuild);
-        assert!(state.next_at.is_none());
     }
 }

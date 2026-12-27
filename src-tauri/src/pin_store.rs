@@ -272,25 +272,18 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("cropmark-pin-store-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
     fn record(id: &str) -> PinRecord {
         PinRecord {
-            id: id.to_string(),
-            x: 120.0,
+            id: id.into(),
+            x: 120.5,
             y: 80.0,
-            width: 400.0,
-            height: 300.0,
-            scale: 2.0,
+            width: 320.0,
+            height: 180.0,
             rotation: 90,
-            flip_h: true,
-            flip_v: false,
-            opacity: 0.5,
+            flip_h: false,
+            flip_v: true,
+            opacity: 0.75,
+            scale: 2.0,
             group: Some("g1".into()),
             locked: false,
             pixel_grid: None,
@@ -301,132 +294,47 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_keeps_geometry_transform_and_group() {
-        let dir = temp_dir("roundtrip");
-        let frame = Frame {
-            width: 4,
-            height: 2,
-            rgba: vec![9; 32],
-            scale: 2.0,
-        };
+    fn pin_store_persistence_sanitize_prune_and_corruption_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        assert!(load_from_dir(root).is_empty());
+        fs::write(root.join(INDEX_FILE_NAME), "{not json").unwrap();
+        assert!(load_from_dir(root).is_empty());
+        fs::write(root.join(INDEX_FILE_NAME), r#"{"version":99,"pins":[{"id":"p1","width":10,"height":10}]}"#).unwrap();
+        assert!(load_from_dir(root).is_empty());
+
+        let frame = Frame { width: 4, height: 2, rgba: vec![128; 4 * 2 * 4], scale: 2.0 };
         let png = crate::capture::buffer::encode_png(&frame).unwrap();
+        fs::write(root.join("orphan.png"), b"stale").unwrap();
         let records = vec![record("p123-1")];
-        persist_to_dir(&dir, &records, &[("p123-1".into(), png)]).unwrap();
+        persist_to_dir(root, &records, &[("p123-1".into(), png)]).unwrap();
+        assert!(!root.join("orphan.png").exists(), "orphan files must be pruned");
 
-        let loaded = load_from_dir(&dir);
+        let loaded = load_from_dir(root);
         assert_eq!(loaded, records);
-        let frame = read_frame_from_dir(&dir, &loaded[0]).unwrap();
-        assert_eq!((frame.width, frame.height), (4, 2));
-        assert_eq!(frame.scale, 2.0);
-        let _ = fs::remove_dir_all(&dir);
-    }
+        let decoded = read_frame_from_dir(root, &loaded[0]).unwrap();
+        assert_eq!((decoded.width, decoded.height, decoded.scale), (4, 2, 2.0));
 
-    #[test]
-    fn missing_or_corrupt_index_loads_empty() {
-        let dir = temp_dir("corrupt");
-        assert!(load_from_dir(&dir).is_empty());
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(INDEX_FILE_NAME), "{not json").unwrap();
-        assert!(load_from_dir(&dir).is_empty());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn higher_index_version_is_not_loaded() {
-        let dir = temp_dir("version");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join(INDEX_FILE_NAME),
-            r#"{"version":99,"pins":[{"id":"p1","width":10,"height":10}]}"#,
-        )
-        .unwrap();
-        assert!(load_from_dir(&dir).is_empty());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sanitize_drops_invalid_and_dedupes_ids() {
-        let records = vec![
+        // 清洗非法 id/重复 id/零尺寸/旋转角度与不透明度下限
+        let dirty = vec![
             record("ok-1"),
             record("ok-1"),
             record("../escape"),
-            PinRecord {
-                width: 0.0,
-                ..record("zero-size")
-            },
-            PinRecord {
-                id: "grouped".into(),
-                group: Some("bad group".into()),
-                ..record("grouped")
-            },
+            PinRecord { width: 0.0, ..record("zero") },
+            PinRecord { id: "g".into(), group: Some("bad group".into()), rotation: 450, opacity: 0.0, ..record("g") },
         ];
-        let clean = sanitize_records(records);
+        let clean = sanitize_records(dirty);
         assert_eq!(clean.len(), 2);
-        assert_eq!(clean[0].id, "ok-1");
-        // 非法分组被丢弃,记录本身保留。
-        assert_eq!(clean[1].id, "grouped");
         assert_eq!(clean[1].group, None);
-    }
+        assert_eq!(clean[1].rotation, 90);
+        assert_eq!(clean[1].opacity, MIN_PIN_OPACITY);
 
-    #[test]
-    fn sanitize_normalizes_rotation_opacity_and_missing_numbers() {
-        let parsed: PinIndex = serde_json::from_str(
-            r#"{"version":1,"pins":[{"id":"p1","x":1,"y":2,"width":10,"height":20,"rotation":450,"opacity":0.0}]}"#,
-        )
-        .unwrap();
-        let clean = sanitize_records(parsed.pins);
-        assert_eq!(clean.len(), 1);
-        assert_eq!(clean[0].rotation, 90);
-        assert_eq!(clean[0].opacity, MIN_PIN_OPACITY);
-        assert_eq!(clean[0].scale, 1.0);
-        assert_eq!(clean[0].file_name(), "p1.png");
-    }
-
-    #[test]
-    fn remove_files_deletes_content() {
-        let dir = temp_dir("clear");
-        let frame = Frame {
-            width: 1,
-            height: 1,
-            rgba: vec![1, 2, 3, 4],
-            scale: 1.0,
-        };
-        let png = crate::capture::buffer::encode_png(&frame).unwrap();
-        let records = vec![record("p1")];
-        persist_to_dir(&dir, &records, &[("p1".into(), png)]).unwrap();
-        assert!(dir.join("p1.png").exists());
-        remove_files(&dir, "p1");
-        assert!(!dir.join("p1.png").exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn persist_prunes_orphan_content_files() {
-        let dir = temp_dir("prune");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("orphan.png"), b"stale").unwrap();
-        persist_to_dir(&dir, &[record("p1")], &[]).unwrap();
-        assert!(!dir.join("orphan.png").exists());
-        // 索引中的记录内容不受影响。
-        assert!(dir.join(INDEX_FILE_NAME).exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn write_index_replaces_previous_records() {
-        let dir = temp_dir("replace");
-        persist_to_dir(&dir, &[record("p1"), record("p2")], &[]).unwrap();
-        write_index_to_dir(&dir, &[record("p2")]).unwrap();
-        let loaded = load_from_dir(&dir);
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].id, "p2");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn invalid_id_never_touches_the_filesystem() {
-        let dir = temp_dir("invalid-id");
-        remove_files(&dir, "../escape");
-        assert!(!dir.exists());
+        remove_files(root, "p123-1");
+        assert!(!root.join("p123-1.png").exists());
+        let untouched = root.join("outside.png");
+        fs::write(&untouched, b"keep").unwrap();
+        remove_files(root, "../outside");
+        assert!(untouched.exists());
     }
 }

@@ -386,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn find_root_walks_out_of_src_tauri_and_nested_xtask() {
+    fn xtask_cli_flags_root_discovery_and_fs_utils() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path();
         std::fs::create_dir_all(root.join("src-tauri/xtask")).expect("dirs");
@@ -399,10 +399,7 @@ mod tests {
         assert_eq!(find_root(root), Some(root.to_path_buf()));
         let outside = tempfile::tempdir().expect("outside");
         assert_eq!(find_root(outside.path()), None);
-    }
 
-    #[test]
-    fn flags_parse_values_switches_and_positionals() {
         let flags = Flags::parse(
             &tokens(&["v1.2.3", "--output", "notes.md", "--tag=v1.2.3", "--debug"]),
             &["output", "tag"],
@@ -412,13 +409,38 @@ mod tests {
         assert_eq!(flags.value("output"), Some("notes.md"));
         assert_eq!(flags.value("tag"), Some("v1.2.3"));
         assert!(flags.switch("debug"));
-    }
-
-    #[test]
-    fn flags_reject_missing_values_and_unknown_options() {
         assert!(Flags::parse(&tokens(&["--tag"]), &["tag"]).is_err());
-        let flags = Flags::parse(&tokens(&["--bogus"]), &[]).expect("flags");
-        assert!(flags.reject_unknown(&[], &[]).is_err());
+        assert!(Flags::parse(&tokens(&["--bogus"]), &[])
+            .expect("flags")
+            .reject_unknown(&[], &[])
+            .is_err());
         assert!(Flags::parse(&tokens(&["-x"]), &[]).is_err());
+
+        // util 文件复制、缺失目录清理与工具回退查找
+        let from = root.join("from");
+        util::ensure_dir(&from.join("nested")).expect("dirs");
+        util::write(&from.join("a.txt"), b"a").expect("write a");
+        util::write(&from.join("nested/b.txt"), b"b").expect("write b");
+        let to = root.join("to");
+        util::copy_dir(&from, &to).expect("copy");
+        assert_eq!(util::read_to_string(&to.join("a.txt")).expect("read"), "a");
+        assert_eq!(
+            util::read_bytes(&to.join("nested/b.txt")).expect("read"),
+            b"b"
+        );
+        util::remove_dir(&root.join("missing")).expect("remove");
+
+        let tool = root.join("fake-tool");
+        util::write(&tool, b"#!/bin/sh\n").expect("write");
+        let tool_str = tool.to_str().expect("utf-8 path");
+        assert_eq!(
+            util::find_program(
+                "CROPMARK_XTASK_TEST_TOOL_UNSET",
+                "definitely-not-a-real-tool",
+                &[tool_str],
+            )
+            .as_deref(),
+            Some(tool.as_path())
+        );
     }
 }

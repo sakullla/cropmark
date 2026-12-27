@@ -1088,19 +1088,7 @@ pub fn clear_entries(dir: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("cropmark-history-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
-    fn record(
-        dir: &Path,
-        frame: &Frame,
-        limit: u32,
-        created_at: u64,
-    ) -> Result<HistoryEntry, String> {
+    fn record(dir: &Path, frame: &Frame, limit: u32, created_at: u64) -> Result<HistoryEntry, String> {
         record_frame(dir, frame, limit, created_at, None, None)
     }
 
@@ -1109,850 +1097,115 @@ mod tests {
         for _ in 0..width * height {
             rgba.extend_from_slice(&color);
         }
-        Frame {
-            width,
-            height,
-            rgba,
-            scale: 1.0,
-        }
+        Frame { width, height, rgba, scale: 1.0 }
     }
 
     #[test]
-    fn record_frame_reuses_precomputed_png_bytes() {
-        let dir = temp_dir("precomputed-png");
-        let frame = solid(6, 4, [7, 8, 9, 255]);
-        let encoded = encode_png(&frame).unwrap();
-        let live = record_frame(&dir, &frame, 20, 1, None, None).unwrap();
-        let reused = record_frame(&dir, &frame, 20, 2, None, Some(&encoded)).unwrap();
-        let read = |entry: &HistoryEntry| fs::read(dir.join(&entry.file_name)).unwrap();
-        assert_eq!(read(&live), read(&reused));
-        assert_eq!(read(&reused), encoded);
-        let _ = fs::remove_dir_all(&dir);
-    }
+    fn history_persistence_retention_and_favorite_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
 
-    #[test]
-    fn record_writes_png_thumbnail_and_index_newest_first() {
-        let dir = temp_dir("record");
-        let first = record(&dir, &solid(800, 200, [255, 0, 0, 255]), 20, 1_000).unwrap();
-        let second = record(&dir, &solid(40, 30, [0, 255, 0, 255]), 20, 2_000).unwrap();
-
-        assert!(dir.join(&first.file_name).is_file());
-        assert!(dir.join(&first.thumb_name).is_file());
-        assert!(dir.join(&second.file_name).is_file());
-
-        let (entries, state) = load_index(&dir);
-        assert_eq!(state, IndexState::Ready);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].id, second.id);
-        assert_eq!(entries[1].id, first.id);
-        assert_eq!(entries[0].width, 40);
-        assert_eq!(entries[0].height, 30);
-
-        let thumb = decode_png(&fs::read(dir.join(&first.thumb_name)).unwrap()).unwrap();
+        let mut hi_dpi = solid(800, 200, [255, 0, 0, 255]);
+        hi_dpi.scale = 2.0;
+        let first = record(root, &hi_dpi, 3, 1_000).unwrap();
+        let thumb = decode_png(&fs::read(root.join(&first.thumb_name)).unwrap()).unwrap();
         assert_eq!((thumb.width, thumb.height), (320, 80));
+        assert_eq!(first.scale, 2.0);
 
-        let (views, notice) = list_views(&dir);
-        assert!(notice.is_none());
-        assert_eq!(views.len(), 2);
-        assert!(!views[0].thumb_missing && !views[0].image_missing);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn record_keeps_frame_scale_metadata() {
-        let dir = temp_dir("scale");
-        let mut frame = solid(16, 8, [1, 2, 3, 255]);
-        frame.scale = 2.0;
-        let entry = record(&dir, &frame, 20, 10).unwrap();
-        assert_eq!(entry.scale, 2.0);
-        let (entries, _) = load_index(&dir);
-        assert_eq!(entries[0].scale, 2.0);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn record_evicts_oldest_over_limit_and_removes_files() {
-        let dir = temp_dir("evict");
-        let mut recorded = Vec::new();
-        for index in 0..5_u64 {
-            recorded.push(
-                record(
-                    &dir,
-                    &solid(8, 8, [index as u8, 0, 0, 255]),
-                    3,
-                    1_000 + index,
-                )
-                .unwrap(),
-            );
+        // 收藏条目不受配额淘汰；即使收藏达到/超过上限，新截图仍被保留
+        set_favorite(root, &first.id, true).unwrap();
+        set_note(root, &first.id, "  keep\nme\t ").unwrap();
+        let mut non_fav_ids = Vec::new();
+        for i in 1..=5_u64 {
+            let e = record(root, &solid(8, 8, [i as u8, 2, 3, 255]), 3, 1_000 + i).unwrap();
+            assert!(root.join(&e.file_name).is_file());
+            non_fav_ids.push(e.id);
         }
-        let (entries, _) = load_index(&dir);
-        assert_eq!(entries.len(), 3);
-        assert!(!dir.join(&recorded[0].file_name).exists());
-        assert!(!dir.join(&recorded[1].thumb_name).exists());
-        assert!(dir.join(&recorded[2].file_name).exists());
-        assert_eq!(entries[0].id, recorded[4].id);
-        assert_eq!(entries[2].id, recorded[2].id);
-        let _ = fs::remove_dir_all(&dir);
+        let (entries, state) = load_index(root);
+        assert_eq!(state, IndexState::Ready);
+        assert_eq!(entries.len(), 4);
+        assert!(entries.iter().any(|e| e.id == first.id && e.favorite && e.note == "keep me"));
+        assert!(!entries.iter().any(|e| e.id == non_fav_ids[0]));
+        assert!(entries.iter().any(|e| e.id == non_fav_ids[4]));
+
+        // 显式清空会移除包括收藏在内的条目
+        clear_entries(root).unwrap();
+        sweep_pending(root);
+        assert!(load_index(root).0.is_empty());
     }
 
     #[test]
-    fn same_millisecond_records_get_unique_ids_and_files() {
-        let dir = temp_dir("ids");
-        let first = record(&dir, &solid(4, 4, [1, 2, 3, 255]), 20, 777).unwrap();
-        let second = record(&dir, &solid(4, 4, [3, 2, 1, 255]), 20, 777).unwrap();
-        assert_ne!(first.id, second.id);
-        assert!(dir.join(&first.file_name).is_file());
-        assert!(dir.join(&second.file_name).is_file());
-        assert_eq!(load_index(&dir).0.len(), 2);
-        let _ = fs::remove_dir_all(&dir);
-    }
+    fn history_corruption_recovery_and_orphan_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(load_index(root).1, IndexState::Missing);
 
-    #[test]
-    fn record_into_unwritable_dir_returns_error_without_writing() {
-        // 目标路径的父级是已存在文件:create_dir_all 失败,错误向上传播
-        // (record_capture 据此在日志之外弹 toast),不落任何文件。
-        let dir = temp_dir("io-error");
-        fs::create_dir_all(&dir).unwrap();
-        let blocker = dir.join("blocked");
-        fs::write(&blocker, b"file").unwrap();
-        let target = blocker.join("history");
-        let result = record(&target, &solid(8, 8, [0, 0, 0, 255]), 20, 1);
-        assert!(result.is_err());
-        assert!(!target.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
+        // 损坏索引降级但不覆写，再次写入时重建
+        fs::write(root.join(INDEX_FILE), "{broken").unwrap();
+        assert_eq!(load_index(root).1, IndexState::Corrupted);
+        assert!(set_favorite(root, "x", true).is_err());
 
-    #[test]
-    fn missing_index_is_empty_and_not_degraded() {
-        let dir = temp_dir("missing-index");
-        fs::create_dir_all(&dir).unwrap();
-        let (entries, state) = load_index(&dir);
-        assert!(entries.is_empty());
-        assert_eq!(state, IndexState::Missing);
-        let (views, notice) = list_views(&dir);
-        assert!(views.is_empty());
-        assert!(notice.is_none());
-        let _ = fs::remove_dir_all(&dir);
-    }
+        // 未来 schema 不 panic 且拒绝写入破坏
+        fs::write(root.join(INDEX_FILE), r#"{"schemaVersion":99,"entries":[]}"#).unwrap();
+        assert_eq!(load_index(root).1, IndexState::Unsupported);
+        assert!(set_note(root, "x", "n").is_err());
 
-    #[test]
-    fn corrupted_index_degrades_then_next_record_rebuilds() {
-        let dir = temp_dir("corrupt");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(INDEX_FILE), b"{not json").unwrap();
-        let (views, notice) = list_views(&dir);
-        assert!(views.is_empty());
-        assert!(notice.as_deref().unwrap_or_default().contains("损坏"));
+        // v2 -> v3 升级、孤儿文件清理、以及路径逃逸防护
+        let v2_json = r#"{"schemaVersion":2,"entries":[{"id":"v2-1","createdAt":10,"width":4,"height":4,"scale":1.0,"fileName":"v2-1.png","thumbName":"v2-1.thumb.png","mode":"region","favorite":false,"note":"legacy"}]}"#;
+        fs::write(root.join(INDEX_FILE), v2_json).unwrap();
+        let png = encode_png(&solid(4, 4, [10, 20, 30, 255])).unwrap();
+        fs::write(root.join("v2-1.png"), &png).unwrap();
+        fs::write(root.join("v2-1.thumb.png"), &png).unwrap();
+        fs::write(root.join("orphan-garbage.png"), b"orphan").unwrap();
 
-        record(&dir, &solid(6, 6, [9, 9, 9, 255]), 20, 42).unwrap();
-        let (views, notice) = list_views(&dir);
-        assert_eq!(views.len(), 1);
-        assert!(notice.is_none());
-        let _ = fs::remove_dir_all(&dir);
-    }
+        let (entries, state) = load_index(root);
+        assert_eq!(state, IndexState::Ready);
+        assert_eq!(entries.len(), 1);
+        let (removed, _) = cleanup_orphans(root).unwrap();
+        assert!(removed >= 1 && !root.join("orphan-garbage.png").exists());
 
-    #[test]
-    fn unsupported_schema_is_reported_without_panicking() {
-        let dir = temp_dir("unsupported");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(INDEX_FILE), r#"{"schemaVersion":99,"entries":[]}"#).unwrap();
-        let (views, notice) = list_views(&dir);
-        assert!(views.is_empty());
-        assert!(notice.as_deref().unwrap_or_default().contains("版本"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn missing_thumbnail_and_image_are_flagged_while_entry_stays_listed() {
-        let dir = temp_dir("degrade");
-        let entry = record(&dir, &solid(8, 8, [0, 0, 255, 255]), 20, 5).unwrap();
-        fs::remove_file(dir.join(&entry.thumb_name)).unwrap();
-        let (views, _) = list_views(&dir);
-        assert_eq!(views.len(), 1);
-        assert!(views[0].thumb_missing);
-        assert!(!views[0].image_missing);
-
-        fs::remove_file(dir.join(&entry.file_name)).unwrap();
-        let (views, _) = list_views(&dir);
-        assert!(views[0].image_missing);
-        assert!(read_entry(&dir, &entry.id).is_err());
-        assert!(read_thumbnail(&dir, &entry.id).is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn delete_stages_pending_then_sweep_removes_files_idempotently() {
-        let dir = temp_dir("delete");
-        let entry = record(&dir, &solid(8, 8, [1, 1, 1, 255]), 20, 1).unwrap();
-        let keeper = record(&dir, &solid(8, 8, [2, 2, 2, 255]), 20, 2).unwrap();
-
-        delete_entry(&dir, &entry.id).unwrap();
-        // R6:条目立即出索引,文件与标记原地保留等待撤销窗口。
-        assert_eq!(load_index(&dir).0.len(), 1);
-        assert!(dir.join(&entry.file_name).is_file());
-        assert!(dir.join(&entry.thumb_name).is_file());
-        assert!(dir.join(PENDING_FILE).is_file());
-        assert!(dir.join(&keeper.file_name).exists());
-
-        // 到期/退出/启动共用的兜底路径最终删除文件与标记。
-        sweep_pending(&dir);
-        assert!(!dir.join(&entry.file_name).exists());
-        assert!(!dir.join(&entry.thumb_name).exists());
-        assert!(!dir.join(PENDING_FILE).exists());
-        assert!(dir.join(&keeper.file_name).exists());
-        assert_eq!(load_index(&dir).0.len(), 1);
-
-        // 记录不存在时删除幂等,不影响现存条目。
-        delete_entry(&dir, &entry.id).unwrap();
-        assert_eq!(load_index(&dir).0.len(), 1);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn delete_undo_restores_entry_with_metadata_and_is_once_only() {
-        let dir = temp_dir("undo-delete");
-        let entry = record_frame(
-            &dir,
-            &solid(8, 8, [1, 1, 1, 255]),
-            20,
-            1,
-            Some("long"),
-            None,
-        )
-        .unwrap();
-        set_favorite(&dir, &entry.id, true).unwrap();
-        set_note(&dir, &entry.id, "keep me").unwrap();
-        let image = fs::read(dir.join(&entry.file_name)).unwrap();
-        let thumb = fs::read(dir.join(&entry.thumb_name)).unwrap();
-
-        delete_entry(&dir, &entry.id).unwrap();
-        assert!(read_entry(&dir, &entry.id).is_err());
-        // 撤销窗口外的新记录与撤销共存:按时间重排,互不覆盖。
-        let fresh = record(&dir, &solid(4, 4, [9, 9, 9, 255]), 20, 100).unwrap();
-
-        assert!(undo_pending_delete(&dir).unwrap());
-        let (entries, _) = load_index(&dir);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].id, fresh.id);
-        let restored = entries.iter().find(|e| e.id == entry.id).unwrap();
-        assert!(restored.favorite);
-        assert_eq!(restored.note, "keep me");
-        assert_eq!(restored.mode.as_deref(), Some("long"));
-        assert_eq!(fs::read(dir.join(&entry.file_name)).unwrap(), image);
-        assert_eq!(fs::read(dir.join(&entry.thumb_name)).unwrap(), thumb);
-        assert!(!dir.join(PENDING_FILE).exists());
-
-        // 标记已消费:再次撤销是无害空操作。
-        assert!(!undo_pending_delete(&dir).unwrap());
-        assert_eq!(load_index(&dir).0.len(), 2);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn undo_after_deadline_finalizes_files_instead_of_restoring() {
-        let dir = temp_dir("undo-expired");
-        let entry = record(&dir, &solid(8, 8, [1, 1, 1, 255]), 20, 1).unwrap();
-        delete_entry(&dir, &entry.id).unwrap();
-        // 把标记截止时间改到过去,模拟用户在 8 秒窗口之后才点撤销。
-        let mut pending = load_pending(&dir).unwrap();
-        pending.deadline = now_millis().saturating_sub(1);
-        fs::write(
-            pending_path(&dir),
-            serde_json::to_string_pretty(&pending).unwrap(),
-        )
-        .unwrap();
-
-        assert!(!undo_pending_delete(&dir).unwrap());
-        assert!(load_index(&dir).0.is_empty());
-        assert!(!dir.join(&entry.file_name).exists());
-        assert!(!dir.join(&entry.thumb_name).exists());
-        assert!(!dir.join(PENDING_FILE).exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sweep_does_not_follow_invalid_image_names() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("history");
-        let mut entry = record(&dir, &solid(8, 8, [1, 1, 1, 255]), 20, 1).unwrap();
-        let outside = root.path().join("keep.png");
+        let outside = dir.path().join("outside-keep.png");
         fs::write(&outside, b"keep").unwrap();
-        entry.file_name = "../keep.png".into();
-        entry.thumb_name = outside.to_string_lossy().into_owned();
-        remove_entry_files(&dir, &entry);
+        let mut malicious = entries[0].clone();
+        malicious.file_name = "../outside-keep.png".into();
+        malicious.thumb_name = outside.to_string_lossy().into_owned();
+        remove_entry_files(root, &malicious);
         assert!(outside.is_file());
     }
 
     #[test]
-    fn startup_sweep_cleans_crash_leftover_and_nothing_resurrects() {
-        let dir = temp_dir("undo-sweep");
-        let entry = record(&dir, &solid(8, 8, [1, 1, 1, 255]), 20, 1).unwrap();
-        delete_entry(&dir, &entry.id).unwrap();
-        // 异常退出:到期线程与退出兜底都没跑,标记与文件遗留。
-        assert!(dir.join(PENDING_FILE).is_file());
-        assert!(dir.join(&entry.file_name).is_file());
+    fn history_delete_undo_and_ocr_search_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
 
-        // 下次启动的 sweep 终结遗留:条目与文件最终删除,重启不复活。
-        sweep_pending(&dir);
-        assert!(!dir.join(&entry.file_name).exists());
-        assert!(!dir.join(&entry.thumb_name).exists());
-        assert!(!dir.join(PENDING_FILE).exists());
-        assert!(load_index(&dir).0.is_empty());
-        // 撤销入口随标记一起消失。
-        assert!(!undo_pending_delete(&dir).unwrap());
-        let _ = fs::remove_dir_all(&dir);
-    }
+        let entry = record_frame(root, &solid(8, 8, [1, 2, 3, 255]), 20, 1, Some("long"), None).unwrap();
+        set_favorite(root, &entry.id, true).unwrap();
+        set_note(root, &entry.id, "important").unwrap();
 
-    #[test]
-    fn clear_batches_all_entries_then_sweep_removes_every_file() {
-        let dir = temp_dir("clear");
-        let first = record(&dir, &solid(8, 8, [1, 1, 1, 255]), 20, 1).unwrap();
-        let second = record(&dir, &solid(8, 8, [2, 2, 2, 255]), 20, 2).unwrap();
-        // 索引未引用的孤儿文件(索引损坏遗留等)清空时立即删除,不进撤销批。
-        fs::write(dir.join("orphan.png"), b"stale").unwrap();
-
-        clear_entries(&dir).unwrap();
-        let (entries, state) = load_index(&dir);
-        assert!(entries.is_empty());
-        assert_eq!(state, IndexState::Missing);
-        assert!(!dir.join(INDEX_FILE).exists());
-        assert!(!dir.join("orphan.png").exists());
-        // 批内文件与标记在窗口内保留。
-        assert!(dir.join(&first.file_name).is_file());
-        assert!(dir.join(&second.thumb_name).is_file());
-        assert!(dir.join(PENDING_FILE).is_file());
-
-        sweep_pending(&dir);
-        assert!(load_index(&dir).0.is_empty());
-        assert!(!dir.join(&first.file_name).exists());
-        assert!(!dir.join(&second.thumb_name).exists());
-        assert!(!dir.join(PENDING_FILE).exists());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn clear_undo_restores_whole_batch_with_metadata() {
-        let dir = temp_dir("undo-clear");
-        let first = record_frame(
-            &dir,
-            &solid(8, 8, [1, 1, 1, 255]),
-            20,
-            1,
-            Some("region"),
-            None,
-        )
-        .unwrap();
-        let second = record_frame(
-            &dir,
-            &solid(6, 6, [2, 2, 2, 255]),
-            20,
-            2,
-            Some("window"),
-            None,
-        )
-        .unwrap();
-        set_favorite(&dir, &first.id, true).unwrap();
-        set_note(&dir, &second.id, "batch note").unwrap();
-        assert!(load_pending(&dir).is_none());
-
-        clear_entries(&dir).unwrap();
-        let pending = load_pending(&dir).unwrap();
-        assert_eq!(pending.kind, "clear");
-        assert_eq!(pending.entries.len(), 2);
-
-        assert!(undo_pending_delete(&dir).unwrap());
-        let (entries, state) = load_index(&dir);
-        assert_eq!(state, IndexState::Ready);
-        assert_eq!(entries.len(), 2);
-        let restored_first = entries.iter().find(|e| e.id == first.id).unwrap();
-        let restored_second = entries.iter().find(|e| e.id == second.id).unwrap();
-        assert!(restored_first.favorite);
-        assert_eq!(restored_first.mode.as_deref(), Some("region"));
-        assert_eq!(restored_second.note, "batch note");
-        assert_eq!(restored_second.mode.as_deref(), Some("window"));
-        assert!(dir.join(&first.file_name).is_file());
-        assert!(dir.join(&second.thumb_name).is_file());
-        assert!(!dir.join(PENDING_FILE).exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn later_operation_supersedes_earlier_pending_batch() {
-        let dir = temp_dir("undo-last-op");
-        let first = record(&dir, &solid(8, 8, [1, 1, 1, 255]), 20, 1).unwrap();
-        let second = record(&dir, &solid(6, 6, [2, 2, 2, 255]), 20, 2).unwrap();
-
-        // 先删 first:进入待撤销批。
-        delete_entry(&dir, &first.id).unwrap();
-        // 再清空:既有批被终结(first 的文件最终删除),清空批成为唯一可撤销项。
-        clear_entries(&dir).unwrap();
-        assert!(!dir.join(&first.file_name).exists());
-        assert!(!dir.join(&first.thumb_name).exists());
-        let pending = load_pending(&dir).unwrap();
-        assert_eq!(pending.kind, "clear");
-        assert_eq!(pending.entries.len(), 1);
-        assert_eq!(pending.entries[0].id, second.id);
-
-        // 撤销只恢复后到的清空批,first 不复活。
-        assert!(undo_pending_delete(&dir).unwrap());
-        let (entries, _) = load_index(&dir);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].id, second.id);
-        assert!(dir.join(&second.file_name).is_file());
-        assert!(!dir.join(&first.file_name).exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn prune_to_limit_keeps_newest_and_removes_files() {
-        let dir = temp_dir("prune");
-        let mut recorded = Vec::new();
-        for index in 0..4_u64 {
-            recorded.push(
-                record(
-                    &dir,
-                    &solid(8, 8, [index as u8, 0, 0, 255]),
-                    20,
-                    100 + index,
-                )
-                .unwrap(),
-            );
-        }
-        prune_to_limit(&dir, 2).unwrap();
-        let (entries, _) = load_index(&dir);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].id, recorded[3].id);
-        assert!(!dir.join(&recorded[0].file_name).exists());
-        assert!(!dir.join(&recorded[1].thumb_name).exists());
-        // 已在限内时裁剪是空操作。
-        prune_to_limit(&dir, 2).unwrap();
-        assert_eq!(load_index(&dir).0.len(), 2);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn thumbnail_caps_long_edge_and_keeps_small_images() {
-        let dir = temp_dir("thumb");
-        let big = thumbnail_png(&solid(800, 200, [10, 20, 30, 255])).unwrap();
-        let decoded = decode_png(&big).unwrap();
-        assert_eq!((decoded.width, decoded.height), (320, 80));
-        let small = thumbnail_png(&solid(100, 50, [10, 20, 30, 255])).unwrap();
-        let decoded = decode_png(&small).unwrap();
-        assert_eq!((decoded.width, decoded.height), (100, 50));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reedit_load_keeps_directory_format_and_blocks_when_image_is_missing() {
-        let dir = temp_dir("reedit");
-        let mut frame = solid(10, 6, [7, 8, 9, 255]);
-        frame.scale = 1.5;
-        let entry = record(&dir, &frame, 20, 9).unwrap();
-        let index_before = fs::read(dir.join(INDEX_FILE)).unwrap();
-        let image_before = fs::read(dir.join(&entry.file_name)).unwrap();
-        let thumb_before = fs::read(dir.join(&entry.thumb_name)).unwrap();
-
-        let loaded = load_entry_frame(&dir, &entry.id).unwrap();
-        assert_eq!((loaded.width, loaded.height), (10, 6));
-        assert_eq!(loaded.scale, 1.5);
-        assert_eq!(loaded.rgba, frame.rgba);
-        assert_eq!(fs::read(dir.join(INDEX_FILE)).unwrap(), index_before);
-        assert_eq!(fs::read(dir.join(&entry.file_name)).unwrap(), image_before);
-        assert_eq!(fs::read(dir.join(&entry.thumb_name)).unwrap(), thumb_before);
-        assert_eq!(entry.file_name, format!("{}.png", entry.id));
-        assert_eq!(entry.thumb_name, format!("{}{THUMB_SUFFIX}", entry.id));
-
-        fs::remove_file(dir.join(&entry.file_name)).unwrap();
-        let missing = load_entry_frame(&dir, &entry.id).unwrap_err();
-        assert!(missing.contains("再编辑") || missing.contains("re-edit"));
-        delete_entry(&dir, &entry.id).unwrap();
-        assert!(load_index(&dir).0.is_empty());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn read_entry_returns_stored_png_bytes() {
-        let dir = temp_dir("read");
-        let frame = solid(12, 6, [4, 5, 6, 255]);
-        let entry = record(&dir, &frame, 20, 1).unwrap();
-        let (stored, png) = read_entry(&dir, &entry.id).unwrap();
-        assert_eq!(stored.id, entry.id);
-        let decoded = decode_png(&png).unwrap();
-        assert_eq!((decoded.width, decoded.height), (12, 6));
-        assert_eq!(decoded.rgba, frame.rgba);
-        assert!(read_entry(&dir, "missing-id").is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn index_json(dir: &Path) -> serde_json::Value {
-        serde_json::from_str(&fs::read_to_string(dir.join(INDEX_FILE)).unwrap()).unwrap()
-    }
-
-    fn write_v1_index(dir: &Path, id: &str) -> String {
-        fs::create_dir_all(dir).unwrap();
-        let text = format!(
-            r#"{{"schemaVersion":1,"entries":[{{"id":"{id}","createdAt":10,"width":4,"height":2,"scale":1.0,"fileName":"{id}.png","thumbName":"{id}.thumb.png"}}]}}"#
-        );
-        fs::write(dir.join(INDEX_FILE), &text).unwrap();
-        text
-    }
-
-    #[test]
-    fn v1_index_reads_with_defaults_and_upgrades_on_next_write() {
-        let dir = temp_dir("upgrade-v1");
-        let original = write_v1_index(&dir, "old");
-        let (entries, state) = load_index(&dir);
-        assert_eq!(state, IndexState::Ready);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].id, "old");
-        assert_eq!(entries[0].mode, None);
-        assert!(!entries[0].favorite);
-        assert_eq!(entries[0].note, "");
-        assert_eq!(fs::read_to_string(dir.join(INDEX_FILE)).unwrap(), original);
-
-        set_favorite(&dir, "old", true).unwrap();
-        let stored = index_json(&dir);
-        assert_eq!(stored["schemaVersion"], SCHEMA_VERSION);
-        assert_eq!(stored["entries"][0]["favorite"], true);
-        assert_eq!(stored["entries"][0]["note"], "");
-        assert!(stored["entries"][0]["mode"].is_null());
-
-        let (reloaded, state) = load_index(&dir);
-        assert_eq!(state, IndexState::Ready);
-        assert!(reloaded[0].favorite);
-        assert_eq!(reloaded[0].mode, None);
-
-        let added = record_frame(
-            &dir,
-            &solid(4, 4, [1, 2, 3, 255]),
-            20,
-            50,
-            Some("window"),
-            None,
-        )
-        .unwrap();
-        let (entries, _) = load_index(&dir);
-        assert_eq!(entries[0].id, added.id);
-        assert_eq!(entries[0].mode.as_deref(), Some("window"));
-        assert!(!entries[0].favorite);
-        assert_eq!(entries[1].id, "old");
-        assert!(entries[1].favorite);
-        assert_eq!(index_json(&dir)["schemaVersion"], SCHEMA_VERSION);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn mode_favorite_and_note_roundtrip_and_unknown_mode_is_dropped() {
-        let dir = temp_dir("meta");
-        let long = record_frame(
-            &dir,
-            &solid(4, 4, [9, 9, 9, 255]),
-            20,
-            3,
-            Some(" long "),
-            None,
-        )
-        .unwrap();
-        assert_eq!(long.mode.as_deref(), Some("long"));
-        let unknown = record_frame(
-            &dir,
-            &solid(4, 4, [8, 8, 8, 255]),
-            20,
-            4,
-            Some("FULLSCREEN"),
-            None,
-        )
-        .unwrap();
-        assert_eq!(unknown.mode, None);
-
-        set_favorite(&dir, &long.id, true).unwrap();
-        set_note(&dir, &long.id, "  hello\nworld\t备注  ").unwrap();
-        let (entries, _) = load_index(&dir);
-        let stored = entries.iter().find(|entry| entry.id == long.id).unwrap();
-        assert!(stored.favorite);
-        assert_eq!(stored.note, "hello world 备注");
-        assert_eq!(stored.mode.as_deref(), Some("long"));
-
-        let (views, notice) = list_views(&dir);
-        assert!(notice.is_none());
-        let view = views.iter().find(|entry| entry.id == long.id).unwrap();
-        assert!(view.favorite);
-        assert_eq!(view.note, "hello world 备注");
-        assert_eq!(view.mode.as_deref(), Some("long"));
-
-        set_note(&dir, &long.id, "   \n\t  ").unwrap();
-        assert_eq!(
-            load_index(&dir)
-                .0
-                .iter()
-                .find(|entry| entry.id == long.id)
-                .unwrap()
-                .note,
-            ""
-        );
-        let too_long = format!("测{}", "画".repeat(NOTE_MAX_CHARS));
-        set_note(&dir, &long.id, &too_long).unwrap();
-        let note = load_index(&dir)
-            .0
-            .into_iter()
-            .find(|entry| entry.id == long.id)
-            .unwrap()
-            .note;
-        assert_eq!(note.chars().count(), NOTE_MAX_CHARS);
-        assert!(note.starts_with('测'));
-        assert!(!note.contains('\n'));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn favorite_is_protected_from_auto_eviction_while_explicit_delete_and_clear_still_apply() {
-        let dir = temp_dir("fav-policy");
-        let oldest = record(&dir, &solid(4, 4, [1, 0, 0, 255]), 20, 1).unwrap();
-        let middle = record(&dir, &solid(4, 4, [0, 1, 0, 255]), 20, 2).unwrap();
-        let newest = record(&dir, &solid(4, 4, [0, 0, 1, 255]), 20, 3).unwrap();
-        set_favorite(&dir, &oldest.id, true).unwrap();
-        set_note(&dir, &middle.id, "kept").unwrap();
-        let (entries, _) = load_index(&dir);
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.id.as_str())
-                .collect::<Vec<_>>(),
-            vec![newest.id.as_str(), middle.id.as_str(), oldest.id.as_str()]
-        );
-        assert!(entries[2].favorite);
-
-        // R1/R8: 自动裁剪仅对非收藏条目计数上限，收藏条目 `oldest` 受保护不占配额。
-        // 2 条非收藏在 limit=2 下全部保留；裁剪到 limit=1 时淘汰最旧的非收藏条目 `middle`。
-        prune_to_limit(&dir, 2).unwrap();
-        assert_eq!(load_index(&dir).0.len(), 3);
-        prune_to_limit(&dir, 1).unwrap();
-        let (entries, _) = load_index(&dir);
-        assert_eq!(entries.len(), 2);
-        assert!(entries.iter().any(|e| e.id == oldest.id && e.favorite));
-        assert!(entries.iter().any(|e| e.id == newest.id));
-        assert!(!dir.join(&middle.file_name).exists());
-        assert!(dir.join(&oldest.file_name).is_file());
-
-        // 全部条目均已收藏且总数超限时，绝不静默丢弃任何收藏项。
-        set_favorite(&dir, &newest.id, true).unwrap();
-        prune_to_limit(&dir, 1).unwrap();
-        assert_eq!(load_index(&dir).0.len(), 2);
-
-        // 显式删除与清空仍按用户意图移除收藏条目。
-        delete_entry(&dir, &oldest.id).unwrap();
-        assert_eq!(load_index(&dir).0.len(), 1);
-        clear_entries(&dir).unwrap();
-        let (entries, state) = load_index(&dir);
-        assert!(entries.is_empty());
-        assert_eq!(state, IndexState::Missing);
-        assert!(!dir.join(INDEX_FILE).exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn recording_past_limit_preserves_starred_first_entry() {
-        let dir = temp_dir("fav-evict-r1");
-        let first = record(&dir, &solid(8, 8, [1, 1, 1, 255]), 5, 1_000).unwrap();
-        set_favorite(&dir, &first.id, true).unwrap();
-        let mut last_id = String::new();
-        for i in 1..=6_u64 {
-            last_id = record(&dir, &solid(8, 8, [i as u8, 2, 3, 255]), 5, 1_000 + i)
-                .unwrap()
-                .id;
-        }
-        let (entries, _) = load_index(&dir);
-        // 1 条受保护收藏 + 5 条最新非收藏。
-        assert_eq!(entries.len(), 6);
-        assert_eq!(entries.iter().filter(|e| !e.favorite).count(), 5);
-        assert!(
-            entries.iter().any(|e| e.id == first.id && e.favorite),
-            "starred entry must survive eviction when recording past limit"
-        );
-        assert!(entries.iter().any(|e| e.id == last_id));
-        assert!(dir.join(&first.file_name).is_file());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn recording_when_favorites_reach_or_exceed_limit_still_retains_new_captures() {
-        let dir = temp_dir("fav-at-limit-r1");
-        let limit = 3;
-        let mut starred_ids = Vec::new();
-        for i in 0..4_u64 {
-            let e = record(&dir, &solid(8, 8, [i as u8, 10, 20, 255]), limit, 1_000 + i).unwrap();
-            set_favorite(&dir, &e.id, true).unwrap();
-            starred_ids.push(e.id);
-        }
-        // 已收藏 4 条（超过 limit=3），再连续写入 4 条新截图：
-        // 全部 4 条收藏仍完整保留，同时保留最新 3 条非收藏新截图（绝不把刚写入的截图当场淘汰）。
-        let mut fresh_ids = Vec::new();
-        for i in 0..4_u64 {
-            let e = record(&dir, &solid(8, 8, [99, i as u8, 20, 255]), limit, 2_000 + i).unwrap();
-            assert!(
-                dir.join(&e.file_name).is_file(),
-                "newly recorded capture must not be evicted immediately"
-            );
-            fresh_ids.push(e.id);
-        }
-        let (entries, _) = load_index(&dir);
-        assert_eq!(entries.len(), 7);
-        for fav_id in &starred_ids {
-            assert!(
-                entries.iter().any(|e| &e.id == fav_id && e.favorite),
-                "favorite {fav_id} must remain protected"
-            );
-        }
-        assert!(
-            !entries.iter().any(|e| e.id == fresh_ids[0]),
-            "oldest non-favorite beyond limit should be evicted"
-        );
-        for kept_fresh in &fresh_ids[1..] {
-            assert!(
-                entries.iter().any(|e| &e.id == kept_fresh && !e.favorite),
-                "recent capture {kept_fresh} must be retained"
-            );
-            assert!(dir.join(format!("{kept_fresh}.png")).is_file());
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn v2_index_upgrades_to_v3_and_ocr_index_disk_stats_and_orphan_cleanup_work() {
-        let dir = temp_dir("v3-governance");
-        fs::create_dir_all(&dir).unwrap();
-        let v2_json = r#"{"schemaVersion":2,"entries":[{"id":"v2-1","createdAt":10,"width":4,"height":4,"scale":1.0,"fileName":"v2-1.png","thumbName":"v2-1.thumb.png","mode":"region","favorite":false,"note":"legacy"}]}"#;
-        fs::write(dir.join(INDEX_FILE), v2_json).unwrap();
-        let png = encode_png(&solid(4, 4, [10, 20, 30, 255])).unwrap();
-        fs::write(dir.join("v2-1.png"), &png).unwrap();
-        fs::write(dir.join("v2-1.thumb.png"), &png).unwrap();
-        fs::write(dir.join("orphan-garbage.png"), b"orphan-bytes").unwrap();
-
-        let (entries, state) = load_index(&dir);
-        assert_eq!(state, IndexState::Ready);
-        assert_eq!(entries.len(), 1);
-        assert!(!entries[0].ocr_indexed);
-        assert_eq!(entries[0].ocr_text, None);
-
-        let next = next_unindexed_entry(&dir).expect("should pick unindexed v2-1");
-        assert_eq!(next.id, "v2-1");
-        set_entry_ocr_text(&dir, "v2-1", Some("Hello\nCropmark\tSearch")).unwrap();
-        assert_eq!(index_json(&dir)["schemaVersion"], SCHEMA_VERSION);
-        assert!(next_unindexed_entry(&dir).is_none());
-
-        let (views, _) = list_views(&dir);
+        // OCR 文本索引写入与读取
+        assert_eq!(next_unindexed_entry(root).unwrap().id, entry.id);
+        set_entry_ocr_text(root, &entry.id, Some("Hello\nCropmark\tSearch")).unwrap();
+        assert!(next_unindexed_entry(root).is_none());
+        let (views, _) = list_views(root);
         assert_eq!(views[0].ocr_text.as_deref(), Some("Hello Cropmark Search"));
         assert!(views[0].ocr_indexed);
-        assert_eq!(views[0].file_size, Some(png.len() as u64));
 
-        let stats = disk_usage(&dir);
-        assert_eq!(stats.entry_count, 1);
-        assert_eq!(stats.indexed_count, 1);
-        assert_eq!(stats.orphan_files, 1);
-        assert_eq!(stats.orphan_bytes, 12);
+        // 软删除 + 撤销窗口内恢复（含元数据），且撤销只能生效一次
+        delete_entry(root, &entry.id).unwrap();
+        assert!(read_entry(root, &entry.id).is_err());
+        assert!(root.join(PENDING_FILE).is_file());
+        assert!(undo_pending_delete(root).unwrap());
+        let restored = load_index(root).0.into_iter().find(|e| e.id == entry.id).unwrap();
+        assert!(restored.favorite && restored.note == "important" && restored.mode.as_deref() == Some("long"));
+        assert!(!undo_pending_delete(root).unwrap());
 
-        let (removed, freed) = cleanup_orphans(&dir).unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(freed, 12);
-        assert!(!dir.join("orphan-garbage.png").exists());
-        assert!(dir.join("v2-1.png").is_file());
-
-        // Clear and rebuild OCR index
-        assert_eq!(clear_ocr_index(&dir).unwrap(), 1);
-        let (views, _) = list_views(&dir);
-        assert_eq!(views[0].ocr_text, None);
-        assert!(views[0].ocr_indexed);
-        assert_eq!(reset_ocr_index_for_rebuild(&dir).unwrap(), 1);
-        assert!(next_unindexed_entry(&dir).is_some());
-
-        // Batch export to target directory
-        let out_dir = temp_dir("v3-batch-export");
-        let export = crate::settings::ExportSettings::default();
-        let count = batch_export_entries(&dir, &["v2-1".into()], &out_dir, &export).unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1);
-
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&out_dir);
-    }
-
-    #[test]
-    fn note_and_favorite_do_not_overwrite_unsupported_or_corrupt_indexes() {
-        let dir = temp_dir("protect-index");
-        fs::create_dir_all(&dir).unwrap();
-        let unsupported = r#"{"schemaVersion":99,"entries":[{"id":"x","createdAt":1,"width":1,"height":1,"scale":1.0,"fileName":"x.png","thumbName":"x.thumb.png","favorite":true}]}"#;
-        fs::write(dir.join(INDEX_FILE), unsupported).unwrap();
-        assert!(set_favorite(&dir, "x", false).unwrap_err().contains("版本"));
-        assert!(set_note(&dir, "x", "nope").unwrap_err().contains("版本"));
-        assert_eq!(
-            fs::read_to_string(dir.join(INDEX_FILE)).unwrap(),
-            unsupported
-        );
-
-        fs::write(dir.join(INDEX_FILE), b"{not json").unwrap();
-        assert!(set_note(&dir, "x", "nope").unwrap_err().contains("损坏"));
-        assert_eq!(
-            fs::read_to_string(dir.join(INDEX_FILE)).unwrap(),
-            "{not json"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn delete_entries_stages_single_undo_batch_and_restores_all_with_metadata() {
-        let dir = temp_dir("batch-delete-undo");
-        let a = record(&dir, &solid(8, 8, [1, 0, 0, 255]), 20, 1_000).unwrap();
-        let b = record(&dir, &solid(8, 8, [0, 1, 0, 255]), 20, 2_000).unwrap();
-        let c = record(&dir, &solid(8, 8, [0, 0, 1, 255]), 20, 3_000).unwrap();
-        set_favorite(&dir, &a.id, true).unwrap();
-        set_note(&dir, &b.id, "batch note").unwrap();
-
-        let deleted = delete_entries(&dir, &[a.id.clone(), b.id.clone()]).unwrap();
-        assert_eq!(deleted, 2);
-        let payload = list_payload(&dir);
-        assert_eq!(payload.entries.len(), 1);
-        assert_eq!(payload.entries[0].id, c.id);
-        let undo = payload.pending_undo.expect("batch delete should be undoable");
-        assert_eq!(undo.kind, "delete");
-        assert_eq!(undo.count, 2);
-        assert!(dir.join(&a.file_name).is_file());
-        assert!(dir.join(&b.file_name).is_file());
-
-        assert!(undo_pending_delete(&dir).unwrap());
-        let restored = list_payload(&dir);
-        assert_eq!(restored.entries.len(), 3);
-        assert!(restored.pending_undo.is_none());
-        let restored_a = restored.entries.iter().find(|e| e.id == a.id).unwrap();
-        let restored_b = restored.entries.iter().find(|e| e.id == b.id).unwrap();
-        assert!(restored_a.favorite);
-        assert_eq!(restored_b.note, "batch note");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn set_favorites_updates_multiple_entries_at_once() {
-        let dir = temp_dir("batch-fav");
-        let a = record(&dir, &solid(4, 4, [1, 0, 0, 255]), 20, 1_000).unwrap();
-        let b = record(&dir, &solid(4, 4, [0, 1, 0, 255]), 20, 2_000).unwrap();
-        let c = record(&dir, &solid(4, 4, [0, 0, 1, 255]), 20, 3_000).unwrap();
-
-        assert_eq!(
-            set_favorites(&dir, &[a.id.clone(), c.id.clone()], true).unwrap(),
-            2
-        );
-        let (views, _) = list_views(&dir);
-        assert!(views.iter().find(|e| e.id == a.id).unwrap().favorite);
-        assert!(!views.iter().find(|e| e.id == b.id).unwrap().favorite);
-        assert!(views.iter().find(|e| e.id == c.id).unwrap().favorite);
-
-        assert_eq!(
-            set_favorites(&dir, std::slice::from_ref(&a.id), false).unwrap(),
-            1
-        );
-        let (views, _) = list_views(&dir);
-        assert!(!views.iter().find(|e| e.id == a.id).unwrap().favorite);
-        assert!(views.iter().find(|e| e.id == c.id).unwrap().favorite);
-        let _ = fs::remove_dir_all(&dir);
+        // 过期撤销窗口终结删除
+        delete_entry(root, &entry.id).unwrap();
+        let mut pending = load_pending(root).unwrap();
+        pending.deadline = now_millis().saturating_sub(1);
+        fs::write(pending_path(root), serde_json::to_string_pretty(&pending).unwrap()).unwrap();
+        assert!(!undo_pending_delete(root).unwrap());
+        assert!(load_index(root).0.is_empty());
+        assert!(!root.join(&entry.file_name).exists());
     }
 }

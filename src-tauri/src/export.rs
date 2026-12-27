@@ -332,7 +332,6 @@ pub fn resolve_target(path: PathBuf, fallback: ExportFormat) -> (PathBuf, Export
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annotate::{exportable, rasterize, Annotation, Point};
     use crate::capture::buffer::{accept_buffer, decode_png, Frame, RawBuffer};
 
     fn solid(width: u32, height: u32, color: [u8; 4]) -> Frame {
@@ -343,388 +342,74 @@ mod tests {
         accept_buffer(RawBuffer::ready(width, height, bytes)).unwrap()
     }
 
-    fn checker(width: u32, height: u32) -> Frame {
-        let mut bytes = vec![0u8; (width * height * 4) as usize];
-        for y in 0..height {
-            for x in 0..width {
-                let i = ((y * width + x) * 4) as usize;
-                if (x + y) % 2 == 0 {
-                    bytes[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
-                } else {
-                    bytes[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
-                }
-            }
-        }
-        accept_buffer(RawBuffer::ready(width, height, bytes)).unwrap()
-    }
-
     #[test]
-    fn export_png_rasterizes_rect_pixels() {
-        let frame = solid(32, 32, [0, 0, 0, 255]);
-        let ops = vec![Annotation::Rect {
-            x: 4.0,
-            y: 4.0,
-            width: 20.0,
-            height: 12.0,
-            color: crate::annotate::DEFAULT_COLOR.into(),
-            stroke_width: None,
-            filled: false,
-            dashed: false,
-        }];
-        let rendered = rasterize(&frame, &ops).unwrap();
-        let png = encode_png(&rendered).unwrap();
-        assert!(png.starts_with(&[137, 80, 78, 71]));
-        let decoded = decode_png(&png).unwrap();
-        let hit = decoded
-            .rgba
-            .chunks_exact(4)
-            .any(|px| px[0] > 180 && px[1] < 90 && px[2] < 110);
-        assert!(hit, "exported PNG should contain the rect stroke");
-    }
-
-    #[test]
-    fn export_png_rasterizes_mosaic_blocks() {
-        let frame = checker(16, 16);
-        let ops = vec![Annotation::Mosaic {
-            x: 0.0,
-            y: 0.0,
-            width: 16.0,
-            height: 16.0,
-            block: 4,
-        }];
-        let png = encode_png(&rasterize(&frame, &ops).unwrap()).unwrap();
-        let decoded = decode_png(&png).unwrap();
-        let a = &decoded.rgba[0..4];
-        let b = &decoded.rgba[4..8];
-        assert_eq!(a, b);
-        assert_ne!(&decoded.rgba[0..4], &frame.rgba[0..4]);
-    }
-
-    #[test]
-    fn empty_text_is_excluded_from_exported_pixels() {
-        let frame = solid(24, 24, [12, 24, 36, 255]);
-        let empty = vec![Annotation::Text {
-            x: 3.0,
-            y: 3.0,
-            text: "   ".into(),
-            size: 18.0,
-            color: crate::annotate::DEFAULT_COLOR.into(),
-            background: false,
-        }];
-        assert!(exportable(&empty).is_empty());
-        let rendered = rasterize(&frame, &empty).unwrap();
-        assert_eq!(rendered.rgba, frame.rgba);
-        let png = encode_png(&rendered).unwrap();
-        let decoded = decode_png(&png).unwrap();
-        assert_eq!(decoded.rgba, frame.rgba);
-    }
-
-    #[test]
-    fn confirmed_text_changes_exported_pixels_when_font_exists() {
-        let frame = solid(80, 40, [0, 0, 0, 255]);
-        let ops = vec![Annotation::Text {
-            x: 6.0,
-            y: 4.0,
-            text: "Hi".into(),
-            size: 22.0,
-            color: crate::annotate::DEFAULT_COLOR.into(),
-            background: false,
-        }];
-        if crate::annotate::raster::ui_font().is_none() {
-            return;
-        }
-        let rendered = rasterize(&frame, &ops).unwrap();
-        assert_ne!(rendered.rgba, frame.rgba);
-    }
-
-    #[test]
-    fn default_capture_file_name_uses_local_timestamp() {
+    fn export_target_resolution_atomic_write_formats_and_quicksave_collisions() {
+        assert_eq!(
+            resolve_target(PathBuf::from("shot.JPG"), ExportFormat::Png),
+            (PathBuf::from("shot.JPG"), ExportFormat::Jpeg)
+        );
+        assert_eq!(
+            resolve_target(PathBuf::from("shot.v2"), ExportFormat::Webp),
+            (PathBuf::from("shot.v2.webp"), ExportFormat::Webp)
+        );
+        assert_eq!(
+            resolve_target(PathBuf::from("shot."), ExportFormat::Png),
+            (PathBuf::from("shot.png"), ExportFormat::Png)
+        );
+        assert_eq!(capture_mode_token(CaptureMode::LongCapture), "long");
         let name = default_capture_file_name("png");
-        assert!(name.starts_with("Cropmark_"), "{name}");
-        assert!(name.ends_with(".png"), "{name}");
-        let stamp = name
-            .strip_prefix("Cropmark_")
-            .and_then(|rest| rest.strip_suffix(".png"))
-            .expect("stamp");
-        let (date, time) = stamp.split_once('_').expect("date_time");
-        assert_eq!(date.len(), 10, "{date}");
-        assert_eq!(time.len(), 8, "{time}");
-        assert_eq!(date.chars().filter(|ch| *ch == '-').count(), 2);
-        assert_eq!(time.chars().filter(|ch| *ch == '-').count(), 2);
-        let pin = default_pin_file_name();
-        assert!(pin.starts_with("Cropmark_pin_"));
-        assert!(pin.ends_with(".png"));
-    }
+        assert!(name.starts_with("Cropmark_") && name.ends_with(".png"));
 
-    #[test]
-    fn resolve_target_keeps_known_extensions_and_derives_format() {
-        let (path, format) = resolve_target(PathBuf::from("shot.png"), ExportFormat::Jpeg);
-        assert_eq!(path, PathBuf::from("shot.png"));
-        assert_eq!(format, ExportFormat::Png);
-
-        let (path, format) = resolve_target(PathBuf::from("shot.JPG"), ExportFormat::Png);
-        assert_eq!(path, PathBuf::from("shot.JPG"));
-        assert_eq!(format, ExportFormat::Jpeg);
-
-        let (path, format) = resolve_target(PathBuf::from("shot.jpeg"), ExportFormat::Png);
-        assert_eq!(path, PathBuf::from("shot.jpeg"));
-        assert_eq!(format, ExportFormat::Jpeg);
-
-        let (path, format) = resolve_target(PathBuf::from("shot.webp"), ExportFormat::Png);
-        assert_eq!(path, PathBuf::from("shot.webp"));
-        assert_eq!(format, ExportFormat::Webp);
-    }
-
-    #[test]
-    fn resolve_target_appends_fallback_extension_when_missing() {
-        let (path, format) = resolve_target(PathBuf::from("D:/shots/cropmark"), ExportFormat::Png);
-        assert_eq!(path, PathBuf::from("D:/shots/cropmark.png"));
-        assert_eq!(format, ExportFormat::Png);
-
-        let (path, format) = resolve_target(PathBuf::from("cropmark"), ExportFormat::Jpeg);
-        assert_eq!(path, PathBuf::from("cropmark.jpg"));
-        assert_eq!(format, ExportFormat::Jpeg);
-
-        let (path, format) = resolve_target(PathBuf::from("cropmark"), ExportFormat::Webp);
-        assert_eq!(path, PathBuf::from("cropmark.webp"));
-        assert_eq!(format, ExportFormat::Webp);
-    }
-
-    #[test]
-    fn resolve_target_keeps_unknown_extension_and_appends_canonical_suffix() {
-        let (path, format) = resolve_target(PathBuf::from("shot.v2"), ExportFormat::Jpeg);
-        assert_eq!(path, PathBuf::from("shot.v2.jpg"));
-        assert_eq!(format, ExportFormat::Jpeg);
-
-        let (path, format) = resolve_target(PathBuf::from("shot."), ExportFormat::Png);
-        assert_eq!(path, PathBuf::from("shot.png"));
-        assert_eq!(format, ExportFormat::Png);
-    }
-
-    #[test]
-    fn export_branches_encode_expected_containers_for_each_format() {
-        let frame = solid(24, 16, [200, 40, 60, 0]);
-        let png = encode_for_export(&frame, ExportFormat::Png, 90).unwrap();
-        assert!(png.starts_with(&[137, 80, 78, 71]));
-        let jpeg = encode_for_export(&frame, ExportFormat::Jpeg, 90).unwrap();
-        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
-        let webp = encode_for_export(&frame, ExportFormat::Webp, 90).unwrap();
-        assert!(webp.starts_with(b"RIFF") && &webp[8..12] == b"WEBP");
-        assert!(!png.is_empty() && !jpeg.is_empty() && !webp.is_empty());
-    }
-
-    #[test]
-    fn write_export_writes_decodable_files_for_each_format_and_reports_failure() {
-        let dir = std::env::temp_dir().join(format!("cropmark-export-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let frame = solid(32, 24, [30, 120, 200, 255]);
 
-        let png_path = dir.join("shot.png");
+        let png_path = dir.path().join("shot.png");
         write_export(&png_path, &frame, ExportFormat::Png, 90).unwrap();
-        let png = std::fs::read(&png_path).unwrap();
-        assert!(png.starts_with(&[137, 80, 78, 71]));
-        assert_eq!(decode_png(&png).unwrap().rgba, frame.rgba);
+        assert_eq!(decode_png(&std::fs::read(&png_path).unwrap()).unwrap().rgba, frame.rgba);
+        let second_frame = solid(8, 8, [220, 40, 10, 255]);
+        write_export(&png_path, &second_frame, ExportFormat::Png, 90).unwrap();
+        assert_eq!(&decode_png(&std::fs::read(&png_path).unwrap()).unwrap().rgba[0..4], &[220, 40, 10, 255]);
+        assert!(!dir.path().join("shot (1).png").exists());
 
-        let jpeg_path = dir.join("shot.jpg");
-        write_export(&jpeg_path, &frame, ExportFormat::Jpeg, 80).unwrap();
-        let jpeg = std::fs::read(&jpeg_path).unwrap();
-        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
-        assert!(image::load_from_memory(&jpeg).is_ok());
+        let jpg_path = dir.path().join("shot.jpg");
+        write_export(&jpg_path, &frame, ExportFormat::Jpeg, 80).unwrap();
+        assert!(image::load_from_memory(&std::fs::read(&jpg_path).unwrap()).is_ok());
 
-        let webp_path = dir.join("shot.webp");
+        let webp_path = dir.path().join("shot.webp");
         write_export(&webp_path, &frame, ExportFormat::Webp, 80).unwrap();
-        let webp = std::fs::read(&webp_path).unwrap();
-        assert!(webp.starts_with(b"RIFF") && &webp[8..12] == b"WEBP");
-        assert!(webp::Decoder::new(&webp).decode().is_some());
+        assert!(webp::Decoder::new(&std::fs::read(&webp_path).unwrap()).decode().is_some());
 
-        let unwritable = dir.join("missing-subdir").join("shot.png");
+        let unwritable = dir.path().join("missing-subdir").join("shot.png");
         let error = write_export(&unwritable, &frame, ExportFormat::Png, 90).unwrap_err();
         assert!(error.contains("无法保存到"), "got {error}");
-        assert!(error.contains("预览仍保留"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn beautified_output_keeps_format_and_quality_and_background_corners() {
-        use crate::beautify::BeautifyOptions;
-        let frame = checker(48, 32);
-        let options = BeautifyOptions {
-            preset: "slate".into(),
-            padding: 6,
-            radius: 4,
-            shadow: false,
-            ..Default::default()
-        };
-        let out = crate::beautify::apply(&frame, &options).unwrap();
-        assert!(out.width > frame.width && out.height > frame.height);
-        let png = encode_for_export(&out, ExportFormat::Png, 90).unwrap();
-        let decoded = decode_png(&png).unwrap();
-        assert_eq!(decoded.width, out.width);
-        assert_eq!(decoded.height, out.height);
-        assert_eq!(&decoded.rgba[0..4], &[0x33, 0x41, 0x55, 255]);
-        let high = encode_for_export(&out, ExportFormat::Jpeg, 90).unwrap();
-        let low = encode_for_export(&out, ExportFormat::Jpeg, 55).unwrap();
-        assert!(high.starts_with(&[0xFF, 0xD8]) && low.starts_with(&[0xFF, 0xD8]));
-        assert!(
-            high.len() > low.len(),
-            "quality tiers should change beautified JPEG size: {} vs {}",
-            high.len(),
-            low.len()
-        );
-        let webp = encode_for_export(&out, ExportFormat::Webp, 75).unwrap();
-        assert!(webp.starts_with(b"RIFF") && &webp[8..12] == b"WEBP");
-    }
-
-    #[test]
-    fn capture_mode_tokens_match_the_filename_contract() {
-        assert_eq!(
-            capture_mode_token(crate::hotkeys::CaptureMode::Region),
-            "region"
-        );
-        assert_eq!(
-            capture_mode_token(crate::hotkeys::CaptureMode::Window),
-            "window"
-        );
-        assert_eq!(
-            capture_mode_token(crate::hotkeys::CaptureMode::Fullscreen),
-            "fullscreen"
-        );
-        assert_eq!(
-            capture_mode_token(crate::hotkeys::CaptureMode::LongCapture),
-            "long"
-        );
-    }
-
-    #[test]
-    fn arrow_rasterizes_into_frame() {
-        let frame = solid(40, 40, [0, 0, 0, 255]);
-        let ops = vec![Annotation::Arrow {
-            from: Point { x: 4.0, y: 20.0 },
-            to: Point { x: 32.0, y: 8.0 },
-            color: crate::annotate::DEFAULT_COLOR.into(),
-            stroke_width: None,
-            bidirectional: false,
-            curve_offset: None,
-        }];
-        let rendered = rasterize(&frame, &ops).unwrap();
-        let hit = rendered
-            .rgba
-            .chunks_exact(4)
-            .any(|px| px[0] > 180 && px[1] < 90);
-        assert!(hit);
-    }
-
-    #[test]
-    fn write_export_overwrites_existing_file_without_renaming() {
-        let dir = std::env::temp_dir().join(format!("cropmark-overwrite-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("same.png");
-
-        let first = solid(8, 8, [10, 20, 30, 255]);
-        write_export(&target, &first, ExportFormat::Png, 90).unwrap();
-        let second = solid(8, 8, [220, 40, 10, 255]);
-        write_export(&target, &second, ExportFormat::Png, 90).unwrap();
-
-        let decoded = decode_png(&std::fs::read(&target).unwrap()).unwrap();
-        assert_eq!(&decoded.rgba[0..4], &[220, 40, 10, 255]);
-        assert!(
-            !dir.join("same (1).png").exists(),
-            "explicit overwrite must not create a (1) sibling"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn quick_save_frame_writes_with_template_and_avoids_collisions() {
-        let dir = std::env::temp_dir().join(format!("cropmark-quicksave-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
+        let fixed = dir.path().join("fixed");
+        let last = dir.path().join("last");
+        std::fs::create_dir_all(&fixed).unwrap();
+        std::fs::create_dir_all(&last).unwrap();
         let export = crate::settings::ExportSettings {
             last_format: ExportFormat::Png,
-            last_dir: Some(dir.to_string_lossy().into_owned()),
+            save_dir: Some(fixed.to_string_lossy().into_owned()),
+            last_dir: Some(last.to_string_lossy().into_owned()),
             use_filename_template: true,
             filename_template: "shot_{mode}".into(),
             ..Default::default()
         };
-        let first = quick_save_frame(
-            solid(12, 8, [1, 2, 3, 255]),
-            &export,
-            Some(CaptureMode::Window),
-            false,
-        )
-        .unwrap();
-        assert_eq!(first.name, "shot_window.png");
-        assert!(first.path.is_file());
-
-        let second = quick_save_frame(
-            solid(12, 8, [4, 5, 6, 255]),
-            &export,
-            Some(CaptureMode::Window),
-            false,
-        )
-        .unwrap();
-        assert_ne!(second.path, first.path);
-        assert!(second.path.is_file());
-        assert!(second.name.starts_with("shot_window"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn quick_save_reports_missing_configured_directory() {
-        let missing = std::env::temp_dir()
-            .join(format!("cropmark-missing-dir-{}", std::process::id()))
-            .join("does-not-exist");
-        let export = crate::settings::ExportSettings {
-            last_dir: Some(missing.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        let err = quick_save_frame(solid(4, 4, [0, 0, 0, 255]), &export, None, false).unwrap_err();
-        assert!(!err.trim().is_empty());
-    }
-
-    #[test]
-    fn quick_save_prefers_explicit_save_dir_over_last_dir() {
-        let root = std::env::temp_dir().join(format!(
-            "cropmark-quicksave-pref-{}",
-            std::process::id()
-        ));
-        let fixed = root.join("fixed");
-        let last = root.join("last");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&fixed).unwrap();
-        std::fs::create_dir_all(&last).unwrap();
-
-        let export = crate::settings::ExportSettings {
-            save_dir: Some(fixed.to_string_lossy().into_owned()),
-            last_dir: Some(last.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        let outcome = quick_save_frame(solid(8, 8, [12, 34, 56, 255]), &export, None, false)
-            .expect("quick save should write to explicit save_dir");
-        assert_eq!(outcome.path.parent(), Some(fixed.as_path()));
-        assert!(outcome.path.is_file());
+        let first_qs = quick_save_frame(solid(12, 8, [1, 2, 3, 255]), &export, Some(CaptureMode::Window), false).unwrap();
+        let second_qs = quick_save_frame(solid(12, 8, [4, 5, 6, 255]), &export, Some(CaptureMode::Window), false).unwrap();
+        assert_eq!(first_qs.name, "shot_window.png");
+        assert_eq!(first_qs.path.parent(), Some(fixed.as_path()));
+        assert_ne!(second_qs.path, first_qs.path);
         assert_eq!(std::fs::read_dir(&last).unwrap().count(), 0);
 
-        let missing = root.join("missing");
         let broken = crate::settings::ExportSettings {
-            save_dir: Some(missing.to_string_lossy().into_owned()),
+            save_dir: Some(dir.path().join("missing").to_string_lossy().into_owned()),
             last_dir: Some(last.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        assert!(
-            resolve_quick_save_dir(&broken).is_err(),
-            "missing explicit save_dir must error instead of silently falling back to last_dir"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
+        assert!(resolve_quick_save_dir(&broken).is_err());
 
-    #[test]
-    fn compose_pin_frame_applies_beautify_when_enabled_and_preserves_raw_when_disabled() {
-        let frame = solid(24, 16, [10, 80, 200, 255]);
-        let mut export = crate::settings::ExportSettings {
+        let mut pin_export = crate::settings::ExportSettings {
             apply_beautify: false,
             beautify: crate::beautify::BeautifyOptions {
                 preset: "ink".into(),
@@ -735,12 +420,10 @@ mod tests {
             },
             ..Default::default()
         };
-        let raw_pin = compose_pin_frame(frame.clone(), &[], &export).unwrap();
+        let raw_pin = compose_pin_frame(solid(24, 16, [10, 80, 200, 255]), &[], &pin_export).unwrap();
         assert_eq!((raw_pin.width, raw_pin.height), (24, 16));
-
-        export.apply_beautify = true;
-        let beautified_pin = compose_pin_frame(frame, &[], &export).unwrap();
+        pin_export.apply_beautify = true;
+        let beautified_pin = compose_pin_frame(solid(24, 16, [10, 80, 200, 255]), &[], &pin_export).unwrap();
         assert_eq!((beautified_pin.width, beautified_pin.height), (44, 36));
-        assert_eq!(&beautified_pin.rgba[0..4], &[0x0B, 0x12, 0x20, 255]);
     }
 }

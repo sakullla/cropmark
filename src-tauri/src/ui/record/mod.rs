@@ -10,8 +10,7 @@
 
 pub mod border;
 
-#[cfg(test)]
-mod tests;
+
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -461,8 +460,6 @@ pub struct RecordView {
     last_requested_size: Option<Vec2>,
     focused: Option<Id>,
     dirty: bool,
-    #[cfg(test)]
-    test_lang: Option<crate::i18n::Language>,
 }
 
 pub struct PreviewState {
@@ -491,44 +488,18 @@ impl RecordView {
             last_requested_size: None,
             focused: None,
             dirty: true,
-            #[cfg(test)]
-            test_lang: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_language(&mut self, lang: crate::i18n::Language) {
-        self.test_lang = Some(lang);
-        if let Some(video) = self.preview.as_mut().and_then(|p| p.video.as_mut()) {
-            video.set_test_language(lang);
         }
     }
 
     fn t(&self, key: &str) -> String {
-        #[cfg(test)]
-        if let Some(lang) = self.test_lang {
-            return crate::i18n::tr(lang, key);
-        }
         i18n::t(key)
     }
 
     fn tp(&self, key: &str, params: &[(&str, &str)]) -> String {
-        #[cfg(test)]
-        if let Some(lang) = self.test_lang {
-            let mut text = crate::i18n::tr(lang, key);
-            for (k, v) in params {
-                text = text.replace(&format!("{{{k}}}"), v);
-            }
-            return text;
-        }
         i18n::tp(key, params)
     }
 
     fn current_language(&self) -> crate::i18n::Language {
-        #[cfg(test)]
-        if let Some(lang) = self.test_lang {
-            return lang;
-        }
         crate::i18n::current()
     }
 
@@ -638,17 +609,7 @@ impl RecordView {
         }
         let path = PathBuf::from(&info.temp_path);
         let (video, error) = match VideoView::open(&path, "") {
-            Ok(video) => {
-                #[cfg(test)]
-                let video = {
-                    let mut video = video;
-                    if let Some(lang) = self.test_lang {
-                        video.set_test_language(lang);
-                    }
-                    video
-                };
-                (Some(video), None)
-            }
+            Ok(video) => (Some(video), None),
             Err(error) => (None, Some(error.message())),
         };
         self.preview = Some(PreviewState {

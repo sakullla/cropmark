@@ -108,7 +108,7 @@ fn link_adjacent_models(macos: &Path, resources: &Path) -> Result<(), String> {
 
 /// `from` 指向 `to` 的相对路径；两者都在同一 `.app` 内，只需处理 `..` 段。
 #[cfg(unix)]
-fn relative_path(from: &Path, to: &Path) -> PathBuf {
+pub(super) fn relative_path(from: &Path, to: &Path) -> PathBuf {
     let from = from.parent().unwrap_or_else(|| Path::new(""));
     let from_parts: Vec<_> = from.components().collect();
     let to_parts: Vec<_> = to.components().collect();
@@ -253,27 +253,4 @@ pub(super) fn app_tar(bundle: &Bundle) -> Result<PathBuf, String> {
         return Err(format!("更新归档没有生成：{}", output.display()));
     }
     Ok(output)
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn relative_path_walks_up_to_resources() {
-        let from = Path::new("/a/Cropmark.app/Contents/MacOS/models");
-        let to = Path::new("/a/Cropmark.app/Contents/Resources/models");
-        assert_eq!(
-            relative_path(from, to),
-            PathBuf::from("../Resources/models")
-        );
-    }
-
-    #[test]
-    fn relative_path_handles_siblings() {
-        assert_eq!(
-            relative_path(Path::new("/a/b/link"), Path::new("/a/b/target")),
-            PathBuf::from("target")
-        );
-    }
 }

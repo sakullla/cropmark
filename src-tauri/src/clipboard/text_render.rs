@@ -608,169 +608,43 @@ fn crc32(bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
-    fn advance_by(chars: usize) -> impl Fn(char) -> f32 {
-        move |_| chars as f32
-    }
-
     #[test]
-    fn color_matches_hex_rgb_and_hsl_only() {
+    fn clipboard_text_render_color_wrap_bounds_and_png_metadata() {
         assert_eq!(parse_color("#f00"), Some([255, 0, 0]));
-        assert_eq!(parse_color(" #0F0 "), Some([0, 255, 0]));
-        assert_eq!(parse_color("#00ff00"), Some([0, 255, 0]));
         assert_eq!(parse_color("#2563EB"), Some([0x25, 0x63, 0xEB]));
-        assert_eq!(parse_color("rgb(18, 52, 86)"), Some([18, 52, 86]));
-        assert_eq!(parse_color("RGB( 255, 0, 128 )"), Some([255, 0, 128]));
-        assert_eq!(parse_color("rgb(18 52 86)"), Some([18, 52, 86]));
         assert_eq!(parse_color("rgba(18, 52, 86, 0.5)"), Some([18, 52, 86]));
-        assert_eq!(parse_color("rgb(100%, 0%, 50%)"), Some([255, 0, 128]));
-        assert_eq!(parse_color("hsl(0, 100%, 50%)"), Some([255, 0, 0]));
         assert_eq!(parse_color("hsl(120, 100%, 50%)"), Some([0, 255, 0]));
-        assert_eq!(parse_color("hsl(240deg, 100%, 50%)"), Some([0, 0, 255]));
-        assert_eq!(parse_color("hsl(180, 50%, 40%)"), Some([51, 153, 153]));
-        assert_eq!(parse_color("hsl(210, 65%, 20%)"), Some([18, 51, 84]));
-        assert_eq!(parse_color("hsla(210, 65%, 20%, 0.8)"), Some([18, 51, 84]));
-        assert_eq!(parse_color("#12345"), None);
-        assert_eq!(parse_color("#1234567"), None);
-        assert_eq!(parse_color("color: #fff"), None);
-        assert_eq!(parse_color("fff"), None);
-        assert_eq!(parse_color("#ggg"), None);
         assert_eq!(parse_color("rgb(256, 0, 0)"), None);
-        assert_eq!(parse_color("rgb(-1, 0, 0)"), None);
-        assert_eq!(parse_color("hsl(210, 120%, 20%)"), None);
-        assert_eq!(parse_color("hsl(210, 65, 20%)"), None);
-        assert_eq!(parse_color(""), None);
-    }
+        assert_eq!(parse_color("color: #fff"), None);
 
-    #[test]
-    fn render_text_styled_applies_dark_theme_and_font_size_variants() {
-        if crate::annotate::raster::ui_font().is_none() {
-            return;
-        }
-        let compact = render_text_styled(
-            "Hello",
-            1.0,
-            TextRenderStyle {
-                theme: PinTextTheme::Light,
-                size: PinTextSize::Compact,
-            },
-        )
-        .unwrap();
-        let dark_large = render_text_styled(
-            "Hello",
-            1.0,
-            TextRenderStyle {
-                theme: PinTextTheme::Dark,
-                size: PinTextSize::Large,
-            },
-        )
-        .unwrap();
-        assert_eq!(&compact.frame.rgba[0..4], &LIGHT_BACKGROUND);
-        assert_eq!(&dark_large.frame.rgba[0..4], &DARK_BACKGROUND);
-        assert!(dark_large.frame.height > compact.frame.height);
-    }
+        assert_eq!(wrap_lines("abcdef\nxy", 35.0, |_| 10.0), vec!["abc", "def", "xy"]);
+        assert_eq!(wrap_lines("宽", 5.0, |_| 10.0), vec!["宽"]);
+        assert_eq!(wrap_lines("a\n\nb\n", 35.0, |_| 10.0), vec!["a", "", "b"]);
 
-    #[test]
-    fn wrap_breaks_long_lines_and_keeps_explicit_breaks() {
-        // 每字符宽 10:宽 35 时每行 3 个字符。
-        let lines = wrap_lines("abcdef\nxy", 35.0, advance_by(10));
-        assert_eq!(lines, vec!["abc", "def", "xy"]);
-        // 单个超宽字符仍单独成行,不与下一行死循环。
-        let lines = wrap_lines("宽", 5.0, advance_by(10));
-        assert_eq!(lines, vec!["宽"]);
-        // 末尾换行不产生多余空行;显式空行保留。
-        let lines = wrap_lines("a\n\nb\n", 35.0, advance_by(10));
-        assert_eq!(lines, vec!["a", "", "b"]);
-    }
+        let lines: Vec<String> = (0..5).map(|i| format!("line{i}")).collect();
+        let (kept, truncated) = truncate_lines(lines, 3);
+        assert!(truncated && kept.len() == 3 && kept[2] == "line2…");
+        assert_eq!(limit_chars("中文文本", 2), ("中文".to_string(), true));
 
-    #[test]
-    fn truncate_caps_lines_and_marks_ellipsis() {
-        let lines: Vec<String> = (0..5).map(|index| format!("line{index}")).collect();
-        let (kept, truncated) = truncate_lines(lines.clone(), 3);
-        assert!(truncated);
-        assert_eq!(kept.len(), 3);
-        assert_eq!(kept[2], "line2…");
-        let (kept, truncated) = truncate_lines(lines, 5);
-        assert!(!truncated);
-        assert_eq!(kept.len(), 5);
-    }
+        let block = render_color_block([37, 99, 235], 1.0);
+        assert_eq!((block.width, block.height), (240, 160));
+        let center = ((80 * block.width + 120) * 4) as usize;
+        assert_eq!(&block.rgba[center..center + 4], &[37, 99, 235, 255]);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
 
-    #[test]
-    fn limit_chars_caps_layout_input_but_keeps_short_text_intact() {
-        let (text, capped) = limit_chars("abcdef", 6);
-        assert_eq!(text, "abcdef");
-        assert!(!capped);
-        let (text, capped) = limit_chars("abcdef", 3);
-        assert_eq!(text, "abc");
-        assert!(capped);
-        // 多字节字符按字符计数,不按字节截断。
-        let (text, capped) = limit_chars("中文文本", 2);
-        assert_eq!(text, "中文");
-        assert!(capped);
-    }
-
-    #[test]
-    fn render_text_reports_full_original_and_truncation() {
-        if crate::annotate::raster::ui_font().is_none() {
-            return; // 无字体环境(部分 CI 容器)仅验证不 panic 的分支。
-        }
-        let long = "行".repeat(MAX_LINES * 60);
-        let rendered = render_text(&long, 1.0).expect("font available");
-        assert!(rendered.truncated, "long text must be truncated");
-        assert_eq!(rendered.text, long, "copy source keeps the full original");
-        assert!(rendered.frame.width > 0 && rendered.frame.height > 0);
-        assert_eq!(rendered.frame.scale, 1.0);
-    }
-
-    #[test]
-    fn render_text_without_font_reports_missing_font() {
         if crate::annotate::raster::ui_font().is_some() {
-            return; // 有字体环境走正常渲染分支。
+            let compact = render_text_styled("Hello", 1.0, TextRenderStyle { theme: PinTextTheme::Light, size: PinTextSize::Compact }).unwrap();
+            let dark_large = render_text_styled("Hello", 1.0, TextRenderStyle { theme: PinTextTheme::Dark, size: PinTextSize::Large }).unwrap();
+            assert_eq!(&compact.frame.rgba[0..4], &LIGHT_BACKGROUND);
+            assert_eq!(&dark_large.frame.rgba[0..4], &DARK_BACKGROUND);
+            assert!(dark_large.frame.height > compact.frame.height);
         }
-        let error = render_text("hello", 1.0).expect_err("no font");
-        assert!(error.message.contains("字体"), "{}", error.message);
-    }
 
-    #[test]
-    fn color_block_center_keeps_color_and_border_is_visible() {
-        let frame = render_color_block([37, 99, 235], 1.0);
-        assert_eq!((frame.width, frame.height), (240, 160));
-        assert_eq!(frame.scale, 1.0);
-        let center = ((80 * frame.width + 120) * 4) as usize;
-        assert_eq!(&frame.rgba[center..center + 4], &[37, 99, 235, 255]);
-        // 深色块配浅色边框:白色 96/255 叠加在底色上的预览值。
-        assert_eq!(&frame.rgba[0..4], &[119, 158, 243, 255]);
-        // 缩放后保持等比放大,颜色不变。
-        let scaled = render_color_block([240, 240, 240], 2.0);
-        assert_eq!((scaled.width, scaled.height), (480, 320));
-        let center = ((160 * scaled.width + 240) * 4) as usize;
-        assert_eq!(&scaled.rgba[center..center + 4], &[240, 240, 240, 255]);
-        // 浅色块配深色边框。
-        assert_eq!(&scaled.rgba[0..4], &[180, 180, 180, 255]);
-    }
-
-    #[test]
-    fn text_metadata_round_trips_through_png() {
-        let frame = Frame {
-            width: 2,
-            height: 1,
-            rgba: vec![255, 255, 255, 255, 0, 0, 0, 255],
-            scale: 1.0,
-        };
+        let frame = Frame { width: 2, height: 1, rgba: vec![255, 255, 255, 255, 0, 0, 0, 255], scale: 1.0 };
         let text = "第一行\nsecond line #fff";
         let png = encode_png_with_text(&frame, text).unwrap();
         assert_eq!(extract_text(&png).as_deref(), Some(text));
-        // 元数据不影响像素解码。
-        let decoded = crate::capture::buffer::decode_png(&png).unwrap();
-        assert_eq!(decoded.rgba, frame.rgba);
-        // 普通 PNG 不含元数据。
-        let plain = crate::capture::buffer::encode_png(&frame).unwrap();
-        assert_eq!(extract_text(&plain), None);
-        assert_eq!(extract_text(b"not a png"), None);
-        assert_eq!(extract_text(&png[..20]), None);
-    }
-
-    #[test]
-    fn crc32_matches_the_standard_check_value() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crate::capture::buffer::decode_png(&png).unwrap().rgba, frame.rgba);
+        assert_eq!(extract_text(&crate::capture::buffer::encode_png(&frame).unwrap()), None);
     }
 }

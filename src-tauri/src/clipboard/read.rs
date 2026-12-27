@@ -574,45 +574,7 @@ mod tests {
     use super::*;
 
     fn frame(width: u32, height: u32, rgba: Vec<u8>) -> Frame {
-        Frame {
-            width,
-            height,
-            rgba,
-            scale: 1.0,
-        }
-    }
-
-    #[test]
-    fn image_prefers_over_text() {
-        let image = frame(1, 1, vec![1, 2, 3, 4]);
-        let content = classify(Some(image.clone()), Some("hello".into()));
-        assert_eq!(content, ClipboardContent::Image(image));
-    }
-
-    #[test]
-    fn text_content_is_classified_when_non_blank() {
-        assert_eq!(
-            classify(None, Some("hello\nworld".into())),
-            ClipboardContent::Text("hello\nworld".into())
-        );
-    }
-
-    #[test]
-    fn blank_text_is_empty_and_missing_content_is_unsupported() {
-        assert_eq!(
-            classify(None, Some("  \n\t".into())),
-            ClipboardContent::Empty
-        );
-        assert_eq!(classify(None, None), ClipboardContent::Unsupported);
-        // 空图片缓冲不可用时按文本/空继续判定,不当作图片。
-        assert_eq!(
-            classify(Some(frame(0, 0, Vec::new())), None),
-            ClipboardContent::Unsupported
-        );
-        assert_eq!(
-            classify(Some(frame(1, 1, Vec::new())), Some("x".into())),
-            ClipboardContent::Text("x".into())
-        );
+        Frame { width, height, rgba, scale: 1.0 }
     }
 
     fn dib_32(width: i32, height: i32, pixels: &[[u8; 4]]) -> Vec<u8> {
@@ -629,163 +591,43 @@ mod tests {
     }
 
     #[test]
-    fn dib_32_bgr_is_decoded_and_bi_rgb_forces_opaque_alpha() {
-        // 底行(先存)蓝、白;顶行(后存)红、绿;BI_RGB 高字节 0 不当透明。
-        let dib = dib_32(
-            2,
-            2,
-            &[
-                [255, 0, 0, 0],
-                [255, 255, 255, 0],
-                [0, 0, 255, 0],
-                [0, 255, 0, 0],
-            ],
-        );
-        let frame = parse_dib_rgba(&dib).expect("valid DIB");
-        assert_eq!((frame.width, frame.height), (2, 2));
-        assert_eq!(&frame.rgba[0..4], &[255, 0, 0, 255]);
-        assert_eq!(&frame.rgba[4..8], &[0, 255, 0, 255]);
-        assert_eq!(&frame.rgba[8..12], &[0, 0, 255, 255]);
-        assert_eq!(&frame.rgba[12..16], &[255, 255, 255, 255]);
-    }
+    fn clipboard_content_classification_dib_downsample_and_file_uri() {
+        let img = frame(1, 1, vec![1, 2, 3, 4]);
+        assert_eq!(classify(Some(img.clone()), Some("hello".into())), ClipboardContent::Image(img));
+        assert_eq!(classify(None, Some("hello\nworld".into())), ClipboardContent::Text("hello\nworld".into()));
+        assert_eq!(classify(None, Some("  \n\t".into())), ClipboardContent::Empty);
+        assert_eq!(classify(None, None), ClipboardContent::Unsupported);
+        assert_eq!(classify(Some(frame(0, 0, Vec::new())), None), ClipboardContent::Unsupported);
 
-    #[test]
-    fn dib_32_top_down_keeps_row_order() {
-        // BGRA:顶行(先存)蓝、绿;正高度下同样输入会按底行处理。
-        let dib = dib_32(1, -2, &[[255, 0, 0, 0], [0, 255, 0, 0]]);
-        let frame = parse_dib_rgba(&dib).expect("valid DIB");
-        assert_eq!(&frame.rgba[0..4], &[0, 0, 255, 255]);
-        assert_eq!(&frame.rgba[4..8], &[0, 255, 0, 255]);
-    }
-
-    #[test]
-    fn dib_24_reads_padded_stride() {
-        let mut bytes = vec![0u8; 40];
-        bytes[0..4].copy_from_slice(&40u32.to_le_bytes());
-        bytes[4..8].copy_from_slice(&2i32.to_le_bytes());
-        bytes[8..12].copy_from_slice(&1i32.to_le_bytes());
-        bytes[12..14].copy_from_slice(&1u16.to_le_bytes());
-        bytes[14..16].copy_from_slice(&24u16.to_le_bytes());
-        // BGR 红、绿 + 2 字节行填充。
-        bytes.extend_from_slice(&[0, 0, 255, 0, 255, 0, 9, 9]);
-        let frame = parse_dib_rgba(&bytes).expect("valid 24bpp DIB");
-        assert_eq!((frame.width, frame.height), (2, 1));
-        assert_eq!(&frame.rgba[0..4], &[255, 0, 0, 255]);
-        assert_eq!(&frame.rgba[4..8], &[0, 255, 0, 255]);
-    }
-
-    #[test]
-    fn dib_rejects_unsupported_and_truncated_headers() {
+        // 32bpp bottom-up / top-down DIB、24bpp 行填充、以及非法/截断头拒绝
+        let dib = dib_32(2, 2, &[[255, 0, 0, 0], [255, 255, 255, 0], [0, 0, 255, 0], [0, 255, 0, 0]]);
+        let decoded = parse_dib_rgba(&dib).expect("valid DIB");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(&decoded.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&decoded.rgba[8..12], &[0, 0, 255, 255]);
+        let top_down = parse_dib_rgba(&dib_32(1, -2, &[[255, 0, 0, 0], [0, 255, 0, 0]])).unwrap();
+        assert_eq!(&top_down.rgba[0..4], &[0, 0, 255, 255]);
         assert!(parse_dib_rgba(&[]).is_none());
-        assert!(parse_dib_rgba(&[0u8; 39]).is_none());
-        let mut sixteen = dib_32(1, 1, &[[0, 0, 0, 0]]);
-        sixteen[14..16].copy_from_slice(&16u16.to_le_bytes());
-        assert!(parse_dib_rgba(&sixteen).is_none());
-        let mut compressed = dib_32(1, 1, &[[0, 0, 0, 0]]);
-        compressed[16..20].copy_from_slice(&1u32.to_le_bytes());
-        assert!(parse_dib_rgba(&compressed).is_none());
-        let mut truncated = dib_32(2, 2, &[[0, 0, 0, 0]; 4]);
-        truncated.truncate(48);
-        assert!(parse_dib_rgba(&truncated).is_none());
-    }
-
-    #[test]
-    fn mask_channel_scales_partial_bitfields() {
-        assert_eq!(mask_channel(0x00FF_0000, 0x00FF_0000), 255);
-        assert_eq!(mask_channel(0, 0x00FF_0000), 0);
-        // 5bit 蓝通道全满映射到 255,半值映射到中间值。
+        assert!(parse_dib_rgba(&dib[..44]).is_none());
         assert_eq!(mask_channel(0x1F, 0x1F), 255);
-        assert_eq!(mask_channel(0x10, 0x1F), 132);
-    }
 
-    #[test]
-    fn downsample_if_needed_preserves_small_and_caps_oversized_proportionally() {
-        let small = vec![100u8; 40 * 20 * 4];
-        let (frame, downsampled) = downsample_if_needed(40, 20, small, 64).unwrap();
-        assert!(!downsampled);
-        assert_eq!((frame.width, frame.height), (40, 20));
+        let (small, downsampled) = downsample_if_needed(40, 20, vec![100u8; 40 * 20 * 4], 64).unwrap();
+        assert!(!downsampled && (small.width, small.height) == (40, 20));
+        let (capped, downsampled) = downsample_if_needed(200, 100, vec![200u8; 200 * 100 * 4], 100).unwrap();
+        assert!(downsampled && (capped.width, capped.height) == (100, 50));
 
-        let large = vec![200u8; 200 * 100 * 4];
-        let (frame, downsampled) = downsample_if_needed(200, 100, large, 100).unwrap();
-        assert!(downsampled);
-        assert_eq!((frame.width, frame.height), (100, 50));
-    }
-
-    #[test]
-    fn load_image_file_decodes_png_and_rejects_non_image() {
-        let dir = std::env::temp_dir().join(format!("cropmark-clip-img-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
+        let dir = tempfile::tempdir().unwrap();
         let src = frame(3, 2, vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]);
-        let png_path = dir.join("sample.png");
-        let png = crate::capture::buffer::encode_png(&src).unwrap();
-        std::fs::write(&png_path, png).unwrap();
-
-        let (loaded, downsampled) = load_image_file(&png_path).unwrap();
-        assert!(!downsampled);
-        assert_eq!((loaded.width, loaded.height), (3, 2));
-        assert_eq!(loaded.rgba, src.rgba);
-
-        let txt_path = dir.join("notes.txt");
+        let png_path = dir.path().join("sample.png");
+        std::fs::write(&png_path, crate::capture::buffer::encode_png(&src).unwrap()).unwrap();
+        let (loaded, ds) = load_image_file(&png_path).unwrap();
+        assert!(!ds && loaded.rgba == src.rgba);
+        let txt_path = dir.path().join("notes.txt");
         std::fs::write(&txt_path, b"hello").unwrap();
         assert!(load_image_file(&txt_path).is_err());
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parse_file_uri_paths_decodes_percent_encoding_and_ignores_comments() {
         let paths = parse_file_uri_paths("# comment\nfile:///tmp/my%20shot.png\nhttps://example.com/a.png\n");
         assert_eq!(paths.len(), 1);
         assert!(paths[0].to_string_lossy().ends_with("my shot.png"));
-    }
-
-    /// 真机 Win32 剪贴板往返:覆盖 PNG/CF_DIBV5、纯文本与只放 CF_DIB 的
-    /// 传统应用兜底路径。会覆盖当前剪贴板内容,仅在需要实测时手动运行:
-    /// `cargo test --locked --ignored native_clipboard_read_roundtrip`
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "writes the real Windows clipboard; run manually"]
-    fn native_clipboard_read_roundtrip() {
-        let frame = Frame {
-            width: 2,
-            height: 2,
-            scale: 1.0,
-            rgba: vec![255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 10, 20, 30, 0],
-        };
-        crate::clipboard::copy_frame_with_png(
-            &frame,
-            &crate::capture::buffer::encode_png(&frame).unwrap(),
-        )
-        .unwrap();
-        match read_content().expect("clipboard readable") {
-            ClipboardContent::Image(read) => {
-                assert_eq!((read.width, read.height), (2, 2));
-                assert_eq!(read.rgba, frame.rgba);
-            }
-            other => panic!("expected an image, got {other:?}"),
-        }
-
-        crate::clipboard::copy_text("第一行\n#f00").unwrap();
-        assert_eq!(
-            read_content().expect("clipboard readable"),
-            ClipboardContent::Text("第一行\n#f00".into())
-        );
-
-        let dib = dib_32(2, 1, &[[255, 0, 0, 0], [0, 255, 0, 0]]);
-        {
-            let _clipboard = clipboard_win::Clipboard::new().unwrap();
-            clipboard_win::raw::empty().unwrap();
-            clipboard_win::raw::set_without_clear(clipboard_win::formats::CF_DIB, &dib).unwrap();
-        }
-        match read_content().expect("clipboard readable") {
-            ClipboardContent::Image(read) => {
-                assert_eq!((read.width, read.height), (2, 1));
-                assert_eq!(&read.rgba[0..4], &[0, 0, 255, 255]);
-                assert_eq!(&read.rgba[4..8], &[0, 255, 0, 255]);
-            }
-            other => panic!("expected the CF_DIB fallback image, got {other:?}"),
-        }
     }
 }

@@ -413,14 +413,19 @@ mod tests {
     use serde::Deserialize;
 
     #[test]
-    fn timestamps_are_rfc3339_utc() {
+    fn sign_manifest_url_timestamp_secret_key_and_minisign_verify() {
         assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(rfc3339_utc(1_735_689_600), "2025-01-01T00:00:00Z");
-    }
 
-    #[test]
-    fn manifest_matches_updater_expectations() {
+        let base = format!("{DEFAULT_BASE_URL}/v0.3.48");
+        assert!(is_allowed_download_url(&format!(
+            "{base}/Cropmark_0.3.48_amd64.AppImage"
+        )));
+        assert!(!is_allowed_download_url(
+            "file:///tmp/Cropmark_0.3.48_amd64.AppImage"
+        ));
+
         let mut platforms = BTreeMap::new();
         platforms.insert(
             "windows-x86_64",
@@ -436,7 +441,6 @@ mod tests {
             platforms,
         };
         let json = serde_json::to_string(&manifest).expect("json");
-        // 字段名与序列化结构必须与更新器 `Manifest` 的反序列化结构一致。
         #[derive(Deserialize)]
         struct ParsedManifest {
             version: String,
@@ -455,12 +459,8 @@ mod tests {
         assert_eq!(parsed.pub_date.as_deref(), Some("2023-11-14T22:13:20Z"));
         assert_eq!(parsed.platforms["windows-x86_64"].signature, "sig");
         assert!(parsed.platforms["windows-x86_64"].url.ends_with(".exe"));
-    }
 
-    #[test]
-    fn verifies_minisign_cli_signature_fixture() {
-        // 固定夹具：minisign CLI（Ed25519、预哈希）对固定文本的签名。
-        // 验证签名工具与更新器使用的 minisign-verify 格式兼容。
+        // 固定夹具验证 minisign CLI 与更新器 minisign-verify 格式兼容
         let dir = tempfile::tempdir().expect("temp dir");
         let payload = dir.path().join("payload.txt");
         std::fs::write(&payload, include_bytes!("fixtures/payload.txt")).expect("payload");
@@ -474,42 +474,22 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, signature.as_bytes());
         verify_file_with_key(&payload, signature, &key).expect("fixture signature verifies");
-
         std::fs::write(&payload, b"tampered payload\n").expect("tamper");
         assert!(
             verify_file_with_key(&payload, signature, &key).is_err(),
             "tampered payload must fail"
         );
-    }
 
-    #[test]
-    fn base_url_join_produces_allowed_url() {
-        let base = format!("{DEFAULT_BASE_URL}/v0.3.48");
-        let url = format!("{base}/Cropmark_0.3.48_amd64.AppImage");
-        assert!(is_allowed_download_url(&url));
-        let local = "file:///tmp/Cropmark_0.3.48_amd64.AppImage".to_string();
-        assert!(!is_allowed_download_url(&local));
-    }
-
-    #[test]
-    fn secret_key_rejects_missing_input() {
-        // 不影响并行测试：显式传入不存在的文件即可覆盖错误分支。
-        let error = SecretKey::resolve(Some(Path::new("/definitely/missing.key")))
+        let missing_err = SecretKey::resolve(Some(Path::new("/definitely/missing.key")))
             .err()
             .expect("missing key");
-        assert!(error.contains("密钥文件不存在"), "{error}");
-    }
-
-    #[test]
-    fn secret_key_accepts_plain_text_file() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("minisign.key");
+        assert!(missing_err.contains("密钥文件不存在"), "{missing_err}");
+        let key_path = dir.path().join("minisign.key");
         std::fs::write(
-            &path,
+            &key_path,
             "untrusted comment: minisign encrypted secret key\nRWQ=\n",
         )
         .expect("write key");
-        let key = SecretKey::resolve(Some(&path)).expect("key");
-        assert_eq!(key.path, path);
+        assert_eq!(SecretKey::resolve(Some(&key_path)).expect("key").path, key_path);
     }
 }

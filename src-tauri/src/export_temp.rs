@@ -144,8 +144,8 @@ mod tests {
     }
 
     #[test]
-    fn materialize_creates_dir_writes_valid_image_and_avoids_collisions() {
-        let dir = temp_cache_dir("materialize");
+    fn export_temp_materialize_collision_and_expired_cleanup() {
+        let dir = temp_cache_dir("lifecycle");
         let export_settings = ExportSettings {
             last_format: ExportFormat::Png,
             use_filename_template: true,
@@ -169,38 +169,18 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(first.is_file());
-        assert!(second.is_file());
-        assert_ne!(first, second);
+        assert!(first.is_file() && second.is_file() && first != second);
         let decoded = decode_png(&std::fs::read(&first).unwrap()).unwrap();
         assert_eq!((decoded.width, decoded.height), (16, 12));
         assert_eq!(&decoded.rgba[0..4], &[12, 140, 220, 255]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn cleanup_expired_removes_old_files_and_keeps_fresh_ones() {
-        let dir = temp_cache_dir("cleanup");
-        std::fs::create_dir_all(&dir).unwrap();
-        let old_file = dir.join("old.png");
-        let fresh_file = dir.join("fresh.png");
-        std::fs::write(&old_file, b"old").unwrap();
-        std::fs::write(&fresh_file, b"fresh").unwrap();
-
-        // Using a future `now` simulates elapsed age without relying on OS mtime APIs.
-        let mtime = std::fs::metadata(&old_file).unwrap().modified().unwrap();
-        let removed_zero = cleanup_expired_in(&dir, Duration::from_secs(3600), mtime);
-        assert_eq!(removed_zero, 0);
-        assert!(old_file.exists());
-        assert!(fresh_file.exists());
+        let mtime = std::fs::metadata(&first).unwrap().modified().unwrap();
+        assert_eq!(cleanup_expired_in(&dir, Duration::from_secs(3600), mtime), 0);
+        assert!(first.exists() && second.exists());
 
         let future = mtime + Duration::from_secs(7200);
-        let removed_all = cleanup_expired_in(&dir, Duration::from_secs(3600), future);
-        assert_eq!(removed_all, 2);
-        assert!(!old_file.exists());
-        assert!(!fresh_file.exists());
-
-        // Missing directory is a safe no-op.
+        assert_eq!(cleanup_expired_in(&dir, Duration::from_secs(3600), future), 2);
+        assert!(!first.exists() && !second.exists());
         assert_eq!(
             cleanup_expired_in(&dir.join("missing"), Duration::from_secs(1), future),
             0

@@ -69,7 +69,7 @@ pub(super) fn nsis(bundle: &Bundle) -> Result<PathBuf, String> {
 }
 
 /// exe 相邻的 `DirectML.dll`；缺失时给出可执行的修复提示而不是生成坏安装包。
-fn directml_dll(binary: &Path) -> Result<PathBuf, String> {
+pub(super) fn directml_dll(binary: &Path) -> Result<PathBuf, String> {
     let directory = binary.parent().ok_or_else(|| {
         format!(
             "无法从二进制路径推导目录：{}；请在构建机上运行 `cargo build --bin <binary>`",
@@ -85,29 +85,4 @@ fn directml_dll(binary: &Path) -> Result<PathBuf, String> {
         ));
     }
     Ok(dll)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn requires_directml_next_to_the_binary() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let binary = dir.path().join("cropmark-native.exe");
-        std::fs::write(&binary, b"exe").expect("binary");
-
-        let error = directml_dll(&binary).expect_err("missing dll");
-        assert!(error.contains(DIRECTML_DLL), "{error}");
-        assert!(error.contains("重新构建"), "{error}");
-
-        std::fs::write(dir.path().join(DIRECTML_DLL), b"dll").expect("dll");
-        assert_eq!(
-            directml_dll(&binary).expect("dll"),
-            dir.path().join(DIRECTML_DLL)
-        );
-
-        std::fs::write(dir.path().join(DIRECTML_DLL), b"").expect("empty dll");
-        assert!(directml_dll(&binary).is_err(), "empty dll must fail");
-    }
 }

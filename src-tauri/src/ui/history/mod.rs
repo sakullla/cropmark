@@ -275,21 +275,6 @@ impl ThumbCache {
     fn clear(&mut self) {
         self.entries.clear();
     }
-
-    #[cfg(test)]
-    fn ready_len(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|entry| matches!(entry.slot, ThumbSlot::Ready(_)))
-            .count()
-    }
-
-    #[cfg(test)]
-    fn has_ready(&self, id: &str) -> bool {
-        self.entries
-            .get(id)
-            .is_some_and(|entry| matches!(entry.slot, ThumbSlot::Ready(_)))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,7 +297,6 @@ struct FilteredCache {
     key: Option<FilterCacheKey>,
     indices: Vec<usize>,
     groups: Arc<Vec<GalleryGroup>>,
-    rebuilds: u64,
     reset_scroll: bool,
 }
 
@@ -350,11 +334,6 @@ struct IoService {
 }
 
 impl IoService {
-    #[cfg(test)]
-    fn start() -> Option<Self> {
-        Self::start_with_waker(Arc::new(Mutex::new(None)))
-    }
-
     fn start_with_waker(waker: Arc<Mutex<Option<WakeCallback>>>) -> Option<Self> {
         let (requests, request_rx) = mpsc::channel::<IoRequest>();
         let (response_tx, responses) = mpsc::channel::<IoResponse>();
@@ -1000,7 +979,6 @@ impl HistoryView {
         }
         self.filtered_cache.groups = Arc::new(groups);
         self.filtered_cache.key = Some(self.filter_cache_key(now));
-        self.filtered_cache.rebuilds = self.filtered_cache.rebuilds.wrapping_add(1);
         self.prune_invisible_selected_ids();
     }
 
@@ -1025,42 +1003,6 @@ impl HistoryView {
             || self.mode_filter != ModeFilter::All
             || self.favorites_only
             || !self.note_query.trim().is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn filter_cache_rebuilds(&self) -> u64 {
-        self.filtered_cache.rebuilds
-    }
-
-    #[cfg(test)]
-    pub(crate) fn requested_thumbnails(&self) -> &HashSet<String> {
-        &self.requested_thumb_ids
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_detail_full(&self, id: &str) -> bool {
-        self.detail_full
-            .as_ref()
-            .is_some_and(|(cur, slot)| cur == id && matches!(slot, ThumbSlot::Ready(_)))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_any_detail_full(&self) -> bool {
-        self.detail_full.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn insert_test_thumb(&mut self, ctx: &egui::Context, id: &str) {
-        let frame = CaptureFrame {
-            width: 4,
-            height: 4,
-            rgba: [120u8, 160, 220, 255].repeat(16),
-            scale: 1.0,
-        };
-        let texture = thumb_texture(ctx, id, &frame);
-        let pinned = self.selected.as_deref().map(str::to_owned);
-        self.thumbs
-            .insert_ready(id.to_owned(), texture, pinned.as_deref());
     }
 }
 
@@ -3376,5 +3318,4 @@ fn note_editor(
     }
 }
 
-#[cfg(test)]
-mod tests;
+

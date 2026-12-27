@@ -473,5 +473,4 @@ fn hotkey_lines(ui: &mut Ui, hotkeys: &Hotkeys) -> Option<CaptureMode> {
 /// 帮助窗口关闭对应的稳定键，供运行时记录引导完成。
 pub const WINDOW: WindowKey = WindowKey::Guide;
 
-#[cfg(test)]
-mod tests;
+

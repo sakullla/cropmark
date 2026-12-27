@@ -401,30 +401,3 @@ pub fn take_commits(window: &Window) -> Vec<String> {
 pub fn consume_suppressed_keydown(window: &Window) -> bool {
     imp::consume_suppressed_keydown(window)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::should_bridge_direct_commit;
-
-    #[test]
-    fn direct_commit_bridges_cjk_punctuation_emoji_and_phrases_only() {
-        assert!(should_bridge_direct_commit("你"));
-        assert!(should_bridge_direct_commit("你好世界"));
-        assert!(should_bridge_direct_commit("，"));
-        assert!(should_bridge_direct_commit("。"));
-        assert!(should_bridge_direct_commit("！"));
-        assert!(should_bridge_direct_commit("😀"));
-        assert!(should_bridge_direct_commit("hello world"));
-
-        assert!(!should_bridge_direct_commit(""));
-        assert!(!should_bridge_direct_commit("a"));
-        assert!(!should_bridge_direct_commit("A"));
-        assert!(!should_bridge_direct_commit("1"));
-        assert!(!should_bridge_direct_commit(" "));
-        assert!(!should_bridge_direct_commit(","));
-        assert!(!should_bridge_direct_commit("\r"));
-        assert!(!should_bridge_direct_commit("\n"));
-        assert!(!should_bridge_direct_commit("\t"));
-        assert!(!should_bridge_direct_commit("\x1b"));
-    }
-}

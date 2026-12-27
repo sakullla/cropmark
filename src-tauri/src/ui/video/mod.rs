@@ -144,8 +144,6 @@ struct Mp4Source {
     next: usize,
     /// 解码器输出可能滞后于输入样本；顺序播放时保留最近解出的画面。
     last: Option<Frame>,
-    /// 最近一次解码重建的起始关键帧序号（用于单测验证 IDR 快速寻址，不从第 0 帧重解）。
-    last_reset_frame: usize,
 }
 
 impl VideoClip {
@@ -213,24 +211,6 @@ impl VideoClip {
         let count = self.frame_count() as u64;
         let per = (self.duration_ms / count.max(1)).max(1);
         ((position_ms / per) as usize).min(self.frame_count() - 1)
-    }
-
-    /// MP4 同步关键帧索引列表（非 MP4 返回空切片；用于单测与诊断）。
-    #[cfg(test)]
-    pub(crate) fn mp4_sync_frames(&self) -> &[usize] {
-        match &self.source {
-            Source::Mp4(mp4) => &mp4.sync_frames,
-            _ => &[],
-        }
-    }
-
-    /// MP4 最近一次寻址重置的起始帧序号（用于验证倒拖从最近 IDR 而不是 0 起解）。
-    #[cfg(test)]
-    pub(crate) fn mp4_last_reset_frame(&self) -> Option<usize> {
-        match &self.source {
-            Source::Mp4(mp4) => Some(mp4.last_reset_frame),
-            _ => None,
-        }
     }
 
     /// 解码第 `index` 帧。顺序播放只前进；回退/跳转对 MP4 按最近 IDR 关键帧快速定位。
@@ -405,7 +385,6 @@ impl VideoClip {
             decoder: None,
             next: 0,
             last: None,
-            last_reset_frame: 0,
         };
         let mut clip = Self {
             format: VideoFormat::Mp4,
@@ -779,7 +758,6 @@ impl Mp4Source {
         self.decoder = Some(openh264::decoder::Decoder::new().map_err(VideoError::decode)?);
         self.next = keyframe;
         self.last = None;
-        self.last_reset_frame = keyframe;
         Ok(())
     }
 
@@ -937,8 +915,6 @@ struct DecodedFrame {
     request_id: u64,
     index: usize,
     result: Result<Frame, VideoError>,
-    #[cfg(test)]
-    thread_id: std::thread::ThreadId,
 }
 
 /// 后台解码线程：最新请求覆盖旧请求，避免快速拖动进度条时积压解码队列；
@@ -982,8 +958,6 @@ impl AsyncVideoDecoder {
                     request_id,
                     index,
                     result,
-                    #[cfg(test)]
-                    thread_id: std::thread::current().id(),
                 };
                 if sender.send(message).is_err() {
                     break;
@@ -1065,8 +1039,6 @@ pub struct VideoPlayback {
     last_update: Instant,
     /// 循环播放：录制预览反复在裁剪区间内播放直到保存/丢弃。
     looping: bool,
-    #[cfg(test)]
-    last_decode_thread: Option<std::thread::ThreadId>,
 }
 
 impl VideoPlayback {
@@ -1091,8 +1063,6 @@ impl VideoPlayback {
             error: None,
             last_update: Instant::now(),
             looping: true,
-            #[cfg(test)]
-            last_decode_thread: None,
         };
         if !has_first {
             playback.request_frame(0);
@@ -1127,8 +1097,6 @@ impl VideoPlayback {
             error: None,
             last_update: Instant::now(),
             looping: true,
-            #[cfg(test)]
-            last_decode_thread: None,
         };
         if !has_first {
             playback.request_frame(0);
@@ -1274,10 +1242,6 @@ impl VideoPlayback {
         if decoded.request_id != self.request_id {
             return false;
         }
-        #[cfg(test)]
-        {
-            self.last_decode_thread = Some(decoded.thread_id);
-        }
         match decoded.result {
             Ok(frame) => {
                 self.frame = Some(frame);
@@ -1383,8 +1347,6 @@ pub struct VideoView {
     quality: ExportQuality,
     source_quality: ExportQuality,
     dragging_trim: Option<TrimDragHandle>,
-    #[cfg(test)]
-    test_lang: Option<crate::i18n::Language>,
 }
 
 impl VideoView {
@@ -1403,21 +1365,10 @@ impl VideoView {
             quality: default_quality,
             source_quality: default_quality,
             dragging_trim: None,
-            #[cfg(test)]
-            test_lang: None,
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_test_language(&mut self, lang: crate::i18n::Language) {
-        self.test_lang = Some(lang);
-    }
-
     fn t(&self, key: &str) -> String {
-        #[cfg(test)]
-        if let Some(lang) = self.test_lang {
-            return crate::i18n::tr(lang, key);
-        }
         i18n::t(key)
     }
 

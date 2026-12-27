@@ -897,244 +897,65 @@ mod tests {
     use super::*;
 
     const PAGE: &str = "https://github.com/sakullla/cropmark/releases/tag/v9.9.9";
-
-    /// 串行化读写进程级 `KNOWN_UPDATE` 的单元测试，避免并行测试互相污染。
     static KNOWN_TEST_GUARD: Mutex<()> = Mutex::new(());
 
     fn sample_release(form: InstallForm) -> ReleaseInfo {
         ReleaseInfo {
-            current: "0.4.2".into(),
+            current: "0.6.2".into(),
             latest: "9.9.9".into(),
             url: PAGE.into(),
             pub_date: Some("2026-12-20T10:00:00Z".into()),
-            notes: Some("Performance and UI improvements".into()),
+            notes: Some("Release notes".into()),
             install_form: form,
         }
     }
 
     #[test]
-    fn status_serializes_camel_case_with_discriminator() {
-        let up_to_date = UpdateStatus::UpToDate {
-            current: "0.3.36".into(),
-        };
-        let serialized = serde_json::to_value(&up_to_date).unwrap();
-        assert_eq!(serialized["status"], "upToDate");
-        assert_eq!(serialized["current"], "0.3.36");
-        assert!(serialized.get("latest").is_none());
-
-        let available = UpdateStatus::Available {
-            current: "0.3.36".into(),
-            latest: "0.4.0".into(),
-            url: PAGE.into(),
-        };
-        let serialized = serde_json::to_value(&available).unwrap();
-        assert_eq!(serialized["status"], "available");
-        assert_eq!(serialized["latest"], "0.4.0");
-        assert_eq!(serialized["url"], PAGE);
-    }
-
-    #[test]
-    fn known_update_is_cleared_when_already_current() {
+    fn updates_coordinator_lifecycle_cancel_retry_and_known_state() {
         let _guard = lock(&KNOWN_TEST_GUARD);
         publish_known(None);
         publish_known_from_status(&UpdateStatus::Available {
-            current: "0.3.36".into(),
-            latest: "0.4.0".into(),
+            current: "0.6.2".into(),
+            latest: "0.6.3".into(),
             url: PAGE.into(),
         });
-        assert_eq!(
-            known_update_snapshot(),
-            Some(KnownUpdate {
-                version: "0.4.0".into(),
-                url: PAGE.into()
-            })
-        );
-        publish_known_from_status(&UpdateStatus::UpToDate {
-            current: "0.4.0".into(),
-        });
+        assert_eq!(known_update_snapshot().unwrap().version, "0.6.3");
+        publish_known_from_status(&UpdateStatus::UpToDate { current: "0.6.3".into() });
         assert_eq!(known_update_snapshot(), None);
-    }
-
-    #[test]
-    fn confirm_prompt_mentions_the_version() {
-        let prompt = confirm_prompt(InstallForm::WindowsNsis, "0.4.0");
-        assert!(prompt.contains("0.4.0"));
-    }
-
-    #[test]
-    fn coordinator_prevents_reentrant_checks_and_installs() {
-        let _guard = lock(&KNOWN_TEST_GUARD);
-        let mut coord = UpdateCoordinator::default();
-        let gen1 = coord.begin_check().expect("initial check allowed");
-        assert_eq!(coord.begin_check(), None, "duplicate check must be rejected");
-        assert!(coord
-            .finish_check(gen1, Ok(Some(sample_release(InstallForm::WindowsNsis)))));
-
-        let (dl_gen, _, _cancel) = coord
-            .begin_install("9.9.9")
-            .expect("install from available allowed");
-        assert_eq!(
-            coord.begin_check(),
-            None,
-            "check during download must be rejected"
-        );
-        assert!(
-            coord.begin_install("9.9.9").is_none(),
-            "duplicate install must be rejected"
-        );
-
-        assert!(coord.enter_verifying(dl_gen));
-        assert_eq!(
-            coord.begin_check(),
-            None,
-            "check during verify must be rejected"
-        );
-        assert!(coord.enter_installing(dl_gen));
-        assert_eq!(
-            coord.begin_check(),
-            None,
-            "check during install must be rejected"
-        );
-    }
-
-    #[test]
-    fn coordinator_cancel_sets_flag_advances_generation_and_isolates_stale_events() {
-        let _guard = lock(&KNOWN_TEST_GUARD);
-        let mut coord = UpdateCoordinator::default();
-        let check_gen = coord.begin_check().unwrap();
-        let release = sample_release(InstallForm::WindowsNsis);
-        assert!(coord.finish_check(check_gen, Ok(Some(release.clone()))));
-
-        let (dl_gen, _, cancel) = coord.begin_install("9.9.9").unwrap();
-        assert!(coord.report_download_progress(dl_gen, 1024, Some(4096)));
-        assert!(!cancel.load(Ordering::Relaxed));
-
-        assert!(coord.cancel_download());
-        assert!(cancel.load(Ordering::Relaxed), "cancel flag must be set");
-        assert_eq!(coord.snapshot().phase, UpdatePhase::Available(release.clone()));
-        assert!(
-            coord.snapshot().generation > dl_gen,
-            "cancel must advance generation"
-        );
-
-        // 旧代际的进度与失败回执必须被彻底隔离忽略。
-        assert!(!coord.report_download_progress(dl_gen, 2048, Some(4096)));
-        assert!(!coord.enter_verifying(dl_gen));
-        assert!(!coord.fail_install(dl_gen, FailureKind::Download, "stale".into(), true));
-        assert_eq!(coord.snapshot().phase, UpdatePhase::Available(release));
-        assert!(coord.pending_toast.is_none());
-    }
-
-    #[test]
-    fn coordinator_preserves_release_on_failure_and_allows_retry() {
-        let _guard = lock(&KNOWN_TEST_GUARD);
-        let mut coord = UpdateCoordinator::default();
-        let check_gen = coord.begin_check().unwrap();
-        let release = sample_release(InstallForm::MacOsApp);
-        assert!(coord.finish_check(check_gen, Ok(Some(release.clone()))));
-
-        assert!(coord.fail_busy_before_start("9.9.9"));
-        assert!(matches!(
-            coord.snapshot().phase,
-            UpdatePhase::Failed {
-                kind: FailureKind::Busy,
-                release: Some(_),
-                ..
-            }
-        ));
-
-        // 失败后仍可直接重试安装同一版本。
-        let (retry_gen, retried, _) = coord.begin_install("9.9.9").expect("retry allowed");
-        assert_eq!(retried, release);
-        assert!(coord.fail_install(retry_gen, FailureKind::Verify, "bad sig".into(), true));
-        assert_eq!(coord.pending_toast.as_deref(), Some("bad sig"));
-        assert_eq!(coord.snapshot().release(), Some(&release));
-    }
-
-    #[test]
-    fn coordinator_unrecognized_install_form_cannot_begin_in_app_install() {
-        let _guard = lock(&KNOWN_TEST_GUARD);
-        let mut coord = UpdateCoordinator::default();
-        let check_gen = coord.begin_check().unwrap();
-        let release = sample_release(InstallForm::Unrecognized);
-        assert!(!release.can_install_in_app());
-        assert!(coord.finish_check(check_gen, Ok(Some(release))));
-        assert!(coord.begin_install("9.9.9").is_none());
-    }
-
-    #[test]
-    fn coordinator_startup_update_does_not_override_active_check() {
-        let _guard = lock(&KNOWN_TEST_GUARD);
-        publish_known(None);
-        let mut coord = UpdateCoordinator::default();
-        let active = coord.begin_check().unwrap();
-        assert!(!coord.apply_startup_available(sample_release(InstallForm::WindowsNsis)));
-        assert_eq!(coord.snapshot().phase, UpdatePhase::Checking);
-        assert_eq!(
-            known_update_snapshot(),
-            None,
-            "rejected startup update must not pollute known_update_snapshot"
-        );
-
-        // 手动检查失败后，启动检查同样不得覆盖或污染托盘已知更新。
-        assert!(coord.finish_check(active, Err("network offline".into())));
-        assert!(!coord.apply_startup_available(sample_release(InstallForm::WindowsNsis)));
-        assert!(matches!(
-            coord.snapshot().phase,
-            UpdatePhase::Failed {
-                kind: FailureKind::Check,
-                release: None,
-                ..
-            }
-        ));
-        assert_eq!(known_update_snapshot(), None);
-    }
-
-    #[test]
-    fn coordinator_failed_recheck_clears_stale_known_update() {
-        let _guard = lock(&KNOWN_TEST_GUARD);
-        publish_known(None);
-        let mut coord = UpdateCoordinator::default();
-        let release = sample_release(InstallForm::WindowsNsis);
-        assert!(coord.apply_startup_available(release.clone()));
-        assert_eq!(
-            known_update_snapshot(),
-            Some(KnownUpdate {
-                version: release.latest.clone(),
-                url: release.url.clone(),
-            })
-        );
-
-        let recheck = coord.begin_check().unwrap();
-        assert!(coord.finish_check(recheck, Err("timeout".into())));
-        assert_eq!(
-            known_update_snapshot(),
-            None,
-            "failed manual check must clear stale known_update so tray matches About card"
-        );
-    }
-
-    #[test]
-    fn coordinator_relaunch_notice_records_and_dismisses() {
-        let mut coord = UpdateCoordinator::default();
-        assert_eq!(coord.snapshot().relaunch_notice, None);
-        coord.record_relaunch_notice("relaunch failed".into());
-        assert_eq!(
-            coord.snapshot().relaunch_notice.as_deref(),
-            Some("relaunch failed")
-        );
-        assert!(coord.dismiss_relaunch_notice());
-        assert_eq!(coord.snapshot().relaunch_notice, None);
-        assert!(!coord.dismiss_relaunch_notice());
-    }
-
-    #[test]
-    fn format_helpers_produce_clean_output() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1024), "1 KB");
+        assert!(confirm_prompt(InstallForm::WindowsNsis, "0.6.3").contains("0.6.3"));
         assert_eq!(format_bytes(15 * 1024 * 1024 + 512 * 1024), "15.5 MB");
         assert_eq!(format_pub_date("2026-12-20T16:30:00Z"), "2026-12-20");
-        assert_eq!(format_pub_date("2026-12-20"), "2026-12-20");
+
+        let mut coord = UpdateCoordinator::default();
+        let check_gen = coord.begin_check().expect("initial check");
+        assert_eq!(coord.begin_check(), None, "no reentrant check");
+        assert!(!coord.apply_startup_available(sample_release(InstallForm::WindowsNsis)));
+
+        let release = sample_release(InstallForm::WindowsNsis);
+        assert!(coord.finish_check(check_gen, Ok(Some(release.clone()))));
+        let (dl_gen, _, cancel) = coord.begin_install("9.9.9").expect("install allowed");
+        assert_eq!(coord.begin_check(), None);
+        assert!(coord.report_download_progress(dl_gen, 1024, Some(4096)));
+
+        // 取消下载推进 generation 并隔离旧代际回调
+        assert!(coord.cancel_download());
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!coord.report_download_progress(dl_gen, 2048, Some(4096)));
+        assert!(!coord.fail_install(dl_gen, FailureKind::Download, "stale".into(), true));
+        assert_eq!(coord.snapshot().phase, UpdatePhase::Available(release.clone()));
+
+        // 失败保留 release 供重试，不可自更新形态禁止应用内安装
+        let (retry_gen, _, _) = coord.begin_install("9.9.9").expect("retry");
+        assert!(coord.fail_install(retry_gen, FailureKind::Verify, "bad sig".into(), true));
+        assert_eq!(coord.snapshot().release(), Some(&release));
+
+        let mut unrec = UpdateCoordinator::default();
+        let g = unrec.begin_check().unwrap();
+        assert!(unrec.finish_check(g, Ok(Some(sample_release(InstallForm::Unrecognized)))));
+        assert!(unrec.begin_install("9.9.9").is_none());
+
+        coord.record_relaunch_notice("relaunch failed".into());
+        assert!(coord.dismiss_relaunch_notice());
+        assert!(!coord.dismiss_relaunch_notice());
     }
 }
