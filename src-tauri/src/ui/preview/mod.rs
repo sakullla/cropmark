@@ -327,6 +327,24 @@ pub struct OverlayImage {
     pub height: f64,
 }
 
+type OverlayKey = Vec<(u64, usize, u64, u64, u64, u64)>;
+
+fn overlay_key(overlays: &[OverlayImage]) -> OverlayKey {
+    overlays
+        .iter()
+        .map(|o| {
+            (
+                o.id,
+                Arc::as_ptr(&o.frame) as usize,
+                o.x.to_bits(),
+                o.y.to_bits(),
+                o.width.to_bits(),
+                o.height.to_bits(),
+            )
+        })
+        .collect()
+}
+
 impl PartialEq for OverlayImage {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
@@ -790,13 +808,16 @@ pub struct PreviewView {
     history_pos: usize,
     /// 长截图首次 Fit 或复位适应时将视口对齐图像顶部，方便从头向下滚动阅读。
     align_top_on_fit: bool,
+    /// 含叠图的底图合成缓存（R2）：存在叠图且需要像素烘焙/圆角裁切时与导出链路同源。
+    composited_base_key: Option<(u64, OverlayKey)>,
+    composited_base_frame: Option<Arc<Frame>>,
     /// 已确认前缀标注的底图缓存（R9）：拖拽绘制或缩放/移动像素标注期间直接复用，避免 4K 全图重烘。
-    pre_draft_key: Option<(u64, Vec<Annotation>)>,
+    pre_draft_key: Option<(u64, OverlayKey, Vec<Annotation>)>,
     pre_draft_rgba: Option<Arc<Vec<u8>>>,
     working_rgba: Vec<u8>,
     working_tail_key: Option<Vec<Annotation>>,
     last_draft_dirty: Option<PixelDirtyRect>,
-    baked_key: Option<(u64, Vec<Annotation>, Option<Annotation>)>,
+    baked_key: Option<(u64, OverlayKey, Vec<Annotation>, Option<Annotation>)>,
     baked_texture: Option<egui::TextureHandle>,
     /// 本地美化背景图 GPU 纹理缓存（按路径、模糊、适配与目标尺寸键控）。
     bg_image_key: Option<(String, u32, crate::beautify::BackgroundImageFit, u32, u32)>,
@@ -805,6 +826,9 @@ pub struct PreviewView {
     /// 全局默认美化开关与参数（与当次预览会话态 `self.export` 分离，R4）。
     default_apply_beautify: bool,
     default_beautify: crate::beautify::BeautifyOptions,
+    /// R10: 全局默认 1× 逻辑导出偏好与当次预览会话是否手动覆盖。
+    default_export_1x: bool,
+    export_1x_overridden: bool,
     upload_pending: bool,
     pan_target: Option<Vec2>,
     loaded: bool,
@@ -873,6 +897,8 @@ impl PreviewView {
             history: Vec::new(),
             history_pos: 0,
             align_top_on_fit: true,
+            composited_base_key: None,
+            composited_base_frame: None,
             pre_draft_key: None,
             pre_draft_rgba: None,
             working_rgba: Vec::new(),
@@ -885,6 +911,8 @@ impl PreviewView {
             bg_image_missing: false,
             default_apply_beautify: settings.export.apply_beautify,
             default_beautify: settings.export.beautify.clone(),
+            default_export_1x: settings.export.export_1x,
+            export_1x_overridden: false,
             upload_pending: false,
             pan_target: None,
             loaded: false,
@@ -929,14 +957,19 @@ impl PreviewView {
     pub fn sync(&mut self, settings: &StoredSettings) {
         self.default_apply_beautify = settings.export.apply_beautify;
         self.default_beautify = settings.export.beautify.clone();
+        self.default_export_1x = settings.export.export_1x;
         self.wheel_mode = settings.preview.wheel_mode;
         let preserved = self
             .beautify_options_dirty
             .then_some((self.export.apply_beautify, self.export.beautify.clone()));
+        let preserved_export_1x = self.export_1x_overridden.then_some(self.export.export_1x);
         self.export = settings.export.clone();
         if let Some((apply_beautify, beautify)) = preserved {
             self.export.apply_beautify = apply_beautify;
             self.export.beautify = beautify;
+        }
+        if let Some(export_1x) = preserved_export_1x {
+            self.export.export_1x = export_1x;
         }
         self.tools = settings.region_tools;
         let enabled = tool_mask(&settings.region_tools);
@@ -1320,6 +1353,8 @@ impl PreviewView {
     }
 
     fn clear_pixel_bake_cache(&mut self) {
+        self.composited_base_key = None;
+        self.composited_base_frame = None;
         self.pre_draft_key = None;
         self.pre_draft_rgba = None;
         self.working_rgba.clear();
@@ -1359,6 +1394,8 @@ impl PreviewView {
         self.bg_image_missing = false;
         self.export.apply_beautify = self.default_apply_beautify;
         self.export.beautify = self.default_beautify.clone();
+        self.export.export_1x = self.default_export_1x;
+        self.export_1x_overridden = false;
         self.upload_pending = true;
         self.editor.set_annotations(annotations);
         self.writeback = writeback;
@@ -1712,6 +1749,22 @@ impl PreviewView {
         self.export.quality
     }
 
+    /// R10: 当前预览会话是否按 1× 逻辑尺寸导出（默认同步自全局配置，可单次覆盖）。
+    pub fn export_1x(&self) -> bool {
+        self.export.export_1x
+    }
+
+    /// R10: 切换当前预览会话的单次 1× 逻辑尺寸导出覆盖开关（不修改全局设置）。
+    pub fn set_export_1x(&mut self, enabled: bool) {
+        if self.export.export_1x != enabled {
+            self.export.export_1x = enabled;
+            self.export_1x_overridden = true;
+            self.dirty = true;
+        } else {
+            self.export_1x_overridden = true;
+        }
+    }
+
     /// 将画布视口平滑居中至指定帧坐标点（OCR 搜索导航联动）。
     pub fn focus_frame_point(&mut self, point: crate::annotate::Point) {
         if self.canvas_rect.width() <= 0.0 || self.canvas_rect.height() <= 0.0 {
@@ -1762,31 +1815,57 @@ impl PreviewView {
         active_edit_index: Option<usize>,
         force_bake_all: bool,
     ) -> Option<PixelPreviewBake> {
-        let Some((baked_prefix, draft_baked)) = pixel_bake_plan_ex(ops, draft, force_bake_all)
+        let has_overlays = !self.overlays.is_empty();
+        let Some((baked_prefix, draft_baked)) =
+            pixel_bake_plan_ex(ops, draft, force_bake_all, has_overlays)
         else {
             if self.baked_texture.is_some()
                 || self.baked_key.is_some()
                 || self.pre_draft_rgba.is_some()
+                || self.composited_base_frame.is_some()
             {
                 self.clear_pixel_bake_cache();
             }
             return None;
         };
-        let source = self.source_frame.as_ref()?;
         let committed_slice = &ops[..baked_prefix];
         let active_draft = draft_baked.then_some(draft).flatten();
+        let ov_key = overlay_key(&self.overlays);
 
-        let exact_hit = self.baked_key.as_ref().is_some_and(|(rev, prev_ops, prev_draft)| {
-            *rev == self.frame_rev
-                && prev_ops.as_slice() == committed_slice
-                && prev_draft.as_ref() == active_draft
-        });
+        let exact_hit =
+            self.baked_key
+                .as_ref()
+                .is_some_and(|(rev, prev_ov, prev_ops, prev_draft)| {
+                    *rev == self.frame_rev
+                        && *prev_ov == ov_key
+                        && prev_ops.as_slice() == committed_slice
+                        && prev_draft.as_ref() == active_draft
+                });
         if exact_hit && self.baked_texture.is_some() {
             return Some(PixelPreviewBake {
                 baked_prefix,
                 draft_baked,
             });
         }
+
+        // 若存在叠图，将 `composite_overlays` 结果作为烘焙底图（与导出管线严格同源：先叠图、再标注、再美化）。
+        let effective_source: Arc<Frame> = if !has_overlays {
+            self.composited_base_key = None;
+            self.composited_base_frame = None;
+            Arc::clone(self.source_frame.as_ref()?)
+        } else {
+            let need_recomposite = self
+                .composited_base_key
+                .as_ref()
+                .is_none_or(|(rev, prev_ov)| *rev != self.frame_rev || *prev_ov != ov_key);
+            if need_recomposite || self.composited_base_frame.is_none() {
+                let source = self.source_frame.as_ref()?;
+                let composited = composite_overlays(source, &self.overlays);
+                self.composited_base_frame = Some(Arc::new(composited));
+                self.composited_base_key = Some((self.frame_rev, ov_key.clone()));
+            }
+            Arc::clone(self.composited_base_frame.as_ref()?)
+        };
 
         // 切分静态底图前缀、当前正在编辑/拖画的动态图元，以及其上方受影响的静态尾段。
         let (base_slice, edited_op, edited_is_draft, tail_after) = if active_draft.is_some() {
@@ -1802,83 +1881,116 @@ impl PreviewView {
             (committed_slice, None, false, &committed_slice[0..0])
         };
 
-        // 1. 维护静态前缀 `pre_draft_rgba` 缓存：仅在帧或静态前缀变化时重建。
-        let base_hit = self.pre_draft_key.as_ref().is_some_and(|(rev, prev_ops)| {
-            *rev == self.frame_rev && prev_ops.as_slice() == base_slice
-        });
+        // R3: 参与烘焙的图元存在多个聚光灯且被切分到编辑项或尾段时，不可分步调用单图元 `apply_annotation`
+        // （否则各聚光灯独立压暗外部会互相压暗并双重压暗背景），回退为整组并集单次烘焙。
+        let spotlight_count = committed_slice
+            .iter()
+            .filter(|op| matches!(op, Annotation::Spotlight { .. }))
+            .count()
+            + usize::from(matches!(active_draft, Some(Annotation::Spotlight { .. })));
+        let split_has_spotlight = matches!(edited_op, Some(Annotation::Spotlight { .. }))
+            || tail_after
+                .iter()
+                .any(|op| matches!(op, Annotation::Spotlight { .. }));
+        let force_union_bake = spotlight_count >= 2 && split_has_spotlight;
+
         let mut need_full_upload = self.baked_texture.is_none();
-        if !base_hit || self.pre_draft_rgba.is_none() {
-            let base = render_committed_bake_rgba(source, base_slice);
-            self.pre_draft_rgba = Some(Arc::new(base));
-            self.pre_draft_key = Some((self.frame_rev, base_slice.to_vec()));
+        let upload_dirty = if force_union_bake {
+            self.working_rgba =
+                render_union_bake_rgba(&effective_source, committed_slice, active_draft);
             self.working_tail_key = None;
             self.last_draft_dirty = None;
             need_full_upload = true;
-        }
-
-        let base_arc = self.pre_draft_rgba.as_ref()?;
-        let tail_after_hit = self.working_tail_key.as_deref() == Some(tail_after);
-        let upload_dirty = if !tail_after_hit || self.working_rgba.len() != base_arc.len() {
-            self.working_rgba.clear();
-            self.working_rgba.extend_from_slice(base_arc);
-            if let Some(op) = edited_op {
-                if edited_is_draft || op.is_exportable() {
-                    let _ = crate::annotate::raster::apply_annotation(
-                        &mut self.working_rgba,
-                        source.width,
-                        source.height,
-                        source.scale,
-                        op,
-                    );
-                }
-            }
-            for op in tail_after {
-                if op.is_exportable() {
-                    let _ = crate::annotate::raster::apply_annotation(
-                        &mut self.working_rgba,
-                        source.width,
-                        source.height,
-                        source.scale,
-                        op,
-                    );
-                }
-            }
-            self.last_draft_dirty = edited_op.and_then(|op| {
-                if edited_is_draft || op.is_exportable() {
-                    annotation_dirty_rect(op, source.width, source.height, source.scale)
-                } else {
-                    None
-                }
-            });
-            self.working_tail_key = Some(tail_after.to_vec());
-            need_full_upload = true;
             None
         } else {
-            // 2. 增量还原并重算当前脏矩形（含其上方交叠尾段）。
-            let (dirty, next_dirty) = apply_tail_incremental(
-                &mut self.working_rgba,
-                base_arc,
-                source.width,
-                source.height,
-                source.scale,
-                self.last_draft_dirty,
-                edited_op,
-                edited_is_draft,
-                tail_after,
-            );
-            self.last_draft_dirty = next_dirty;
-            dirty
+            // 1. 维护静态前缀 `pre_draft_rgba` 缓存：仅在帧、叠图或静态前缀变化时重建。
+            let base_hit = self
+                .pre_draft_key
+                .as_ref()
+                .is_some_and(|(rev, prev_ov, prev_ops)| {
+                    *rev == self.frame_rev && *prev_ov == ov_key && prev_ops.as_slice() == base_slice
+                });
+            if !base_hit || self.pre_draft_rgba.is_none() {
+                let base = render_committed_bake_rgba(&effective_source, base_slice);
+                self.pre_draft_rgba = Some(Arc::new(base));
+                self.pre_draft_key = Some((self.frame_rev, ov_key.clone(), base_slice.to_vec()));
+                self.working_tail_key = None;
+                self.last_draft_dirty = None;
+                need_full_upload = true;
+            }
+
+            let base_arc = self.pre_draft_rgba.as_ref()?;
+            let tail_after_hit = self.working_tail_key.as_deref() == Some(tail_after);
+            if !tail_after_hit || self.working_rgba.len() != base_arc.len() {
+                self.working_rgba.clear();
+                self.working_rgba.extend_from_slice(base_arc);
+                if let Some(op) = edited_op {
+                    if edited_is_draft || op.is_exportable() {
+                        let _ = crate::annotate::raster::apply_annotation(
+                            &mut self.working_rgba,
+                            effective_source.width,
+                            effective_source.height,
+                            effective_source.scale,
+                            op,
+                        );
+                    }
+                }
+                for op in tail_after {
+                    if op.is_exportable() {
+                        let _ = crate::annotate::raster::apply_annotation(
+                            &mut self.working_rgba,
+                            effective_source.width,
+                            effective_source.height,
+                            effective_source.scale,
+                            op,
+                        );
+                    }
+                }
+                self.last_draft_dirty = edited_op.and_then(|op| {
+                    if edited_is_draft || op.is_exportable() {
+                        annotation_dirty_rect(
+                            op,
+                            effective_source.width,
+                            effective_source.height,
+                            effective_source.scale,
+                        )
+                    } else {
+                        None
+                    }
+                });
+                self.working_tail_key = Some(tail_after.to_vec());
+                need_full_upload = true;
+                None
+            } else {
+                // 2. 增量还原并重算当前脏矩形（含其上方交叠尾段）。
+                let (dirty, next_dirty) = apply_tail_incremental(
+                    &mut self.working_rgba,
+                    base_arc,
+                    effective_source.width,
+                    effective_source.height,
+                    effective_source.scale,
+                    self.last_draft_dirty,
+                    edited_op,
+                    edited_is_draft,
+                    tail_after,
+                );
+                self.last_draft_dirty = next_dirty;
+                dirty
+            }
         };
 
         let max_side = ctx.input(|i| i.max_texture_side).max(1024) as u32;
-        let image = color_image_clamped_to_max_side(
-            source.width,
-            source.height,
-            &self.working_rgba,
-            max_side,
-        );
-        // 3. 按需全量或局部 `set_partial` 上传纹理（超 GPU 纹理上限时降采样全量上传防 panic）。
-        if need_full_upload || source.width > max_side || source.height > max_side {
+        // 3. 按需全量或局部 `set_partial` 上传纹理（仅全量上传分支克隆/降采样整幅像素，避免局部更新退化）。
+        if need_full_upload
+            || effective_source.width > max_side
+            || effective_source.height > max_side
+        {
+            let image = color_image_clamped_to_max_side(
+                effective_source.width,
+                effective_source.height,
+                &self.working_rgba,
+                max_side,
+            );
             if let Some(handle) = self.baked_texture.as_mut() {
                 handle.set(image, egui::TextureOptions::LINEAR);
             } else {
@@ -1890,7 +2002,7 @@ impl PreviewView {
             }
         } else if let (Some(handle), Some(dirty)) = (self.baked_texture.as_mut(), upload_dirty) {
             if dirty.width > 0 && dirty.height > 0 {
-                let patch = extract_rgba_patch(&self.working_rgba, source.width, dirty);
+                let patch = extract_rgba_patch(&self.working_rgba, effective_source.width, dirty);
                 let patch_image = egui::ColorImage::from_rgba_unmultiplied(
                     [dirty.width as usize, dirty.height as usize],
                     &patch,
@@ -1905,6 +2017,7 @@ impl PreviewView {
 
         self.baked_key = Some((
             self.frame_rev,
+            ov_key,
             committed_slice.to_vec(),
             active_draft.cloned(),
         ));
@@ -2320,16 +2433,17 @@ fn is_pixel_effect(op: &Annotation) -> bool {
 }
 
 /// 计算需要按原始 Z-order 烘焙到预览底图的图元前缀。
-/// - `force_bake_all`（如美化圆角开启时）：有任意标注或草稿即全部烘焙，使所有矢量与像素标注统一受圆角裁切；
+/// - `force_bake_all`（如美化圆角开启时）：有任意标注、草稿或叠图即全部烘焙，使所有矢量、像素标注与叠图统一受圆角裁切；
 /// - 否则若存在像素类草稿：全部既有 `ops` + 该草稿均按顺序烘焙（`draft_baked = true`）；
 /// - 否则若 `ops` 含像素类图元：定位最后一个像素类图元 `last_pixel`，烘焙 `ops[..=last_pixel]`；
-/// - 其余情况无需烘焙，直接走零开销原图纹理 + 矢量叠加路径。
+/// - 其余情况无需烘焙，直接走零开销原图纹理 + 叠图/矢量叠加路径。
 fn pixel_bake_plan_ex(
     ops: &[Annotation],
     draft: Option<&Annotation>,
     force_bake_all: bool,
+    has_overlays: bool,
 ) -> Option<(usize, bool)> {
-    if force_bake_all && (!ops.is_empty() || draft.is_some()) {
+    if force_bake_all && (!ops.is_empty() || draft.is_some() || has_overlays) {
         return Some((ops.len(), draft.is_some()));
     }
     let draft_is_pixel = draft.is_some_and(is_pixel_effect);
@@ -2364,6 +2478,20 @@ fn render_committed_bake_rgba(source: &Frame, committed_ops: &[Annotation]) -> V
         committed_ops,
     );
     rgba
+}
+
+/// 将已提交前缀与可选草稿合并后单次调用 `apply_annotations` 烘焙，保证多聚光灯按并集镂空计算不互相压暗。
+fn render_union_bake_rgba(
+    source: &Frame,
+    committed_ops: &[Annotation],
+    active_draft: Option<&Annotation>,
+) -> Vec<u8> {
+    let mut combined = Vec::with_capacity(committed_ops.len() + usize::from(active_draft.is_some()));
+    combined.extend_from_slice(committed_ops);
+    if let Some(draft) = active_draft {
+        combined.push(draft.clone());
+    }
+    render_committed_bake_rgba(source, &combined)
 }
 
 /// 估算单个图元可能改写的保守像素包围盒（用于增量还原与 `set_partial` 局部上传）。
@@ -3256,6 +3384,61 @@ fn top_icon_button(
         .on_hover_text(tip)
 }
 
+fn export_1x_pill(ui: &mut Ui, selected: bool, label: &str, tip: &str) -> egui::Response {
+    let palette = Palette::from_ui(ui);
+    let enabled = ui.is_enabled();
+    let tint = if !enabled {
+        palette.muted.gamma_multiply(0.5)
+    } else if selected {
+        palette.accent
+    } else {
+        palette.ink
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap("1×".to_owned(), egui::FontId::proportional(12.5), tint);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new((galley.size().x + 16.0).max(32.0), 30.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            enabled,
+            selected,
+            label,
+        )
+    });
+    let hover_t = ui
+        .ctx()
+        .animate_bool(response.id.with("export-1x-hover"), response.hovered());
+    let fill = if selected {
+        palette.accent_soft
+    } else if hover_t > 0.0 && enabled {
+        Color32::TRANSPARENT.lerp_to_gamma(palette.hover, hover_t)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if response.has_focus() {
+        Stroke::new(1.5, palette.accent)
+    } else if selected {
+        Stroke::new(1.0, palette.accent.gamma_multiply(0.45))
+    } else {
+        Stroke::new(1.0, palette.line)
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        tint,
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip)
+}
+
 fn bar_divider(ui: &mut Ui) {
     let palette = Palette::from_ui(ui);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 20.0), Sense::hover());
@@ -3289,7 +3472,8 @@ fn top_bar(
     let label_cost = |key: &str| text_width(&i18n::t(key)) + 42.0 - 30.0;
     let extra =
         view.writeback.is_some() || (view.mode == CaptureMode::LongCapture && view.long_capture);
-    let fixed = 496.0 + text_width(&i18n::t("preview.action.copy")) + 42.0;
+    let hidpi_toggle_cost = if view.frame_scale() > 1.0 { 42.0 } else { 0.0 };
+    let fixed = 496.0 + text_width(&i18n::t("preview.action.copy")) + 42.0 + hidpi_toggle_cost;
     let hidden_tools = usize::from(!view.tools.qr) + usize::from(!view.tools.ocr);
     let room = avail - fixed + hidden_tools as f32 * 34.0 - if extra { 116.0 } else { 0.0 };
     let files = label_cost("preview.action.pin") + label_cost("preview.action.save");
@@ -3597,7 +3781,37 @@ fn top_bar(
                             ui.close();
                         }
                     }
+                    if view.frame_scale() > 1.0 {
+                        ui.separator();
+                        let mut export_1x = view.export.export_1x;
+                        if ui
+                            .checkbox(
+                                &mut export_1x,
+                                i18n::t("settings.export.export_1x_label"),
+                            )
+                            .on_hover_text(i18n::t("settings.export.export_1x_hint"))
+                            .changed()
+                        {
+                            view.set_export_1x(export_1x);
+                        }
+                    }
                 });
+            }
+            if view.frame_scale() > 1.0
+                && medium
+                && ui
+                    .add_enabled(!view.busy, |ui: &mut Ui| {
+                        let label = i18n::t("settings.export.export_1x_label");
+                        let tip = format!(
+                            "{} — {}",
+                            label,
+                            i18n::t("settings.export.export_1x_hint")
+                        );
+                        export_1x_pill(ui, view.export.export_1x, &label, &tip)
+                    })
+                    .clicked()
+            {
+                view.set_export_1x(!view.export.export_1x);
             }
             if ui
                 .add_enabled(!view.busy, |ui: &mut Ui| {
@@ -5254,6 +5468,7 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         active_edit_index,
         clip_annotations_to_radius,
     );
+    let overlays_baked = pixel_bake.is_some() && !view.overlays.is_empty();
     let active_texture = if pixel_bake.is_some() {
         view.baked_texture.as_ref().or(view.texture.as_ref())
     } else {
@@ -5278,6 +5493,49 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
             );
         }
     }
+
+    // R2: 当未走像素烘焙路径时，叠图紧随主图绘制、位于美化装饰（边框/水印）与标注之下，
+    // 与导出链路（composite_overlays → annotated_frame → beautify）图层顺序严格一致。
+    if !view.overlays.is_empty() && !overlays_baked {
+        let active_keys: std::collections::HashSet<(u64, usize)> = view
+            .overlays
+            .iter()
+            .map(|o| (o.id, Arc::as_ptr(&o.frame) as usize))
+            .collect();
+        view.overlay_textures.retain(|k, _| active_keys.contains(k));
+        let clipped_image_painter = painter.with_clip_rect(image_rect.intersect(rect));
+        let max_side = ui.ctx().input(|i| i.max_texture_side).max(1024) as u32;
+        for overlay in &view.overlays {
+            let key = (overlay.id, Arc::as_ptr(&overlay.frame) as usize);
+            let tex_id = view
+                .overlay_textures
+                .entry(key)
+                .or_insert_with(|| {
+                    let img = color_image_clamped_to_max_side(
+                        overlay.frame.width,
+                        overlay.frame.height,
+                        &overlay.frame.rgba,
+                        max_side,
+                    );
+                    ui.ctx().load_texture(
+                        format!("preview-overlay-{}", overlay.id),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    )
+                })
+                .id();
+            let orect = view_transform.rect(overlay.x, overlay.y, overlay.width, overlay.height);
+            clipped_image_painter.image(
+                tex_id,
+                orect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    } else if !view.overlay_textures.is_empty() {
+        view.overlay_textures.clear();
+    }
+
     if let Some((options, layout, backdrop_rect, card_rect)) = beautify_overlay {
         let scale = view_transform.scale;
         if options.border_width > 0.0 {
@@ -5337,62 +5595,6 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         );
     }
 
-    // R2: 渲染叠图对象（位于主图之上、标注之下，选中时绘制虚线框与四角缩放手柄）。
-    if !view.overlays.is_empty() {
-        let active_keys: std::collections::HashSet<(u64, usize)> = view
-            .overlays
-            .iter()
-            .map(|o| (o.id, Arc::as_ptr(&o.frame) as usize))
-            .collect();
-        view.overlay_textures.retain(|k, _| active_keys.contains(k));
-        let clipped_image_painter = painter.with_clip_rect(image_rect.intersect(rect));
-        let max_side = ui.ctx().input(|i| i.max_texture_side).max(1024) as u32;
-        for (idx, overlay) in view.overlays.iter().enumerate() {
-            let key = (overlay.id, Arc::as_ptr(&overlay.frame) as usize);
-            let tex_id = view
-                .overlay_textures
-                .entry(key)
-                .or_insert_with(|| {
-                    let img = color_image_clamped_to_max_side(
-                        overlay.frame.width,
-                        overlay.frame.height,
-                        &overlay.frame.rgba,
-                        max_side,
-                    );
-                    ui.ctx().load_texture(
-                        format!("preview-overlay-{}", overlay.id),
-                        img,
-                        egui::TextureOptions::LINEAR,
-                    )
-                })
-                .id();
-            let orect = view_transform.rect(overlay.x, overlay.y, overlay.width, overlay.height);
-            clipped_image_painter.image(
-                tex_id,
-                orect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            if view.selected_overlay == Some(idx) && view.crop.is_none() {
-                let stroke = Stroke::new(1.5, palette.accent);
-                for edge in [
-                    [orect.left_top(), orect.right_top()],
-                    [orect.right_top(), orect.right_bottom()],
-                    [orect.right_bottom(), orect.left_bottom()],
-                    [orect.left_bottom(), orect.left_top()],
-                ] {
-                    painter.extend(egui::Shape::dashed_line(&edge, stroke, 5.0, 3.5));
-                }
-                for (_, (hx, hy)) in overlay.handle_points() {
-                    let hp = view_transform.to_screen(hx, hy);
-                    painter.circle(hp, 4.5, Color32::WHITE, Stroke::new(1.5, palette.accent));
-                }
-            }
-        }
-    } else if !view.overlay_textures.is_empty() {
-        view.overlay_textures.clear();
-    }
-
     // 裁剪层。
     if let Some(crop) = view.crop {
         let (x, y, width, height) = crop.rect();
@@ -5439,6 +5641,25 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         frame_scale,
         pixel_bake.map_or((0, false), |bake| (bake.baked_prefix, bake.draft_baked)),
     );
+    // R2: 选中叠图的交互边框与四角缩放手柄始终绘制在最前，不遮挡但确保可清晰拖拉。
+    if view.crop.is_none() {
+        if let Some(overlay) = view.selected_overlay.and_then(|idx| view.overlays.get(idx)) {
+            let orect = view_transform.rect(overlay.x, overlay.y, overlay.width, overlay.height);
+            let stroke = Stroke::new(1.5, palette.accent);
+            for edge in [
+                [orect.left_top(), orect.right_top()],
+                [orect.right_top(), orect.right_bottom()],
+                [orect.right_bottom(), orect.left_bottom()],
+                [orect.left_bottom(), orect.left_top()],
+            ] {
+                painter.extend(egui::Shape::dashed_line(&edge, stroke, 5.0, 3.5));
+            }
+            for (_, (hx, hy)) in overlay.handle_points() {
+                let hp = view_transform.to_screen(hx, hy);
+                painter.circle(hp, 4.5, Color32::WHITE, Stroke::new(1.5, palette.accent));
+            }
+        }
+    }
     // R3: 多选联合包围盒 + 单项轻框 + Select 空白拉框多选矩形
     if view.editor.selected_indices().len() > 1 {
         let sub_stroke = Stroke::new(1.0, palette.accent.gamma_multiply(0.55));

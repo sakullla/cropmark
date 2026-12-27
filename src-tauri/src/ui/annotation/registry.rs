@@ -66,6 +66,18 @@ impl ToolMode {
             Self::BlurBrush => "blur_brush",
         }
     }
+
+    /// 合并工具模式对应的已注册图标 slug（全部与 `cropmark_imaging::icons::Icon` 对齐）。
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Arrow => "arrow",
+            Self::Line => "line",
+            Self::Highlighter => "highlighter",
+            Self::Pen => "pen",
+            Self::Mosaic | Self::MosaicBrush => "mosaic",
+            Self::Blur | Self::BlurBrush => "blur",
+        }
+    }
 }
 
 /// 创建方式决定画布交互：选择移动、拖拽成一个图元、自由手绘、点击放文字/序号/贴纸、吸管取色。
@@ -492,3 +504,28 @@ pub use cropmark_imaging::annotate::{
     sticker_glyph, sticker_label, DEFAULT_TEXT_SIZE, STICKER_IDS as STICKERS, STYLE_COLORS,
     STYLE_TEXT_SIZES, STYLE_WIDTHS,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_tool_modes_resolve_registered_icon_slugs() {
+        for mode in [
+            ToolMode::Arrow,
+            ToolMode::Line,
+            ToolMode::Highlighter,
+            ToolMode::Pen,
+            ToolMode::Mosaic,
+            ToolMode::MosaicBrush,
+            ToolMode::Blur,
+            ToolMode::BlurBrush,
+        ] {
+            assert!(
+                cropmark_imaging::icons::Icon::from_slug(mode.icon()).is_some(),
+                "ToolMode::{mode:?} icon slug {:?} is not registered",
+                mode.icon()
+            );
+        }
+    }
+}

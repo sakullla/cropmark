@@ -1214,6 +1214,21 @@ impl AnnotationEditor {
         self.mutate_selected(|op| set_annotation_alpha(op, alpha))
     }
 
+    /// 连续拖动不透明度滑块时实时修改选中图元颜色的 Alpha（保留各自原有 RGB），
+    /// 松手时合并为单步撤销记录。
+    pub fn edit_selected_opacity_slider(
+        &mut self,
+        changed: bool,
+        dragging: bool,
+        drag_stopped: bool,
+        opacity: f64,
+    ) -> bool {
+        let alpha = (opacity.clamp(0.05, 1.0) * 255.0).round() as u8;
+        self.edit_selected_slider(changed, dragging, drag_stopped, |op| {
+            set_annotation_alpha(op, alpha)
+        })
+    }
+
     /// 就地修改选中矩形的圆角半径并推入单步撤销。
     pub fn set_selected_corner_radius(&mut self, radius: f64) -> bool {
         let clamped = radius.clamp(0.0, crate::annotate::MAX_RECT_CORNER_RADIUS);
@@ -3643,5 +3658,75 @@ mod tests {
             editor.ops.last(),
             Some(Annotation::Text { size, stroke: true, shadow: true, .. }) if (*size - 27.0).abs() < 1e-6
         ));
+    }
+
+    #[test]
+    fn multi_select_opacity_slider_preserves_distinct_rgb_in_single_undo_step() {
+        let mut editor = AnnotationEditor::default();
+        editor.set_frame_size(400, 300);
+        editor.set_annotations(vec![
+            Annotation::Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 40.0,
+                color: "#ef4444".into(),
+                stroke_width: Some(2.0),
+                filled: false,
+                dashed: false,
+                corner_radius: 0.0,
+            },
+            Annotation::Ellipse {
+                x: 80.0,
+                y: 10.0,
+                width: 40.0,
+                height: 40.0,
+                color: "#22c55e".into(),
+                stroke_width: Some(2.0),
+                filled: false,
+                dashed: false,
+            },
+        ]);
+        assert!(editor.select_all());
+        assert_eq!(editor.selection_count(), 2);
+
+        // Simulate slider drag across two intermediate values then release
+        assert!(editor.edit_selected_opacity_slider(true, true, false, 0.7));
+        assert!(editor.edit_selected_opacity_slider(true, true, false, 0.5));
+        assert!(editor.edit_selected_opacity_slider(false, false, true, 0.5));
+
+        let c0 = match &editor.ops[0] {
+            Annotation::Rect { color, .. } => color.clone(),
+            _ => unreachable!(),
+        };
+        let c1 = match &editor.ops[1] {
+            Annotation::Ellipse { color, .. } => color.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            crate::annotate::parse_hex_color(&c0),
+            Some([0xef, 0x44, 0x44, 128])
+        );
+        assert_eq!(
+            crate::annotate::parse_hex_color(&c1),
+            Some([0x22, 0xc5, 0x5e, 128])
+        );
+
+        // Single undo restores both original colors cleanly
+        assert!(editor.undo());
+        assert_eq!(
+            match &editor.ops[0] {
+                Annotation::Rect { color, .. } => color.as_str(),
+                _ => unreachable!(),
+            },
+            "#ef4444"
+        );
+        assert_eq!(
+            match &editor.ops[1] {
+                Annotation::Ellipse { color, .. } => color.as_str(),
+                _ => unreachable!(),
+            },
+            "#22c55e"
+        );
     }
 }

@@ -602,13 +602,18 @@ fn paint_annotation_ex(
                 let stroke = Stroke::new(w, tint);
                 let dash = (w * 3.2).max(4.0);
                 let gap = (w * 2.2).max(3.0);
-                for edge in [
-                    [rect.left_top(), rect.right_top()],
-                    [rect.right_top(), rect.right_bottom()],
-                    [rect.right_bottom(), rect.left_bottom()],
-                    [rect.left_bottom(), rect.left_top()],
-                ] {
-                    painter.extend(egui::Shape::dashed_line(&edge, stroke, dash, gap));
+                if radius > 0.5 {
+                    let perimeter = sample_rounded_rect_perimeter(rect, radius);
+                    painter.extend(egui::Shape::dashed_line(&perimeter, stroke, dash, gap));
+                } else {
+                    for edge in [
+                        [rect.left_top(), rect.right_top()],
+                        [rect.right_top(), rect.right_bottom()],
+                        [rect.right_bottom(), rect.left_bottom()],
+                        [rect.left_bottom(), rect.left_top()],
+                    ] {
+                        painter.extend(egui::Shape::dashed_line(&edge, stroke, dash, gap));
+                    }
                 }
             } else {
                 painter.rect_stroke(
@@ -1233,12 +1238,66 @@ fn island_tool_button(
     if icon == "ruler" {
         paint_ruler_icon(ui.painter(), rect.center(), icon_size, tint);
     } else {
-        let icon_slug = if icon == "select" { "cursor" } else { icon };
+        let icon_slug = match icon {
+            "select" => "cursor",
+            "mosaic_brush" => "mosaic",
+            "blur_brush" => "blur",
+            other => other,
+        };
         design::paint(ui, icon_slug, rect.center(), Vec2::splat(icon_size), tint);
     }
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip)
+}
+
+/// 顺时针采样圆角矩形闭合轮廓折线（与 `raster::draw_dashed_rounded_rect` 对齐）。
+fn sample_rounded_rect_perimeter(rect: Rect, radius: f32) -> Vec<Pos2> {
+    let r = radius.clamp(0.0, (rect.width() * 0.5).min(rect.height() * 0.5));
+    let mut pts = Vec::new();
+    let push_arc = |out: &mut Vec<Pos2>, cx: f32, cy: f32, start: f32, end: f32| {
+        if r <= 0.5 {
+            out.push(Pos2::new(cx, cy));
+            return;
+        }
+        let steps = ((r * std::f32::consts::FRAC_PI_2).ceil() as usize).clamp(4, 32);
+        for i in 0..=steps {
+            let t = start + (end - start) * (i as f32 / steps as f32);
+            out.push(Pos2::new(cx + r * t.cos(), cy + r * t.sin()));
+        }
+    };
+    push_arc(
+        &mut pts,
+        rect.min.x + r,
+        rect.min.y + r,
+        std::f32::consts::PI,
+        std::f32::consts::PI * 1.5,
+    );
+    push_arc(
+        &mut pts,
+        rect.max.x - r,
+        rect.min.y + r,
+        std::f32::consts::PI * 1.5,
+        std::f32::consts::TAU,
+    );
+    push_arc(
+        &mut pts,
+        rect.max.x - r,
+        rect.max.y - r,
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+    );
+    push_arc(
+        &mut pts,
+        rect.min.x + r,
+        rect.max.y - r,
+        std::f32::consts::FRAC_PI_2,
+        std::f32::consts::PI,
+    );
+    if let Some(&first) = pts.first() {
+        pts.push(first);
+    }
+    pts
 }
 
 fn paint_ruler_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
@@ -1675,6 +1734,26 @@ fn multi_selected_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> 
             if (update.committed || (was_open && !editor.custom_color_open))
                 && editor.commit_style_draft()
             {
+                changed = true;
+            }
+
+            capsule_divider(ui);
+            let mut opacity_pct = crate::annotate::parse_hex_color(current_color.trim())
+                .map_or(100.0, |[_, _, _, a]| {
+                    (f64::from(a) / 255.0 * 100.0).round().clamp(5.0, 100.0)
+                });
+            let resp = ui.add(
+                egui::Slider::new(&mut opacity_pct, 5.0..=100.0)
+                    .step_by(1.0)
+                    .suffix("%")
+                    .text(crate::i18n::t("preview.style.opacity")),
+            );
+            if editor.edit_selected_opacity_slider(
+                resp.changed(),
+                resp.dragged(),
+                resp.drag_stopped(),
+                opacity_pct / 100.0,
+            ) {
                 changed = true;
             }
         }

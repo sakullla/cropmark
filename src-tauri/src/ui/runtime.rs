@@ -4855,19 +4855,32 @@ impl NativeApp {
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
             let fallback = export.last_format;
+            let (out_w, out_h) = if export.export_1x && frame.scale.is_finite() && frame.scale > 1.0
+            {
+                (
+                    ((f64::from(frame.width) / frame.scale).round() as u32).max(1),
+                    ((f64::from(frame.height) / frame.scale).round() as u32).max(1),
+                )
+            } else {
+                (frame.width, frame.height)
+            };
+            let dialog_meta =
+                crate::export::ExportSourceMeta::default().with_dimensions(out_w, out_h);
+            let (dialog_dir, dialog_name) = crate::export::suggested_dialog_target(
+                &export,
+                capture_mode,
+                crate::export::FileNaming::Preview,
+                Some(&dialog_meta),
+                fallback.extension(),
+            );
             let mut dialog = rfd::AsyncFileDialog::new()
                 .add_filter(
                     i18n::t("dialog.images_filter"),
                     &["png", "jpg", "jpeg", "webp"],
                 )
-                .set_file_name(crate::export::suggested_file_name(
-                    &export,
-                    capture_mode,
-                    crate::export::FileNaming::Preview,
-                    fallback.extension(),
-                ))
+                .set_file_name(dialog_name)
                 .set_title(i18n::t("dialog.save_capture_title"));
-            if let Some(directory) = export.existing_directory() {
+            if let Some(directory) = dialog_dir {
                 dialog = dialog.set_directory(directory);
             }
             let result = if let Some(file) = dialog.save_file().await {

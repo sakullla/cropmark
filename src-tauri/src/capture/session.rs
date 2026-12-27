@@ -2521,7 +2521,8 @@ pub fn current_preview_frame_for_generation(
 }
 
 /// R2: 统一线性撤销/重做穿越几何变换时，将前端还原的当前帧同步回会话，
-/// 确保后续复制、保存、贴图与 OCR/QR 读取到与画布严格一致的帧。
+/// 并重置会话侧 `preview_transforms`，确保后续复制、保存、贴图、OCR/QR
+/// 与再次旋转/翻转/裁剪均以同步后的当前帧为基准。
 pub fn sync_preview_frame_for_generation(
     host: &impl HostArg,
     generation: u64,
@@ -2529,15 +2530,24 @@ pub fn sync_preview_frame_for_generation(
 ) -> Result<(), CaptureError> {
     let app = host.capture_host();
     with_session_mut(&app, |session| {
-        let current = session
-            .as_mut()
-            .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
-        if current.cancelled || current.preview.is_none() || current.generation != generation {
-            return Err(CaptureError::api("error.capture.preview_missing"));
-        }
-        current.freeze = Some(frame);
-        Ok(())
+        sync_preview_frame_in_slot(session, generation, frame)
     })
+}
+
+fn sync_preview_frame_in_slot(
+    session: &mut Option<ActiveSession>,
+    generation: u64,
+    frame: Frame,
+) -> Result<(), CaptureError> {
+    let current = session
+        .as_mut()
+        .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
+    if current.cancelled || current.preview.is_none() || current.generation != generation {
+        return Err(CaptureError::api("error.capture.preview_missing"));
+    }
+    current.freeze = Some(frame);
+    current.preview_transforms.reset();
+    Ok(())
 }
 
 fn current_preview_frame_core(
@@ -4463,27 +4473,35 @@ fn apply_preview_transform(
     op: PreviewTransformOp,
     annotations: Vec<Annotation>,
 ) -> Result<PreviewRebase, CaptureError> {
+    with_session_mut(app, |session| {
+        apply_preview_transform_in_slot(session, op, annotations)
+    })
+}
+
+fn apply_preview_transform_in_slot(
+    session: &mut Option<ActiveSession>,
+    op: PreviewTransformOp,
+    annotations: Vec<Annotation>,
+) -> Result<PreviewRebase, CaptureError> {
     // 取字结果与帧同源:先取最近一次识别(进行中的识别持锁完成后返回),
     // 变换后写回重映射结果,保证 copy_ocr_* 与图上高亮使用新帧坐标。
     let ocr: Option<crate::ocr::OcrDocument> = None;
-    with_session_mut(app, |session| {
-        let current = session
-            .as_mut()
-            .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
-        if current.cancelled || current.preview.is_none() {
-            return Err(CaptureError::api("error.capture.preview_missing"));
-        }
-        let frame = current
-            .freeze
-            .clone()
-            .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
-        let rebase = current
-            .preview_transforms
-            .push(&frame, op, annotations, ocr)?;
-        current.freeze = Some(rebase.frame.clone());
-        current.preview = Some(PreviewMetadata::clean());
-        Ok(rebase)
-    })
+    let current = session
+        .as_mut()
+        .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
+    if current.cancelled || current.preview.is_none() {
+        return Err(CaptureError::api("error.capture.preview_missing"));
+    }
+    let frame = current
+        .freeze
+        .clone()
+        .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
+    let rebase = current
+        .preview_transforms
+        .push(&frame, op, annotations, ocr)?;
+    current.freeze = Some(rebase.frame.clone());
+    current.preview = Some(PreviewMetadata::clean());
+    Ok(rebase)
 }
 
 /// R6:撤销/重放一次预览变换;无预览会话或历史到头时拒绝。
@@ -4761,5 +4779,65 @@ mod tests {
         assert_eq!(&undone2.frame.rgba[0..4], &[255, 0, 0, 255]);
         let redone = transforms.redo().expect("redo flip h");
         assert_eq!(&redone.frame.rgba[0..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn sync_preview_frame_resets_transforms_for_subsequent_crop_and_rotate() {
+        let now = Instant::now();
+        let orig = Frame {
+            width: 200,
+            height: 120,
+            rgba: [10, 20, 30, 255].repeat(200 * 120),
+            scale: 1.0,
+        };
+        let mut session = ActiveSession::new(CaptureMode::Region, 0, now);
+        let generation = session.generation;
+        session.freeze = Some(orig.clone());
+        session.preview = Some(PreviewMetadata::clean());
+        let mut slot = Some(session);
+
+        // 1. 裁剪 200x120 -> 100x80
+        let cropped = apply_preview_transform_in_slot(
+            &mut slot,
+            PreviewTransformOp::Crop(PreviewCrop {
+                x: 20,
+                y: 10,
+                width: 100,
+                height: 80,
+            }),
+            Vec::new(),
+        )
+        .expect("initial crop");
+        assert_eq!((cropped.frame.width, cropped.frame.height), (100, 80));
+
+        // 2. 模拟统一时间轴撤销裁剪，将 200x120 原帧同步回会话（过期代际应拒绝）
+        assert!(sync_preview_frame_in_slot(&mut slot, generation + 1, orig.clone()).is_err());
+        sync_preview_frame_in_slot(&mut slot, generation, orig.clone())
+            .expect("sync back original frame");
+
+        // 3. 再次执行右旋 90°：必须作用于同步后的 200x120，得到 120x200（而非过期 100x80 的 80x100）
+        let rotated = apply_preview_transform_in_slot(
+            &mut slot,
+            PreviewTransformOp::RotateCw,
+            Vec::new(),
+        )
+        .expect("rotate after sync");
+        assert_eq!((rotated.frame.width, rotated.frame.height), (120, 200));
+
+        // 4. 再次同步回 200x120，执行大于 100x80 的新裁剪 150x100，validate_crop 必须放行
+        sync_preview_frame_in_slot(&mut slot, generation, orig.clone())
+            .expect("sync back before second crop");
+        let recropped = apply_preview_transform_in_slot(
+            &mut slot,
+            PreviewTransformOp::Crop(PreviewCrop {
+                x: 10,
+                y: 10,
+                width: 150,
+                height: 100,
+            }),
+            Vec::new(),
+        )
+        .expect("larger crop after sync must succeed");
+        assert_eq!((recropped.frame.width, recropped.frame.height), (150, 100));
     }
 }
