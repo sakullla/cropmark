@@ -199,6 +199,18 @@ impl OcrRuntime {
             .unwrap_or_else(|| expected_auto_backend(state.directml_failed))
     }
 
+    /// 仅当当前后端偏好与本次推理发起时一致时回写生效后端，避免并发切换偏好时被旧推理覆写。
+    fn record_active_backend(
+        &self,
+        expected_preference: OcrBackendPreference,
+        active: OcrActiveBackend,
+    ) {
+        let mut state = lock(&self.backend);
+        if state.preference == expected_preference {
+            state.active = Some(active);
+        }
+    }
+
     /// 清空最近一次识别结果（预览会话关闭时调用），并推进代数防止旧识别回写。
     pub fn clear_last(&self) {
         let mut last = lock(&self.last);
@@ -369,7 +381,7 @@ fn recognize_inner_ex(
                 if is_cancelled() {
                     return Err(OcrError::Cancelled);
                 }
-                lock(&runtime.backend).active = Some(OcrActiveBackend::AppleVision);
+                runtime.record_active_backend(preference, OcrActiveBackend::AppleVision);
                 log::info!(
                     "ocr recognized backend=apple_vision spans={} chars={} size={}x{} detached={}",
                     doc.spans.len(),
@@ -384,7 +396,7 @@ fn recognize_inner_ex(
                 return Ok(doc);
             }
             Err(OcrError::NoText) => {
-                lock(&runtime.backend).active = Some(OcrActiveBackend::AppleVision);
+                runtime.record_active_backend(preference, OcrActiveBackend::AppleVision);
                 if write_last {
                     store_recognized(runtime, revision, None);
                 }
@@ -418,15 +430,22 @@ fn recognize_inner_ex(
                 Ok(engine) => {
                     let active = engine.active_backend();
                     log::info!("ocr loaded backend={active:?}");
+                    let actual_loaded_pref = if active == OcrActiveBackend::CpuOnnx {
+                        OcrBackendPreference::CpuOnnx
+                    } else {
+                        onnx_pref
+                    };
                     slot.engine = Some(Arc::new(Mutex::new(engine)));
-                    slot.loaded_preference = Some(onnx_pref);
+                    slot.loaded_preference = Some(actual_loaded_pref);
                     let mut state = lock(&runtime.backend);
-                    state.active = Some(active);
-                    if cfg!(windows)
-                        && onnx_pref == OcrBackendPreference::Auto
-                        && active == OcrActiveBackend::CpuOnnx
-                    {
-                        state.directml_failed = true;
+                    if state.preference == preference {
+                        state.active = Some(active);
+                        if cfg!(windows)
+                            && onnx_pref == OcrBackendPreference::Auto
+                            && active == OcrActiveBackend::CpuOnnx
+                        {
+                            state.directml_failed = true;
+                        }
                     }
                 }
                 Err(error) => {
@@ -460,8 +479,10 @@ fn recognize_inner_ex(
         log::warn!("directml ocr inference failed, falling back to cpu onnx");
         {
             let mut state = lock(&runtime.backend);
-            state.directml_failed = true;
-            state.active = Some(OcrActiveBackend::CpuOnnx);
+            if state.preference == preference {
+                state.directml_failed = true;
+                state.active = Some(OcrActiveBackend::CpuOnnx);
+            }
         }
         if let Ok(cpu_engine) = Engine::load_with_preference(model_dir, OcrBackendPreference::CpuOnnx)
         {
@@ -480,7 +501,7 @@ fn recognize_inner_ex(
 
     // 推理完成后刷新最近使用时间，防止耗时推理刚结束就被判定空闲。
     lock(&runtime.engine).last_used = Some(Instant::now());
-    lock(&runtime.backend).active = Some(active_backend);
+    runtime.record_active_backend(preference, active_backend);
 
     // 结果写回在引擎锁释放前完成:并发识别后完成者后写入,与拆锁前的
     // 单锁串行顺序一致。
@@ -714,6 +735,13 @@ mod tests {
 
         runtime.set_backend_preference(OcrBackendPreference::Auto);
         assert_eq!(runtime.backend_preference(), OcrBackendPreference::Auto);
+
+        // Stale inference write from a previous preference must not overwrite current state.
+        runtime.record_active_backend(OcrBackendPreference::CpuOnnx, OcrActiveBackend::CpuOnnx);
+        #[cfg(target_os = "macos")]
+        assert_eq!(runtime.active_backend(), OcrActiveBackend::AppleVision);
+        #[cfg(windows)]
+        assert_eq!(runtime.active_backend(), OcrActiveBackend::DirectMl);
     }
 
     #[cfg(target_os = "macos")]

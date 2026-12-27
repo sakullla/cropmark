@@ -318,11 +318,27 @@ fn same_visual_band(a: &TextSpan, b: &TextSpan) -> bool {
     v_overlap > 0.0 && (v_overlap / min_h) >= 0.45
 }
 
+fn is_complementary_horizontal_seam(a: &TileSpanEntry, b: &TileSpanEntry) -> bool {
+    let (left, right) = if a.span.x <= b.span.x {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    (left.clipped_right || right.clipped_left)
+        && left.right() > right.span.x
+        && right.span.x > left.span.x + INTERIOR_CLIP_MARGIN
+        && right.right() > left.right() + INTERIOR_CLIP_MARGIN
+        && stitch_overlapping_text(&left.span.text, &right.span.text).is_some()
+}
+
 fn is_cross_tile_duplicate(kept: &TileSpanEntry, candidate: &TileSpanEntry) -> bool {
     if kept.tile_index == candidate.tile_index {
         return false;
     }
     if !same_visual_band(&kept.span, &candidate.span) {
+        return false;
+    }
+    if is_complementary_horizontal_seam(kept, candidate) {
         return false;
     }
     let (h_overlap, v_overlap, iou) = overlap_metrics(&kept.span, &candidate.span);
@@ -470,10 +486,7 @@ pub(crate) fn merge_tiled_spans(
             if prev.tile_index == entry.tile_index {
                 continue;
             }
-            let (_, py) = prev.span.center();
-            let (_, ey) = entry.span.center();
-            let min_h = prev.span.height.min(entry.span.height).max(1.0);
-            if (py - ey).abs() > min_h * 0.55 {
+            if !same_visual_band(&prev.span, &entry.span) {
                 continue;
             }
             let partial_horizontal_overlap = prev.span.x < entry.span.x
@@ -1199,9 +1212,90 @@ mod tests {
 
         let merged = merge_tiled_spans(observations, 1760, 600);
         assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].0.text, "Cropmark offline OCR supports 4K tiled inference");
+        assert_eq!(
+            merged[0].0.text,
+            "Cropmark offline OCR supports 4K tiled inference"
+        );
         assert!((merged[0].0.x - 100.0).abs() < 1e-6);
         assert!(((merged[0].0.x + merged[0].0.width) - 1482.0).abs() < 1e-6);
+
+        // Short overhanging tail: tile0 [100..958] + tile1 [802..1050] (h_ratio = 156/248 > 0.45)
+        let short_tail = merge_tiled_spans(
+            vec![
+                TiledObservation {
+                    span: TextSpan {
+                        text: "Long heading across horizontal tile seam".into(),
+                        x: 100.0,
+                        y: 120.0,
+                        width: 858.0,
+                        height: 28.0,
+                    },
+                    score: 0.96,
+                    tile_index: 0,
+                    tile: tile0,
+                },
+                TiledObservation {
+                    span: TextSpan {
+                        text: "tile seam tail".into(),
+                        x: 802.0,
+                        y: 121.0,
+                        width: 248.0,
+                        height: 28.0,
+                    },
+                    score: 0.94,
+                    tile_index: 1,
+                    tile: tile1,
+                },
+            ],
+            1760,
+            600,
+        );
+        assert_eq!(short_tail.len(), 1);
+        assert_eq!(
+            short_tail[0].0.text,
+            "Long heading across horizontal tile seam tail"
+        );
+        assert!((short_tail[0].0.x - 100.0).abs() < 1e-6);
+        assert!(((short_tail[0].0.x + short_tail[0].0.width) - 1050.0).abs() < 1e-6);
+
+        // Short overhanging head: tile0 [700..958] + tile1 [802..1500] (h_ratio = 156/258 > 0.45)
+        let short_head = merge_tiled_spans(
+            vec![
+                TiledObservation {
+                    span: TextSpan {
+                        text: "Lead prefix seam".into(),
+                        x: 700.0,
+                        y: 300.0,
+                        width: 258.0,
+                        height: 28.0,
+                    },
+                    score: 0.93,
+                    tile_index: 0,
+                    tile: tile0,
+                },
+                TiledObservation {
+                    span: TextSpan {
+                        text: "prefix seam followed by much longer content".into(),
+                        x: 802.0,
+                        y: 300.0,
+                        width: 698.0,
+                        height: 28.0,
+                    },
+                    score: 0.97,
+                    tile_index: 1,
+                    tile: tile1,
+                },
+            ],
+            1760,
+            600,
+        );
+        assert_eq!(short_head.len(), 1);
+        assert_eq!(
+            short_head[0].0.text,
+            "Lead prefix seam followed by much longer content"
+        );
+        assert!((short_head[0].0.x - 700.0).abs() < 1e-6);
+        assert!(((short_head[0].0.x + short_head[0].0.width) - 1500.0).abs() < 1e-6);
     }
 
     #[test]
