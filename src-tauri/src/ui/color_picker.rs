@@ -500,6 +500,10 @@ pub fn color_picker_popover(
     update
 }
 
+fn color_swatch_button_width(allow_alpha: bool) -> f32 {
+    if allow_alpha { 112.0 } else { 96.0 }
+}
+
 /// 自包含色块按钮 + 点击弹出 HSV(+Alpha) 拾色器（供设置 → 美化页与预览美化面板直接调用）。
 /// 返回新选中的规范化 `#hex` 色值。
 pub fn color_swatch_button(
@@ -527,8 +531,10 @@ pub fn color_swatch_button(
         .data(|d| d.get_temp::<bool>(drag_id))
         .unwrap_or(false);
 
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(96.0, 26.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(color_swatch_button_width(allow_alpha), 26.0),
+        Sense::click(),
+    );
     let bg = if response.hovered() || is_open {
         palette.elevated
     } else {
@@ -656,5 +662,7 @@ mod tests {
         assert!((i16::from(b) - 200).abs() <= 6);
         assert_eq!(multiply_alpha(opaque, 0), Color32::TRANSPARENT);
         assert_eq!(multiply_alpha(half, 255), half);
+        assert_eq!(color_swatch_button_width(false), 96.0);
+        assert_eq!(color_swatch_button_width(true), 112.0);
     }
 }

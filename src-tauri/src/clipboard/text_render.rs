@@ -509,6 +509,18 @@ fn tokenize_paragraph(raw: &str) -> Vec<WrapToken<'_>> {
 fn wrap_lines(text: &str, max_width: f32, advance: impl Fn(char) -> f32) -> Vec<String> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines = Vec::new();
+    let flush_line = |lines: &mut Vec<String>,
+                      line: &mut String,
+                      width: &mut f32,
+                      pushed_in_paragraph: &mut bool| {
+        if !line.trim().is_empty() {
+            lines.push(std::mem::take(line).trim_end().to_string());
+            *pushed_in_paragraph = true;
+        } else {
+            line.clear();
+        }
+        *width = 0.0;
+    };
     for raw in normalized.split('\n') {
         if raw.is_empty() {
             lines.push(String::new());
@@ -517,6 +529,7 @@ fn wrap_lines(text: &str, max_width: f32, advance: impl Fn(char) -> f32) -> Vec<
         let mut line = String::new();
         let mut width = 0.0f32;
         let mut at_paragraph_start = true;
+        let mut pushed_in_paragraph = false;
         for token in tokenize_paragraph(raw) {
             match token {
                 WrapToken::Space(spaces) => {
@@ -530,15 +543,13 @@ fn wrap_lines(text: &str, max_width: f32, advance: impl Fn(char) -> f32) -> Vec<
                         line.push_str(spaces);
                         width += token_w;
                     } else {
-                        lines.push(std::mem::take(&mut line).trim_end().to_string());
-                        width = 0.0;
+                        flush_line(&mut lines, &mut line, &mut width, &mut pushed_in_paragraph);
                     }
                 }
                 WrapToken::Cjk(ch) => {
                     let step = advance(ch);
                     if !line.is_empty() && width + step > max_width {
-                        lines.push(std::mem::take(&mut line).trim_end().to_string());
-                        width = 0.0;
+                        flush_line(&mut lines, &mut line, &mut width, &mut pushed_in_paragraph);
                     }
                     line.push(ch);
                     width += step;
@@ -547,24 +558,20 @@ fn wrap_lines(text: &str, max_width: f32, advance: impl Fn(char) -> f32) -> Vec<
                     let token_w: f32 = word.chars().map(&advance).sum();
                     if token_w <= max_width {
                         if !line.is_empty() && width + token_w > max_width {
-                            lines.push(std::mem::take(&mut line).trim_end().to_string());
-                            width = 0.0;
+                            flush_line(&mut lines, &mut line, &mut width, &mut pushed_in_paragraph);
                         }
                         line.push_str(word);
                         width += token_w;
                     } else {
                         // 单个超宽词：先结束当前已有内容，再降级按字符折行。
-                        if !line.trim().is_empty() {
-                            lines.push(std::mem::take(&mut line).trim_end().to_string());
-                            width = 0.0;
-                        } else if !line.is_empty() {
-                            line.clear();
-                            width = 0.0;
+                        if !line.is_empty() {
+                            flush_line(&mut lines, &mut line, &mut width, &mut pushed_in_paragraph);
                         }
                         for ch in word.chars() {
                             let step = advance(ch);
                             if !line.is_empty() && width + step > max_width {
                                 lines.push(std::mem::take(&mut line));
+                                pushed_in_paragraph = true;
                                 width = 0.0;
                             }
                             line.push(ch);
@@ -575,7 +582,9 @@ fn wrap_lines(text: &str, max_width: f32, advance: impl Fn(char) -> f32) -> Vec<
             }
             at_paragraph_start = false;
         }
-        lines.push(line);
+        if !line.is_empty() || !pushed_in_paragraph {
+            lines.push(line);
+        }
     }
     if normalized.ends_with('\n') && lines.len() > 1 {
         lines.pop();
@@ -791,6 +800,13 @@ mod tests {
             wrap_lines("hi superlongword", 50.0, |_| 10.0),
             vec!["hi", "super", "longw", "ord"]
         );
+        // 尾随超宽空格与超宽首行缩进不产生多余空行；可容纳的首行缩进仍保留。
+        assert_eq!(wrap_lines("Hello   ", 50.0, |_| 10.0), vec!["Hello"]);
+        assert_eq!(wrap_lines("Hello   \nworld", 50.0, |_| 10.0), vec!["Hello", "world"]);
+        assert_eq!(wrap_lines("    Hello", 60.0, |_| 10.0), vec!["Hello"]);
+        assert_eq!(wrap_lines("      宽", 60.0, |_| 10.0), vec!["宽"]);
+        assert_eq!(wrap_lines("  Hi", 60.0, |_| 10.0), vec!["  Hi"]);
+        assert_eq!(wrap_lines("   ", 50.0, |_| 10.0), vec!["   "]);
 
         let lines: Vec<String> = (0..5).map(|i| format!("line{i}")).collect();
         let (kept, truncated) = truncate_lines(lines, 3);

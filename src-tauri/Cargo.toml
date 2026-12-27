@@ -68,7 +68,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread"] }
 # R13:assets/icons/*.svg 在运行期栅格化并按强调色着色缓存。关闭默认的
 # 文本/系统字体/位图解码,只保留矢量渲染。
 resvg = { version = "0.51", default-features = false }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
 # R10/ADR-7:录制预览的纯 Rust WebP 解码(有损 VP8 + 无损 VP8L + 动画帧)。
 # 与 image crate 已锁定的 image-webp 同版本,不引入新的 C 依赖。
 image-webp = "0.2.4"

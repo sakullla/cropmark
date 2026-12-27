@@ -5,7 +5,7 @@
 //!
 //! 管理器由 winit 主线程持有。系统回调只投递按键 ID，主线程按当前注册表分发。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -654,6 +654,7 @@ fn apply_plan_with_rollback(
     let mut effective = desired.clone();
     let mut errors = HotkeyErrors::default();
     let mut pending_rollback: Vec<(HotkeyTarget, HotKey, String)> = Vec::new();
+    let mut failed_register: Vec<(HotkeyTarget, bool)> = Vec::new();
 
     for item in plan_bindings(desired) {
         if let Some(error) = item.error {
@@ -669,20 +670,14 @@ fn apply_plan_with_rollback(
         if register(hotkey, item.target).is_ok() {
             active.push((hotkey, item.target, item.display));
         } else {
-            let has_prev = previous.contains_key(&item.target);
-            let error_key = if item.is_system_shortcut || has_prev {
-                "settings.hotkeys.conflict_system_hint"
-            } else {
-                "error.hotkey.register"
-            };
-            errors.set(item.target, Some(error_key.to_string()));
+            failed_register.push((item.target, item.is_system_shortcut));
             if let Some((prev_key, prev_accel)) = previous.get(&item.target) {
                 pending_rollback.push((item.target, *prev_key, prev_accel.clone()));
             }
         }
     }
 
-    let mut rolled_back = false;
+    let mut rolled_back_targets = HashSet::new();
     for (target, prev_key, prev_accel) in pending_rollback {
         if active.iter().any(|(k, _, _)| k.id() == prev_key.id()) {
             continue;
@@ -690,15 +685,37 @@ fn apply_plan_with_rollback(
         if register(prev_key, target).is_ok() {
             active.push((prev_key, target, prev_accel.clone()));
             effective.set_target(target, prev_accel);
-            rolled_back = true;
+            rolled_back_targets.insert(target);
         }
+    }
+
+    for (target, is_system_shortcut) in failed_register {
+        let slot_rolled_back = rolled_back_targets.contains(&target);
+        let error_key = if is_system_shortcut && slot_rolled_back {
+            "settings.hotkeys.conflict_system_hint"
+        } else {
+            "error.hotkey.register"
+        };
+        errors.set(target, Some(error_key.to_string()));
     }
 
     HotkeyApplyOutcome {
         effective,
         errors,
-        rolled_back,
+        rolled_back: !rolled_back_targets.is_empty(),
     }
+}
+
+fn apply_and_record(
+    active: &mut Vec<(HotKey, HotkeyTarget, String)>,
+    hotkeys: &Hotkeys,
+    register: impl FnMut(HotKey, HotkeyTarget) -> Result<(), String>,
+    unregister: impl FnMut(HotKey),
+    record_registration: impl FnOnce(Hotkeys, HotkeyErrors),
+) -> HotkeyApplyOutcome {
+    let outcome = apply_plan_with_rollback(active, hotkeys, register, unregister);
+    record_registration(outcome.effective.clone(), outcome.errors.clone());
+    outcome
 }
 
 /// Windows 的管理器持有消息窗口，创建、重注册与销毁必须在同一线程。
@@ -808,7 +825,7 @@ impl NativeHotkeys {
     pub fn apply_with_rollback(&mut self, hotkeys: &Hotkeys) -> HotkeyApplyOutcome {
         let _ = self.ensure_manager();
         let manager = self.manager.as_ref();
-        let outcome = apply_plan_with_rollback(
+        let outcome = apply_and_record(
             &mut self.active,
             hotkeys,
             |key, _target| {
@@ -824,8 +841,8 @@ impl NativeHotkeys {
                     }
                 }
             },
+            crate::context::set_hotkey_registration,
         );
-        crate::context::set_hotkey_registration(hotkeys.clone(), outcome.errors.clone());
         log::info!(
             "native hotkeys applied failed={} rolled_back={}",
             outcome.errors.failed_count(),
@@ -1079,7 +1096,8 @@ mod tests {
         assert!(i18n::t(errors.region.as_deref().unwrap()).contains("无法注册"));
         assert!(errors.window.is_none());
 
-        // R11: 尝试绑定被系统占用的 Cmd+Shift+4 失败时，回滚先前可用的 region 绑定并给出系统冲突指引。
+        // R11: 尝试绑定被系统占用的 Cmd+Shift+4 失败时，回滚先前可用的 region 绑定并给出系统冲突指引，
+        // 且写入 context 注册快照的是实际生效的 outcome.effective（而非未回滚的 desired）。
         let mut active = Vec::new();
         let initial = Hotkeys::default();
         let first = apply_plan_with_rollback(&mut active, &initial, |_, _| Ok(()), |_| {});
@@ -1088,7 +1106,8 @@ mod tests {
 
         let mut take_system = initial.clone();
         take_system.region = "Cmd+Shift+4".into();
-        let failed = apply_plan_with_rollback(
+        let mut recorded: Option<(Hotkeys, HotkeyErrors)> = None;
+        let failed = apply_and_record(
             &mut active,
             &take_system,
             |hk, _| {
@@ -1099,6 +1118,7 @@ mod tests {
                 }
             },
             |_| {},
+            |hk, errs| recorded = Some((hk, errs)),
         );
         assert!(failed.rolled_back);
         assert_eq!(failed.effective.region, "Alt+Shift+A");
@@ -1106,10 +1126,58 @@ mod tests {
             failed.errors.region.as_deref(),
             Some("settings.hotkeys.conflict_system_hint")
         );
+        let (recorded_hotkeys, recorded_errors) = recorded.expect("registration recorded");
+        assert_eq!(recorded_hotkeys, failed.effective);
+        assert_ne!(recorded_hotkeys, take_system);
+        assert_eq!(recorded_errors, failed.errors);
         let restored_region = parse_hotkey("Alt+Shift+A").unwrap().to_hotkey().unwrap();
         assert!(active
             .iter()
             .any(|(k, t, _)| *k == restored_region && *t == HotkeyTarget::Capture(CaptureMode::Region)));
+
+        // 非系统快捷键注册失败并回滚成功时，不应混用系统截图快捷键提示词条。
+        let mut non_system = initial.clone();
+        non_system.region = "Ctrl+Alt+F9".into();
+        let failed_non_sys = apply_plan_with_rollback(
+            &mut active,
+            &non_system,
+            |hk, _| {
+                if hk.key == Code::F9 {
+                    Err("occupied by other app".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        );
+        assert!(failed_non_sys.rolled_back);
+        assert_eq!(failed_non_sys.effective.region, "Alt+Shift+A");
+        assert_eq!(
+            failed_non_sys.errors.region.as_deref(),
+            Some("error.hotkey.register")
+        );
+
+        // 回滚本身也失败时，不应误报「已恢复原绑定」，且 rolled_back 为 false。
+        let failed_rollback = apply_plan_with_rollback(
+            &mut active,
+            &take_system,
+            |hk, _| {
+                if (hk.key == Code::Digit4 && hk.mods == (Modifiers::SUPER | Modifiers::SHIFT))
+                    || (hk.key == Code::KeyA && hk.mods == (Modifiers::ALT | Modifiers::SHIFT))
+                {
+                    Err("both occupied".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        );
+        assert!(!failed_rollback.rolled_back);
+        assert_eq!(failed_rollback.effective.region, "Cmd+Shift+4");
+        assert_eq!(
+            failed_rollback.errors.region.as_deref(),
+            Some("error.hotkey.register")
+        );
 
         // 系统释放占用后，Cmd+Shift+4 注册成功。
         let succeeded = apply_plan_with_rollback(&mut active, &take_system, |_, _| Ok(()), |_| {});

@@ -150,8 +150,6 @@ pub(crate) fn decode_image_file_bytes(bytes: &[u8], path: &Path) -> Result<(Fram
         (width, height, rgba)
     } else if ext == "gif" {
         decode_gif_first_frame(bytes)?
-    } else if ext == "tif" || ext == "tiff" {
-        decode_tiff(bytes)?
     } else {
         let decoded = image::load_from_memory(bytes)
             .map_err(|err| err.to_string())?
@@ -205,574 +203,6 @@ fn decode_gif_first_frame(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         }
     }
     Ok((canvas_w, canvas_h, rgba))
-}
-
-/// 纯 Rust 轻量基线 TIFF 解码器（零新增 Cargo.lock 依赖，R10）：
-/// 支持 `II`/`MM` 字节序、未压缩(1)/PackBits(32773)/Deflate(8,32946)、水平差分预测器(Predictor=2)、
-/// 8-bit 灰度(WhiteIsZero/BlackIsZero)/灰度+Alpha/RGB/RGBA/调色板(ColorMap)。
-fn decode_tiff(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    if bytes.len() < 8 {
-        return Err("tiff header truncated".to_owned());
-    }
-    let little = match &bytes[0..2] {
-        b"II" => true,
-        b"MM" => false,
-        _ => return Err("invalid tiff byte order".to_owned()),
-    };
-    let rd_u16 = |off: usize| -> Result<u16, String> {
-        let slice = bytes
-            .get(off..off + 2)
-            .ok_or_else(|| "tiff read out of bounds".to_owned())?;
-        let arr: [u8; 2] = slice.try_into().map_err(|_| "tiff u16".to_owned())?;
-        Ok(if little {
-            u16::from_le_bytes(arr)
-        } else {
-            u16::from_be_bytes(arr)
-        })
-    };
-    let rd_u32 = |off: usize| -> Result<u32, String> {
-        let slice = bytes
-            .get(off..off + 4)
-            .ok_or_else(|| "tiff read out of bounds".to_owned())?;
-        let arr: [u8; 4] = slice.try_into().map_err(|_| "tiff u32".to_owned())?;
-        Ok(if little {
-            u32::from_le_bytes(arr)
-        } else {
-            u32::from_be_bytes(arr)
-        })
-    };
-    if rd_u16(2)? != 42 {
-        return Err("invalid tiff magic".to_owned());
-    }
-    let ifd_offset = rd_u32(4)? as usize;
-    let entry_count = rd_u16(ifd_offset)? as usize;
-    let entries_start = ifd_offset
-        .checked_add(2)
-        .ok_or_else(|| "tiff ifd overflow".to_owned())?;
-
-    let read_tag_u32s = |field_type: u16, count: usize, val_off: usize| -> Result<Vec<u32>, String> {
-        let elem_size = match field_type {
-            1 => 1usize, // BYTE
-            3 => 2usize, // SHORT
-            4 => 4usize, // LONG
-            _ => return Err("unsupported tiff tag type".to_owned()),
-        };
-        let total_bytes = count
-            .checked_mul(elem_size)
-            .ok_or_else(|| "tiff tag size overflow".to_owned())?;
-        let data_off = if total_bytes <= 4 {
-            val_off
-        } else {
-            rd_u32(val_off)? as usize
-        };
-        if data_off
-            .checked_add(total_bytes)
-            .is_none_or(|end| end > bytes.len())
-        {
-            return Err("tiff tag payload out of bounds".to_owned());
-        }
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let p = data_off + i * elem_size;
-            let v = match field_type {
-                1 => u32::from(bytes[p]),
-                3 => u32::from(rd_u16(p)?),
-                4 => rd_u32(p)?,
-                _ => unreachable!(),
-            };
-            out.push(v);
-        }
-        Ok(out)
-    };
-
-    let mut width: Option<u32> = None;
-    let mut height: Option<u32> = None;
-    let mut bits_per_sample: Vec<u32> = Vec::new();
-    let mut compression: u32 = 1;
-    let mut photometric: Option<u32> = None;
-    let mut strip_offsets: Vec<u32> = Vec::new();
-    let mut samples_per_pixel: u32 = 1;
-    let mut rows_per_strip: Option<u32> = None;
-    let mut strip_byte_counts: Vec<u32> = Vec::new();
-    let mut planar_config: u32 = 1;
-    let mut predictor: u32 = 1;
-    let mut color_map: Vec<u16> = Vec::new();
-    let mut extra_samples: Vec<u32> = Vec::new();
-
-    for i in 0..entry_count {
-        let off = entries_start
-            .checked_add(i * 12)
-            .ok_or_else(|| "tiff entry overflow".to_owned())?;
-        if off + 12 > bytes.len() {
-            return Err("tiff entry truncated".to_owned());
-        }
-        let tag = rd_u16(off)?;
-        let field_type = rd_u16(off + 2)?;
-        let count = rd_u32(off + 4)? as usize;
-        let val_off = off + 8;
-        match tag {
-            256 => width = read_tag_u32s(field_type, count, val_off)?.into_iter().next(),
-            257 => height = read_tag_u32s(field_type, count, val_off)?.into_iter().next(),
-            258 => bits_per_sample = read_tag_u32s(field_type, count, val_off)?,
-            259 => {
-                if let Some(v) = read_tag_u32s(field_type, count, val_off)?.into_iter().next() {
-                    compression = v;
-                }
-            }
-            262 => photometric = read_tag_u32s(field_type, count, val_off)?.into_iter().next(),
-            273 => strip_offsets = read_tag_u32s(field_type, count, val_off)?,
-            277 => {
-                if let Some(v) = read_tag_u32s(field_type, count, val_off)?.into_iter().next() {
-                    samples_per_pixel = v;
-                }
-            }
-            278 => rows_per_strip = read_tag_u32s(field_type, count, val_off)?.into_iter().next(),
-            279 => strip_byte_counts = read_tag_u32s(field_type, count, val_off)?,
-            284 => {
-                if let Some(v) = read_tag_u32s(field_type, count, val_off)?.into_iter().next() {
-                    planar_config = v;
-                }
-            }
-            317 => {
-                if let Some(v) = read_tag_u32s(field_type, count, val_off)?.into_iter().next() {
-                    predictor = v;
-                }
-            }
-            320 => {
-                color_map = read_tag_u32s(field_type, count, val_off)?
-                    .into_iter()
-                    .map(|v| v as u16)
-                    .collect();
-            }
-            338 => extra_samples = read_tag_u32s(field_type, count, val_off)?,
-            _ => {}
-        }
-    }
-
-    let width = width.filter(|&w| w > 0).ok_or_else(|| "tiff missing width".to_owned())?;
-    let height = height.filter(|&h| h > 0).ok_or_else(|| "tiff missing height".to_owned())?;
-    let pixels = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| "tiff dimensions overflow".to_owned())?;
-    if pixels > 256 * 1024 * 1024 {
-        return Err("tiff image too large".to_owned());
-    }
-    if planar_config != 1 {
-        return Err("unsupported tiff planar configuration".to_owned());
-    }
-    if !bits_per_sample.is_empty() && !bits_per_sample.iter().all(|&b| b == 8) {
-        return Err("unsupported tiff bits per sample".to_owned());
-    }
-    let spp = samples_per_pixel as usize;
-    if !matches!(spp, 1..=4) {
-        return Err("unsupported tiff samples per pixel".to_owned());
-    }
-    let photo = photometric.unwrap_or(if spp >= 3 { 2 } else { 1 });
-    if !matches!(photo, 0..=3) {
-        return Err("unsupported tiff photometric interpretation".to_owned());
-    }
-    if photo == 3 && (spp != 1 || color_map.len() < 768) {
-        return Err("invalid tiff palette".to_owned());
-    }
-    if strip_offsets.is_empty() || strip_offsets.len() != strip_byte_counts.len() {
-        return Err("invalid tiff strip table".to_owned());
-    }
-    let rows_per_strip = rows_per_strip.unwrap_or(height).max(1) as usize;
-    let row_bytes = (width as usize)
-        .checked_mul(spp)
-        .ok_or_else(|| "tiff row overflow".to_owned())?;
-    let raw_len = row_bytes
-        .checked_mul(height as usize)
-        .ok_or_else(|| "tiff buffer overflow".to_owned())?;
-    let mut raw = Vec::with_capacity(raw_len);
-
-    let mut rows_remaining = height as usize;
-    for (&off_u32, &cnt_u32) in strip_offsets.iter().zip(strip_byte_counts.iter()) {
-        if rows_remaining == 0 {
-            break;
-        }
-        let strip_rows = rows_remaining.min(rows_per_strip);
-        let expected = strip_rows
-            .checked_mul(row_bytes)
-            .ok_or_else(|| "tiff strip size overflow".to_owned())?;
-        let off = off_u32 as usize;
-        let cnt = cnt_u32 as usize;
-        let src = bytes
-            .get(off..off.saturating_add(cnt))
-            .ok_or_else(|| "tiff strip out of bounds".to_owned())?;
-        let mut strip_data = match compression {
-            1 => {
-                if src.len() < expected {
-                    return Err("tiff uncompressed strip truncated".to_owned());
-                }
-                src[..expected].to_vec()
-            }
-            32773 => decode_packbits(src, expected)?,
-            8 | 32946 => inflate_zlib(src, expected)?,
-            _ => return Err("unsupported tiff compression".to_owned()),
-        };
-        if strip_data.len() < expected {
-            return Err("tiff decoded strip shorter than expected".to_owned());
-        }
-        strip_data.truncate(expected);
-        if predictor == 2 {
-            for r in 0..strip_rows {
-                let row = &mut strip_data[r * row_bytes..(r + 1) * row_bytes];
-                for i in spp..row_bytes {
-                    row[i] = row[i].wrapping_add(row[i - spp]);
-                }
-            }
-        }
-        raw.extend_from_slice(&strip_data);
-        rows_remaining -= strip_rows;
-    }
-
-    if raw.len() != raw_len {
-        return Err("tiff pixel count mismatch".to_owned());
-    }
-
-    let mut rgba = Vec::with_capacity(pixels * 4);
-    match photo {
-        0 | 1 => {
-            let invert = photo == 0;
-            match spp {
-                1 => {
-                    for &g in &raw {
-                        let v = if invert { 255 - g } else { g };
-                        rgba.extend_from_slice(&[v, v, v, 255]);
-                    }
-                }
-                2 => {
-                    for px in raw.chunks_exact(2) {
-                        let v = if invert { 255 - px[0] } else { px[0] };
-                        rgba.extend_from_slice(&[v, v, v, px[1]]);
-                    }
-                }
-                _ => return Err("unsupported grayscale samples per pixel".to_owned()),
-            }
-        }
-        2 => match spp {
-            3 => {
-                for px in raw.chunks_exact(3) {
-                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-                }
-            }
-            4 => {
-                rgba.extend_from_slice(&raw);
-            }
-            _ => return Err("unsupported rgb samples per pixel".to_owned()),
-        },
-        3 => {
-            let entries = color_map.len() / 3;
-            for &idx in &raw {
-                let i = usize::from(idx);
-                if i >= entries {
-                    return Err("tiff palette index out of bounds".to_owned());
-                }
-                let r = (color_map[i] >> 8) as u8;
-                let g = (color_map[entries + i] >> 8) as u8;
-                let b = (color_map[entries * 2 + i] >> 8) as u8;
-                rgba.extend_from_slice(&[r, g, b, 255]);
-            }
-        }
-        _ => unreachable!(),
-    }
-
-    if extra_samples.first() == Some(&1) {
-        crate::capture::buffer::unpremultiply_rgba(&mut rgba);
-    }
-
-    Ok((width, height, rgba))
-}
-
-/// TIFF PackBits (RLE) 解码。
-fn decode_packbits(src: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(max_out);
-    let mut i = 0usize;
-    while i < src.len() && out.len() < max_out {
-        let header = src[i] as i8;
-        i += 1;
-        if header >= 0 {
-            let count = (header as usize) + 1;
-            let end = i
-                .checked_add(count)
-                .filter(|&e| e <= src.len())
-                .ok_or_else(|| "packbits literal out of bounds".to_owned())?;
-            let take = count.min(max_out - out.len());
-            out.extend_from_slice(&src[i..i + take]);
-            i = end;
-        } else if header != -128 {
-            let count = (1i16 - i16::from(header)) as usize;
-            let &byte = src
-                .get(i)
-                .ok_or_else(|| "packbits run byte missing".to_owned())?;
-            i += 1;
-            let take = count.min(max_out - out.len());
-            out.resize(out.len() + take, byte);
-        }
-    }
-    Ok(out)
-}
-
-/// 纯 Rust RFC 1950/1951 Zlib/Deflate 解压器（仅供 TIFF Deflate 条带使用，带输出上限防膨胀）。
-fn inflate_zlib(src: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
-    if src.len() < 2 {
-        return Err("zlib stream truncated".to_owned());
-    }
-    let cmf = src[0];
-    let flg = src[1];
-    if (cmf & 0x0F) != 8 || (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0 {
-        return Err("invalid zlib header".to_owned());
-    }
-    let start = if (flg & 0x20) != 0 { 6 } else { 2 };
-    if start > src.len() {
-        return Err("zlib dictionary header truncated".to_owned());
-    }
-    inflate_deflate(&src[start..], max_out)
-}
-
-struct BitReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    buf: u32,
-    bits: u32,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            pos: 0,
-            buf: 0,
-            bits: 0,
-        }
-    }
-
-    fn read_bits(&mut self, count: u32) -> Result<u32, String> {
-        while self.bits < count {
-            let &b = self
-                .bytes
-                .get(self.pos)
-                .ok_or_else(|| "deflate unexpected eof".to_owned())?;
-            self.pos += 1;
-            self.buf |= u32::from(b) << self.bits;
-            self.bits += 8;
-        }
-        let mask = if count == 32 {
-            u32::MAX
-        } else {
-            (1u32 << count) - 1
-        };
-        let val = self.buf & mask;
-        self.buf >>= count;
-        self.bits -= count;
-        Ok(val)
-    }
-
-    fn align_byte(&mut self) {
-        let rem = self.bits % 8;
-        self.buf >>= rem;
-        self.bits -= rem;
-    }
-
-    fn read_u16_le(&mut self) -> Result<u16, String> {
-        let lo = self.read_bits(8)? as u16;
-        let hi = self.read_bits(8)? as u16;
-        Ok(lo | (hi << 8))
-    }
-}
-
-struct HuffmanTree {
-    counts: [u16; 16],
-    symbols: Vec<u16>,
-}
-
-impl HuffmanTree {
-    fn from_lengths(lengths: &[u8]) -> Result<Self, String> {
-        let mut counts = [0u16; 16];
-        for &len in lengths {
-            if len > 15 {
-                return Err("deflate code length > 15".to_owned());
-            }
-            if len > 0 {
-                counts[usize::from(len)] = counts[usize::from(len)]
-                    .checked_add(1)
-                    .ok_or_else(|| "deflate code count overflow".to_owned())?;
-            }
-        }
-        let mut offsets = [0usize; 16];
-        let mut total = 0usize;
-        for bits in 1..16 {
-            offsets[bits] = total;
-            total += usize::from(counts[bits]);
-        }
-        let mut symbols = vec![0u16; total];
-        for (sym, &len) in lengths.iter().enumerate() {
-            if len > 0 {
-                let idx = offsets[usize::from(len)];
-                symbols[idx] = sym as u16;
-                offsets[usize::from(len)] += 1;
-            }
-        }
-        Ok(Self { counts, symbols })
-    }
-
-    fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, String> {
-        let mut code = 0i32;
-        let mut first = 0i32;
-        let mut index = 0usize;
-        for len in 1..16 {
-            code |= reader.read_bits(1)? as i32;
-            let count = i32::from(self.counts[len]);
-            if code - count < first {
-                return self
-                    .symbols
-                    .get(index + (code - first) as usize)
-                    .copied()
-                    .ok_or_else(|| "deflate invalid huffman symbol".to_owned());
-            }
-            index += count as usize;
-            first = (first + count) << 1;
-            code <<= 1;
-        }
-        Err("deflate huffman code not found".to_owned())
-    }
-}
-
-fn inflate_deflate(src: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
-    const LEN_BASE: [u16; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LEN_EXTRA: [u32; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DIST_BASE: [u16; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DIST_EXTRA: [u32; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
-    const CL_ORDER: [usize; 19] = [
-        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-    ];
-
-    let mut reader = BitReader::new(src);
-    let mut out = Vec::with_capacity(max_out.min(65536));
-
-    loop {
-        let bfinal = reader.read_bits(1)?;
-        let btype = reader.read_bits(2)?;
-        match btype {
-            0 => {
-                reader.align_byte();
-                let len = usize::from(reader.read_u16_le()?);
-                let nlen = usize::from(reader.read_u16_le()?);
-                if (len ^ 0xFFFF) != nlen {
-                    return Err("deflate stored block length mismatch".to_owned());
-                }
-                if out.len().saturating_add(len) > max_out {
-                    return Err("deflate output exceeds limit".to_owned());
-                }
-                for _ in 0..len {
-                    out.push(reader.read_bits(8)? as u8);
-                }
-            }
-            1 | 2 => {
-                let (lit_tree, dist_tree) = if btype == 1 {
-                    let mut lit_lens = [0u8; 288];
-                    lit_lens[..=143].fill(8);
-                    lit_lens[144..=255].fill(9);
-                    lit_lens[256..=279].fill(7);
-                    lit_lens[280..=287].fill(8);
-                    let dist_lens = [5u8; 32];
-                    (
-                        HuffmanTree::from_lengths(&lit_lens)?,
-                        HuffmanTree::from_lengths(&dist_lens)?,
-                    )
-                } else {
-                    let hlit = reader.read_bits(5)? as usize + 257;
-                    let hdist = reader.read_bits(5)? as usize + 1;
-                    let hclen = reader.read_bits(4)? as usize + 4;
-                    let mut cl_lens = [0u8; 19];
-                    for &idx in CL_ORDER.iter().take(hclen) {
-                        cl_lens[idx] = reader.read_bits(3)? as u8;
-                    }
-                    let cl_tree = HuffmanTree::from_lengths(&cl_lens)?;
-                    let total_codes = hlit + hdist;
-                    let mut lens = Vec::with_capacity(total_codes);
-                    while lens.len() < total_codes {
-                        let sym = cl_tree.decode(&mut reader)?;
-                        match sym {
-                            0..=15 => lens.push(sym as u8),
-                            16 => {
-                                let &prev = lens
-                                    .last()
-                                    .ok_or_else(|| "deflate repeat with no prev".to_owned())?;
-                                let repeat = reader.read_bits(2)? as usize + 3;
-                                lens.resize((lens.len() + repeat).min(total_codes), prev);
-                            }
-                            17 => {
-                                let repeat = reader.read_bits(3)? as usize + 3;
-                                lens.resize((lens.len() + repeat).min(total_codes), 0);
-                            }
-                            18 => {
-                                let repeat = reader.read_bits(7)? as usize + 11;
-                                lens.resize((lens.len() + repeat).min(total_codes), 0);
-                            }
-                            _ => return Err("deflate invalid code length symbol".to_owned()),
-                        }
-                    }
-                    (
-                        HuffmanTree::from_lengths(&lens[..hlit])?,
-                        HuffmanTree::from_lengths(&lens[hlit..hlit + hdist])?,
-                    )
-                };
-
-                loop {
-                    let sym = lit_tree.decode(&mut reader)?;
-                    if sym < 256 {
-                        if out.len() >= max_out {
-                            return Err("deflate output exceeds limit".to_owned());
-                        }
-                        out.push(sym as u8);
-                    } else if sym == 256 {
-                        break;
-                    } else {
-                        let len_idx = usize::from(sym - 257);
-                        if len_idx >= LEN_BASE.len() {
-                            return Err("deflate invalid length symbol".to_owned());
-                        }
-                        let length = usize::from(LEN_BASE[len_idx])
-                            + reader.read_bits(LEN_EXTRA[len_idx])? as usize;
-                        let dist_sym = usize::from(dist_tree.decode(&mut reader)?);
-                        if dist_sym >= DIST_BASE.len() {
-                            return Err("deflate invalid distance symbol".to_owned());
-                        }
-                        let dist = usize::from(DIST_BASE[dist_sym])
-                            + reader.read_bits(DIST_EXTRA[dist_sym])? as usize;
-                        if dist == 0 || dist > out.len() {
-                            return Err("deflate invalid backreference".to_owned());
-                        }
-                        if out.len().saturating_add(length) > max_out {
-                            return Err("deflate output exceeds limit".to_owned());
-                        }
-                        for _ in 0..length {
-                            let b = out[out.len() - dist];
-                            out.push(b);
-                        }
-                    }
-                }
-            }
-            _ => return Err("deflate invalid block type".to_owned()),
-        }
-        if bfinal != 0 {
-            break;
-        }
-    }
-    Ok(out)
 }
 
 /// 若宽高任一边超出 `max_side`，按比例安全降采样。
@@ -1253,12 +683,12 @@ mod tests {
         little: bool,
         width: u32,
         height: u32,
+        bits_per_sample: u16,
         compression: u16,
         photometric: u16,
         spp: u16,
         predictor: u16,
         strip: &[u8],
-        palette: Option<&[u16]>,
     ) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(if little { b"II" } else { b"MM" });
@@ -1278,7 +708,7 @@ mod tests {
         tags.push((257, 4, 1, make_u32(height)));
         let mut bps = Vec::new();
         for _ in 0..spp {
-            bps.extend_from_slice(&make_u16(8));
+            bps.extend_from_slice(&make_u16(bits_per_sample));
         }
         tags.push((258, 3, u32::from(spp), bps));
         tags.push((259, 3, 1, make_u16(compression)));
@@ -1288,19 +718,11 @@ mod tests {
         tags.push((278, 4, 1, make_u32(height)));
         tags.push((279, 4, 1, make_u32(strip.len() as u32)));
         tags.push((317, 3, 1, make_u16(predictor)));
-        if let Some(pal) = palette {
-            let mut pal_bytes = Vec::with_capacity(pal.len() * 2);
-            for &v in pal {
-                pal_bytes.extend_from_slice(&make_u16(v));
-            }
-            tags.push((320, 3, pal.len() as u32, pal_bytes));
-        }
         tags.sort_by_key(|(t, _, _, _)| *t);
 
         let ifd_size = 2 + tags.len() * 12 + 4;
         let mut payload_offset = 8 + ifd_size;
         let mut extra_payload = Vec::new();
-        let mut resolved_tags = Vec::new();
         let mut strip_offset_pos = 0usize;
 
         push_u16(&mut out, tags.len() as u16);
@@ -1319,9 +741,7 @@ mod tests {
                 payload_offset += data.len();
                 extra_payload.extend_from_slice(&data);
             }
-            resolved_tags.push(tag);
         }
-        let _ = resolved_tags;
         push_u32(&mut out, 0); // next IFD = 0
         out.extend_from_slice(&extra_payload);
         let strip_off = out.len() as u32;
@@ -1332,6 +752,48 @@ mod tests {
         };
         out[strip_offset_pos..strip_offset_pos + 4].copy_from_slice(&off_bytes);
         out.extend_from_slice(strip);
+        out
+    }
+
+    /// TIFF 6.0 MSB-first 9-bit LZW 编码辅助（仅用于单测构造小尺寸 LZW TIFF）。
+    fn encode_tiff_lzw_9bit(data: &[u8]) -> Vec<u8> {
+        use std::collections::HashMap;
+        let mut out = Vec::new();
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        let mut push_code = |code: u16| {
+            acc = (acc << 9) | u32::from(code);
+            bits += 9;
+            while bits >= 8 {
+                bits -= 8;
+                out.push(((acc >> bits) & 0xFF) as u8);
+            }
+        };
+        push_code(256); // Clear
+        let mut dict: HashMap<Vec<u8>, u16> = (0u16..=255).map(|b| (vec![b as u8], b)).collect();
+        let mut next_code: u16 = 258;
+        if let Some((&first, rest)) = data.split_first() {
+            let mut w = vec![first];
+            for &k in rest {
+                let mut wk = w.clone();
+                wk.push(k);
+                if dict.contains_key(&wk) {
+                    w = wk;
+                } else {
+                    push_code(dict[&w]);
+                    if next_code < 511 {
+                        dict.insert(wk, next_code);
+                        next_code += 1;
+                    }
+                    w = vec![k];
+                }
+            }
+            push_code(dict[&w]);
+        }
+        push_code(257); // EOI
+        if bits > 0 {
+            out.push(((acc << (8 - bits)) & 0xFF) as u8);
+        }
         out
     }
 
@@ -1373,53 +835,120 @@ mod tests {
         assert_eq!((loaded_gif.width, loaded_gif.height), (2, 2));
         assert_eq!(&loaded_gif.rgba[0..4], &[255, 0, 0, 255]);
 
-        // 3. TIFF little-endian uncompressed RGBA
-        let tiff_rgba = build_tiff(
-            true,
-            2,
-            1,
-            1,
-            2,
-            4,
-            1,
-            &[12, 34, 56, 200, 90, 80, 70, 255],
-            None,
-        );
+        // 3. Standard RGBA TIFF roundtrip via image::codecs::tiff
         let tiff_path = dir.path().join("rgba.tiff");
-        std::fs::write(&tiff_path, &tiff_rgba).unwrap();
+        img.save(&tiff_path).unwrap();
         assert!(is_supported_image_path(&tiff_path));
         let (loaded_tiff, _) = load_image_file(&tiff_path).expect("load tiff rgba");
-        assert_eq!(loaded_tiff.rgba, vec![12, 34, 56, 200, 90, 80, 70, 255]);
+        assert_eq!((loaded_tiff.width, loaded_tiff.height), (2, 2));
+        assert_eq!(&loaded_tiff.rgba[0..4], &[200, 10, 20, 255]);
 
-        // 4. TIFF big-endian PackBits grayscale (3 identical pixels = 0xFE 0x40 -> [64, 64, 64])
-        let tiff_pb = build_tiff(false, 3, 1, 32773, 1, 1, 1, &[0xFE, 0x40], None);
-        let (w, h, rgba) = decode_tiff(&tiff_pb).expect("tiff packbits");
-        assert_eq!((w, h), (3, 1));
-        assert_eq!(rgba, vec![64, 64, 64, 255, 64, 64, 64, 255, 64, 64, 64, 255]);
+        // 4. LZW-compressed RGB TIFF (compression=5, macOS Preview.app 默认格式)
+        let lzw_pixels = [
+            12u8, 34, 56, 12, 34, 56, 90, 80, 70, 12, 34, 56,
+        ];
+        let lzw_strip = encode_tiff_lzw_9bit(&lzw_pixels);
+        let tiff_lzw = build_tiff(true, 4, 1, 8, 5, 2, 3, 1, &lzw_strip);
+        let lzw_path = dir.path().join("preview_lzw.tif");
+        std::fs::write(&lzw_path, &tiff_lzw).unwrap();
+        assert!(is_supported_image_path(&lzw_path));
+        let (loaded_lzw, _) = load_image_file(&lzw_path).expect("load lzw tiff");
+        assert_eq!((loaded_lzw.width, loaded_lzw.height), (4, 1));
+        assert_eq!(
+            loaded_lzw.rgba,
+            vec![
+                12, 34, 56, 255, 12, 34, 56, 255, 90, 80, 70, 255, 12, 34, 56, 255,
+            ]
+        );
 
-        // 5. TIFF Palette (ColorMap)
-        let mut pal = vec![0u16; 768];
-        pal[1] = 0xAA00; // R
-        pal[256 + 1] = 0x5500; // G
-        pal[512 + 1] = 0xFF00; // B
-        let tiff_pal = build_tiff(true, 1, 1, 1, 3, 1, 1, &[1], Some(&pal));
-        let (_, _, rgba_pal) = decode_tiff(&tiff_pal).expect("tiff palette");
-        assert_eq!(rgba_pal, vec![0xAA, 0x55, 0xFF, 255]);
+        // 5. 16-bit RGB TIFF
+        let mut strip_16 = Vec::new();
+        for &val in &[0xFFFFu16, 0x0000, 0x8000] {
+            strip_16.extend_from_slice(&val.to_le_bytes());
+        }
+        let tiff_16 = build_tiff(true, 1, 1, 16, 1, 2, 3, 1, &strip_16);
+        let (loaded_16, _) =
+            decode_image_file_bytes(&tiff_16, Path::new("deep.tiff")).expect("load 16-bit tiff");
+        assert_eq!((loaded_16.width, loaded_16.height), (1, 1));
+        assert_eq!(loaded_16.rgba[0], 255);
+        assert_eq!(loaded_16.rgba[1], 0);
+        assert!((i16::from(loaded_16.rgba[2]) - 128).abs() <= 1);
+        assert_eq!(loaded_16.rgba[3], 255);
 
-        // 6. TIFF Deflate (stored zlib block) + horizontal differencing Predictor=2
-        // Raw RGB row: [10, 20, 30] and [25, 35, 50] -> delta-encoded: [10, 20, 30, 15, 15, 20]
-        let raw_delta = [10u8, 20, 30, 15, 15, 20];
-        let mut zlib = vec![0x78u8, 0x01, 0x01]; // zlib hdr + BFINAL=1, BTYPE=0 (stored)
-        zlib.extend_from_slice(&(raw_delta.len() as u16).to_le_bytes());
-        zlib.extend_from_slice(&(!(raw_delta.len() as u16)).to_le_bytes());
-        zlib.extend_from_slice(&raw_delta);
-        zlib.extend_from_slice(&[0, 0, 0, 0]); // adler placeholder
-        let tiff_deflate = build_tiff(true, 2, 1, 8, 2, 3, 2, &zlib, None);
-        let (_, _, rgba_def) = decode_tiff(&tiff_deflate).expect("tiff deflate");
-        assert_eq!(rgba_def, vec![10, 20, 30, 255, 25, 35, 50, 255]);
+        // 6. Big-endian PackBits grayscale TIFF
+        let tiff_pb = build_tiff(false, 3, 1, 8, 32773, 1, 1, 1, &[0xFE, 0x40]);
+        let (loaded_pb, _) =
+            decode_image_file_bytes(&tiff_pb, Path::new("pb.tiff")).expect("load packbits tiff");
+        assert_eq!((loaded_pb.width, loaded_pb.height), (3, 1));
+        assert_eq!(
+            loaded_pb.rgba,
+            vec![64, 64, 64, 255, 64, 64, 64, 255, 64, 64, 64, 255]
+        );
 
-        // 7. Malformed TIFF rejected safely
-        assert!(decode_tiff(b"not a tiff").is_err());
-        assert!(decode_tiff(&tiff_rgba[..10]).is_err());
+        // 7. Planar RGB TIFF (PlanarConfiguration = 2, R/G/B 三平面分条带)
+        let tiff_planar = {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"II");
+            out.extend_from_slice(&42u16.to_le_bytes());
+            out.extend_from_slice(&8u32.to_le_bytes());
+            let r_plane = [10u8, 40];
+            let g_plane = [20u8, 50];
+            let b_plane = [30u8, 60];
+            let tags: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+                (256, 4, 1, 2u32.to_le_bytes().to_vec()),
+                (257, 4, 1, 1u32.to_le_bytes().to_vec()),
+                (258, 3, 3, [8u16, 8, 8].iter().flat_map(|v| v.to_le_bytes()).collect()),
+                (259, 3, 1, 1u16.to_le_bytes().to_vec()),
+                (262, 3, 1, 2u16.to_le_bytes().to_vec()),
+                (273, 4, 3, vec![0u8; 12]), // placeholder StripOffsets
+                (277, 3, 1, 3u16.to_le_bytes().to_vec()),
+                (278, 4, 1, 1u32.to_le_bytes().to_vec()),
+                (279, 4, 3, [2u32, 2, 2].iter().flat_map(|v| v.to_le_bytes()).collect()),
+                (284, 3, 1, 2u16.to_le_bytes().to_vec()), // PlanarConfiguration = 2
+            ];
+            let ifd_size = 2 + tags.len() * 12 + 4;
+            let mut payload_offset = 8 + ifd_size;
+            let mut extra = Vec::new();
+            let mut strip_offsets_pos_in_extra = 0usize;
+            out.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+            for (tag, ty, count, data) in tags {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&ty.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                if data.len() <= 4 {
+                    out.extend_from_slice(&data);
+                    out.resize(out.len() + (4 - data.len()), 0);
+                } else {
+                    if tag == 273 {
+                        strip_offsets_pos_in_extra = extra.len();
+                    }
+                    out.extend_from_slice(&(payload_offset as u32).to_le_bytes());
+                    payload_offset += data.len();
+                    extra.extend_from_slice(&data);
+                }
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let extra_base = out.len();
+            out.extend_from_slice(&extra);
+            let r_off = out.len() as u32;
+            out.extend_from_slice(&r_plane);
+            let g_off = out.len() as u32;
+            out.extend_from_slice(&g_plane);
+            let b_off = out.len() as u32;
+            out.extend_from_slice(&b_plane);
+            let patch = extra_base + strip_offsets_pos_in_extra;
+            out[patch..patch + 4].copy_from_slice(&r_off.to_le_bytes());
+            out[patch + 4..patch + 8].copy_from_slice(&g_off.to_le_bytes());
+            out[patch + 8..patch + 12].copy_from_slice(&b_off.to_le_bytes());
+            out
+        };
+        let (loaded_planar, _) = decode_image_file_bytes(&tiff_planar, Path::new("planar.tiff"))
+            .expect("load planar tiff");
+        assert_eq!((loaded_planar.width, loaded_planar.height), (2, 1));
+        assert_eq!(loaded_planar.rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        // 8. Malformed TIFF rejected safely
+        assert!(decode_image_file_bytes(b"not a tiff", Path::new("bad.tiff")).is_err());
+        assert!(decode_image_file_bytes(&tiff_lzw[..10], Path::new("trunc.tiff")).is_err());
     }
 }
