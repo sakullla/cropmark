@@ -1,10 +1,13 @@
-//! 原生使用引导视图（R6）。
+//! 原生使用引导视图（R5）。
 //!
-//! 与首次引导和主中心「使用引导」页签共用同一内容：3 步现代上手视觉卡片、当前生效
-//! 热键键帽、核心能力卡片、日志目录与完成入口。关闭只销毁本窗口或记录完成态，不退出
-//! 常驻应用；独立窗口关闭动作由运行时记录为「引导已完成」。
+//! 与首次引导和主中心「使用引导」页签共用同一极简内容：轻渐变头区 + 立即截图/直接取字
+//! 主入口 + 紧凑可点击核心热键区 + 无框 3 步上手指引 + 无框底栏（日志目录与「知道了」）。
+//! 关闭只销毁本窗口或记录完成态，不退出常驻应用；独立窗口关闭动作由运行时记录为「引导已完成」。
 
-use egui::{vec2, Align, Color32, CornerRadius, Frame, Key, Layout, RichText, Sense, Stroke, Ui};
+use egui::{
+    vec2, Align, Color32, CornerRadius, Frame, Key, Layout, RichText, Sense, Shape, Stroke,
+    StrokeKind, Ui,
+};
 
 use crate::hotkeys::{CaptureMode, Hotkeys};
 use crate::i18n;
@@ -57,8 +60,8 @@ pub fn guide_ui(ui: &mut Ui, view: &mut GuideView) -> GuideOutcome {
         .resizable(false)
         .frame(
             Frame::new()
-                .fill(palette.card)
-                .stroke(Stroke::new(1.0, palette.line))
+                .fill(palette.bg)
+                .stroke(Stroke::NONE)
                 .inner_margin(egui::Margin::symmetric(24, 12)),
         )
         .show(ui, |ui| {
@@ -98,9 +101,8 @@ pub fn guide_content_ui(ui: &mut Ui, view: &mut GuideView, embedded: bool) -> Gu
         outcome = GuideOutcome::Close;
     }
 
-    let palette = Palette::from_ui(ui);
-    let footer_h = if view.log_error.is_some() { 76.0 } else { 54.0 };
-    let body_h = (ui.available_height() - footer_h - 12.0).max(160.0);
+    let footer_h = if view.log_error.is_some() { 76.0 } else { 52.0 };
+    let body_h = (ui.available_height() - footer_h - 8.0).max(160.0);
 
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), body_h),
@@ -112,18 +114,10 @@ pub fn guide_content_ui(ui: &mut Ui, view: &mut GuideView, embedded: bool) -> Gu
         },
     );
 
-    ui.add_space(8.0);
-    Frame::new()
-        .fill(palette.card)
-        .stroke(Stroke::new(1.0, palette.line))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(16, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if footer_bar(ui, view) {
-                outcome = GuideOutcome::Close;
-            }
-        });
+    ui.add_space(6.0);
+    if footer_bar(ui, view) {
+        outcome = GuideOutcome::Close;
+    }
 
     if outcome == GuideOutcome::Close {
         view.dirty = false;
@@ -134,6 +128,8 @@ pub fn guide_content_ui(ui: &mut Ui, view: &mut GuideView, embedded: bool) -> Gu
 fn footer_bar(ui: &mut Ui, view: &mut GuideView) -> bool {
     let palette = Palette::from_ui(ui);
     let mut done = false;
+    ui.separator();
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
         let path = crate::ui::settings::log_display()
             .unwrap_or_else(|| i18n::t("guide.logs.unavailable"));
@@ -160,81 +156,86 @@ fn footer_bar(ui: &mut Ui, view: &mut GuideView) -> bool {
 }
 
 fn welcome(ui: &mut Ui, embedded: bool) -> GuideOutcome {
+    let palette = Palette::from_ui(ui);
     let mut outcome = GuideOutcome::None;
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 190.0), Sense::hover());
-    let navy = Color32::from_rgb(21, 35, 66);
-    ui.painter().rect_filled(rect, 16, navy);
-    // Preserve the illustration aspect ratio and bound the texture cache during resize.
-    let art_width = 418.0;
-    if width >= 630.0 {
-        design::paint(
-            ui,
-            "guide-scene",
-            rect.right_center() - vec2(art_width / 2.0, 0.0),
-            vec2(art_width, rect.height()),
-            Color32::WHITE,
-        );
-    }
-    let mut copy = rect.shrink2(vec2(24.0, 20.0));
-    if width >= 630.0 {
-        copy.max.x = rect.right() - art_width * 0.72;
-    }
-    // The hero already owns the full rectangle. Its contents must not move the next row.
-    {
-        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(copy));
-        ui.spacing_mut().item_spacing.y = 7.0;
-        ui.label(
-            RichText::new(i18n::t("guide.offline_badge"))
-                .size(12.5)
-                .color(Color32::from_rgb(129, 234, 222)),
-        );
-        ui.label(
-            RichText::new(i18n::t("guide.headline"))
-                .size(26.0)
-                .strong()
-                .variation("wght", 680.0)
-                .color(Color32::WHITE),
-        );
-        ui.label(
-            RichText::new(i18n::t("guide.lead"))
-                .size(13.5)
-                .color(Color32::from_rgb(215, 226, 249)),
-        );
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let button = |ui: &mut Ui, key: &str, primary: bool| {
-                let (fg, bg) = if primary {
-                    (navy, Color32::WHITE)
-                } else {
-                    (Color32::WHITE, Color32::from_white_alpha(32))
-                };
-                ui.add(
-                    egui::Button::new(RichText::new(i18n::t(key)).strong().color(fg))
-                        .min_size(vec2(112.0, 34.0))
-                        .corner_radius(9)
-                        .fill(bg)
-                        .stroke(Stroke::NONE),
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let inner = Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .inner_margin(egui::Margin::symmetric(20, 18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 7.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("guide.offline_badge"))
+                        .size(12.0)
+                        .color(palette.accent),
+                );
+                if !embedded {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if design::icon_button(ui, "close", &i18n::t("guide.close")).clicked() {
+                            outcome = GuideOutcome::Close;
+                        }
+                    });
+                }
+            });
+            ui.label(
+                RichText::new(i18n::t("guide.headline"))
+                    .size(24.0)
+                    .strong()
+                    .variation("wght", 660.0)
+                    .color(palette.ink),
+            );
+            ui.label(
+                RichText::new(i18n::t("guide.lead"))
+                    .size(13.5)
+                    .color(palette.muted)
+                    .line_height(Some(19.0)),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                if ui
+                    .add(design::primary(ui, i18n::t("guide.start_capture")))
+                    .clicked()
+                {
+                    outcome = GuideOutcome::Capture(CaptureMode::Region);
+                }
+                if design::action_sized(
+                    ui,
+                    "ocr",
+                    &i18n::t("guide.extract"),
+                    false,
+                    vec2(0.0, 34.0),
                 )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
-            };
-            if button(ui, "guide.start_capture", true) {
-                outcome = GuideOutcome::Capture(CaptureMode::Region);
-            }
-            if button(ui, "guide.extract", false) {
-                outcome = GuideOutcome::DirectOcr;
-            }
+                {
+                    outcome = GuideOutcome::DirectOcr;
+                }
+            });
         });
+
+    // 轻渐变头区严格限定在已分配头区矩形内，不越界侵入父容器顶栏。
+    let rect = inner.response.rect;
+    let top_right = if palette.is_dark {
+        palette.panel
+    } else {
+        palette.card
+    };
+    let mut mesh = egui::Mesh::default();
+    for (point, color) in [
+        (rect.left_top(), palette.accent_soft),
+        (rect.right_top(), top_right),
+        (rect.right_bottom(), palette.bg),
+        (rect.left_bottom(), palette.bg),
+    ] {
+        mesh.colored_vertex(point, color);
     }
-    if !embedded {
-        let close =
-            egui::Rect::from_min_size(rect.right_top() + vec2(-36.0, 6.0), egui::Vec2::splat(30.0));
-        let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(close));
-        if design::icon_button(&mut corner, "close", &i18n::t("guide.close")).clicked() {
-            outcome = GuideOutcome::Close;
-        }
-    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().set(bg_idx, Shape::mesh(mesh));
+
     outcome
 }
 
@@ -246,168 +247,98 @@ fn guide_body(ui: &mut Ui, view: &mut GuideView, embedded: bool) -> GuideOutcome
         .auto_shrink([false, false])
         .show(ui, |ui| {
             outcome = welcome(ui, embedded);
-            ui.add_space(10.0);
+            ui.add_space(16.0);
             if let Some(mode) = hotkey_lines(ui, &view.settings.hotkeys) {
                 outcome = GuideOutcome::Capture(mode);
             }
-            ui.add_space(16.0);
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(12.0);
             ui.label(
                 RichText::new(i18n::t("guide.quickstart.title"))
-                    .size(18.0)
+                    .size(15.5)
                     .strong()
                     .variation("wght", 625.0)
                     .color(palette.ink),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
-            // 3 步现代上手视觉卡片
             let steps = [
                 (
                     1,
-                    "capture",
                     "guide.quickstart.step1.title",
                     "guide.quickstart.step1.body",
                 ),
                 (
                     2,
-                    "edit",
                     "guide.quickstart.step2.title",
                     "guide.quickstart.step2.body",
                 ),
                 (
                     3,
-                    "pin",
                     "guide.quickstart.step3.title",
                     "guide.quickstart.step3.body",
                 ),
             ];
-            if ui.available_width() >= 560.0 {
+            if ui.available_width() >= 500.0 {
                 ui.columns(3, |cells| {
-                    for (cell, (num, icon, title, body)) in cells.iter_mut().zip(steps) {
-                        step_card(cell, num, icon, title, body);
+                    for (cell, (num, title, body)) in cells.iter_mut().zip(steps) {
+                        step_item(cell, num, title, body);
                     }
                 });
             } else {
-                for (num, icon, title, body) in steps {
-                    step_card(ui, num, icon, title, body);
-                    ui.add_space(8.0);
-                }
-            }
-
-            // 更多能力卡片网格
-            ui.add_space(16.0);
-            ui.label(
-                RichText::new(i18n::t("guide.feature.title"))
-                    .size(18.0)
-                    .strong()
-                    .variation("wght", 625.0)
-                    .color(palette.ink),
-            );
-            ui.add_space(8.0);
-
-            let mut features = vec![("general", "guide.tray.title", "guide.tray.body")];
-            if cfg!(target_os = "macos") {
-                features.push(("window", "guide.dock.title", "guide.dock.body"));
-            }
-            features.push(("pin", "guide.pin.title", "guide.pin.body"));
-            features.push(("ocr", "guide.ocr.title", "guide.ocr.body"));
-            features.push(("history", "guide.history.title", "guide.history.body"));
-
-            let feat_cols = if ui.available_width() >= 540.0 { 2 } else { 1 };
-            for row in features.chunks(feat_cols) {
-                ui.columns(feat_cols, |cells| {
-                    for (cell, (icon, title, body)) in cells.iter_mut().zip(row.iter().copied()) {
-                        feature_card(cell, icon, title, body);
+                for (idx, (num, title, body)) in steps.into_iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(10.0);
                     }
-                });
-                ui.add_space(8.0);
+                    step_item(ui, num, title, body);
+                }
             }
         });
 
     outcome
 }
 
-fn step_card(ui: &mut Ui, number: u32, icon: &str, title_key: &str, body_key: &str) {
+fn step_item(ui: &mut Ui, number: u32, title_key: &str, body_key: &str) {
     let palette = Palette::from_ui(ui);
-    design::sheet(ui)
-        .inner_margin(egui::Margin::symmetric(16, 14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(70.0);
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(r.center(), 12.0, palette.accent_soft);
-                ui.painter().text(
-                    r.center(),
-                    egui::Align2::CENTER_CENTER,
-                    number.to_string(),
-                    egui::FontId::proportional(13.5),
-                    palette.accent,
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(i18n::t(title_key))
-                            .size(15.0)
-                            .strong()
-                            .variation("wght", 625.0)
-                            .color(palette.ink),
-                    )
-                    .wrap(),
-                );
-                if ui.available_width() >= 26.0 {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                        design::paint(ui, icon, r.center(), r.size(), palette.muted);
-                    });
-                }
-            });
-            ui.label(
-                RichText::new(i18n::t(body_key))
-                    .size(13.0)
-                    .color(palette.muted)
-                    .line_height(Some(18.0)),
+    ui.vertical(|ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+            ui.painter()
+                .circle_filled(r.center(), 11.0, palette.accent_soft);
+            ui.painter().text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                number.to_string(),
+                egui::FontId::proportional(12.5),
+                palette.accent,
             );
-        });
-}
-
-fn feature_card(ui: &mut Ui, icon: &str, title_key: &str, body_key: &str) {
-    let palette = Palette::from_ui(ui);
-    Frame::new()
-        .fill(palette.card)
-        .stroke(Stroke::new(1.0, palette.line))
-        .corner_radius(CornerRadius::same(12))
-        .shadow(palette.card_shadow())
-        .inner_margin(egui::Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(24.0), Sense::hover());
-                ui.painter().rect_filled(r, CornerRadius::same(7), palette.accent_soft);
-                design::paint(ui, icon, r.center(), egui::Vec2::splat(15.0), palette.accent);
-                ui.label(
+            ui.add(
+                egui::Label::new(
                     RichText::new(i18n::t(title_key))
-                        .size(14.5)
+                        .size(14.0)
                         .strong()
-                        .variation("wght", 625.0)
+                        .variation("wght", 600.0)
                         .color(palette.ink),
-                );
-            });
-            ui.label(
-                RichText::new(i18n::t(body_key))
-                    .size(13.0)
-                    .color(palette.muted)
-                    .line_height(Some(18.0)),
+                )
+                .wrap(),
             );
         });
+        ui.label(
+            RichText::new(i18n::t(body_key))
+                .size(12.5)
+                .color(palette.muted)
+                .line_height(Some(18.0)),
+        );
+    });
 }
 
 fn hotkey_lines(ui: &mut Ui, hotkeys: &Hotkeys) -> Option<CaptureMode> {
     let palette = Palette::from_ui(ui);
     let mut capture = None;
-    let columns = if ui.available_width() >= 540.0 { 3 } else { 1 };
+    let columns = if ui.available_width() >= 500.0 { 3 } else { 1 };
     let modes = [
         (
             CaptureMode::Region,
@@ -438,33 +369,35 @@ fn hotkey_lines(ui: &mut Ui, hotkeys: &Hotkeys) -> Option<CaptureMode> {
         ui.columns(columns, |cells| {
             for (cell, &(mode, icon, key, short_key, color, tint)) in cells.iter_mut().zip(row) {
                 let label = i18n::t(key);
-                let title = if cell.available_width() < 220.0 {
+                let title = if cell.available_width() < 200.0 {
                     i18n::t(short_key)
                 } else {
                     label.clone()
                 };
                 let shortcut = crate::ui::settings::display_accelerator(hotkeys.get(mode));
-                let frame = design::sheet(cell)
-                    .inner_margin(egui::Margin::symmetric(14, 12))
+                let bg_idx = cell.painter().add(Shape::Noop);
+                let frame = Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(cell, |ui| {
                         ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
                         ui.horizontal(|ui| {
                             let (rect, _) =
-                                ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-                            ui.painter().rect_filled(rect, 8, tint);
-                            design::paint(ui, icon, rect.center(), vec2(17.0, 17.0), color);
+                                ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                            ui.painter().rect_filled(rect, 7, tint);
+                            design::paint(ui, icon, rect.center(), vec2(15.0, 15.0), color);
                             ui.add(
-                                egui::Label::new(RichText::new(title).strong().size(14.0))
-                                    .selectable(false)
-                                    .truncate(),
+                                egui::Label::new(
+                                    RichText::new(title)
+                                        .strong()
+                                        .size(13.5)
+                                        .color(palette.ink),
+                                )
+                                .selectable(false)
+                                .truncate(),
                             );
-                            if ui.available_width() >= 18.0 {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let (r, _) =
-                                        ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                    design::paint(ui, "play", r.center(), r.size(), palette.muted);
-                                });
-                            }
                         });
                         design::keycaps(ui, &shortcut, false);
                     });
@@ -476,12 +409,26 @@ fn hotkey_lines(ui: &mut Ui, hotkeys: &Hotkeys) -> Option<CaptureMode> {
                         &label,
                     )
                 });
-                if response.hovered() || response.has_focus() {
-                    cell.painter().rect_stroke(
-                        response.rect,
-                        14,
-                        Stroke::new(1.5, color),
-                        egui::StrokeKind::Inside,
+                let fill = if response.hovered() {
+                    palette.hover
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let stroke = if response.has_focus() {
+                    Stroke::new(1.5, palette.accent)
+                } else {
+                    Stroke::NONE
+                };
+                if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+                    cell.painter().set(
+                        bg_idx,
+                        Shape::Rect(egui::epaint::RectShape::new(
+                            response.rect,
+                            CornerRadius::same(10),
+                            fill,
+                            stroke,
+                            StrokeKind::Inside,
+                        )),
                     );
                 }
                 if response
@@ -493,23 +440,32 @@ fn hotkey_lines(ui: &mut Ui, hotkeys: &Hotkeys) -> Option<CaptureMode> {
             }
         });
     }
-    for (key, shortcut) in [
+    let extra: Vec<_> = [
         (
             "settings.hotkeys.clipboard_pin_label",
             hotkeys.pin_clipboard(),
         ),
         ("tray.direct_ocr", hotkeys.direct_ocr()),
-    ] {
-        if !shortcut.trim().is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(i18n::t(key));
-                design::keycaps(
-                    ui,
-                    &crate::ui::settings::display_accelerator(shortcut),
-                    false,
-                );
-            });
-        }
+    ]
+    .into_iter()
+    .filter(|(_, shortcut)| !shortcut.trim().is_empty())
+    .collect();
+    if !extra.is_empty() {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+            for (key, shortcut) in extra {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(i18n::t(key)).size(12.5).color(palette.muted));
+                    design::keycaps(
+                        ui,
+                        &crate::ui::settings::display_accelerator(shortcut),
+                        false,
+                    );
+                });
+            }
+        });
     }
     capture
 }

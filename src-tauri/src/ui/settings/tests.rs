@@ -798,7 +798,7 @@ fn embedded_settings_hides_standalone_close_and_navigates_sections_via_pills() {
 }
 
 #[test]
-fn export_beautify_hint_does_not_overlap_disabled_badge_across_sizes() {
+fn export_beautify_removes_disabled_badge_and_stays_clean_across_sizes() {
     for size in [egui::vec2(960.0, 640.0), egui::vec2(720.0, 520.0)] {
         let mut harness = Harness::builder()
             .with_size(size)
@@ -819,23 +819,28 @@ fn export_beautify_hint_does_not_overlap_disabled_badge_across_sizes() {
         harness.state_mut().view.settings.export.apply_beautify = false;
         harness.run();
 
+        assert!(
+            harness
+                .query_by_label(&i18n::t("settings.export.beautify_disabled"))
+                .is_none(),
+            "beautify_disabled badge should be removed at {size:?}"
+        );
+        assert!(
+            harness
+                .query_by_label(&i18n::t("settings.export.beautify_hint"))
+                .is_none(),
+            "beautify_hint should be moved to tooltip instead of permanent paragraph at {size:?}"
+        );
+
         let title_rect = harness
             .get_by_label(&i18n::t("settings.export.beautify_title"))
             .rect();
-        let badge_rect = harness
-            .get_by_label(&i18n::t("settings.export.beautify_disabled"))
+        let apply_rect = harness
+            .get_by_label(&i18n::t("settings.export.apply_label"))
             .rect();
-        let hint_rect = harness
-            .get_by_label(&i18n::t("settings.export.beautify_hint"))
-            .rect();
-
         assert!(
-            !hint_rect.intersects(badge_rect),
-            "beautify hint {hint_rect:?} must not overlap disabled badge {badge_rect:?} at {size:?}"
-        );
-        assert!(
-            !title_rect.intersects(badge_rect),
-            "beautify title {title_rect:?} must not overlap disabled badge {badge_rect:?} at {size:?}"
+            !title_rect.intersects(apply_rect),
+            "beautify title {title_rect:?} must not overlap apply row {apply_rect:?} at {size:?}"
         );
         harness.check_accessibility();
     }
@@ -1422,4 +1427,222 @@ fn search_result_can_open_its_section_without_saving() {
     assert_eq!(harness.state().view.section, Section::Capture);
     assert!(harness.state().view.search.is_empty());
     assert!(last_save(harness.state()).is_none());
+}
+
+#[test]
+fn settings_simplification_removes_sidebar_footer_leads_and_decorative_badges() {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(960.0, 900.0))
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = settings_ui(ui, &mut state.view);
+                if !outcome.is_empty() {
+                    state.outcomes.push(outcome);
+                }
+            },
+            TestState {
+                view: SettingsView::new(StoredSettings::default(), autostart()),
+                outcomes: Vec::new(),
+            },
+        );
+
+    let version_text = format!("v{}", crate::updates::current_version());
+
+    // 1. Capture: 独立侧栏无底部状态与版本号，主区无页首导语，无选区工具计数角标。
+    harness.state_mut().view.section = Section::Capture;
+    harness.run();
+    assert!(
+        harness
+            .query_by_label(&i18n::t("settings.nav.footer_status"))
+            .is_none(),
+        "sidebar footer status must be removed"
+    );
+    assert!(
+        harness.query_by_label(&version_text).is_none(),
+        "sidebar footer version must be removed"
+    );
+    assert!(
+        harness
+            .query_by_label(&i18n::t(Section::Capture.lead_key()))
+            .is_none(),
+        "non-search section lead copy must be removed"
+    );
+    assert!(
+        harness
+            .query_by_label_contains(&i18n::tp(
+                "settings.region_tools.count",
+                &[("enabled", "15"), ("total", "15")],
+            ))
+            .is_none(),
+        "region_tools count badge must be removed"
+    );
+
+    // 2. General / Export: 页首导语移除。
+    for section in [Section::Export, Section::General, Section::Recording] {
+        harness.state_mut().view.section = section;
+        harness.run();
+        assert!(
+            harness
+                .query_by_label(&i18n::t(section.lead_key()))
+                .is_none(),
+            "{section:?} lead copy must be removed"
+        );
+    }
+
+    // 3. About: 版本号仅呈现一次，不重复展示带框角标。
+    harness.state_mut().view.section = Section::About;
+    harness.run();
+    let version_matches: Vec<_> = harness.query_all_by_label(&version_text).collect();
+    assert_eq!(
+        version_matches.len(),
+        1,
+        "About section must show version once without duplicate badge"
+    );
+    harness.check_accessibility();
+}
+
+#[test]
+fn cross_section_search_recalls_tooltip_hints_and_recording_overlay_keys() {
+    // 1. Recording row_keys 补全 cursor / clicks / keystrokes 三个键。
+    let recording_keys = super::row_keys(Section::Recording);
+    for expected in [
+        (
+            "settings.recording.cursor_label",
+            "settings.recording.cursor_hint",
+        ),
+        (
+            "settings.recording.clicks_label",
+            "settings.recording.clicks_hint",
+        ),
+        (
+            "settings.recording.keystrokes_label",
+            "settings.recording.keystrokes_hint",
+        ),
+    ] {
+        assert!(
+            recording_keys.contains(&expected),
+            "Section::Recording row_keys missing {expected:?}"
+        );
+        // 核实双语词条均存在。
+        for key in [expected.0, expected.1] {
+            assert!(!i18n::tr(i18n::Language::ZhCn, key).is_empty(), "{key}");
+            assert!(!i18n::tr(i18n::Language::En, key).is_empty(), "{key}");
+        }
+    }
+
+    // 2. 从 About 跨分类搜 Recording 新增的 3 项，以及已转入 tooltip 的 hint 关键词，均可完整召回。
+    let mut harness = harness();
+    harness.state_mut().view.section = Section::About;
+
+    for (query, expected_label) in [
+        (
+            i18n::t("settings.recording.cursor_label"),
+            i18n::t("settings.recording.cursor_label"),
+        ),
+        (
+            i18n::t("settings.recording.clicks_label"),
+            i18n::t("settings.recording.clicks_label"),
+        ),
+        (
+            i18n::t("settings.recording.keystrokes_hint"),
+            i18n::t("settings.recording.keystrokes_label"),
+        ),
+        (
+            i18n::t("settings.capture.window_shadow_hint"),
+            i18n::t("settings.capture.window_shadow_label"),
+        ),
+    ] {
+        harness.state_mut().view.search = query;
+        harness.run();
+        assert!(
+            harness.query_by_label(&expected_label).is_some(),
+            "cross-section search should recall '{expected_label}'"
+        );
+    }
+}
+
+#[test]
+fn text_inputs_remain_visible_on_borderless_bg_and_all_sections_pass_narrow_accessibility() {
+    use crate::ui::theme::{Accent, Palette, Theme, ThemeMode};
+
+    fn collect_rect_shapes(
+        shapes: &[egui::epaint::ClippedShape],
+        out: &mut Vec<egui::epaint::RectShape>,
+    ) {
+        for clipped in shapes {
+            match &clipped.shape {
+                egui::Shape::Rect(rect) => out.push(rect.clone()),
+                egui::Shape::Vec(nested) => {
+                    for shape in nested {
+                        if let egui::Shape::Rect(rect) = shape {
+                            out.push(rect.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for dark in [false, true] {
+        let palette = Palette::new(Accent::Cobalt, dark);
+        let mut theme_applied = false;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(540.0, 620.0))
+            .with_context_setup(|context| context.set_fonts(test_fonts()))
+            .build_ui_state(
+                move |ui, state: &mut TestState| {
+                    if !theme_applied {
+                        Theme::with(
+                            if dark {
+                                ThemeMode::Dark
+                            } else {
+                                ThemeMode::Light
+                            },
+                            Accent::Cobalt,
+                        )
+                        .apply(ui.ctx(), dark);
+                        theme_applied = true;
+                    }
+                    let outcome = settings_ui(ui, &mut state.view);
+                    if !outcome.is_empty() {
+                        state.outcomes.push(outcome);
+                    }
+                },
+                TestState {
+                    view: SettingsView::new(StoredSettings::default(), autostart()),
+                    outcomes: Vec::new(),
+                },
+            );
+
+        // 1. 所有 7 分类在窄窗与明暗主题下无障碍通过。
+        for section in Section::ALL {
+            harness.state_mut().view.section = section;
+            harness.run();
+            harness.check_accessibility();
+        }
+
+        // 2. 静止态 TextEdit 在去框化的 palette.bg 上仍具独立 card 底色与柔和边界，避免隐形。
+        harness.state_mut().view.section = Section::History;
+        harness.run();
+        let limit_rect = harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::TextInput,
+                &i18n::t("settings.history.limit_label"),
+            )
+            .rect();
+        let mut rects = Vec::new();
+        collect_rect_shapes(&harness.output().shapes, &mut rects);
+        assert!(
+            rects.iter().any(|shape| {
+                shape.rect.intersects(limit_rect)
+                    && (shape.rect.width() - limit_rect.width()).abs() <= 4.0
+                    && (shape.rect.height() - limit_rect.height()).abs() <= 4.0
+                    && shape.fill == palette.card
+                    && shape.stroke.width > 0.0
+            }),
+            "unfocused TextEdit on palette.bg (dark={dark}) must paint distinct card surface and subtle border"
+        );
+    }
 }

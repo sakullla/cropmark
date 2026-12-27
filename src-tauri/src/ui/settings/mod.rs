@@ -876,32 +876,6 @@ fn sidebar(ui: &mut Ui, view: &mut SettingsView) {
         nav.push((section, response));
     }
     navigate_sections(ui, view, &nav);
-
-    if view.tray_available && ui.available_height() > 34.0 {
-        let palette = Palette::from_ui(ui);
-        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(6.0);
-                let (dot, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(10.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5, palette.success);
-                ui.label(
-                    RichText::new(i18n::t("settings.nav.footer_status"))
-                        .small()
-                        .color(palette.muted),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.available_width() > 52.0 {
-                        ui.label(
-                            RichText::new(format!("v{}", crate::updates::current_version()))
-                                .small()
-                                .color(palette.muted),
-                        );
-                    }
-                });
-            });
-        });
-    }
 }
 
 fn navigate_sections(ui: &Ui, view: &mut SettingsView, nav: &[(Section, egui::Response)]) {
@@ -983,9 +957,6 @@ fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool, embedded: bool) 
         section_tabs(ui, view);
     }
     let searching = !view.search.trim().is_empty();
-    if !searching && !compact {
-        ui.label(RichText::new(i18n::t(view.section.lead_key())).color(palette.muted));
-    }
     ui.add_space(10.0);
     if let Some(error) = view.error.clone() {
         notice_banner(ui, &error, palette.danger_soft, palette.danger);
@@ -1060,7 +1031,7 @@ fn content(ui: &mut Ui, view: &mut SettingsView, compact: bool, embedded: bool) 
 fn notice_banner(ui: &mut Ui, message: &str, fill: egui::Color32, fg: egui::Color32) {
     egui::Frame::new()
         .fill(fill)
-        .stroke(egui::Stroke::new(1.0, fg.gamma_multiply(0.35)))
+        .stroke(egui::Stroke::NONE)
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -1276,7 +1247,7 @@ pub(crate) fn error_label(ui: &mut Ui, message: &str) {
     let palette = Palette::from_ui(ui);
     egui::Frame::new()
         .fill(palette.danger_soft)
-        .stroke(egui::Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
+        .stroke(egui::Stroke::NONE)
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(10, 5))
         .show(ui, |ui| {

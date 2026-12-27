@@ -1,4 +1,4 @@
-//! `egui_kittest` 覆盖：3 步现代上手卡片、实时热键键帽、能力说明、日志与关闭语义、嵌入模式。
+//! `egui_kittest` 覆盖：轻渐变头区、实时热键、无框 3 步指引、去冗余功能卡、日志与关闭语义、嵌入模式。
 
 use egui::Key;
 use egui_kittest::{kittest::Queryable, Harness};
@@ -39,25 +39,79 @@ fn build_harness() -> Harness<'static, TestState> {
 }
 
 #[test]
-fn guide_exposes_quickstart_features_and_accessibility() {
-    let mut harness = build_harness();
-    harness.run();
-    harness.check_accessibility();
-    for key in [
-        "guide.quickstart.title",
-        "guide.quickstart.step1.title",
-        "guide.quickstart.step2.title",
-        "guide.quickstart.step3.title",
-        "guide.feature.title",
-        "guide.tray.title",
-        "guide.ocr.title",
-        "guide.history.title",
-        "guide.logs.button",
-        "guide.done",
-    ] {
+fn guide_exposes_minimal_quickstart_without_redundant_feature_cards_and_passes_accessibility() {
+    for dark in [false, true] {
+        let mut theme_applied = false;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(820.0, 640.0))
+            .with_context_setup(|context| context.set_fonts(test_fonts()))
+            .build_ui_state(
+                move |ui, state: &mut TestState| {
+                    if !theme_applied {
+                        crate::ui::theme::Theme::with(
+                            if dark {
+                                crate::ui::theme::ThemeMode::Dark
+                            } else {
+                                crate::ui::theme::ThemeMode::Light
+                            },
+                            crate::ui::theme::Accent::Cobalt,
+                        )
+                        .apply(ui.ctx(), dark);
+                        theme_applied = true;
+                    }
+                    let outcome = guide_ui(ui, &mut state.view);
+                    if outcome != GuideOutcome::None {
+                        state.outcomes.push(outcome);
+                    }
+                },
+                TestState {
+                    view: GuideView::new(StoredSettings::default()),
+                    outcomes: Vec::new(),
+                },
+            );
+        harness.run();
+        harness.check_accessibility();
+
+        for key in [
+            "guide.offline_badge",
+            "guide.headline",
+            "guide.lead",
+            "guide.start_capture",
+            "guide.extract",
+            "guide.quickstart.title",
+            "guide.quickstart.step1.title",
+            "guide.quickstart.step2.title",
+            "guide.quickstart.step3.title",
+            "guide.logs.button",
+            "guide.done",
+        ] {
+            assert!(
+                harness.query_by_label(&i18n::t(key)).is_some(),
+                "missing guide element {key} (dark={dark})"
+            );
+        }
+
+        // 冗余功能介绍卡已移除，首屏直达核心操作与三步指引。
+        for removed in [
+            "guide.feature.title",
+            "guide.tray.title",
+            "guide.ocr.title",
+            "guide.history.title",
+        ] {
+            assert!(
+                harness.query_by_label(&i18n::t(removed)).is_none(),
+                "redundant feature card {removed} should be removed"
+            );
+        }
+
+        // 首屏即可完整扫读：第 3 步指引位于底栏之上且无重叠。
+        let step3 = harness
+            .get_by_label(&i18n::t("guide.quickstart.step3.title"))
+            .rect();
+        let done = harness.get_by_label(&i18n::t("guide.done")).rect();
         assert!(
-            harness.query_by_label(&i18n::t(key)).is_some(),
-            "missing guide element {key}"
+            step3.bottom() < done.top(),
+            "step 3 ({step3:?}) should sit cleanly above footer ({done:?}) on first screen"
         );
     }
 }
