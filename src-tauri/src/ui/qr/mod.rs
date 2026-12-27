@@ -10,7 +10,7 @@ use egui::{Color32, CornerRadius, Frame as EguiFrame, RichText, Stroke, Ui};
 use crate::capture::buffer::Frame;
 use crate::i18n;
 use crate::qr::{self as core, QrCode, QrPayload, QrRuntime};
-use crate::ui::design::{self, BadgeTone};
+use crate::ui::design;
 use crate::ui::theme::Palette;
 
 use super::annotation::FrameView;
@@ -233,8 +233,8 @@ pub fn qr_panel_body_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
         QrState::Running => {
             EguiFrame::new()
                 .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.line))
-                .corner_radius(CornerRadius::same(12))
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -250,8 +250,8 @@ pub fn qr_panel_body_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
         QrState::Idle => {
             EguiFrame::new()
                 .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.line))
-                .corner_radius(CornerRadius::same(12))
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -276,7 +276,7 @@ pub fn qr_panel_body_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
         EguiFrame::new()
             .fill(palette.danger_soft)
             .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -290,6 +290,7 @@ pub fn qr_panel_body_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
         return outcome;
     }
 
+    let multiple = panel.codes.len() > 1;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(i18n::t("preview.qr_panel.text"))
@@ -297,26 +298,37 @@ pub fn qr_panel_body_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
                 .size(13.0)
                 .color(palette.ink),
         );
-        design::status_badge(ui, &panel.codes.len().to_string(), BadgeTone::Accent);
+        if multiple {
+            ui.label(
+                RichText::new(panel.codes.len().to_string())
+                    .size(12.0)
+                    .color(palette.muted),
+            );
+        }
     });
-    // 复制入口放在列表之前：长结果列表会占满面板高度，按钮必须在可见区域。
+    // 复制入口放在列表之前：单码只提供单一主复制按钮，多码提供复制全部与复制所选。
     if let Some(code) = panel.selected_code().cloned() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            if design::action(ui, "copy", &i18n::t("preview.action.copy_all"), true).clicked() {
-                let text = panel
-                    .codes
-                    .iter()
-                    .map(|code| code.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if !text.trim().is_empty() {
-                    outcome = QrOutcome::Copy(text);
+            if multiple {
+                if design::action(ui, "copy", &i18n::t("preview.action.copy_all"), true).clicked() {
+                    let text = panel
+                        .codes
+                        .iter()
+                        .map(|code| code.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.trim().is_empty() {
+                        outcome = QrOutcome::Copy(text);
+                    }
                 }
-            }
-            if ui
-                .button(i18n::t("preview.ocr_panel.copy_selected"))
-                .clicked()
+                if ui
+                    .button(i18n::t("preview.ocr_panel.copy_selected"))
+                    .clicked()
+                {
+                    outcome = QrOutcome::Copy(code.text.clone());
+                }
+            } else if design::action(ui, "copy", &i18n::t("preview.qr_panel.copy"), true).clicked()
             {
                 outcome = QrOutcome::Copy(code.text.clone());
             }
@@ -324,8 +336,8 @@ pub fn qr_panel_body_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
     }
     if let Some(url) = panel.confirm_open_url.clone() {
         EguiFrame::new()
-            .fill(palette.panel)
-            .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.45)))
+            .fill(palette.accent_soft)
+            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
@@ -372,110 +384,122 @@ pub fn qr_panel_body_ui(ui: &mut Ui, panel: &mut QrPanel) -> QrOutcome {
         let copy_tip = i18n::t("preview.qr_panel.copy");
         let open_tip = i18n::t("preview.qr_panel.open_url");
         for (index, code) in codes.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(4.0);
+                let y = ui.cursor().top();
+                let left = ui.min_rect().left();
+                let right = left + ui.available_width();
+                ui.painter().line_segment(
+                    [egui::pos2(left, y), egui::pos2(right, y)],
+                    Stroke::new(1.0, palette.line),
+                );
+                ui.add_space(4.0);
+            }
             let selected = panel.selected == index;
             let structured = core::parse_structured(&code.text);
             let fields = structured.copyable_fields();
             let valid_url = crate::system::opener::validate_url(&code.text)
                 .ok()
                 .map(str::to_owned);
-            let buttons_w = if valid_url.is_some() { 64.0 } else { 32.0 };
+            let show_inline_copy = multiple;
+            let buttons_w =
+                if show_inline_copy { 32.0 } else { 0.0 } + if valid_url.is_some() { 32.0 } else { 0.0 };
+            if !matches!(structured, core::QrStructured::Text) {
+                ui.label(
+                    RichText::new(i18n::t(structured.kind_label_key()))
+                        .size(11.5)
+                        .color(palette.muted),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if !matches!(structured, core::QrStructured::Text) {
-                    design::status_badge(
-                        ui,
-                        &i18n::t(structured.kind_label_key()),
-                        BadgeTone::Neutral,
-                    );
-                }
                 let text_w = (ui.available_width() - buttons_w).max(60.0);
                 let response = ui
                     .allocate_ui_with_layout(
                         egui::vec2(text_w, 22.0),
                         egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| ui.selectable_label(selected && codes.len() > 1, &code.text),
+                        |ui| ui.selectable_label(selected && multiple, &code.text),
                     )
                     .inner;
                 if response.clicked() {
                     panel.select(index);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if design::icon_button_with_tip(ui, "copy", &copy_tip, &copy_tip).clicked() {
-                        panel.select(index);
-                        outcome = QrOutcome::Copy(code.text.clone());
-                    }
-                    if let Some(url) = valid_url {
-                        if design::icon_button_with_tip(ui, "export", &open_tip, &open_tip)
-                            .clicked()
+                if show_inline_copy || valid_url.is_some() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if show_inline_copy
+                            && design::icon_button_with_tip(ui, "copy", &copy_tip, &copy_tip)
+                                .clicked()
                         {
                             panel.select(index);
-                            panel.confirm_open_url = Some(url);
-                            panel.dirty = true;
+                            outcome = QrOutcome::Copy(code.text.clone());
                         }
-                    }
-                });
+                        if let Some(url) = valid_url {
+                            if design::icon_button_with_tip(ui, "export", &open_tip, &open_tip)
+                                .clicked()
+                            {
+                                panel.select(index);
+                                panel.confirm_open_url = Some(url);
+                                panel.dirty = true;
+                            }
+                        }
+                    });
+                }
             });
             if !fields.is_empty() {
-                EguiFrame::new()
-                    .fill(palette.panel)
-                    .stroke(Stroke::new(1.0, palette.line))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        for field in fields {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(
-                                    RichText::new(i18n::t(field.label_key))
-                                        .size(11.5)
-                                        .color(palette.muted),
-                                );
-                                let value_w = (ui.available_width() - 68.0).max(50.0);
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(value_w, 20.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&field.value)
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(palette.ink),
-                                            )
-                                            .truncate(),
-                                        );
-                                    },
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if field.primary_copy {
-                                            if ui
-                                                .small_button(i18n::t("preview.qr_panel.copy"))
-                                                .on_hover_text(&field.value)
-                                                .clicked()
-                                            {
-                                                panel.select(index);
-                                                outcome = QrOutcome::Copy(field.value.clone());
-                                            }
-                                        } else if design::icon_button_with_tip(
-                                            ui,
-                                            "copy",
-                                            &copy_tip,
-                                            &copy_tip,
+                ui.indent(("qr-structured-fields", index), |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for field in fields {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(i18n::t(field.label_key))
+                                    .size(11.5)
+                                    .color(palette.muted),
+                            );
+                            let value_w = (ui.available_width() - 68.0).max(50.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(value_w, 20.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&field.value)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(palette.ink),
                                         )
-                                        .clicked()
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if field.primary_copy {
+                                        if ui
+                                            .small_button(i18n::t("preview.qr_panel.copy"))
+                                            .on_hover_text(&field.value)
+                                            .clicked()
                                         {
                                             panel.select(index);
                                             outcome = QrOutcome::Copy(field.value.clone());
                                         }
-                                    },
-                                );
-                            });
-                        }
-                    });
+                                    } else if design::icon_button_with_tip(
+                                        ui,
+                                        "copy",
+                                        &copy_tip,
+                                        &copy_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        panel.select(index);
+                                        outcome = QrOutcome::Copy(field.value.clone());
+                                    }
+                                },
+                            );
+                        });
+                    }
+                });
             }
         }
     });

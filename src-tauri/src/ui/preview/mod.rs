@@ -410,7 +410,7 @@ pub struct PreviewView {
     pub zoom: ZoomMode,
     pub pan: Vec2,
     pub note: Option<Notice>,
-    pub quality_open: bool,
+    pub beautify_advanced_open: bool,
     pub focused: Option<Id>,
     /// 最近一次画布矩形：缩放控制与外部脚本共用。
     pub canvas_rect: Rect,
@@ -486,7 +486,7 @@ impl PreviewView {
             zoom: ZoomMode::Fit,
             pan: Vec2::ZERO,
             note: None,
-            quality_open: false,
+            beautify_advanced_open: false,
             focused: None,
             canvas_rect: Rect::NOTHING,
             size: (0, 0),
@@ -696,6 +696,7 @@ impl PreviewView {
         self.transform_history.clear();
         self.transform_position = 0;
         self.inspector = None;
+        self.beautify_advanced_open = false;
         self.beautify_options_dirty = false;
         self.tool_island_rect = Rect::NOTHING;
         self.ocr.reset();
@@ -1236,7 +1237,7 @@ impl PreviewView {
             return rect;
         }
         let height = rect.height().max(0.0);
-        let top = if rect.width() < 560.0 { 48.0_f32 } else { 38.0 };
+        let top = if rect.width() < 560.0 { 44.0_f32 } else { 12.0 };
         rect.min.y += top.min(height * 0.16);
         rect.max.y -= self.controls_height.min(height * 0.52);
         rect
@@ -2075,6 +2076,14 @@ fn keyboard(
     commands: &mut Vec<PreviewCommand>,
     close: &mut bool,
 ) {
+    if egui::Popup::is_any_open(root.ctx()) {
+        if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            egui::Popup::close_all(root.ctx());
+            view.dirty = true;
+        }
+        return;
+    }
+
     let typing = view.editor.text.is_some() || root.ctx().egui_wants_keyboard_input();
     let command = Modifiers::COMMAND;
 
@@ -2385,9 +2394,8 @@ fn top_bar(
     commands: &mut Vec<PreviewCommand>,
     close: &mut bool,
 ) {
+    let palette = Palette::from_ui(ui);
     let avail = ui.available_width();
-    // Measure translated labels using the same font and padding as design::action.
-    // The base row includes 11 icon slots, a drag handle, dividers and spacing.
     let text_width = |label: &str| {
         ui.painter()
             .layout_no_wrap(
@@ -2399,36 +2407,24 @@ fn top_bar(
             .x
     };
     let label_cost = |key: &str| text_width(&i18n::t(key)) + 42.0 - 30.0;
-    let quality = quality_label(view.export.quality);
     let extra =
         view.writeback.is_some() || (view.mode == CaptureMode::LongCapture && view.long_capture);
-    let fixed =
-        460.0 + 55.0 + text_width(&i18n::t("preview.action.copy")) + 42.0 + text_width(&quality);
+    let fixed = 360.0 + text_width(&i18n::t("preview.action.copy")) + 42.0;
     let hidden_tools = usize::from(!view.tools.qr) + usize::from(!view.tools.ocr);
     let room = avail - fixed + hidden_tools as f32 * 34.0 - if extra { 116.0 } else { 0.0 };
-    let files = label_cost("preview.action.pin")
-        + label_cost("preview.action.quick_save")
-        + label_cost("preview.action.save");
+    let files = label_cost("preview.action.pin") + label_cost("preview.action.save");
     let tools = label_cost("preview.beautify.toggle")
         + if view.tools.ocr {
             label_cost("preview.action.ocr")
         } else {
             0.0
         };
-    let medium = room >= 42.0 + files;
-    let wide = room >= 42.0 + files + tools;
+    let medium = room >= files;
+    let wide = room >= files + tools;
     let recording = view.mode == CaptureMode::Recording;
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = if room >= 0.0 { 4.0 } else { 1.0 };
-        if room >= 150.0 + files + tools {
-            design::brand(ui);
-            bar_divider(ui);
-        } else if room >= 42.0 {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-            design::paint(ui, "brand", r.center(), r.size(), Color32::WHITE);
-            bar_divider(ui);
-        }
+        ui.spacing_mut().item_spacing.x = if room >= 0.0 { 4.0 } else { 2.0 };
 
         // 几何变换操作（裁剪 / 旋转），录制模式或忙碌时禁用。
         let crop_tip = if recording {
@@ -2494,7 +2490,7 @@ fn top_bar(
         }
 
         bar_divider(ui);
-        // Image tools stay with crop and rotation. File actions stay beside Copy.
+        // 图像检视工具（美化 / OCR / QR）留在左侧。
         let beautify_open = view.inspector == Some(InspectorTab::Beautify);
         let beautify_active = beautify_open || view.export.apply_beautify;
         let beautify_label = i18n::t("preview.beautify.toggle");
@@ -2561,8 +2557,9 @@ fn top_bar(
             }
         }
 
+        // 右侧聚焦核心交付：条件按钮 + 贴图 + 保存 + 更多导出菜单 + 复制（主按钮）+ 关闭。
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = if room >= 0.0 { 5.0 } else { 1.0 };
+            ui.spacing_mut().item_spacing.x = if room >= 0.0 { 5.0 } else { 2.0 };
             if design::icon_button(ui, "close", &i18n::t("preview.close")).clicked() {
                 *close = true;
             }
@@ -2575,6 +2572,87 @@ fn top_bar(
                 .clicked()
             {
                 commands.push(PreviewCommand::Copy);
+            }
+            let more_menu_id = Id::unique("cropmark-preview-more-menu");
+            let more_open = egui::Popup::is_id_open(ui.ctx(), more_menu_id);
+            let more_label = i18n::t("preview.action.more");
+            let more_btn = ui.add_enabled(!view.busy, |ui: &mut Ui| {
+                top_icon_button(ui, "more", &more_label, &more_label, more_open)
+            });
+            if !view.busy {
+                egui::Popup::menu(&more_btn).id(more_menu_id).show(|ui| {
+                    ui.set_min_width(184.0);
+                    if ui
+                        .button(i18n::t("preview.action.quick_save"))
+                        .on_hover_text(i18n::t("preview.action.quick_save_title"))
+                        .clicked()
+                    {
+                        commands.push(PreviewCommand::QuickSave);
+                        ui.close();
+                    }
+                    if ui
+                        .button(i18n::t("preview.action.copy_file"))
+                        .on_hover_text(i18n::t("preview.action.copy_file_title"))
+                        .clicked()
+                    {
+                        commands.push(PreviewCommand::CopyFile);
+                        ui.close();
+                    }
+                    let drag_resp = ui
+                        .add(
+                            egui::Button::new(i18n::t("preview.action.drag_out"))
+                                .sense(Sense::click_and_drag()),
+                        )
+                        .on_hover_text(i18n::t("preview.action.drag_out_title"))
+                        .on_hover_cursor(CursorIcon::Grab);
+                    if drag_resp.drag_started() {
+                        view.drag_out_origin = ui
+                            .input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()));
+                        view.drag_out_triggered = false;
+                    }
+                    if drag_resp.dragged() && !view.drag_out_triggered {
+                        if let (Some(origin), Some(curr)) = (
+                            view.drag_out_origin,
+                            ui.input(|i| i.pointer.interact_pos()),
+                        ) {
+                            if origin.distance(curr) >= 6.0 {
+                                view.drag_out_triggered = true;
+                                commands.push(PreviewCommand::DragOut);
+                                ui.close();
+                            }
+                        }
+                    }
+                    if !ui.input(|i| i.pointer.primary_down()) {
+                        view.drag_out_origin = None;
+                        view.drag_out_triggered = false;
+                    }
+                    if drag_resp.clicked() && !view.drag_out_triggered {
+                        commands.push(PreviewCommand::DragOut);
+                        ui.close();
+                    }
+
+                    ui.separator();
+                    ui.label(
+                        RichText::new(i18n::t("preview.quality.label"))
+                            .size(12.0)
+                            .color(palette.muted),
+                    );
+                    for quality in [
+                        ExportQuality::High,
+                        ExportQuality::Medium,
+                        ExportQuality::Low,
+                    ] {
+                        if ui
+                            .radio(view.export.quality == quality, quality_title(quality))
+                            .clicked()
+                        {
+                            view.export.quality = quality;
+                            view.dirty = true;
+                            commands.push(PreviewCommand::SetQuality(quality));
+                            ui.close();
+                        }
+                    }
+                });
             }
             if ui
                 .add_enabled(!view.busy, |ui: &mut Ui| {
@@ -2589,84 +2667,6 @@ fn top_bar(
                 .clicked()
             {
                 commands.push(PreviewCommand::Save);
-            }
-            if ui
-                .add_enabled(!view.busy, |ui: &mut Ui| {
-                    let label = i18n::t("preview.action.quick_save");
-                    let tip = i18n::t("preview.action.quick_save_title");
-                    if medium {
-                        design::action(ui, "quick-save", &label, false).on_hover_text(tip)
-                    } else {
-                        top_icon_button(ui, "quick-save", &label, &tip, false)
-                    }
-                })
-                .clicked()
-            {
-                commands.push(PreviewCommand::QuickSave);
-            }
-            if ui
-                .add_enabled(!view.busy, |ui: &mut Ui| {
-                    top_icon_button(
-                        ui,
-                        "folder",
-                        &i18n::t("preview.action.copy_file"),
-                        &i18n::t("preview.action.copy_file_title"),
-                        false,
-                    )
-                })
-                .clicked()
-            {
-                commands.push(PreviewCommand::CopyFile);
-            }
-            // 原生文件拖出手柄：按住并拖动超过 6px 触发系统文件拖拽。
-            {
-                let palette = Palette::from_ui(ui);
-                let drag_label = i18n::t("preview.action.drag_out");
-                let drag_tip = i18n::t("preview.action.drag_out_title");
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click_and_drag());
-                resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::accesskit::Role::Button,
-                        !view.busy,
-                        drag_label.clone(),
-                    )
-                });
-                let fill = if resp.hovered() || resp.dragged() {
-                    palette.panel
-                } else {
-                    egui::Color32::TRANSPARENT
-                };
-                let fg = if resp.hovered() || resp.dragged() {
-                    palette.accent
-                } else {
-                    palette.muted
-                };
-                ui.painter()
-                    .rect_filled(rect, egui::CornerRadius::same(7), fill);
-                design::paint(ui, "export", rect.center(), Vec2::splat(15.0), fg);
-                if !view.busy {
-                    if resp.drag_started() {
-                        view.drag_out_origin = ui.input(|i| i.pointer.interact_pos());
-                        view.drag_out_triggered = false;
-                    }
-                    if resp.dragged() && !view.drag_out_triggered {
-                        if let (Some(origin), Some(curr)) =
-                            (view.drag_out_origin, ui.input(|i| i.pointer.interact_pos()))
-                        {
-                            if origin.distance(curr) >= 6.0 {
-                                view.drag_out_triggered = true;
-                                commands.push(PreviewCommand::DragOut);
-                            }
-                        }
-                    }
-                    if !ui.input(|i| i.pointer.primary_down()) {
-                        view.drag_out_origin = None;
-                        view.drag_out_triggered = false;
-                    }
-                }
-                resp.on_hover_text(drag_tip)
-                    .on_hover_cursor(egui::CursorIcon::Grab);
             }
             if ui
                 .add_enabled(!view.busy, |ui: &mut Ui| {
@@ -2705,58 +2705,11 @@ fn top_bar(
             {
                 commands.push(PreviewCommand::CaptureAgain);
             }
-            bar_divider(ui);
-            let quality_button = if room < -52.0 {
-                let tip = i18n::tp("preview.quality.current", &[("quality", &quality)]);
-                top_icon_button(ui, "down", &quality, &tip, view.quality_open)
-            } else {
-                design::action(ui, "down", &quality, view.quality_open)
-                    .on_hover_text(i18n::t("preview.quality.group"))
-            };
-            if quality_button.clicked() {
-                view.quality_open = !view.quality_open;
-                view.dirty = true;
-            }
         });
     });
-
-    if view.quality_open {
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            ui.label(
-                RichText::new(i18n::t("preview.quality.label"))
-                    .size(12.5)
-                    .color(Palette::from_ui(ui).muted),
-            );
-            for quality in [
-                ExportQuality::High,
-                ExportQuality::Medium,
-                ExportQuality::Low,
-            ] {
-                if design::choice(ui, &quality_title(quality), view.export.quality == quality, None)
-                    .clicked()
-                {
-                    view.export.quality = quality;
-                    view.quality_open = false;
-                    view.dirty = true;
-                    commands.push(PreviewCommand::SetQuality(quality));
-                }
-            }
-        });
-    }
 }
 
-fn quality_label(quality: ExportQuality) -> String {
-    i18n::t(match quality {
-        ExportQuality::High => "preview.quality.high",
-        ExportQuality::Medium => "preview.quality.medium",
-        ExportQuality::Low => "preview.quality.low",
-    })
-}
-
-/// 质量菜单用带说明的标题：与顶栏当前档位按钮的短标签区分（读屏与 kittest
-/// 都能稳定定位具体档位）。
+/// 质量菜单用带说明的标题（读屏与 kittest 都能稳定定位具体档位）。
 fn quality_title(quality: ExportQuality) -> String {
     i18n::t(match quality {
         ExportQuality::High => "preview.quality.high_title",
@@ -2772,7 +2725,6 @@ fn inspector_panel(
     active_tab: InspectorTab,
     commands: &mut Vec<PreviewCommand>,
 ) {
-    let palette = Palette::from_ui(ui);
     let beautify_label = i18n::t("preview.inspector.beautify");
     let ocr_label = i18n::t("preview.inspector.ocr");
     let qr_label = i18n::t("preview.inspector.qr");
@@ -2793,7 +2745,7 @@ fn inspector_panel(
         ui.spacing_mut().item_spacing.x = 6.0;
         let tabs_w = (ui.available_width() - 36.0).max(120.0);
         ui.allocate_ui_with_layout(
-            Vec2::new(tabs_w, 34.0),
+            Vec2::new(tabs_w, 38.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 switch_to = design::inspector_tabs(ui, &tabs, active_idx);
@@ -2832,16 +2784,7 @@ fn inspector_panel(
         }
     }
 
-    ui.add_space(10.0);
-    let sep_y = ui.cursor().top();
-    ui.painter().line_segment(
-        [
-            Pos2::new(ui.min_rect().left(), sep_y),
-            Pos2::new(ui.min_rect().left() + ui.available_width(), sep_y),
-        ],
-        Stroke::new(1.0, palette.line),
-    );
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 
     match view.inspector {
         Some(InspectorTab::Beautify) => beautify_inspector_body(ui, view, commands),
@@ -3032,6 +2975,57 @@ fn paint_color_chip_row(
     changed
 }
 
+fn inspector_divider(ui: &mut Ui, palette: &Palette) {
+    ui.add_space(4.0);
+    let y = ui.cursor().top();
+    let left = ui.min_rect().left();
+    let right = left + ui.available_width();
+    ui.painter()
+        .line_segment([Pos2::new(left, y), Pos2::new(right, y)], Stroke::new(1.0, palette.line));
+    ui.add_space(4.0);
+}
+
+fn disclosure_row(ui: &mut Ui, label: &str, open: bool, palette: &Palette) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width().max(120.0), 30.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            open,
+            label,
+        )
+    });
+    let fill = if response.hovered() {
+        palette.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if response.has_focus() {
+        Stroke::new(1.5, palette.accent)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
+    let icon = if open { "down" } else { "right" };
+    design::paint(
+        ui,
+        icon,
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Vec2::splat(13.0),
+        palette.muted,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 26.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        palette.ink,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 fn beautify_inspector_body(
     ui: &mut Ui,
     view: &mut PreviewView,
@@ -3041,818 +3035,761 @@ fn beautify_inspector_body(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
 
-            // 开启美化总开关 + 会话态「设为默认 / 重置」（R4/R9：预览调参仅改内存态，绝不每帧写盘）。
-            EguiFrame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.line))
-                .corner_radius(CornerRadius::same(11))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(i18n::t("preview.beautify.enable"))
-                                .strong()
-                                .size(13.5)
-                                .color(palette.ink),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let mut enabled = view.export.apply_beautify;
-                            let toggle = ui.add(design::toggle(&mut enabled));
-                            let label = i18n::t("preview.beautify.enable");
-                            ui.ctx()
-                                .accesskit_node_builder(toggle.id, |node| node.set_label(label));
-                            if toggle.changed() {
-                                view.export.apply_beautify = enabled;
-                                view.beautify_options_dirty = true;
-                                view.dirty = true;
-                            }
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if design::choice(
-                            ui,
-                            &i18n::t("preview.beautify.set_default"),
-                            false,
-                            None,
-                        )
-                        .clicked()
-                        {
-                            commands.push(PreviewCommand::SaveBeautifyDefaults {
-                                apply_beautify: view.export.apply_beautify,
-                                options: view.export.beautify.clone().sanitized(),
-                            });
-                            view.mark_beautify_defaults_saved();
-                        }
-                        if design::choice(ui, &i18n::t("preview.beautify.reset"), false, None)
-                            .clicked()
-                        {
-                            view.reset_session_beautify();
-                        }
-                    });
-                });
-
-            // 背景来源切换：预设 / 纯色 / 渐变 / 本地图片 / 透明画布
-            EguiFrame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.line))
-                .corner_radius(CornerRadius::same(11))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.label(
-                        RichText::new(i18n::t("preview.beautify.bg_mode"))
-                            .strong()
-                            .size(13.0)
-                            .color(palette.ink),
-                    );
-                    let current_kind = match &view.export.beautify.background_mode {
-                        crate::beautify::BeautifyBackgroundMode::Preset => 0usize,
-                        crate::beautify::BeautifyBackgroundMode::Solid { .. } => 1,
-                        crate::beautify::BeautifyBackgroundMode::Gradient { .. } => 2,
-                        crate::beautify::BeautifyBackgroundMode::Image { .. } => 3,
-                        crate::beautify::BeautifyBackgroundMode::Transparent => 4,
-                    };
-                    let mode_labels = [
-                        (0usize, "preview.beautify.bg_mode.preset"),
-                        (1, "preview.beautify.bg_mode.solid"),
-                        (2, "preview.beautify.bg_mode.gradient"),
-                        (3, "preview.beautify.bg_mode.image"),
-                        (4, "preview.beautify.bg_mode.transparent"),
-                    ];
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                        for (idx, key) in mode_labels {
-                            if design::pill_filter(ui, &i18n::t(key), current_kind == idx, None)
-                                .clicked()
-                            {
-                                view.export.beautify.background_mode = match idx {
-                                    0 => crate::beautify::BeautifyBackgroundMode::Preset,
-                                    1 => crate::beautify::BeautifyBackgroundMode::Solid {
-                                        color: crate::beautify::DEFAULT_SOLID_COLOR.into(),
-                                    },
-                                    2 => crate::beautify::BeautifyBackgroundMode::Gradient {
-                                        start: crate::beautify::DEFAULT_GRADIENT_START.into(),
-                                        end: crate::beautify::DEFAULT_GRADIENT_END.into(),
-                                        angle_deg: crate::beautify::DEFAULT_GRADIENT_ANGLE,
-                                    },
-                                    3 => crate::beautify::BeautifyBackgroundMode::Image {
-                                        path: String::new(),
-                                        blur: 0.0,
-                                        fit: crate::beautify::BackgroundImageFit::Cover,
-                                    },
-                                    _ => crate::beautify::BeautifyBackgroundMode::Transparent,
-                                };
-                                view.export.apply_beautify = true;
-                                view.beautify_options_dirty = true;
-                                view.dirty = true;
-                            }
-                        }
-                    });
-
-                    match &mut view.export.beautify.background_mode {
-                        crate::beautify::BeautifyBackgroundMode::Preset => {
-                            let gap = 8.0;
-                            let card_w = ((ui.available_width() - gap * 2.0) / 3.0).max(52.0);
-                            for row in BEAUTIFY_PRESETS.chunks(3) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for &(id, label_key, _, _) in row {
-                                        let label = i18n::t(label_key);
-                                        let selected = view.export.beautify.preset == id;
-                                        if beautify_preset_card(ui, id, &label, selected, card_w)
-                                            .clicked()
-                                        {
-                                            view.export.beautify.preset = id.to_owned();
-                                            view.export.apply_beautify = true;
-                                            view.beautify_options_dirty = true;
-                                            view.dirty = true;
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                        crate::beautify::BeautifyBackgroundMode::Solid { color } => {
-                            ui.label(
-                                RichText::new(i18n::t("preview.beautify.solid_color"))
-                                    .size(12.5)
-                                    .color(palette.muted),
-                            );
-                            if paint_color_chip_row(ui, color, "solid-bg") {
-                                view.export.apply_beautify = true;
-                                view.beautify_options_dirty = true;
-                                view.dirty = true;
-                            }
-                        }
-                        crate::beautify::BeautifyBackgroundMode::Gradient {
-                            start,
-                            end,
-                            angle_deg,
-                        } => {
-                            ui.label(
-                                RichText::new(i18n::t("preview.beautify.gradient_start"))
-                                    .size(12.5)
-                                    .color(palette.muted),
-                            );
-                            if paint_color_chip_row(ui, start, "grad-start") {
-                                view.export.apply_beautify = true;
-                                view.beautify_options_dirty = true;
-                                view.dirty = true;
-                            }
-                            ui.label(
-                                RichText::new(i18n::t("preview.beautify.gradient_end"))
-                                    .size(12.5)
-                                    .color(palette.muted),
-                            );
-                            if paint_color_chip_row(ui, end, "grad-end") {
-                                view.export.apply_beautify = true;
-                                view.beautify_options_dirty = true;
-                                view.dirty = true;
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(i18n::t("preview.beautify.gradient_angle"))
-                                        .size(12.5)
-                                        .color(palette.ink),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:.0}°", *angle_deg))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(palette.muted),
-                                        );
-                                    },
-                                );
-                            });
-                            let angle_slider = ui.add(
-                                egui::Slider::new(angle_deg, 0.0..=360.0)
-                                    .step_by(5.0)
-                                    .show_value(false),
-                            );
-                            let angle_label = i18n::t("preview.beautify.gradient_angle");
-                            ui.ctx()
-                                .accesskit_node_builder(angle_slider.id, |node| {
-                                    node.set_label(angle_label)
-                                });
-                            if angle_slider.changed() {
-                                view.export.apply_beautify = true;
-                                view.beautify_options_dirty = true;
-                                view.dirty = true;
-                            }
-                        }
-                        crate::beautify::BeautifyBackgroundMode::Image { path, blur, fit } => {
-                            let has_path = !path.trim().is_empty();
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if design::action(
-                                    ui,
-                                    "folder",
-                                    &i18n::t("preview.beautify.image_choose"),
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    commands.push(PreviewCommand::PickBeautifyImage);
-                                }
-                                if has_path
-                                    && design::choice(
-                                        ui,
-                                        &i18n::t("preview.beautify.image_clear"),
-                                        false,
-                                        None,
-                                    )
-                                    .clicked()
-                                {
-                                    path.clear();
-                                    view.bg_image_key = None;
-                                    view.bg_image_texture = None;
-                                    view.bg_image_missing = false;
-                                    view.beautify_options_dirty = true;
-                                    view.dirty = true;
-                                }
-                            });
-                            let display_name = if has_path {
-                                std::path::Path::new(path.trim())
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| path.clone())
-                            } else {
-                                i18n::t("preview.beautify.image_unset")
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(display_name)
-                                        .size(12.0)
-                                        .color(palette.muted),
-                                )
-                                .truncate(),
-                            );
-                            if view.bg_image_missing
-                                || (has_path && !std::path::Path::new(path.trim()).is_file())
-                            {
-                                design::status_badge(
-                                    ui,
-                                    &i18n::t("preview.beautify.image_missing"),
-                                    BadgeTone::Warning,
-                                );
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(i18n::t("preview.beautify.image_blur"))
-                                        .size(12.5)
-                                        .color(palette.ink),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:.0} px", *blur))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(palette.muted),
-                                        );
-                                    },
-                                );
-                            });
-                            let blur_slider = ui.add(
-                                egui::Slider::new(blur, 0.0..=crate::beautify::MAX_BG_IMAGE_BLUR)
-                                    .step_by(1.0)
-                                    .show_value(false),
-                            );
-                            let blur_label = i18n::t("preview.beautify.image_blur");
-                            ui.ctx().accesskit_node_builder(blur_slider.id, |node| {
-                                node.set_label(blur_label)
-                            });
-                            if blur_slider.changed() {
-                                view.export.apply_beautify = true;
-                                view.beautify_options_dirty = true;
-                                view.dirty = true;
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                                for (mode, key) in [
-                                    (
-                                        crate::beautify::BackgroundImageFit::Cover,
-                                        "preview.beautify.image_fit.cover",
-                                    ),
-                                    (
-                                        crate::beautify::BackgroundImageFit::Contain,
-                                        "preview.beautify.image_fit.contain",
-                                    ),
-                                    (
-                                        crate::beautify::BackgroundImageFit::Stretch,
-                                        "preview.beautify.image_fit.stretch",
-                                    ),
-                                ] {
-                                    if design::pill_filter(ui, &i18n::t(key), *fit == mode, None)
-                                        .clicked()
-                                    {
-                                        *fit = mode;
-                                        view.export.apply_beautify = true;
-                                        view.beautify_options_dirty = true;
-                                        view.dirty = true;
-                                    }
-                                }
-                            });
-                        }
-                        crate::beautify::BeautifyBackgroundMode::Transparent => {
-                            ui.label(
-                                RichText::new(i18n::t("preview.beautify.transparent_hint"))
-                                    .size(12.0)
-                                    .color(palette.muted),
-                            );
-                            if view.export.last_format == crate::settings::ExportFormat::Jpeg {
-                                design::status_badge(
-                                    ui,
-                                    &i18n::t("preview.beautify.transparent_jpeg_hint"),
-                                    BadgeTone::Warning,
-                                );
-                            }
-                        }
+            // 1. 开启美化总开关 + 会话态「设为默认 / 重置」（R4/R9：预览调参仅改内存态，绝不每帧写盘）。
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("preview.beautify.enable"))
+                        .strong()
+                        .size(13.5)
+                        .color(palette.ink),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut enabled = view.export.apply_beautify;
+                    let toggle = ui.add(design::toggle(&mut enabled));
+                    let label = i18n::t("preview.beautify.enable");
+                    ui.ctx()
+                        .accesskit_node_builder(toggle.id, |node| node.set_label(label));
+                    if toggle.changed() {
+                        view.export.apply_beautify = enabled;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
                     }
                 });
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if design::choice(ui, &i18n::t("preview.beautify.set_default"), false, None)
+                    .clicked()
+                {
+                    commands.push(PreviewCommand::SaveBeautifyDefaults {
+                        apply_beautify: view.export.apply_beautify,
+                        options: view.export.beautify.clone().sanitized(),
+                    });
+                    view.mark_beautify_defaults_saved();
+                }
+                if design::choice(ui, &i18n::t("preview.beautify.reset"), false, None).clicked() {
+                    view.reset_session_beautify();
+                }
+            });
 
-            // 画幅比例预设
-            EguiFrame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.line))
-                .corner_radius(CornerRadius::same(11))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.label(
-                        RichText::new(i18n::t("preview.beautify.aspect"))
-                            .strong()
-                            .size(13.0)
-                            .color(palette.ink),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                        for ratio in crate::beautify::BeautifyAspectRatio::ALL {
-                            let label = ratio
-                                .short_label()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| i18n::t("preview.beautify.aspect.auto"));
-                            let selected = view.export.beautify.aspect_ratio == ratio;
-                            if design::pill_filter(ui, &label, selected, None).clicked() {
-                                view.export.beautify.aspect_ratio = ratio;
-                                view.export.apply_beautify = true;
-                                view.beautify_options_dirty = true;
-                                view.dirty = true;
-                            }
-                        }
-                    });
-                });
+            inspector_divider(ui, &palette);
 
-            // 留白 / 圆角 / 内框 / 描边 / 窗口样机
-            EguiFrame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.line))
-                .corner_radius(CornerRadius::same(11))
-                .inner_margin(egui::Margin::symmetric(12, 12))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 9.0;
-
-                    // 留白
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(i18n::t("preview.beautify.padding"))
-                                .size(13.0)
-                                .color(palette.ink),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{} px", view.export.beautify.padding))
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(palette.muted),
-                            );
-                        });
-                    });
-                    let mut padding = view.export.beautify.padding;
-                    let padding_slider = ui.add(
-                        egui::Slider::new(&mut padding, 0..=crate::beautify::MAX_PADDING)
-                            .show_value(false),
-                    );
-                    let padding_label = i18n::t("preview.beautify.padding");
-                    ui.ctx().accesskit_node_builder(padding_slider.id, |node| {
-                        node.set_label(padding_label);
-                    });
-                    let mut padding_changed = padding_slider.changed();
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        for preset_px in [0u32, 24, 48, 80] {
-                            let selected = padding == preset_px;
-                            if design::pill_filter(ui, &format!("{preset_px}"), selected, None)
-                                .clicked()
-                            {
-                                padding = preset_px;
-                                padding_changed = true;
-                            }
-                        }
-                    });
-                    if padding_changed {
-                        view.export.beautify.padding = padding;
+            // 2. 背景来源与预设
+            ui.label(
+                RichText::new(i18n::t("preview.beautify.bg_mode"))
+                    .strong()
+                    .size(13.0)
+                    .color(palette.ink),
+            );
+            let current_kind = match &view.export.beautify.background_mode {
+                crate::beautify::BeautifyBackgroundMode::Preset => 0usize,
+                crate::beautify::BeautifyBackgroundMode::Solid { .. } => 1,
+                crate::beautify::BeautifyBackgroundMode::Gradient { .. } => 2,
+                crate::beautify::BeautifyBackgroundMode::Image { .. } => 3,
+                crate::beautify::BeautifyBackgroundMode::Transparent => 4,
+            };
+            let mode_labels = [
+                (0usize, "preview.beautify.bg_mode.preset"),
+                (1, "preview.beautify.bg_mode.solid"),
+                (2, "preview.beautify.bg_mode.gradient"),
+                (3, "preview.beautify.bg_mode.image"),
+                (4, "preview.beautify.bg_mode.transparent"),
+            ];
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                for (idx, key) in mode_labels {
+                    if design::pill_filter(ui, &i18n::t(key), current_kind == idx, None).clicked()
+                    {
+                        view.export.beautify.background_mode = match idx {
+                            0 => crate::beautify::BeautifyBackgroundMode::Preset,
+                            1 => crate::beautify::BeautifyBackgroundMode::Solid {
+                                color: crate::beautify::DEFAULT_SOLID_COLOR.into(),
+                            },
+                            2 => crate::beautify::BeautifyBackgroundMode::Gradient {
+                                start: crate::beautify::DEFAULT_GRADIENT_START.into(),
+                                end: crate::beautify::DEFAULT_GRADIENT_END.into(),
+                                angle_deg: crate::beautify::DEFAULT_GRADIENT_ANGLE,
+                            },
+                            3 => crate::beautify::BeautifyBackgroundMode::Image {
+                                path: String::new(),
+                                blur: 0.0,
+                                fit: crate::beautify::BackgroundImageFit::Cover,
+                            },
+                            _ => crate::beautify::BeautifyBackgroundMode::Transparent,
+                        };
                         view.export.apply_beautify = true;
                         view.beautify_options_dirty = true;
                         view.dirty = true;
                     }
+                }
+            });
 
-                    // 圆角
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(i18n::t("preview.beautify.radius"))
-                                .size(13.0)
-                                .color(palette.ink),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{} px", view.export.beautify.radius))
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(palette.muted),
-                            );
-                        });
-                    });
-                    let mut radius = view.export.beautify.radius;
-                    let radius_slider = ui.add(
-                        egui::Slider::new(&mut radius, 0..=crate::beautify::MAX_RADIUS)
-                            .show_value(false),
-                    );
-                    let radius_label = i18n::t("preview.beautify.radius");
-                    ui.ctx().accesskit_node_builder(radius_slider.id, |node| {
-                        node.set_label(radius_label);
-                    });
-                    if radius_slider.changed() {
-                        view.export.beautify.radius = radius;
-                        view.export.apply_beautify = true;
-                        view.beautify_options_dirty = true;
-                        view.dirty = true;
-                    }
-
-                    // 内框留白 (Inset)
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(i18n::t("preview.beautify.inset"))
-                                .size(13.0)
-                                .color(palette.ink),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{} px", view.export.beautify.inset))
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(palette.muted),
-                            );
-                        });
-                    });
-                    let mut inset = view.export.beautify.inset;
-                    let inset_slider = ui.add(
-                        egui::Slider::new(&mut inset, 0..=crate::beautify::MAX_INSET)
-                            .show_value(false),
-                    );
-                    let inset_label = i18n::t("preview.beautify.inset");
-                    ui.ctx().accesskit_node_builder(inset_slider.id, |node| {
-                        node.set_label(inset_label);
-                    });
-                    if inset_slider.changed() {
-                        view.export.beautify.inset = inset;
-                        view.export.apply_beautify = true;
-                        view.beautify_options_dirty = true;
-                        view.dirty = true;
-                    }
-
-                    // 内框描边
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(i18n::t("preview.beautify.border"))
-                                .size(13.0)
-                                .color(palette.ink),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{:.0} px", view.export.beautify.border_width))
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(palette.muted),
-                            );
-                        });
-                    });
-                    let mut bw = view.export.beautify.border_width;
-                    let bw_slider = ui.add(
-                        egui::Slider::new(&mut bw, 0.0..=crate::beautify::MAX_BORDER_WIDTH)
-                            .step_by(1.0)
-                            .show_value(false),
-                    );
-                    let bw_label = i18n::t("preview.beautify.border");
-                    ui.ctx().accesskit_node_builder(bw_slider.id, |node| {
-                        node.set_label(bw_label);
-                    });
-                    if bw_slider.changed() {
-                        view.export.beautify.border_width = bw;
-                        view.export.apply_beautify = true;
-                        view.beautify_options_dirty = true;
-                        view.dirty = true;
-                    }
-
-                    // 窗口样机
-                    ui.label(
-                        RichText::new(i18n::t("preview.beautify.frame"))
-                            .size(13.0)
-                            .color(palette.ink),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                        for (style, key) in [
-                            (
-                                crate::beautify::BeautifyFrameStyle::None,
-                                "preview.beautify.frame.none",
-                            ),
-                            (
-                                crate::beautify::BeautifyFrameStyle::MacTitlebar,
-                                "preview.beautify.frame.mac",
-                            ),
-                            (
-                                crate::beautify::BeautifyFrameStyle::MinimalBar,
-                                "preview.beautify.frame.minimal",
-                            ),
-                        ] {
-                            let selected = view.export.beautify.frame_style == style;
-                            if design::pill_filter(ui, &i18n::t(key), selected, None).clicked() {
-                                view.export.beautify.frame_style = style;
-                                view.export.apply_beautify = true;
-                                view.beautify_options_dirty = true;
-                                view.dirty = true;
-                            }
-                        }
-                    });
-                });
-
-            // 阴影强度与柔化卡片
-            EguiFrame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.line))
-                .corner_radius(CornerRadius::same(11))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(i18n::t("preview.beautify.shadow"))
-                                .strong()
-                                .size(13.0)
-                                .color(palette.ink),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let mut shadow = view.export.beautify.shadow;
-                            let toggle = ui.add(design::toggle(&mut shadow));
-                            let shadow_label = i18n::t("preview.beautify.shadow");
-                            ui.ctx().accesskit_node_builder(toggle.id, |node| {
-                                node.set_label(shadow_label);
-                            });
-                            if toggle.changed() {
-                                view.export.beautify.shadow = shadow;
-                                view.export.apply_beautify = true;
-                                view.beautify_options_dirty = true;
-                                view.dirty = true;
-                            }
-                        });
-                    });
-                    if view.export.beautify.shadow {
+            match &mut view.export.beautify.background_mode {
+                crate::beautify::BeautifyBackgroundMode::Preset => {
+                    let gap = 8.0;
+                    let card_w = ((ui.available_width() - gap * 2.0) / 3.0).max(52.0);
+                    for row in BEAUTIFY_PRESETS.chunks(3) {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(i18n::t("preview.beautify.shadow_strength"))
-                                    .size(12.5)
-                                    .color(palette.ink),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:.0}%",
-                                        view.export.beautify.shadow_strength * 100.0
-                                    ))
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(palette.muted),
-                                );
-                            });
-                        });
-                        let mut strength = view.export.beautify.shadow_strength;
-                        let s_slider =
-                            ui.add(egui::Slider::new(&mut strength, 0.0..=1.0).show_value(false));
-                        let s_label = i18n::t("preview.beautify.shadow_strength");
-                        ui.ctx()
-                            .accesskit_node_builder(s_slider.id, |node| node.set_label(s_label));
-                        if s_slider.changed() {
-                            view.export.beautify.shadow_strength = strength;
-                            view.export.apply_beautify = true;
-                            view.beautify_options_dirty = true;
-                            view.dirty = true;
-                        }
-
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(i18n::t("preview.beautify.shadow_blur"))
-                                    .size(12.5)
-                                    .color(palette.ink),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:.2}x",
-                                        view.export.beautify.shadow_blur
-                                    ))
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(palette.muted),
-                                );
-                            });
-                        });
-                        let mut blur = view.export.beautify.shadow_blur;
-                        let b_slider = ui.add(
-                            egui::Slider::new(
-                                &mut blur,
-                                crate::beautify::MIN_SHADOW_BLUR..=crate::beautify::MAX_SHADOW_BLUR,
-                            )
-                            .show_value(false),
-                        );
-                        let b_label = i18n::t("preview.beautify.shadow_blur");
-                        ui.ctx()
-                            .accesskit_node_builder(b_slider.id, |node| node.set_label(b_label));
-                        if b_slider.changed() {
-                            view.export.beautify.shadow_blur = blur;
-                            view.export.apply_beautify = true;
-                            view.beautify_options_dirty = true;
-                            view.dirty = true;
-                        }
-                    }
-                });
-
-            // 文字水印卡片
-            EguiFrame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.line))
-                .corner_radius(CornerRadius::same(11))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(i18n::t("preview.beautify.watermark"))
-                                .strong()
-                                .size(13.0)
-                                .color(palette.ink),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let mut enabled = view.export.beautify.watermark.enabled;
-                            let toggle = ui.add(design::toggle(&mut enabled));
-                            let label = i18n::t("preview.beautify.watermark");
-                            ui.ctx()
-                                .accesskit_node_builder(toggle.id, |node| node.set_label(label));
-                            if toggle.changed() {
-                                view.export.beautify.watermark.enabled = enabled;
-                                view.export.apply_beautify = true;
-                                view.beautify_options_dirty = true;
-                                view.dirty = true;
-                            }
-                        });
-                    });
-                    if view.export.beautify.watermark.enabled {
-                        let wm_edit = ui.add(
-                            egui::TextEdit::singleline(&mut view.export.beautify.watermark.text)
-                                .desired_width(ui.available_width())
-                                .char_limit(crate::beautify::MAX_WATERMARK_CHARS)
-                                .hint_text(i18n::t("preview.beautify.watermark_placeholder")),
-                        );
-                        let wm_label = i18n::t("preview.beautify.watermark_placeholder");
-                        ui.ctx()
-                            .accesskit_node_builder(wm_edit.id, |node| node.set_label(wm_label));
-                        if wm_edit.changed() {
-                            view.export.apply_beautify = true;
-                            view.beautify_options_dirty = true;
-                            view.dirty = true;
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                            for (pos, key) in [
-                                (
-                                    crate::beautify::WatermarkPosition::TopLeft,
-                                    "settings.quick_access.corner.top_left",
-                                ),
-                                (
-                                    crate::beautify::WatermarkPosition::TopRight,
-                                    "settings.quick_access.corner.top_right",
-                                ),
-                                (
-                                    crate::beautify::WatermarkPosition::BottomLeft,
-                                    "settings.quick_access.corner.bottom_left",
-                                ),
-                                (
-                                    crate::beautify::WatermarkPosition::BottomRight,
-                                    "settings.quick_access.corner.bottom_right",
-                                ),
-                                (
-                                    crate::beautify::WatermarkPosition::Center,
-                                    "preview.beautify.watermark_pos.center",
-                                ),
-                            ] {
-                                let selected = view.export.beautify.watermark.position == pos;
-                                if design::pill_filter(ui, &i18n::t(key), selected, None).clicked()
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for &(id, label_key, _, _) in row {
+                                let label = i18n::t(label_key);
+                                let selected = view.export.beautify.preset == id;
+                                if beautify_preset_card(ui, id, &label, selected, card_w).clicked()
                                 {
-                                    view.export.beautify.watermark.position = pos;
+                                    view.export.beautify.preset = id.to_owned();
                                     view.export.apply_beautify = true;
                                     view.beautify_options_dirty = true;
                                     view.dirty = true;
                                 }
                             }
                         });
-                        ui.horizontal(|ui| {
+                    }
+                }
+                crate::beautify::BeautifyBackgroundMode::Solid { color } => {
+                    ui.label(
+                        RichText::new(i18n::t("preview.beautify.solid_color"))
+                            .size(12.5)
+                            .color(palette.muted),
+                    );
+                    if paint_color_chip_row(ui, color, "solid-bg") {
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+                }
+                crate::beautify::BeautifyBackgroundMode::Gradient {
+                    start,
+                    end,
+                    angle_deg,
+                } => {
+                    ui.label(
+                        RichText::new(i18n::t("preview.beautify.gradient_start"))
+                            .size(12.5)
+                            .color(palette.muted),
+                    );
+                    if paint_color_chip_row(ui, start, "grad-start") {
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+                    ui.label(
+                        RichText::new(i18n::t("preview.beautify.gradient_end"))
+                            .size(12.5)
+                            .color(palette.muted),
+                    );
+                    if paint_color_chip_row(ui, end, "grad-end") {
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.gradient_angle"))
+                                .size(12.5)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new(i18n::t("preview.beautify.watermark_size"))
-                                    .size(12.5)
-                                    .color(palette.ink),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:.0} px",
-                                        view.export.beautify.watermark.font_size
-                                    ))
+                                RichText::new(format!("{:.0}°", *angle_deg))
                                     .monospace()
                                     .size(12.0)
                                     .color(palette.muted),
-                                );
-                            });
+                            );
                         });
-                        let mut fs = view.export.beautify.watermark.font_size;
-                        let fs_slider = ui.add(
-                            egui::Slider::new(
-                                &mut fs,
-                                crate::beautify::MIN_WATERMARK_SIZE
-                                    ..=crate::beautify::MAX_WATERMARK_SIZE,
-                            )
-                            .step_by(1.0)
+                    });
+                    let angle_slider = ui.add(
+                        egui::Slider::new(angle_deg, 0.0..=360.0)
+                            .step_by(5.0)
                             .show_value(false),
-                        );
-                        let fs_label = i18n::t("preview.beautify.watermark_size");
-                        ui.ctx()
-                            .accesskit_node_builder(fs_slider.id, |node| node.set_label(fs_label));
-                        if fs_slider.changed() {
-                            view.export.beautify.watermark.font_size = fs;
-                            view.export.apply_beautify = true;
+                    );
+                    let angle_label = i18n::t("preview.beautify.gradient_angle");
+                    ui.ctx()
+                        .accesskit_node_builder(angle_slider.id, |node| {
+                            node.set_label(angle_label)
+                        });
+                    if angle_slider.changed() {
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+                }
+                crate::beautify::BeautifyBackgroundMode::Image { path, blur, fit } => {
+                    let has_path = !path.trim().is_empty();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if design::action(
+                            ui,
+                            "folder",
+                            &i18n::t("preview.beautify.image_choose"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            commands.push(PreviewCommand::PickBeautifyImage);
+                        }
+                        if has_path
+                            && design::choice(
+                                ui,
+                                &i18n::t("preview.beautify.image_clear"),
+                                false,
+                                None,
+                            )
+                            .clicked()
+                        {
+                            path.clear();
+                            view.bg_image_key = None;
+                            view.bg_image_texture = None;
+                            view.bg_image_missing = false;
                             view.beautify_options_dirty = true;
                             view.dirty = true;
                         }
-                        ui.horizontal(|ui| {
+                    });
+                    let display_name = if has_path {
+                        std::path::Path::new(path.trim())
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.clone())
+                    } else {
+                        i18n::t("preview.beautify.image_unset")
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(display_name)
+                                .size(12.0)
+                                .color(palette.muted),
+                        )
+                        .truncate(),
+                    );
+                    if view.bg_image_missing
+                        || (has_path && !std::path::Path::new(path.trim()).is_file())
+                    {
+                        design::status_badge(
+                            ui,
+                            &i18n::t("preview.beautify.image_missing"),
+                            BadgeTone::Warning,
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.image_blur"))
+                                .size(12.5)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new(i18n::t("preview.beautify.watermark_opacity"))
-                                    .size(12.5)
-                                    .color(palette.ink),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:.0}%",
-                                        view.export.beautify.watermark.opacity * 100.0
-                                    ))
+                                RichText::new(format!("{:.0} px", *blur))
                                     .monospace()
                                     .size(12.0)
                                     .color(palette.muted),
-                                );
-                            });
+                            );
                         });
-                        let mut op = view.export.beautify.watermark.opacity;
-                        let op_slider = ui.add(
-                            egui::Slider::new(
-                                &mut op,
-                                crate::beautify::MIN_WATERMARK_OPACITY
-                                    ..=crate::beautify::MAX_WATERMARK_OPACITY,
-                            )
+                    });
+                    let blur_slider = ui.add(
+                        egui::Slider::new(blur, 0.0..=crate::beautify::MAX_BG_IMAGE_BLUR)
+                            .step_by(1.0)
                             .show_value(false),
+                    );
+                    let blur_label = i18n::t("preview.beautify.image_blur");
+                    ui.ctx().accesskit_node_builder(blur_slider.id, |node| {
+                        node.set_label(blur_label)
+                    });
+                    if blur_slider.changed() {
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        for (mode, key) in [
+                            (
+                                crate::beautify::BackgroundImageFit::Cover,
+                                "preview.beautify.image_fit.cover",
+                            ),
+                            (
+                                crate::beautify::BackgroundImageFit::Contain,
+                                "preview.beautify.image_fit.contain",
+                            ),
+                            (
+                                crate::beautify::BackgroundImageFit::Stretch,
+                                "preview.beautify.image_fit.stretch",
+                            ),
+                        ] {
+                            if design::pill_filter(ui, &i18n::t(key), *fit == mode, None).clicked()
+                            {
+                                *fit = mode;
+                                view.export.apply_beautify = true;
+                                view.beautify_options_dirty = true;
+                                view.dirty = true;
+                            }
+                        }
+                    });
+                }
+                crate::beautify::BeautifyBackgroundMode::Transparent => {
+                    ui.label(
+                        RichText::new(i18n::t("preview.beautify.transparent_hint"))
+                            .size(12.0)
+                            .color(palette.muted),
+                    );
+                    if view.export.last_format == crate::settings::ExportFormat::Jpeg {
+                        design::status_badge(
+                            ui,
+                            &i18n::t("preview.beautify.transparent_jpeg_hint"),
+                            BadgeTone::Warning,
                         );
-                        let op_label = i18n::t("preview.beautify.watermark_opacity");
-                        ui.ctx()
-                            .accesskit_node_builder(op_slider.id, |node| node.set_label(op_label));
-                        if op_slider.changed() {
-                            view.export.beautify.watermark.opacity = op;
+                    }
+                }
+            }
+
+            inspector_divider(ui, &palette);
+
+            // 3. 留白与圆角（高频核心参数首屏直显）
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("preview.beautify.padding"))
+                        .size(13.0)
+                        .color(palette.ink),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{} px", view.export.beautify.padding))
+                            .monospace()
+                            .size(12.0)
+                            .color(palette.muted),
+                    );
+                });
+            });
+            let mut padding = view.export.beautify.padding;
+            let padding_slider = ui.add(
+                egui::Slider::new(&mut padding, 0..=crate::beautify::MAX_PADDING)
+                    .show_value(false),
+            );
+            let padding_label = i18n::t("preview.beautify.padding");
+            ui.ctx().accesskit_node_builder(padding_slider.id, |node| {
+                node.set_label(padding_label);
+            });
+            let mut padding_changed = padding_slider.changed();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for preset_px in [0u32, 24, 48, 80] {
+                    let selected = padding == preset_px;
+                    if design::pill_filter(ui, &format!("{preset_px}"), selected, None).clicked() {
+                        padding = preset_px;
+                        padding_changed = true;
+                    }
+                }
+            });
+            if padding_changed {
+                view.export.beautify.padding = padding;
+                view.export.apply_beautify = true;
+                view.beautify_options_dirty = true;
+                view.dirty = true;
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("preview.beautify.radius"))
+                        .size(13.0)
+                        .color(palette.ink),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{} px", view.export.beautify.radius))
+                            .monospace()
+                            .size(12.0)
+                            .color(palette.muted),
+                    );
+                });
+            });
+            let mut radius = view.export.beautify.radius;
+            let radius_slider = ui.add(
+                egui::Slider::new(&mut radius, 0..=crate::beautify::MAX_RADIUS).show_value(false),
+            );
+            let radius_label = i18n::t("preview.beautify.radius");
+            ui.ctx().accesskit_node_builder(radius_slider.id, |node| {
+                node.set_label(radius_label);
+            });
+            if radius_slider.changed() {
+                view.export.beautify.radius = radius;
+                view.export.apply_beautify = true;
+                view.beautify_options_dirty = true;
+                view.dirty = true;
+            }
+
+            inspector_divider(ui, &palette);
+
+            // 4. 画幅比例预设
+            ui.label(
+                RichText::new(i18n::t("preview.beautify.aspect"))
+                    .strong()
+                    .size(13.0)
+                    .color(palette.ink),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                for ratio in crate::beautify::BeautifyAspectRatio::ALL {
+                    let label = ratio
+                        .short_label()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| i18n::t("preview.beautify.aspect.auto"));
+                    let selected = view.export.beautify.aspect_ratio == ratio;
+                    if design::pill_filter(ui, &label, selected, None).clicked() {
+                        view.export.beautify.aspect_ratio = ratio;
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+                }
+            });
+
+            inspector_divider(ui, &palette);
+
+            // 5. 高级外观可展开区（内框 / 描边 / 窗口样机 / 阴影细节 / 文字水印）
+            let adv_label = i18n::t("preview.beautify.advanced");
+            if disclosure_row(ui, &adv_label, view.beautify_advanced_open, &palette).clicked() {
+                view.beautify_advanced_open = !view.beautify_advanced_open;
+                view.dirty = true;
+            }
+
+            if view.beautify_advanced_open {
+                ui.add_space(4.0);
+
+                // 内框留白 (Inset)
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("preview.beautify.inset"))
+                            .size(13.0)
+                            .color(palette.ink),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} px", view.export.beautify.inset))
+                                .monospace()
+                                .size(12.0)
+                                .color(palette.muted),
+                        );
+                    });
+                });
+                let mut inset = view.export.beautify.inset;
+                let inset_slider = ui.add(
+                    egui::Slider::new(&mut inset, 0..=crate::beautify::MAX_INSET).show_value(false),
+                );
+                let inset_label = i18n::t("preview.beautify.inset");
+                ui.ctx().accesskit_node_builder(inset_slider.id, |node| {
+                    node.set_label(inset_label);
+                });
+                if inset_slider.changed() {
+                    view.export.beautify.inset = inset;
+                    view.export.apply_beautify = true;
+                    view.beautify_options_dirty = true;
+                    view.dirty = true;
+                }
+
+                // 内框描边
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("preview.beautify.border"))
+                            .size(13.0)
+                            .color(palette.ink),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.0} px", view.export.beautify.border_width))
+                                .monospace()
+                                .size(12.0)
+                                .color(palette.muted),
+                        );
+                    });
+                });
+                let mut bw = view.export.beautify.border_width;
+                let bw_slider = ui.add(
+                    egui::Slider::new(&mut bw, 0.0..=crate::beautify::MAX_BORDER_WIDTH)
+                        .step_by(1.0)
+                        .show_value(false),
+                );
+                let bw_label = i18n::t("preview.beautify.border");
+                ui.ctx().accesskit_node_builder(bw_slider.id, |node| {
+                    node.set_label(bw_label);
+                });
+                if bw_slider.changed() {
+                    view.export.beautify.border_width = bw;
+                    view.export.apply_beautify = true;
+                    view.beautify_options_dirty = true;
+                    view.dirty = true;
+                }
+
+                // 窗口样机
+                ui.label(
+                    RichText::new(i18n::t("preview.beautify.frame"))
+                        .size(13.0)
+                        .color(palette.ink),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    for (style, key) in [
+                        (
+                            crate::beautify::BeautifyFrameStyle::None,
+                            "preview.beautify.frame.none",
+                        ),
+                        (
+                            crate::beautify::BeautifyFrameStyle::MacTitlebar,
+                            "preview.beautify.frame.mac",
+                        ),
+                        (
+                            crate::beautify::BeautifyFrameStyle::MinimalBar,
+                            "preview.beautify.frame.minimal",
+                        ),
+                    ] {
+                        let selected = view.export.beautify.frame_style == style;
+                        if design::pill_filter(ui, &i18n::t(key), selected, None).clicked() {
+                            view.export.beautify.frame_style = style;
                             view.export.apply_beautify = true;
                             view.beautify_options_dirty = true;
                             view.dirty = true;
                         }
                     }
                 });
+
+                inspector_divider(ui, &palette);
+
+                // 阴影强度与柔化
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("preview.beautify.shadow"))
+                            .strong()
+                            .size(13.0)
+                            .color(palette.ink),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut shadow = view.export.beautify.shadow;
+                        let toggle = ui.add(design::toggle(&mut shadow));
+                        let shadow_label = i18n::t("preview.beautify.shadow");
+                        ui.ctx().accesskit_node_builder(toggle.id, |node| {
+                            node.set_label(shadow_label);
+                        });
+                        if toggle.changed() {
+                            view.export.beautify.shadow = shadow;
+                            view.export.apply_beautify = true;
+                            view.beautify_options_dirty = true;
+                            view.dirty = true;
+                        }
+                    });
+                });
+                if view.export.beautify.shadow {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.shadow_strength"))
+                                .size(12.5)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.0}%",
+                                    view.export.beautify.shadow_strength * 100.0
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(palette.muted),
+                            );
+                        });
+                    });
+                    let mut strength = view.export.beautify.shadow_strength;
+                    let s_slider =
+                        ui.add(egui::Slider::new(&mut strength, 0.0..=1.0).show_value(false));
+                    let s_label = i18n::t("preview.beautify.shadow_strength");
+                    ui.ctx()
+                        .accesskit_node_builder(s_slider.id, |node| node.set_label(s_label));
+                    if s_slider.changed() {
+                        view.export.beautify.shadow_strength = strength;
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.shadow_blur"))
+                                .size(12.5)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.2}x", view.export.beautify.shadow_blur))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(palette.muted),
+                            );
+                        });
+                    });
+                    let mut blur = view.export.beautify.shadow_blur;
+                    let b_slider = ui.add(
+                        egui::Slider::new(
+                            &mut blur,
+                            crate::beautify::MIN_SHADOW_BLUR..=crate::beautify::MAX_SHADOW_BLUR,
+                        )
+                        .show_value(false),
+                    );
+                    let b_label = i18n::t("preview.beautify.shadow_blur");
+                    ui.ctx()
+                        .accesskit_node_builder(b_slider.id, |node| node.set_label(b_label));
+                    if b_slider.changed() {
+                        view.export.beautify.shadow_blur = blur;
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+                }
+
+                inspector_divider(ui, &palette);
+
+                // 文字水印
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("preview.beautify.watermark"))
+                            .strong()
+                            .size(13.0)
+                            .color(palette.ink),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut enabled = view.export.beautify.watermark.enabled;
+                        let toggle = ui.add(design::toggle(&mut enabled));
+                        let label = i18n::t("preview.beautify.watermark");
+                        ui.ctx()
+                            .accesskit_node_builder(toggle.id, |node| node.set_label(label));
+                        if toggle.changed() {
+                            view.export.beautify.watermark.enabled = enabled;
+                            view.export.apply_beautify = true;
+                            view.beautify_options_dirty = true;
+                            view.dirty = true;
+                        }
+                    });
+                });
+                if view.export.beautify.watermark.enabled {
+                    let wm_edit = ui.add(
+                        egui::TextEdit::singleline(&mut view.export.beautify.watermark.text)
+                            .desired_width(ui.available_width())
+                            .char_limit(crate::beautify::MAX_WATERMARK_CHARS)
+                            .hint_text(i18n::t("preview.beautify.watermark_placeholder")),
+                    );
+                    let wm_label = i18n::t("preview.beautify.watermark_placeholder");
+                    ui.ctx()
+                        .accesskit_node_builder(wm_edit.id, |node| node.set_label(wm_label));
+                    if wm_edit.changed() {
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for (pos, key) in [
+                            (
+                                crate::beautify::WatermarkPosition::TopLeft,
+                                "settings.quick_access.corner.top_left",
+                            ),
+                            (
+                                crate::beautify::WatermarkPosition::TopRight,
+                                "settings.quick_access.corner.top_right",
+                            ),
+                            (
+                                crate::beautify::WatermarkPosition::BottomLeft,
+                                "settings.quick_access.corner.bottom_left",
+                            ),
+                            (
+                                crate::beautify::WatermarkPosition::BottomRight,
+                                "settings.quick_access.corner.bottom_right",
+                            ),
+                            (
+                                crate::beautify::WatermarkPosition::Center,
+                                "preview.beautify.watermark_pos.center",
+                            ),
+                        ] {
+                            let selected = view.export.beautify.watermark.position == pos;
+                            if design::pill_filter(ui, &i18n::t(key), selected, None).clicked() {
+                                view.export.beautify.watermark.position = pos;
+                                view.export.apply_beautify = true;
+                                view.beautify_options_dirty = true;
+                                view.dirty = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.watermark_size"))
+                                .size(12.5)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.0} px",
+                                    view.export.beautify.watermark.font_size
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(palette.muted),
+                            );
+                        });
+                    });
+                    let mut fs = view.export.beautify.watermark.font_size;
+                    let fs_slider = ui.add(
+                        egui::Slider::new(
+                            &mut fs,
+                            crate::beautify::MIN_WATERMARK_SIZE
+                                ..=crate::beautify::MAX_WATERMARK_SIZE,
+                        )
+                        .step_by(1.0)
+                        .show_value(false),
+                    );
+                    let fs_label = i18n::t("preview.beautify.watermark_size");
+                    ui.ctx()
+                        .accesskit_node_builder(fs_slider.id, |node| node.set_label(fs_label));
+                    if fs_slider.changed() {
+                        view.export.beautify.watermark.font_size = fs;
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("preview.beautify.watermark_opacity"))
+                                .size(12.5)
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.0}%",
+                                    view.export.beautify.watermark.opacity * 100.0
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(palette.muted),
+                            );
+                        });
+                    });
+                    let mut op = view.export.beautify.watermark.opacity;
+                    let op_slider = ui.add(
+                        egui::Slider::new(
+                            &mut op,
+                            crate::beautify::MIN_WATERMARK_OPACITY
+                                ..=crate::beautify::MAX_WATERMARK_OPACITY,
+                        )
+                        .show_value(false),
+                    );
+                    let op_label = i18n::t("preview.beautify.watermark_opacity");
+                    ui.ctx()
+                        .accesskit_node_builder(op_slider.id, |node| node.set_label(op_label));
+                    if op_slider.changed() {
+                        view.export.beautify.watermark.opacity = op;
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+                }
+            }
         });
 }
 
@@ -4490,79 +4427,39 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
     }
 }
 
-fn dims_badge(ui: &mut Ui, size: (u32, u32), palette: &Palette) {
-    let dims = i18n::tp(
-        "preview.zoom.dimensions",
-        &[
-            ("width", &size.0.to_string()),
-            ("height", &size.1.to_string()),
-        ],
-    );
-    EguiFrame::new()
-        .fill(palette.elevated.gamma_multiply(0.92))
-        .stroke(Stroke::new(1.0, palette.line))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(9, 4))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(dims)
-                    .monospace()
-                    .size(11.5)
-                    .color(palette.muted),
-            );
-        });
-}
-
 fn floating_hud_pill(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
-    let palette = Palette::from_ui(ui);
-    let status = active_status_notice(ui, view);
-    let show_dims = view.size.0 > 0 && view.size.1 > 0;
-    if status.is_none() && !show_dims {
+    let Some((text, is_error)) = active_status_notice(ui, view) else {
         return;
-    }
-    let stack_status = canvas_rect.width() < 540.0;
+    };
+    let palette = Palette::from_ui(ui);
+    // 窄画布下右上缩放浮标位于 top + 10（高 ~38px），瞬态提示下移避让以防重叠。
+    let top_offset = if canvas_rect.width() < 560.0 {
+        50.0
+    } else {
+        10.0
+    };
     let max_width = (canvas_rect.width() - 24.0).max(120.0);
     egui::Area::new(Id::unique("preview-hud-pill"))
         .pivot(Align2::LEFT_TOP)
-        .fixed_pos(Pos2::new(canvas_rect.left() + 12.0, canvas_rect.top() + 10.0))
+        .fixed_pos(Pos2::new(
+            canvas_rect.left() + 12.0,
+            canvas_rect.top() + top_offset,
+        ))
         .constrain_to(canvas_rect.shrink(8.0))
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
             ui.set_max_width(max_width);
-            if stack_status {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    // 窄画布下顶行与右上缩放浮标（高 ~38px）保持同高，确保下方状态徽标完全避让缩放浮标。
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(38.0);
-                        if show_dims {
-                            dims_badge(ui, view.size, &palette);
-                        }
-                    });
-                    if let Some((text, is_error)) = status {
-                        let tone = if is_error {
-                            BadgeTone::Danger
-                        } else {
-                            BadgeTone::Neutral
-                        };
-                        design::status_badge(ui, &text, tone);
-                    }
-                });
+            if is_error {
+                design::status_badge(ui, &text, BadgeTone::Danger);
             } else {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if show_dims {
-                        dims_badge(ui, view.size, &palette);
-                    }
-                    if let Some((text, is_error)) = status {
-                        let tone = if is_error {
-                            BadgeTone::Danger
-                        } else {
-                            BadgeTone::Neutral
-                        };
-                        design::status_badge(ui, &text, tone);
-                    }
-                });
+                EguiFrame::new()
+                    .fill(palette.elevated.gamma_multiply(0.92))
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&text).size(12.0).color(palette.ink));
+                    });
             }
         });
 }
@@ -4816,12 +4713,13 @@ fn floating_style_capsule(
                     let editing_selected = view.editor.selected_annotation().is_some();
                     let before_defaults = view.editor.style.to_defaults();
                     if !editing_selected && view.editor.tool == ToolId::Eyedropper {
+                        let palette = Palette::from_ui(ui);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                            design::status_badge(
-                                ui,
-                                &i18n::t("preview.tool.eyedropper"),
-                                BadgeTone::Accent,
+                            ui.label(
+                                RichText::new(i18n::t("preview.tool.eyedropper"))
+                                    .size(12.5)
+                                    .color(palette.muted),
                             );
                             for fmt in [
                                 crate::capture::selection::ColorFormat::Hex,
@@ -5408,8 +5306,6 @@ fn text_editor(ui: &mut Ui, view: &mut PreviewView, view_transform: FrameView, c
                                     .size(12.5)
                                     .color(palette.ink),
                             )
-                            .fill(palette.panel)
-                            .stroke(Stroke::new(1.0, palette.line))
                             .corner_radius(7)
                             .min_size(Vec2::new(52.0, 24.0)),
                         )

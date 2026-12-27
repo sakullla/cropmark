@@ -17,7 +17,7 @@ use crate::i18n;
 use crate::ocr::hit::{self, OcrLine, PanelMatch, Rect as HitRect};
 use crate::ocr::redact::{self, RedactStyle, SensitiveHit};
 use crate::ocr::{self as core, models_present, OcrDocument, OcrError, OcrRuntime, OcrStage};
-use crate::ui::design::{self, BadgeTone};
+use crate::ui::design;
 use crate::ui::theme::Palette;
 
 use super::annotation::FrameView;
@@ -164,6 +164,7 @@ pub struct OcrPanel {
     /// 一键敏感信息打码样式（马赛克 / 模糊）。
     pub redact_style: RedactStyle,
     pub focus_search: bool,
+    scroll_to_match: bool,
     dirty: bool,
 }
 
@@ -217,6 +218,7 @@ impl OcrPanel {
         self.marquee = None;
         self.sensitive_hits.clear();
         self.sensitive_scanned = false;
+        self.scroll_to_match = false;
         self.dirty = true;
     }
 
@@ -242,6 +244,7 @@ impl OcrPanel {
         self.selected_spans.clear();
         self.panel_selection = None;
         self.marquee = None;
+        self.scroll_to_match = false;
         self.dirty = true;
     }
 
@@ -306,6 +309,7 @@ impl OcrPanel {
         self.marquee = None;
         self.sensitive_hits.clear();
         self.sensitive_scanned = false;
+        self.scroll_to_match = false;
         self.dirty = true;
     }
 
@@ -415,6 +419,7 @@ impl OcrPanel {
         let text = self.full_text();
         self.matches = hit::panel_matches(&text, &self.query);
         self.current = (!self.matches.is_empty()).then_some(0);
+        self.scroll_to_match = self.current.is_some();
         self.dirty = true;
     }
 
@@ -433,6 +438,7 @@ impl OcrPanel {
             .map_or(0, |index| (index + 1) % self.matches.len());
         self.current = Some(next);
         self.panel_selection = None;
+        self.scroll_to_match = true;
         self.dirty = true;
     }
 
@@ -446,6 +452,7 @@ impl OcrPanel {
             .map_or(len - 1, |index| (index + len - 1) % len);
         self.current = Some(next);
         self.panel_selection = None;
+        self.scroll_to_match = true;
         self.dirty = true;
     }
 
@@ -818,23 +825,151 @@ pub fn ocr_panel_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
     outcome
 }
 
+struct OcrHighlightSpec {
+    selected_lines: Vec<bool>,
+    matches: Vec<(usize, usize)>,
+    current: Option<usize>,
+}
+
+impl OcrHighlightSpec {
+    fn from_panel(panel: &OcrPanel, ocr_lines: &[OcrLine]) -> Self {
+        let selected_lines = ocr_lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| panel.is_ocr_line_selected(idx, line))
+            .collect();
+        let matches = panel.matches.iter().map(|m| (m.start, m.end)).collect();
+        Self {
+            selected_lines,
+            matches,
+            current: panel.current,
+        }
+    }
+}
+
+fn build_ocr_layout_job(
+    text: &str,
+    spec: &OcrHighlightSpec,
+    palette: Palette,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width.max(1.0);
+    let font_id = egui::FontId::proportional(13.0);
+    let default_fmt = egui::text::TextFormat::simple(font_id.clone(), palette.ink);
+
+    if text.is_empty() {
+        return job;
+    }
+
+    let mut char_to_byte: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    char_to_byte.push(text.len());
+    let char_len = char_to_byte.len() - 1;
+
+    // 1. 计算已选中行的字节范围（优先级 1）
+    let mut selected_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut byte_cursor = 0usize;
+    for (line_idx, raw_line) in text.split('\n').enumerate() {
+        let start = byte_cursor;
+        let end = start + raw_line.len();
+        byte_cursor = (end + 1).min(text.len());
+        if spec.selected_lines.get(line_idx).copied().unwrap_or(false) && start < end {
+            selected_ranges.push((start, end));
+        }
+    }
+
+    // 2. 计算搜索命中的字节范围（普通命中优先级 2，当前命中优先级 3）
+    let mut other_match_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut active_match_range: Option<(usize, usize)> = None;
+    for (idx, &(m_start, m_end)) in spec.matches.iter().enumerate() {
+        let s = char_to_byte[m_start.min(char_len)];
+        let e = char_to_byte[m_end.min(char_len)];
+        if s < e {
+            if spec.current == Some(idx) {
+                active_match_range = Some((s, e));
+            } else {
+                other_match_ranges.push((s, e));
+            }
+        }
+    }
+
+    if selected_ranges.is_empty()
+        && other_match_ranges.is_empty()
+        && active_match_range.is_none()
+    {
+        job.append(text, 0.0, default_fmt);
+        return job;
+    }
+
+    let mut cuts = vec![0usize, text.len()];
+    for &(s, e) in &selected_ranges {
+        cuts.push(s);
+        cuts.push(e);
+    }
+    for &(s, e) in &other_match_ranges {
+        cuts.push(s);
+        cuts.push(e);
+    }
+    if let Some((s, e)) = active_match_range {
+        cuts.push(s);
+        cuts.push(e);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let selected_fmt = egui::text::TextFormat {
+        font_id: font_id.clone(),
+        color: palette.ink,
+        background: palette.accent_soft,
+        ..Default::default()
+    };
+    let other_match_fmt = egui::text::TextFormat {
+        font_id: font_id.clone(),
+        color: palette.ink,
+        background: palette.accent.gamma_multiply(0.24),
+        ..Default::default()
+    };
+    let active_match_fmt = egui::text::TextFormat {
+        font_id,
+        color: palette.on_accent,
+        background: palette.accent,
+        ..Default::default()
+    };
+
+    for pair in cuts.windows(2) {
+        let (s, e) = (pair[0], pair[1]);
+        if s >= e {
+            continue;
+        }
+        let fmt = if active_match_range.is_some_and(|(ms, me)| s >= ms && e <= me) {
+            active_match_fmt.clone()
+        } else if other_match_ranges
+            .iter()
+            .any(|&(ms, me)| s >= ms && e <= me)
+        {
+            other_match_fmt.clone()
+        } else if selected_ranges.iter().any(|&(ls, le)| s >= ls && e <= le) {
+            selected_fmt.clone()
+        } else {
+            default_fmt.clone()
+        };
+        job.append(&text[s..e], 0.0, fmt);
+    }
+    job
+}
+
 /// 嵌入统一检视器内的 OCR 主体内容（无重复标题栏）。
 pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
     let palette = Palette::from_ui(ui);
     let mut outcome = OcrOutcome::None;
     ui.spacing_mut().item_spacing.y = 8.0;
-    ui.label(
-        RichText::new(i18n::t("preview.ocr_panel.subtitle"))
-            .size(12.5)
-            .color(palette.muted),
-    );
 
     match &panel.state {
         OcrState::Idle => {
             EguiFrame::new()
                 .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.line))
-                .corner_radius(CornerRadius::same(12))
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -856,8 +991,8 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
             let stage_text = stage_label(*stage);
             EguiFrame::new()
                 .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.line))
-                .corner_radius(CornerRadius::same(12))
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -880,7 +1015,7 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
             EguiFrame::new()
                 .fill(palette.danger_soft)
                 .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
-                .corner_radius(CornerRadius::same(12))
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -953,11 +1088,20 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
         }
     });
 
-    let lines = panel.lines();
+    let ocr_lines = panel.ocr_lines();
+    let lines: Vec<String> = ocr_lines.iter().map(|line| line.text.clone()).collect();
     if panel.query.trim().is_empty() {
-        design::status_badge(ui, &result_count(&lines), BadgeTone::Neutral);
+        ui.label(
+            RichText::new(result_count(&lines))
+                .size(12.0)
+                .color(palette.muted),
+        );
     } else if panel.matches.is_empty() {
-        design::status_badge(ui, &i18n::t("preview.ocr_panel.no_match"), BadgeTone::Warning);
+        ui.label(
+            RichText::new(i18n::t("preview.ocr_panel.no_match"))
+                .size(12.0)
+                .color(palette.warning),
+        );
     } else {
         let current = panel.current.map_or(0, |index| index + 1);
         let text = i18n::tp(
@@ -967,7 +1111,7 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
                 ("total", &panel.matches.len().to_string()),
             ],
         );
-        design::status_badge(ui, &text, BadgeTone::Accent);
+        ui.label(RichText::new(text).size(12.0).color(palette.accent));
     }
 
     ui.horizontal_wrapped(|ui| {
@@ -984,21 +1128,6 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
             .clicked()
         {
             outcome = OcrOutcome::CopySelected;
-        }
-        if let Some(fragment) = panel.current_fragment() {
-            let label = i18n::t("preview.ocr_panel.copy_fragment");
-            let label = if fragment.chars().count() > 14 {
-                format!("{label}…")
-            } else {
-                label
-            };
-            if ui
-                .button(label)
-                .on_hover_text(fragment.to_owned())
-                .clicked()
-            {
-                outcome = OcrOutcome::CopyFragment(fragment.to_owned());
-            }
         }
     });
 
@@ -1034,11 +1163,11 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
         }
     });
 
-    // R6: 离线敏感信息脱敏清单（扫描后展示，支持逐条勾选、切换马赛克/模糊与一键批量生成可撤销标注）。
+    // R6: 离线敏感信息脱敏清单（仅扫描后展示，支持逐条勾选、切换马赛克/模糊与一键批量生成可撤销标注）。
     if panel.sensitive_scanned {
         EguiFrame::new()
             .fill(palette.panel)
-            .stroke(Stroke::new(1.0, palette.line_strong))
+            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
@@ -1084,10 +1213,11 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
                                     if ui.checkbox(&mut hit.selected, "").changed() {
                                         panel.dirty = true;
                                     }
-                                    design::status_badge(
-                                        ui,
-                                        &i18n::t(hit.kind.label_key()),
-                                        BadgeTone::Warning,
+                                    ui.label(
+                                        RichText::new(i18n::t(hit.kind.label_key()))
+                                            .strong()
+                                            .size(11.5)
+                                            .color(palette.warning),
                                     );
                                     ui.add(
                                         egui::Label::new(
@@ -1152,52 +1282,48 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
             });
     }
 
-    if let Some(fragment) = panel.current_fragment() {
-        EguiFrame::new()
-            .fill(palette.accent_soft)
-            .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.35)))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(egui::Margin::symmetric(10, 7))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(fragment).strong().color(palette.accent));
-            });
-    }
-
-    ui.label(
-        RichText::new(i18n::t("preview.ocr_panel.selection_hint"))
-            .size(12.0)
-            .color(palette.muted),
-    );
-
-    ui.label(
-        RichText::new(i18n::t("preview.ocr_panel.text"))
-            .strong()
-            .size(13.0)
-            .color(palette.ink),
-    );
-    // 全文只读可选文本区：支持光标拖选任意子串/跨行片段与 Ctrl/Cmd+C 直接复制。
+    // 统一无框浅底只读全文区：支持自由拖选复制、单行点击定位画布与搜索高亮居中。
     let full_text = panel.full_text();
-    let full_text_height = (ui.available_height() * 0.4).clamp(72.0, 140.0);
+    let should_scroll_to_match = std::mem::take(&mut panel.scroll_to_match);
+    let active_match_start = panel
+        .current
+        .and_then(|idx| panel.matches.get(idx))
+        .map(|m| m.start);
+    let highlight_spec = OcrHighlightSpec::from_panel(panel, &ocr_lines);
+    let mut layouter = |ui: &Ui, text_buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+        let job = build_ocr_layout_job(text_buffer.as_str(), &highlight_spec, palette, wrap_width);
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+
     EguiFrame::new()
         .fill(palette.panel)
-        .stroke(Stroke::new(1.0, palette.line))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::same(8))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             egui::ScrollArea::vertical()
                 .id_salt("ocr-full-text-scroll")
-                .auto_shrink([false, true])
-                .max_height(full_text_height)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let mut read_only = full_text.as_str();
                     let output = egui::TextEdit::multiline(&mut read_only)
                         .id(ui.make_persistent_id("ocr-full-text"))
                         .frame(EguiFrame::NONE)
                         .desired_width(f32::INFINITY)
-                        .desired_rows(3)
+                        .desired_rows(6)
                         .hint_text(i18n::t("preview.ocr_panel.text"))
+                        .layouter(&mut layouter)
                         .show(ui);
+                    if should_scroll_to_match {
+                        if let Some(start) = active_match_start {
+                            let cursor_rect = output
+                                .galley
+                                .pos_from_cursor(egui::text::CCursor::new(start))
+                                .translate(output.galley_pos.to_vec2());
+                            ui.scroll_to_rect(cursor_rect, Some(egui::Align::Center));
+                        }
+                    }
                     if let Some(range) = output.cursor_range {
                         let chars = range.as_sorted_char_range();
                         let start: usize = chars.start.into();
@@ -1217,6 +1343,18 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
                                 panel.panel_selection = Some(picked);
                                 panel.dirty = true;
                             }
+                        } else if output.response.clicked() {
+                            if panel.panel_selection.take().is_some() {
+                                panel.dirty = true;
+                            }
+                            let line_idx =
+                                full_text.chars().take(start).filter(|&c| c == '\n').count();
+                            if let Some(ocr_line) = ocr_lines.get(line_idx) {
+                                if !ocr_line.span_indices.is_empty() {
+                                    outcome =
+                                        OcrOutcome::SelectLine(ocr_line.span_indices.clone());
+                                }
+                            }
                         } else if output.response.has_focus() && panel.panel_selection.is_some() {
                             panel.panel_selection = None;
                             panel.dirty = true;
@@ -1224,33 +1362,6 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
                     }
                 });
         });
-
-    let ocr_lines = panel.ocr_lines();
-    design::results(ui, |ui| {
-        let copy_tip = i18n::t("preview.action.copy");
-        for (line_idx, ocr_line) in ocr_lines.iter().enumerate() {
-            let selected = panel.is_ocr_line_selected(line_idx, ocr_line);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let text_w = (ui.available_width() - 32.0).max(80.0);
-                let response = ui
-                    .allocate_ui_with_layout(
-                        egui::vec2(text_w, 22.0),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| ui.selectable_label(selected, &ocr_line.text),
-                    )
-                    .inner;
-                if response.clicked() && !ocr_line.span_indices.is_empty() {
-                    outcome = OcrOutcome::SelectLine(ocr_line.span_indices.clone());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if design::icon_button_with_tip(ui, "copy", &copy_tip, &copy_tip).clicked() {
-                        outcome = OcrOutcome::CopyFragment(ocr_line.text.clone());
-                    }
-                });
-            });
-        }
-    });
     outcome
 }
 
@@ -1534,5 +1645,34 @@ mod tests {
         assert!(panel.sensitive_scanned);
         assert_eq!(panel.sensitive_hits.len(), 2);
         assert_eq!(panel.selected_sensitive_count(), 2);
+    }
+
+    #[test]
+    fn layout_job_highlights_cjk_search_matches_and_selected_lines() {
+        let mut panel = OcrPanel::new();
+        panel.set_document(document());
+        panel.set_query("行".into());
+        let text = panel.full_text();
+        let ocr_lines = panel.ocr_lines();
+        let spec = OcrHighlightSpec::from_panel(&panel, &ocr_lines);
+        let palette = Palette::new(crate::ui::theme::Accent::Cobalt, false);
+        let job = build_ocr_layout_job(&text, &spec, palette, 260.0);
+
+        assert_eq!(job.text, text);
+        let active_sections: Vec<_> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background == palette.accent)
+            .map(|s| &job.text[usize::from(s.byte_range.start)..usize::from(s.byte_range.end)])
+            .collect();
+        assert_eq!(active_sections, vec!["行"]);
+
+        let secondary_sections: Vec<_> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background == palette.accent.gamma_multiply(0.24))
+            .map(|s| &job.text[usize::from(s.byte_range.start)..usize::from(s.byte_range.end)])
+            .collect();
+        assert_eq!(secondary_sections, vec!["行"]);
     }
 }

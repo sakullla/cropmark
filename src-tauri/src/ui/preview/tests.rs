@@ -249,13 +249,14 @@ fn save_quality_menu_emits_and_persists_selection() {
     let mut harness = harness(view_with(Vec::new()));
     harness.run();
     harness
-        .get_by_label(&i18n::t("preview.quality.high"))
+        .get_by_label(&i18n::t("preview.action.more"))
         .click();
-    harness.run();
+    harness.run_steps(2);
+    harness.check_accessibility();
     harness
         .get_by_label(&i18n::t("preview.quality.medium_title"))
         .click();
-    harness.run();
+    harness.run_steps(2);
     assert!(commands(&harness).contains(&PreviewCommand::SetQuality(
         crate::settings::ExportQuality::Medium
     )));
@@ -638,9 +639,10 @@ fn ctrl_1_selects_actual_size() {
 
 #[test]
 fn qr_panel_lists_codes_and_copies_selected_text() {
-    let mut view = view_with(Vec::new());
-    view.show_qr();
-    view.apply_qr(Ok(crate::qr::QrPayload {
+    // 单码场景：只展示单一复制按钮，无重复「复制全部 / 复制所选」或行内复制图标。
+    let mut single = view_with(Vec::new());
+    single.show_qr();
+    single.apply_qr(Ok(crate::qr::QrPayload {
         contents: vec!["https://example.com".into()],
         codes: vec![crate::qr::QrCode {
             text: "https://example.com".into(),
@@ -650,14 +652,60 @@ fn qr_panel_lists_codes_and_copies_selected_text() {
             height: 80,
         }],
     }));
-    let mut harness = harness(view);
-    harness.run();
-    harness.check_accessibility();
-    harness
+    let mut harness_single = harness(single);
+    harness_single.run_steps(2);
+    harness_single.check_accessibility();
+    assert!(harness_single
+        .query_by_label(&i18n::t("preview.action.copy_all"))
+        .is_none());
+    assert!(harness_single
+        .query_by_label(&i18n::t("preview.ocr_panel.copy_selected"))
+        .is_none());
+    let canvas = harness_single.state().0.canvas_rect;
+    let qr_copy_label = i18n::t("preview.qr_panel.copy");
+    let copy_buttons: Vec<_> = harness_single
+        .get_all_by_label(&qr_copy_label)
+        .filter(|node| node.rect().left() >= canvas.right() && node.rect().top() >= canvas.top())
+        .collect();
+    assert_eq!(copy_buttons.len(), 1, "单码场景检视器内应仅保留 1 个复制按钮");
+    copy_buttons[0].click();
+    harness_single.run_steps(2);
+    assert!(commands(&harness_single).contains(&PreviewCommand::CopyQr("https://example.com".into())));
+
+    // 多码场景：提供复制全部、复制所选及逐条复制。
+    let mut multi = view_with(Vec::new());
+    multi.show_qr();
+    multi.apply_qr(Ok(crate::qr::QrPayload {
+        contents: vec!["https://example.com".into(), "WIFI:T:WPA;S:Office;P:pass123;;".into()],
+        codes: vec![
+            crate::qr::QrCode {
+                text: "https://example.com".into(),
+                x: 10,
+                y: 10,
+                width: 80,
+                height: 80,
+            },
+            crate::qr::QrCode {
+                text: "WIFI:T:WPA;S:Office;P:pass123;;".into(),
+                x: 100,
+                y: 10,
+                width: 80,
+                height: 80,
+            },
+        ],
+    }));
+    let mut harness_multi = harness(multi);
+    harness_multi.run_steps(2);
+    harness_multi.check_accessibility();
+    harness_multi.state_mut().0.qr.select(1);
+    harness_multi.run_steps(2);
+    harness_multi
         .get_by_label(&i18n::t("preview.ocr_panel.copy_selected"))
         .click();
-    harness.run();
-    assert!(commands(&harness).contains(&PreviewCommand::CopyQr("https://example.com".into())));
+    harness_multi.run_steps(2);
+    assert!(commands(&harness_multi).contains(&PreviewCommand::CopyQr(
+        "WIFI:T:WPA;S:Office;P:pass123;;".into()
+    )));
 }
 
 #[test]
@@ -931,7 +979,7 @@ impl PreviewView {
         clone.transform_can_redo = self.transform_can_redo;
         clone.zoom = self.zoom;
         clone.pan = self.pan;
-        clone.quality_open = self.quality_open;
+        clone.beautify_advanced_open = self.beautify_advanced_open;
         clone.canvas_rect = self.canvas_rect;
         clone.copy_state = self.copy_state;
         clone.crop = self.crop;
@@ -977,7 +1025,7 @@ fn fit_keeps_image_above_controls_and_manual_zoom_reaches_the_bottom_edge() {
         let image = Rect::from_min_size(fit.origin, view.image_size() * fit.scale);
         assert!(viewport.contains_rect(image));
         assert!(image.bottom() < view.tool_island_rect.top() - 35.0);
-        assert!(image.top() > rect.top() + 36.0);
+        assert!(image.top() >= viewport.top() && image.top() > rect.top() + 8.0);
 
         let anchor = viewport.center() + Vec2::new(25.0, 15.0);
         let before = fit.to_frame(anchor);
@@ -1170,11 +1218,22 @@ fn selected_annotation_in_place_style_editing_pushes_single_undo_step() {
     let mut harness = harness(view);
     harness.run();
 
-    // 选中第一个矩形后，上下文样式胶囊出现选中编辑提示。
+    // 未选中任何标注时，上下文样式胶囊不应渲染无意义的 4 个 Z-order 按钮。
+    assert!(harness
+        .query_by_label(&i18n::t("preview.style.bring_to_front"))
+        .is_none());
+    assert!(harness
+        .query_by_label(&i18n::t("preview.style.send_to_back"))
+        .is_none());
+
+    // 选中第一个矩形后，去除静态 selected_hint 角标，同时按需展示 Z-order 与就地样式控件。
     assert!(harness.state_mut().0.editor.select_at(20.0, 20.0));
     harness.run_steps(2);
     assert!(harness
         .query_by_label(&i18n::t("preview.style.selected_hint"))
+        .is_none());
+    assert!(harness
+        .query_by_label(&i18n::t("preview.style.bring_to_front"))
         .is_some());
 
     let blue = crate::ui::annotation::registry::STYLE_COLORS[1];
@@ -2834,6 +2893,10 @@ fn preview_image_and_file_controls_fit_on_one_row() {
     for width in [640.0, 720.0, 788.0, 878.0, 960.0, 1048.0] {
         harness.set_size(Vec2::new(width, 520.0));
         harness.run();
+        assert!(
+            harness.query_by_label("Cropmark").is_none(),
+            "预览顶栏不应再占用品牌文字占位"
+        );
         let mut right = 0.0;
         for key in [
             "preview.action.crop",
@@ -2842,11 +2905,9 @@ fn preview_image_and_file_controls_fit_on_one_row() {
             "preview.beautify.toggle",
             "preview.action.ocr",
             "preview.action.qr",
-            "preview.quality.high",
             "preview.action.pin",
-            "preview.action.copy_file",
-            "preview.action.quick_save",
             "preview.action.save",
+            "preview.action.more",
             "preview.action.copy",
             "preview.close",
         ] {
@@ -2861,15 +2922,252 @@ fn preview_image_and_file_controls_fit_on_one_row() {
 
     harness.state_mut().0.mode = CaptureMode::LongCapture;
     harness.state_mut().0.long_capture = true;
-    harness.state_mut().0.export.quality = ExportQuality::Medium;
     harness.set_size(Vec2::new(640.0, 480.0));
     harness.run();
     let qr = harness.get_by_label(&i18n::t("preview.action.qr")).rect();
-    let quality = harness
-        .get_by_label(&i18n::t("preview.quality.medium"))
-        .rect();
     let again = harness
         .get_by_label(&i18n::t("preview.action.again"))
         .rect();
-    assert!(qr.right() <= quality.left() && quality.right() <= again.left());
+    let pin = harness.get_by_label(&i18n::t("preview.action.pin")).rect();
+    assert!(qr.right() <= again.left() && again.right() <= pin.left());
+}
+
+#[test]
+fn preview_more_menu_exposes_quick_save_copy_file_drag_out_and_escapes_cleanly() {
+    let mut harness = harness(view_with(Vec::new()));
+    harness.run();
+
+    // 顶栏不再直接铺开快存/复制为文件/拖出文件/质量按钮，全部收纳至 preview.action.more 菜单。
+    for key in [
+        "preview.action.quick_save",
+        "preview.action.copy_file",
+        "preview.action.drag_out",
+    ] {
+        assert!(
+            harness.query_by_label(&i18n::t(key)).is_none(),
+            "{key} 不应常驻预览顶栏"
+        );
+    }
+
+    // 打开菜单并测试快存、复制为文件、拖出文件。
+    for (key, expected) in [
+        ("preview.action.quick_save", PreviewCommand::QuickSave),
+        ("preview.action.copy_file", PreviewCommand::CopyFile),
+        ("preview.action.drag_out", PreviewCommand::DragOut),
+    ] {
+        harness
+            .get_by_label(&i18n::t("preview.action.more"))
+            .click();
+        harness.run_steps(2);
+        harness.get_by_label(&i18n::t(key)).click();
+        harness.run_steps(2);
+        assert!(
+            commands(&harness).contains(&expected),
+            "通过 preview.action.more 应能触发 {expected:?}"
+        );
+    }
+
+    // 菜单展开期间按裸键（如 O）不误触发识别，按 Esc 先关闭菜单不关闭预览窗。
+    harness
+        .get_by_label(&i18n::t("preview.action.more"))
+        .click();
+    harness.run_steps(2);
+    harness.key_press(egui::Key::O);
+    harness.run_steps(2);
+    assert_eq!(harness.state().0.inspector, None);
+
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    assert_ne!(harness.state().1.last(), Some(&PreviewOutcome::Close));
+    assert!(harness
+        .query_by_label(&i18n::t("preview.action.quick_save"))
+        .is_none());
+
+    // 快捷键 Ctrl/Cmd+Shift+S / Ctrl/Cmd+S / Ctrl/Cmd+C 保持有效。
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, egui::Key::S);
+    harness.run();
+    assert!(commands(&harness)
+        .iter()
+        .filter(|c| matches!(c, PreviewCommand::QuickSave))
+        .count()
+        >= 2);
+}
+
+#[test]
+fn canvas_hides_permanent_dims_badge_and_shows_transient_notice_only() {
+    let mut harness = harness(view_with(Vec::new()));
+    harness.run_steps(2);
+
+    let dims = i18n::tp(
+        "preview.zoom.dimensions",
+        &[("width", "200"), ("height", "120")],
+    );
+    assert!(
+        harness.query_by_label(&dims).is_none(),
+        "画布左上角不应常驻带框尺寸角标"
+    );
+
+    harness
+        .state_mut()
+        .0
+        .set_note_key("preview.note.rotated_right");
+    harness.state_mut().0.note.as_mut().unwrap().until = None;
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label(&i18n::t("preview.note.rotated_right"))
+        .is_some());
+}
+
+#[test]
+fn beautify_advanced_section_collapses_by_default_and_expands_on_demand() {
+    let mut view = view_with(Vec::new());
+    view.show_beautify();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1000.0, 900.0))
+        .with_step_dt(0.05)
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = preview_ui(ui, &mut state.0);
+                if !outcome.is_empty() {
+                    state.1.push(outcome);
+                }
+            },
+            (view, Vec::new()),
+        );
+    harness.run_steps(2);
+    harness.check_accessibility();
+
+    // 首屏直显核心项，高级项默认收起。
+    assert!(harness
+        .query_by_label(&i18n::t("preview.beautify.advanced"))
+        .is_some());
+    assert!(harness
+        .query_by_role_and_label(
+            egui::accesskit::Role::Slider,
+            &i18n::t("preview.beautify.padding"),
+        )
+        .is_some());
+    assert!(harness
+        .query_by_role_and_label(
+            egui::accesskit::Role::Slider,
+            &i18n::t("preview.beautify.inset"),
+        )
+        .is_none());
+    assert!(harness
+        .query_by_label(&i18n::t("preview.beautify.watermark"))
+        .is_none());
+
+    // 展开高级外观后，内框/描边/样机/阴影/水印全部可见且无障碍通过。
+    harness
+        .get_by_label(&i18n::t("preview.beautify.advanced"))
+        .click();
+    harness.run_steps(2);
+    harness.check_accessibility();
+    assert!(harness.state().0.beautify_advanced_open);
+    assert!(harness
+        .query_by_role_and_label(
+            egui::accesskit::Role::Slider,
+            &i18n::t("preview.beautify.inset"),
+        )
+        .is_some());
+    assert!(harness
+        .query_by_role_and_label(
+            egui::accesskit::Role::Slider,
+            &i18n::t("preview.beautify.border"),
+        )
+        .is_some());
+    assert!(harness
+        .query_by_label(&i18n::t("preview.beautify.frame.mac"))
+        .is_some());
+    assert!(harness
+        .query_by_role_and_label(
+            egui::accesskit::Role::CheckBox,
+            &i18n::t("preview.beautify.shadow"),
+        )
+        .is_some());
+    assert!(harness
+        .query_by_role_and_label(
+            egui::accesskit::Role::CheckBox,
+            &i18n::t("preview.beautify.watermark"),
+        )
+        .is_some());
+}
+
+#[test]
+fn ocr_panel_unifies_text_area_and_removes_redundant_hints_and_lists() {
+    let mut view = view_with(Vec::new());
+    view.show_ocr();
+    view.ocr.set_document(crate::ocr::OcrDocument {
+        spans: vec![
+            crate::ocr::hit::TextSpan {
+                text: "第一行 alpha".into(),
+                x: 10.0,
+                y: 10.0,
+                width: 90.0,
+                height: 18.0,
+            },
+            crate::ocr::hit::TextSpan {
+                text: "第二行 beta".into(),
+                x: 10.0,
+                y: 40.0,
+                width: 90.0,
+                height: 18.0,
+            },
+        ],
+        full_text: "第一行 alpha\n第二行 beta".into(),
+    });
+    let mut harness = harness(view);
+    harness.run_steps(2);
+    harness.check_accessibility();
+
+    // 不再渲染冗长副标题与常驻操作提示，也不再重复渲染逐行 selectable_label 列表。
+    assert!(harness
+        .query_by_label(&i18n::t("preview.ocr_panel.subtitle"))
+        .is_none());
+    assert!(harness
+        .query_by_label(&i18n::t("preview.ocr_panel.selection_hint"))
+        .is_none());
+    assert!(harness.query_by_label("第一行 alpha").is_none());
+    assert!(harness.query_by_label("第二行 beta").is_none());
+
+    // 单一只读全文区包含完整内容，搜索时也不再额外叠出重复命中卡片。
+    let search = harness.get_by_role(egui::accesskit::Role::TextInput);
+    search.focus();
+    search.type_text("beta");
+    harness.run_steps(2);
+    assert!(harness.query_by_label("第二行 beta").is_none());
+    let full_text = harness.get_by_role(egui::accesskit::Role::MultilineTextInput);
+    assert_eq!(full_text.value().as_deref(), Some("第一行 alpha\n第二行 beta"));
+
+    // 清空搜索后，在只读全文区点击第一行应联动选中该行文本块。
+    harness.state_mut().0.ocr.set_query(String::new());
+    harness.run_steps(2);
+    let text_rect = harness
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .rect();
+    let click_first_line = egui::pos2(text_rect.left() + 18.0, text_rect.top() + 8.0);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(click_first_line));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: click_first_line,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: click_first_line,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().0.ocr.selected_spans,
+        vec![0],
+        "单击统一只读全文区第一行应定位并选中对应文本块"
+    );
 }

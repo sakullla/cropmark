@@ -11,7 +11,7 @@ use egui::{
 };
 
 use crate::annotate::Annotation;
-use crate::ui::design::{self, BadgeTone};
+use crate::ui::design;
 use crate::ui::theme::Palette;
 
 use super::editor::{
@@ -1641,17 +1641,12 @@ fn selected_style_panel_ui(
     selected: &Annotation,
 ) -> bool {
     let mut changed = false;
+    let mut has_prev = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-        design::status_badge(
-            ui,
-            &crate::i18n::t("preview.style.selected_hint"),
-            BadgeTone::Accent,
-        );
 
         // 颜色就地修改
         if let Some(current_color) = annotation_color(selected) {
-            capsule_divider(ui);
             let color_prefix = crate::i18n::t("preview.style.color");
             for preset in registry::STYLE_COLORS {
                 let active = current_color.eq_ignore_ascii_case(preset);
@@ -1693,11 +1688,14 @@ fn selected_style_panel_ui(
             {
                 changed = true;
             }
+            has_prev = true;
         }
 
         // 线宽就地修改
         if let Some(current_width) = annotation_stroke_width(selected) {
-            capsule_divider(ui);
+            if has_prev {
+                capsule_divider(ui);
+            }
             let effective = current_width.unwrap_or(3.0);
             for width in registry::STYLE_WIDTHS {
                 let active = (effective - width).abs() < f64::EPSILON;
@@ -1708,6 +1706,7 @@ fn selected_style_panel_ui(
                     changed = true;
                 }
             }
+            has_prev = true;
         }
 
         // 箭头双向与拉直样式就地切换
@@ -1717,7 +1716,9 @@ fn selected_style_panel_ui(
             ..
         } = selected
         {
-            capsule_divider(ui);
+            if has_prev {
+                capsule_divider(ui);
+            }
             if design::choice(
                 ui,
                 &crate::i18n::t("preview.style.bidirectional"),
@@ -1741,11 +1742,14 @@ fn selected_style_panel_ui(
             {
                 changed = true;
             }
+            has_prev = true;
         }
 
         // 矩形/椭圆描边或填充样式就地切换
         if let Annotation::Rect { filled, .. } | Annotation::Ellipse { filled, .. } = selected {
-            capsule_divider(ui);
+            if has_prev {
+                capsule_divider(ui);
+            }
             if design::choice(
                 ui,
                 &crate::i18n::t("preview.style.outline"),
@@ -1768,6 +1772,7 @@ fn selected_style_panel_ui(
             {
                 changed = true;
             }
+            has_prev = true;
         }
 
         // 实线/虚线样式就地切换（空心矩形/椭圆与直线）
@@ -1783,7 +1788,9 @@ fn selected_style_panel_ui(
         }
         | Annotation::Line { dashed, .. } = selected
         {
-            capsule_divider(ui);
+            if has_prev {
+                capsule_divider(ui);
+            }
             if design::choice(
                 ui,
                 &crate::i18n::t("preview.style.dashed"),
@@ -1795,11 +1802,14 @@ fn selected_style_panel_ui(
             {
                 changed = true;
             }
+            has_prev = true;
         }
 
         // 字号就地修改
         if let Some(current_size) = annotation_text_size(selected) {
-            capsule_divider(ui);
+            if has_prev {
+                capsule_divider(ui);
+            }
             let logical_current = current_size / editor.text_scale_factor().max(1.0);
             for size in registry::STYLE_TEXT_SIZES {
                 let active = (logical_current - size).abs() < 1.5;
@@ -1809,11 +1819,14 @@ fn selected_style_panel_ui(
                     changed = true;
                 }
             }
+            has_prev = true;
         }
 
         // 文字背景底板开关
         if let Annotation::Text { background, .. } = selected {
-            capsule_divider(ui);
+            if has_prev {
+                capsule_divider(ui);
+            }
             if design::choice(
                 ui,
                 &crate::i18n::t("preview.style.text_bg"),
@@ -1825,12 +1838,15 @@ fn selected_style_panel_ui(
             {
                 changed = true;
             }
+            has_prev = true;
         }
 
         // 专属参数就地修改
         match selected {
             Annotation::Spotlight { dim, .. } => {
-                capsule_divider(ui);
+                if has_prev {
+                    capsule_divider(ui);
+                }
                 let mut value = *dim;
                 let response = ui.add(
                     egui::Slider::new(&mut value, 0.15..=0.9)
@@ -1853,9 +1869,12 @@ fn selected_style_panel_ui(
                 ) {
                     changed = true;
                 }
+                has_prev = true;
             }
             Annotation::Magnifier { zoom, .. } => {
-                capsule_divider(ui);
+                if has_prev {
+                    capsule_divider(ui);
+                }
                 let mut value = *zoom;
                 let response = ui.add(
                     egui::Slider::new(
@@ -1884,9 +1903,12 @@ fn selected_style_panel_ui(
                 ) {
                     changed = true;
                 }
+                has_prev = true;
             }
             Annotation::Mosaic { block, .. } => {
-                capsule_divider(ui);
+                if has_prev {
+                    capsule_divider(ui);
+                }
                 let mut value = *block;
                 let response = ui.add(
                     egui::Slider::new(&mut value, 4..=36)
@@ -1909,9 +1931,12 @@ fn selected_style_panel_ui(
                 ) {
                     changed = true;
                 }
+                has_prev = true;
             }
             Annotation::Blur { sigma, .. } => {
-                capsule_divider(ui);
+                if has_prev {
+                    capsule_divider(ui);
+                }
                 let mut value = *sigma;
                 let response = ui.add(
                     egui::Slider::new(&mut value, 3.0..=48.0)
@@ -1937,9 +1962,12 @@ fn selected_style_panel_ui(
                 ) {
                     changed = true;
                 }
+                has_prev = true;
             }
             Annotation::Erase { color: fill, .. } => {
-                capsule_divider(ui);
+                if has_prev {
+                    capsule_divider(ui);
+                }
                 let mut auto = fill.is_none();
                 if ui
                     .checkbox(&mut auto, crate::i18n::t("preview.style.erase_auto"))
@@ -1968,9 +1996,12 @@ fn selected_style_panel_ui(
                         }
                     }
                 }
+                has_prev = true;
             }
             Annotation::Sticker { sticker, .. } => {
-                capsule_divider(ui);
+                if has_prev {
+                    capsule_divider(ui);
+                }
                 for id in registry::STICKERS {
                     let active = sticker == id;
                     if sticker_choice_button(ui, id, active).clicked()
@@ -1979,13 +2010,16 @@ fn selected_style_panel_ui(
                         changed = true;
                     }
                 }
+                has_prev = true;
             }
             _ => {}
         }
 
         // 叠放层级（Z 序）调整：上移一层 / 下移一层 / 置顶 / 置底
         if editor.len() >= 2 {
-            capsule_divider(ui);
+            if has_prev {
+                capsule_divider(ui);
+            }
             for (op, label_key) in [
                 (ZOrderOp::BringToFront, "preview.style.bring_to_front"),
                 (ZOrderOp::BringForward, "preview.style.bring_forward"),
@@ -2231,10 +2265,12 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                 if has_prev {
                     capsule_divider(ui);
                 }
-                design::status_badge(
-                    ui,
-                    &format!("#{}", editor.next_number()),
-                    BadgeTone::Accent,
+                let palette = Palette::from_ui(ui);
+                ui.label(
+                    RichText::new(format!("#{}", editor.next_number()))
+                        .monospace()
+                        .size(12.5)
+                        .color(palette.muted),
                 );
                 let mut start = editor.style.number_start;
                 if ui
@@ -2347,23 +2383,6 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                 }
             }
             _ => {}
-        }
-
-        // 叠放层级（Z 序）调整：上移一层 / 下移一层 / 置顶 / 置底
-        if editor.len() >= 2 {
-            capsule_divider(ui);
-            for (op, label_key) in [
-                (ZOrderOp::BringToFront, "preview.style.bring_to_front"),
-                (ZOrderOp::BringForward, "preview.style.bring_forward"),
-                (ZOrderOp::SendBackward, "preview.style.send_backward"),
-                (ZOrderOp::SendToBack, "preview.style.send_to_back"),
-            ] {
-                if design::choice(ui, &crate::i18n::t(label_key), false, None).clicked()
-                    && editor.reorder_selected(op)
-                {
-                    changed = true;
-                }
-            }
         }
     });
     changed
