@@ -504,6 +504,7 @@ pub struct HistoryView {
     /// R7: 多选集合（复选框 / Ctrl+Click / Shift+Click），筛选变化自动清理不可见项。
     pub selected_ids: HashSet<String>,
     selection_anchor: Option<String>,
+    selected_card_id: Option<(String, Id)>,
     pub focused: Option<Id>,
     had_text_edit_focus: bool,
     focus_search: bool,
@@ -558,6 +559,7 @@ impl HistoryView {
             selected: None,
             selected_ids: HashSet::new(),
             selection_anchor: None,
+            selected_card_id: None,
             focused: None,
             had_text_edit_focus: false,
             focus_search: false,
@@ -613,6 +615,7 @@ impl HistoryView {
             selected: None,
             selected_ids: HashSet::new(),
             selection_anchor: None,
+            selected_card_id: None,
             focused: None,
             had_text_edit_focus: false,
             focus_search: false,
@@ -1423,6 +1426,13 @@ fn handle_keys(
             .find(|&idx| view.entries[idx].id == selected_id)
     }) {
         let entry = &view.entries[idx];
+        let focused = ui.ctx().memory(|m| m.focused());
+        let focused_on_selected_card = focused.is_some()
+            && view
+                .selected_card_id
+                .as_ref()
+                .is_some_and(|(id, card_id)| id == &entry.id && Some(*card_id) == focused);
+        let allow_bare_enter = focused.is_none() || focused_on_selected_card;
         if !entry.image_missing {
             if ui.input(|input| input.modifiers.command && input.key_pressed(Key::C)) {
                 commands.push(HistoryCommand::Copy {
@@ -1438,7 +1448,9 @@ fn handle_keys(
                 commands.push(HistoryCommand::Save {
                     id: entry.id.clone(),
                 });
-            } else if ui.input(|input| input.modifiers.is_none() && input.key_pressed(Key::Enter)) {
+            } else if allow_bare_enter
+                && ui.input(|input| input.modifiers.is_none() && input.key_pressed(Key::Enter))
+            {
                 commands.push(HistoryCommand::Reedit {
                     id: entry.id.clone(),
                 });
@@ -1730,7 +1742,6 @@ fn batch_bar(ui: &mut Ui, view: &mut HistoryView, commands: &mut Vec<HistoryComm
                                 .strong(),
                         )
                         .fill(palette.danger_soft)
-                        .stroke(Stroke::NONE)
                         .corner_radius(8),
                     )
                     .clicked()
@@ -2106,7 +2117,6 @@ fn confirm_bar(ui: &mut Ui, view: &mut HistoryView, commands: &mut Vec<HistoryCo
                                     .strong(),
                             )
                             .fill(palette.danger)
-                            .stroke(Stroke::NONE)
                             .corner_radius(8),
                         )
                         .clicked()
@@ -2137,7 +2147,6 @@ fn confirm_bar(ui: &mut Ui, view: &mut HistoryView, commands: &mut Vec<HistoryCo
                     let cancel = ui.add(
                         egui::Button::new(RichText::new(i18n::t("history.cancel")).color(palette.ink))
                             .fill(palette.card)
-                            .stroke(Stroke::NONE)
                             .corner_radius(8),
                     );
                     if view.confirm_focus {
@@ -2317,6 +2326,9 @@ fn gallery_card(
     ui.push_id(("cropmark-history-card", entry.id.as_str()), |ui| {
         let (card_rect, card_response) =
             ui.allocate_exact_size(vec2(card_w, card_h), Sense::click_and_drag());
+        if selected {
+            view.selected_card_id = Some((entry.id.clone(), card_response.id));
+        }
         let card_label = if entry.note.trim().is_empty() {
             format!(
                 "{} {}×{}",

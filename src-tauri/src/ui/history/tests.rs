@@ -1691,3 +1691,222 @@ fn card_hover_bar_is_trimmed_and_context_menu_exposes_all_single_entry_actions()
         );
     }
 }
+
+#[test]
+fn keyboard_enter_on_focused_more_or_filter_menu_opens_menu_without_reedit() {
+    let mut harness = harness(payload(vec![entry(
+        "a",
+        now(),
+        Some("region"),
+        false,
+        "keyboard target",
+    )]));
+    harness.state_mut().view.selected = Some("a".into());
+    harness.run();
+
+    // 1) 聚焦详情抽屉「更多操作」按钮并按 Enter：只打开菜单，不触发 Reedit。
+    harness
+        .get_by_label(&i18n::t("history.detail.more"))
+        .focus();
+    harness.step();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(
+        egui::Popup::is_any_open(&harness.ctx),
+        "Enter on focused history.detail.more should open popup menu"
+    );
+    assert!(harness.query_by_label(&i18n::t("history.ocr")).is_some());
+    assert!(
+        !commands(harness.state()).contains(&HistoryCommand::Reedit { id: "a".into() }),
+        "Enter on focused history.detail.more must not trigger Reedit"
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(!egui::Popup::is_any_open(&harness.ctx));
+
+    // 2) 聚焦顶栏「更多管理」按钮并按 Enter：只打开菜单，不触发 Reedit。
+    harness.get_by_label(&i18n::t("history.more")).focus();
+    harness.step();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(
+        egui::Popup::is_any_open(&harness.ctx),
+        "Enter on focused history.more should open popup menu"
+    );
+    assert!(harness
+        .query_by_label(&i18n::t("settings.history.rebuild_ocr"))
+        .is_some());
+    assert!(
+        !commands(harness.state()).contains(&HistoryCommand::Reedit { id: "a".into() }),
+        "Enter on focused history.more must not trigger Reedit"
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    // 3) 聚焦筛选下拉框并按 Enter：只打开下拉，不触发 Reedit。
+    harness
+        .get_by_label(&i18n::t("history.filter.time_label"))
+        .focus();
+    harness.step();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(
+        egui::Popup::is_any_open(&harness.ctx),
+        "Enter on focused time ComboBox should open dropdown"
+    );
+    assert!(
+        !commands(harness.state()).contains(&HistoryCommand::Reedit { id: "a".into() }),
+        "Enter on focused time ComboBox must not trigger Reedit"
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    // 4) 清除其他控件键盘焦点后按 Enter：正常触发选中条目的 Reedit。
+    harness.ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    harness.step();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(commands(harness.state()).contains(&HistoryCommand::Reedit { id: "a".into() }));
+}
+
+fn collect_rect_shapes(
+    shapes: &[egui::epaint::ClippedShape],
+    out: &mut Vec<egui::epaint::RectShape>,
+) {
+    for clipped in shapes {
+        match &clipped.shape {
+            egui::Shape::Rect(rect) => out.push(rect.clone()),
+            egui::Shape::Vec(nested) => {
+                for shape in nested {
+                    if let egui::Shape::Rect(rect) = shape {
+                        out.push(rect.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn confirm_and_batch_buttons_preserve_focus_stroke_without_resting_border() {
+    for dark in [false, true] {
+        let palette = crate::ui::theme::Palette::new(crate::ui::theme::Accent::Cobalt, dark);
+        let mut theme_applied = false;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(960.0, 640.0))
+            .with_context_setup(|ctx| {
+                ctx.set_fonts(test_fonts());
+            })
+            .build_ui_state(
+                move |ui, state: &mut TestState| {
+                    if !theme_applied {
+                        crate::ui::theme::Theme::with(
+                            if dark {
+                                crate::ui::theme::ThemeMode::Dark
+                            } else {
+                                crate::ui::theme::ThemeMode::Light
+                            },
+                            crate::ui::theme::Accent::Cobalt,
+                        )
+                        .apply(ui.ctx(), dark);
+                        theme_applied = true;
+                    }
+                    let outcome = history_ui(ui, &mut state.view);
+                    if !outcome.is_empty() {
+                        state.outcomes.push(outcome);
+                    }
+                },
+                TestState {
+                    view: HistoryView::from_payload(
+                        payload(vec![entry("a", now(), Some("region"), false, "alpha")]),
+                        20,
+                    ),
+                    outcomes: Vec::new(),
+                },
+            );
+        harness.state_mut().view.selected = Some("a".into());
+        harness.state_mut().view.selected_ids.insert("a".into());
+        harness.run();
+
+        // 批量删除按钮：静止态无边框，聚焦态绘制 accent 焦点描边。
+        let batch_del_label = i18n::t("history.batch.delete");
+        let batch_del_rect = harness.get_by_label(&batch_del_label).rect();
+        let mut resting_rects = Vec::new();
+        collect_rect_shapes(&harness.output().shapes, &mut resting_rects);
+        assert!(
+            !resting_rects.iter().any(|shape| {
+                shape.rect.intersects(batch_del_rect)
+                    && (shape.rect.width() - batch_del_rect.width()).abs() <= 2.0
+                    && (shape.rect.height() - batch_del_rect.height()).abs() <= 2.0
+                    && shape.stroke.width > 0.0
+            }),
+            "resting batch delete button (dark={dark}) must stay borderless"
+        );
+
+        harness.get_by_label(&batch_del_label).focus();
+        harness.run();
+        harness.step();
+        let mut focused_rects = Vec::new();
+        collect_rect_shapes(&harness.output().shapes, &mut focused_rects);
+        assert!(
+            focused_rects.iter().any(|shape| {
+                shape.rect.intersects(batch_del_rect)
+                    && (shape.rect.width() - batch_del_rect.width()).abs() <= 4.0
+                    && (shape.rect.height() - batch_del_rect.height()).abs() <= 4.0
+                    && shape.stroke == egui::Stroke::new(1.0, palette.accent)
+            }),
+            "focused batch delete button (dark={dark}) must draw accent focus stroke"
+        );
+
+        // 点击批量删除弹出确认条：自动聚焦的取消按钮必须具备可见焦点描边，确认删除按钮聚焦同样可见。
+        harness.get_by_label(&batch_del_label).click();
+        harness.run();
+        harness.step();
+        let cancel_label = i18n::t("history.cancel");
+        let accept_label = i18n::t("history.confirm_delete_accept");
+        assert!(harness.get_by_label(&cancel_label).is_focused());
+        let cancel_rect = harness.get_by_label(&cancel_label).rect();
+        let accept_rect = harness.get_by_label(&accept_label).rect();
+
+        let mut confirm_rects = Vec::new();
+        collect_rect_shapes(&harness.output().shapes, &mut confirm_rects);
+        assert!(
+            confirm_rects.iter().any(|shape| {
+                shape.rect.intersects(cancel_rect)
+                    && (shape.rect.width() - cancel_rect.width()).abs() <= 4.0
+                    && (shape.rect.height() - cancel_rect.height()).abs() <= 4.0
+                    && shape.stroke == egui::Stroke::new(1.0, palette.accent)
+            }),
+            "auto-focused cancel button (dark={dark}) must draw accent focus stroke"
+        );
+        assert!(
+            !confirm_rects.iter().any(|shape| {
+                shape.rect.intersects(accept_rect)
+                    && (shape.rect.width() - accept_rect.width()).abs() <= 2.0
+                    && (shape.rect.height() - accept_rect.height()).abs() <= 2.0
+                    && shape.stroke.width > 0.0
+            }),
+            "unfocused accept delete button (dark={dark}) must stay borderless"
+        );
+
+        harness.get_by_label(&accept_label).focus();
+        harness.run();
+        harness.step();
+        let mut accept_focus_rects = Vec::new();
+        collect_rect_shapes(&harness.output().shapes, &mut accept_focus_rects);
+        assert!(
+            accept_focus_rects.iter().any(|shape| {
+                shape.rect.intersects(accept_rect)
+                    && (shape.rect.width() - accept_rect.width()).abs() <= 4.0
+                    && (shape.rect.height() - accept_rect.height()).abs() <= 4.0
+                    && shape.stroke == egui::Stroke::new(1.0, palette.accent)
+            }),
+            "focused accept delete button (dark={dark}) must draw accent focus stroke"
+        );
+    }
+}

@@ -499,7 +499,6 @@ fn active_pins_panel_ui(ui: &mut Ui, view: &mut HubView) -> Option<HubPinAction>
                             .color(palette.warning),
                     )
                     .fill(palette.warning_soft)
-                    .stroke(Stroke::NONE)
                     .corner_radius(8)
                     .min_size(Vec2::new(0.0, 24.0));
                     if ui.add(btn).clicked() {
@@ -532,7 +531,6 @@ fn active_pins_panel_ui(ui: &mut Ui, view: &mut HubView) -> Option<HubPinAction>
                                     .color(palette.accent),
                             )
                             .fill(palette.accent_soft)
-                            .stroke(Stroke::NONE)
                             .corner_radius(8)
                             .min_size(Vec2::new(0.0, 24.0)),
                         )
@@ -765,7 +763,6 @@ fn sidebar_navigation(
                     .color(palette.danger),
             )
             .fill(palette.danger_soft)
-            .stroke(Stroke::NONE)
             .corner_radius(9)
             .min_size(egui::vec2(ui.available_width(), 32.0));
             if ui.add(quit).clicked() {
@@ -895,7 +892,6 @@ fn top_navigation(
                         .color(palette.danger),
                 )
                 .fill(palette.danger_soft)
-                .stroke(Stroke::NONE)
                 .corner_radius(9)
                 .min_size(egui::vec2(72.0, 28.0));
                 if ui
@@ -1593,5 +1589,115 @@ mod tests {
         harness.check_accessibility();
         harness.state_mut().0.set_hovered_file_drop(false);
         assert!(!harness.state().0.hovered_file_drop);
+    }
+
+    fn collect_rect_shapes(
+        shapes: &[egui::epaint::ClippedShape],
+        out: &mut Vec<egui::epaint::RectShape>,
+    ) {
+        for clipped in shapes {
+            match &clipped.shape {
+                egui::Shape::Rect(rect) => out.push(rect.clone()),
+                egui::Shape::Vec(nested) => {
+                    for shape in nested {
+                        if let egui::Shape::Rect(rect) = shape {
+                            out.push(rect.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn no_tray_quit_and_active_pin_buttons_stay_borderless_at_rest_and_show_focus_stroke() {
+        for dark in [false, true] {
+            let palette = Palette::new(crate::ui::theme::Accent::Cobalt, dark);
+            for size in [[1080.0, 700.0], [720.0, 520.0]] {
+                let mut hub = test_hub(HubTab::History, false);
+                hub.sync_pins(
+                    vec![HubPinSummary {
+                        label: "pin-1".into(),
+                        width: 400,
+                        height: 300,
+                        opacity_percent: 100,
+                        zoom_percent: 100,
+                        click_through: true,
+                        collapsed: false,
+                        locked: false,
+                        hidden: false,
+                        group_number: None,
+                        grouped: false,
+                    }],
+                    true,
+                );
+                let mut theme_applied = false;
+                let mut harness = Harness::builder()
+                    .with_size(size)
+                    .with_context_setup(|ctx| {
+                        ctx.set_fonts(test_fonts());
+                    })
+                    .build_ui_state(
+                        move |ui, state: &mut HubView| {
+                            if !theme_applied {
+                                crate::ui::theme::Theme::with(
+                                    if dark {
+                                        crate::ui::theme::ThemeMode::Dark
+                                    } else {
+                                        crate::ui::theme::ThemeMode::Light
+                                    },
+                                    crate::ui::theme::Accent::Cobalt,
+                                )
+                                .apply(ui.ctx(), dark);
+                                theme_applied = true;
+                            }
+                            hub_ui(ui, state);
+                        },
+                        hub,
+                    );
+                harness.run();
+
+                let quit_label = i18n::t("hub.quit");
+                let exit_ct_label = i18n::t("hub.pins.exit_all_click_through");
+                let restore_label = i18n::t("hub.pins.restore_closed");
+
+                // 静止无焦点态：继承 Palette::visuals() 无框静止样式。
+                let mut resting_rects = Vec::new();
+                collect_rect_shapes(&harness.output().shapes, &mut resting_rects);
+                for label in [&quit_label, &exit_ct_label, &restore_label] {
+                    let rect = harness.get_by_label(label).rect();
+                    assert!(
+                        !resting_rects.iter().any(|shape| {
+                            shape.rect.intersects(rect)
+                                && (shape.rect.width() - rect.width()).abs() <= 2.0
+                                && (shape.rect.height() - rect.height()).abs() <= 2.0
+                                && shape.stroke.width > 0.0
+                        }),
+                        "resting button '{label}' (dark={dark}, size={size:?}) must not paint a border"
+                    );
+                }
+
+                // 键盘聚焦态：继承 Palette::visuals().widgets.active.bg_stroke（accent 焦点描边）。
+                for label in [&quit_label, &exit_ct_label, &restore_label] {
+                    let node = harness.get_by_label(label);
+                    let rect = node.rect();
+                    node.focus();
+                    harness.run();
+                    harness.step();
+                    let mut focused_rects = Vec::new();
+                    collect_rect_shapes(&harness.output().shapes, &mut focused_rects);
+                    assert!(
+                        focused_rects.iter().any(|shape| {
+                            shape.rect.intersects(rect)
+                                && (shape.rect.width() - rect.width()).abs() <= 4.0
+                                && (shape.rect.height() - rect.height()).abs() <= 4.0
+                                && shape.stroke == Stroke::new(1.0, palette.accent)
+                        }),
+                        "focused button '{label}' (dark={dark}, size={size:?}) must draw accent focus stroke"
+                    );
+                }
+            }
+        }
     }
 }
