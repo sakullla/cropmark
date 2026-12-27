@@ -223,8 +223,12 @@ fn scroll_window_never_steals_keyboard_focus_and_passes_accessibility() {
         None,
         "scroll control window must never steal focus from the target scroll area"
     );
+    // 标题去除静态锁定角标，选项收拢至 scroll.options 菜单入口。
     assert!(harness
         .query_by_label(&i18n::t("scroll.axis.locked"))
+        .is_none());
+    assert!(harness
+        .query_by_label(&i18n::t("scroll.options"))
         .is_some());
 }
 
@@ -298,13 +302,21 @@ fn english_scroll_hud_fits_within_320x232_without_horizontal_overflow() {
             );
         }
 
+        let options_rect = harness
+            .get_by_label(&i18n::tr(Language::En, "scroll.options"))
+            .rect();
+        assert!(
+            bounds.contains_rect(options_rect),
+            "English {state_name} ({axis:?}): Options button {options_rect:?} overflowed {bounds:?}"
+        );
+
         if state_name == "running" && axis == CaptureAxis::Vertical {
-            let hint_rect = harness
-                .get_by_label(&i18n::tr(Language::En, "scroll.hint"))
-                .rect();
+            // 常驻冗长 scroll.hint 移至 tooltip，不再占用主面板正文空间。
             assert!(
-                hint_rect.max.y < finish_rect.min.y,
-                "English running hint {hint_rect:?} should stay completely visible above footer {finish_rect:?}"
+                harness
+                    .query_by_label(&i18n::tr(Language::En, "scroll.hint"))
+                    .is_none(),
+                "scroll.hint should live in tooltip instead of permanent body text"
             );
         }
     }
@@ -401,12 +413,12 @@ fn scroll_horizontal_preview_thumbnail_hugs_height_and_keeps_hint_visible() {
     let finish_rect = harness
         .get_by_label(&i18n::tr(Language::En, "scroll.finish"))
         .rect();
-    let hint_rect = harness
-        .get_by_label(&i18n::tr(Language::En, "scroll.hint"))
+    let status_rect = harness
+        .get_by_label(&i18n::tr(Language::En, "scroll.status.running"))
         .rect();
     assert!(
-        hint_rect.max.y < finish_rect.min.y,
-        "horizontal preview must hug draw_h so hint {hint_rect:?} stays visible above footer {finish_rect:?}"
+        status_rect.max.y < finish_rect.min.y,
+        "horizontal preview must hug draw_h so status {status_rect:?} stays visible above footer {finish_rect:?}"
     );
 }
 
@@ -425,14 +437,42 @@ fn scroll_hud_supports_pause_resume_direct_copy_quick_save_and_toggles() {
     let mut harness = harness(view);
     harness.run();
 
+    // 自动滚动 / 自动完成收拢至「选项」菜单，默认不在主面板铺开多枚胶囊。
+    assert!(harness
+        .query_by_label(&i18n::t("scroll.auto_scroll"))
+        .is_none());
+    assert!(harness
+        .query_by_label(&i18n::t("scroll.auto_finish"))
+        .is_none());
+
     harness.get_by_label(&i18n::t("scroll.pause")).click();
     harness.get_by_label(&i18n::t("scroll.copy_direct")).click();
     harness
         .get_by_label(&i18n::t("scroll.quick_save_direct"))
         .click();
-    harness.get_by_label(&i18n::t("scroll.auto_scroll")).click();
-    harness.get_by_label(&i18n::t("scroll.auto_finish")).click();
     harness.run();
+
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 232.0));
+    harness.get_by_label(&i18n::t("scroll.options")).click();
+    harness.run_steps(2);
+    let auto_scroll_label = i18n::t("scroll.auto_scroll");
+    let auto_finish_label = i18n::t("scroll.auto_finish");
+    let auto_scroll_node = harness.get_by_label(&auto_scroll_label);
+    let auto_finish_node = harness.get_by_label(&auto_finish_label);
+    assert!(
+        bounds.contains_rect(auto_scroll_node.rect()),
+        "auto_scroll option {:?} must fit inside {bounds:?}",
+        auto_scroll_node.rect()
+    );
+    assert!(
+        bounds.contains_rect(auto_finish_node.rect()),
+        "auto_finish option {:?} must fit inside {bounds:?}",
+        auto_finish_node.rect()
+    );
+    auto_scroll_node.click();
+    harness.run_steps(2);
+    harness.get_by_label(&auto_finish_label).click();
+    harness.run_steps(2);
     assert!(harness.state().1.contains(&ScrollCommand::Pause));
     assert!(harness.state().1.contains(&ScrollCommand::FinishCopy));
     assert!(harness.state().1.contains(&ScrollCommand::FinishQuickSave));

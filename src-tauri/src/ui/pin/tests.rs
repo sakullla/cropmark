@@ -106,18 +106,27 @@ fn idle_pin_hides_toolbar_and_hover_reveals_capsule_buttons() {
     harness.check_accessibility();
     assert!(harness.state().0.toolbar_visible());
 
+    // 悬停胶囊工具条精简为复制 / 保存 / 标注 / 更多 / 关闭 5 项，低频项收拢至右键与更多菜单。
     for key in [
         "pin.toolbar.copy",
         "pin.toolbar.save",
-        "pin.toolbar.ocr",
         "pin.toolbar.annotate",
-        "pin.toolbar.click_through",
         "pin.toolbar.more",
         "pin.toolbar.close",
     ] {
         assert!(
             harness.query_by_label(&i18n::t(key)).is_some(),
             "hovered toolbar should expose {key}"
+        );
+    }
+    for collapsed_key in [
+        "pin.toolbar.ocr",
+        "pin.toolbar.color_picker",
+        "pin.toolbar.click_through",
+    ] {
+        assert!(
+            harness.query_by_label(&i18n::t(collapsed_key)).is_none(),
+            "hovered toolbar should keep {collapsed_key} inside the More/context menu"
         );
     }
 
@@ -167,12 +176,12 @@ fn narrow_pin_collapses_toolbar_without_breaking_menu_access() {
 }
 
 #[test]
-fn opacity_toolbar_button_cycles_to_the_next_step_and_shows_badge() {
+fn opacity_shortcut_cycles_to_the_next_step_and_shows_badge() {
     let mut pin = state();
     pin.opacity = 0.75;
     let mut harness = harness(pin, options());
-    hover_pin(&mut harness, Pos2::new(160.0, 110.0));
-    harness.get_by_label("75%").click();
+    harness.run();
+    harness.key_press(Key::O);
     harness.run();
     assert_eq!(
         commands(&harness).last(),
@@ -185,16 +194,18 @@ fn opacity_toolbar_button_cycles_to_the_next_step_and_shows_badge() {
 }
 
 #[test]
-fn toolbar_click_through_respects_platform_and_tray_guards() {
+fn more_menu_from_toolbar_respects_click_through_tray_guards() {
     let blocked = PinOptions {
         tray_available: false,
         click_through_reason: Some(i18n::t("pin.click_through.no_tray")),
         ..options()
     };
-    let mut harness = harness(state(), blocked);
+    let mut harness = harness_with_size(state(), blocked, Vec2::new(400.0, 420.0));
     hover_pin(&mut harness, Pos2::new(160.0, 110.0));
+    harness.get_by_label(&i18n::t("pin.toolbar.more")).click();
+    harness.run_steps(2);
     harness
-        .get_by_label(&i18n::t("pin.toolbar.click_through"))
+        .get_by_label(&i18n::t("pin.menu.click_through"))
         .click();
     harness.run();
     assert!(!commands(&harness)
@@ -622,10 +633,12 @@ fn tiny_40x40_pin_right_click_requests_external_menu_and_popup_exposes_all_actio
 }
 
 #[test]
-fn toolbar_ocr_button_emits_ocr_command_without_closing_pin() {
-    let mut harness = harness(state(), options());
+fn more_menu_ocr_action_emits_ocr_command_without_closing_pin() {
+    let mut harness = harness_with_size(state(), options(), Vec2::new(400.0, 420.0));
     hover_pin(&mut harness, Pos2::new(160.0, 110.0));
-    harness.get_by_label(&i18n::t("pin.toolbar.ocr")).click();
+    harness.get_by_label(&i18n::t("pin.toolbar.more")).click();
+    harness.run_steps(2);
+    harness.get_by_label(&i18n::t("pin.menu.ocr")).click();
     harness.run();
     assert_eq!(commands(&harness).last(), Some(&PinCommand::Ocr));
     assert!(!commands(&harness).contains(&PinCommand::Close));

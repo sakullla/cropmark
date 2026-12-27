@@ -366,12 +366,7 @@ impl ToastView {
                 ui.horizontal_centered(|ui| {
                     let (mark, mark_resp) =
                         ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                    ui.painter().circle(
-                        mark.center(),
-                        13.5,
-                        icon_bg,
-                        Stroke::new(1.0, icon_fg.gamma_multiply(0.28)),
-                    );
+                    ui.painter().circle_filled(mark.center(), 13.5, icon_bg);
                     design::paint(ui, icon, mark.center(), Vec2::splat(16.0), icon_fg);
                     if mark_resp.hovered() {
                         card_hovered = true;
@@ -397,10 +392,6 @@ impl ToastView {
                                             .color(palette.accent),
                                     )
                                     .fill(palette.accent_soft)
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        palette.accent.gamma_multiply(0.35),
-                                    ))
                                     .corner_radius(CornerRadius::same(8))
                                     .min_size(Vec2::new(60.0, 26.0)),
                                 )

@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use egui::accesskit::Role;
 use egui::{
-    Align, CentralPanel, Color32, ColorImage, CornerRadius, FontId, Frame as EguiFrame, Layout,
-    Margin, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, WidgetInfo,
+    Align, CentralPanel, Color32, ColorImage, CornerRadius, Frame as EguiFrame, Id, Layout,
+    Margin, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    WidgetInfo,
 };
 
 use crate::capture::buffer::{fit_display, resize_rgba, Frame};
@@ -305,11 +306,14 @@ impl QuickAccessView {
         if self.cards.is_empty() {
             return QuickAccessOutcome::Close;
         }
-        let pointer_inside = root.rect_contains_pointer(root.max_rect());
+        let popup_open = egui::Popup::is_any_open(root.ctx());
+        let pointer_inside = root.rect_contains_pointer(root.max_rect()) || popup_open;
         if self.tick(now, pointer_inside) {
             return QuickAccessOutcome::Close;
         }
-        if root.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        if !popup_open
+            && root.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             self.dismiss_all();
             return QuickAccessOutcome::Commands(vec![QuickAccessCommand::DismissAll]);
         }
@@ -437,37 +441,14 @@ fn render_card(
                     Color32::WHITE,
                 );
             }
-            ui.painter().rect_stroke(
-                thumb_rect,
-                CornerRadius::same(9),
-                Stroke::new(1.0, palette.line),
-                egui::StrokeKind::Inside,
-            );
-
-            // 左下角尺寸徽章。
-            let badge_galley = ui.painter().layout_no_wrap(
-                dims_label,
-                FontId::monospace(10.5),
-                Color32::WHITE,
-            );
-            let badge_size = badge_galley.size() + Vec2::new(10.0, 4.0);
-            let badge_rect = Rect::from_min_size(
-                Pos2::new(
-                    thumb_rect.left() + 6.0,
-                    thumb_rect.bottom() - badge_size.y - 6.0,
-                ),
-                badge_size,
-            );
-            ui.painter().rect_filled(
-                badge_rect,
-                CornerRadius::same(6),
-                Color32::from_black_alpha(150),
-            );
-            ui.painter().galley(
-                badge_rect.min + Vec2::new(5.0, 2.0),
-                badge_galley,
-                Color32::WHITE,
-            );
+            if thumb_resp.has_focus() {
+                ui.painter().rect_stroke(
+                    thumb_rect,
+                    CornerRadius::same(9),
+                    Stroke::new(1.5, palette.accent),
+                    StrokeKind::Inside,
+                );
+            }
 
             // 右上角关闭按钮（在缩略图之上独立命中）。
             let close_rect = Rect::from_min_size(
@@ -493,6 +474,13 @@ fn render_card(
             };
             ui.painter()
                 .circle_filled(close_rect.center(), 10.0, close_bg);
+            if close_resp.has_focus() {
+                ui.painter().circle_stroke(
+                    close_rect.center(),
+                    10.5,
+                    Stroke::new(1.5, palette.accent),
+                );
+            }
             design::paint(
                 ui,
                 "close",
@@ -509,7 +497,9 @@ fn render_card(
             } else {
                 // 处理缩略图拖出与点击进预览。
                 if thumb_resp.drag_started() {
-                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    if let Some(pos) =
+                        ui.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()))
+                    {
                         *drag_origin = Some((card_id, pos));
                         *drag_triggered = false;
                     }
@@ -527,8 +517,9 @@ fn render_card(
                 if thumb_resp.clicked() && !*drag_triggered {
                     commands.push(QuickAccessCommand::OpenPreview { id: card_id });
                 }
+                let thumb_tip = format!("{dims_label} · {}", i18n::t("quick_access.thumb_hint"));
                 thumb_resp
-                    .on_hover_text(i18n::t("quick_access.thumb_hint"))
+                    .on_hover_text(thumb_tip)
                     .on_hover_cursor(egui::CursorIcon::Grab);
             }
 
@@ -550,45 +541,46 @@ fn render_card(
                     .rect_filled(fill_rect, CornerRadius::same(2), bar_color);
             }
 
-            // 底部快捷动作条：拖出、复制、复制为文件、快存、贴图、预览标注。
+            // 底部快捷动作条：复制、贴图、更多（收纳快存与复制为文件）与编辑主按钮；缩略图本体支持直接拖出文件。
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
-                // 拖出文件手柄
-                let drag_btn = qa_drag_button(
-                    ui,
-                    palette,
-                    card_id,
-                    &i18n::t("quick_access.action.drag_out"),
-                    drag_origin,
-                    drag_triggered,
-                );
-                if drag_btn {
-                    commands.push(QuickAccessCommand::DragOut { id: card_id });
-                }
-
-                if qa_icon_button(ui, palette, "copy", &i18n::t("quick_access.action.copy")) {
+                if qa_icon_button(ui, palette, "copy", &i18n::t("quick_access.action.copy"))
+                    .clicked()
+                {
                     commands.push(QuickAccessCommand::Copy { id: card_id });
                 }
-                if qa_icon_button(
-                    ui,
-                    palette,
-                    "folder",
-                    &i18n::t("quick_access.action.copy_file"),
-                ) {
-                    commands.push(QuickAccessCommand::CopyFile { id: card_id });
-                }
-                if qa_icon_button(
-                    ui,
-                    palette,
-                    "quick-save",
-                    &i18n::t("quick_access.action.quick_save"),
-                ) {
-                    commands.push(QuickAccessCommand::QuickSave { id: card_id });
-                }
-                if qa_icon_button(ui, palette, "pin", &i18n::t("quick_access.action.pin")) {
+                if qa_icon_button(ui, palette, "pin", &i18n::t("quick_access.action.pin"))
+                    .clicked()
+                {
                     commands.push(QuickAccessCommand::Pin { id: card_id });
                 }
+                let more_resp = qa_icon_button(
+                    ui,
+                    palette,
+                    "more",
+                    &i18n::t("quick_access.action.more"),
+                );
+                egui::Popup::menu(&more_resp)
+                    .id(Id::unique(("qa-more-menu", card_id)))
+                    .align(egui::RectAlign::TOP_START)
+                    .show(|ui| {
+                        ui.set_min_width(148.0);
+                        if ui
+                            .button(i18n::t("quick_access.action.quick_save"))
+                            .clicked()
+                        {
+                            commands.push(QuickAccessCommand::QuickSave { id: card_id });
+                            ui.close();
+                        }
+                        if ui
+                            .button(i18n::t("quick_access.action.copy_file"))
+                            .clicked()
+                        {
+                            commands.push(QuickAccessCommand::CopyFile { id: card_id });
+                            ui.close();
+                        }
+                    });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let preview_btn = design::action_sized(
                         ui,
@@ -606,84 +598,32 @@ fn render_card(
         });
 }
 
-fn qa_icon_button(ui: &mut Ui, palette: Palette, icon: &str, label: &str) -> bool {
+fn qa_icon_button(ui: &mut Ui, palette: Palette, icon: &str, label: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 26.0), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label.to_owned()));
-    let bg = if resp.hovered() || resp.has_focus() {
+    let active = resp.hovered() || resp.has_focus();
+    let bg = if active {
         palette.accent_soft
     } else {
         Color32::TRANSPARENT
     };
-    let fg = if resp.hovered() || resp.has_focus() {
+    let fg = if active {
         palette.accent
     } else {
         palette.muted
     };
     ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
-    if resp.hovered() || resp.has_focus() {
+    if resp.has_focus() {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(7),
-            Stroke::new(1.0, palette.line),
-            egui::StrokeKind::Inside,
+            Stroke::new(1.5, palette.accent),
+            StrokeKind::Inside,
         );
     }
     design::paint(ui, icon, rect.center(), Vec2::splat(16.0), fg);
     resp.on_hover_text(label)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-}
-
-fn qa_drag_button(
-    ui: &mut Ui,
-    palette: Palette,
-    card_id: u64,
-    label: &str,
-    drag_origin: &mut Option<(u64, Pos2)>,
-    drag_triggered: &mut bool,
-) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 26.0), Sense::click_and_drag());
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label.to_owned()));
-    let bg = if resp.hovered() || resp.dragged() {
-        palette.panel
-    } else {
-        Color32::TRANSPARENT
-    };
-    let fg = if resp.hovered() || resp.dragged() {
-        palette.accent
-    } else {
-        palette.muted
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
-    if resp.hovered() || resp.dragged() {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(7),
-            Stroke::new(1.0, palette.line),
-            egui::StrokeKind::Inside,
-        );
-    }
-    design::paint(ui, "export", rect.center(), Vec2::splat(14.5), fg);
-    let mut trigger = false;
-    if resp.drag_started() {
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-            *drag_origin = Some((card_id, pos));
-            *drag_triggered = false;
-        }
-    }
-    if resp.dragged() && !*drag_triggered {
-        if let (Some((origin_id, origin)), Some(curr)) =
-            (*drag_origin, ui.input(|i| i.pointer.interact_pos()))
-        {
-            if origin_id == card_id && origin.distance(curr) >= DRAG_OUT_THRESHOLD {
-                *drag_triggered = true;
-                trigger = true;
-            }
-        }
-    }
-    resp.on_hover_text(label)
-        .on_hover_cursor(egui::CursorIcon::Grab);
-    trigger
 }
 
 /// 按停靠角落计算快捷浮窗左上角逻辑坐标，始终钳制在目标显示器工作区内。
@@ -890,20 +830,68 @@ mod tests {
                 },
             );
         harness.run();
+        harness.check_accessibility();
+        // 底栏仅保留复制、贴图、更多与编辑主按钮，快存/复制为文件收纳进「更多」菜单。
+        assert!(harness
+            .query_by_label(&i18n::t("quick_access.action.copy_file"))
+            .is_none());
+        assert!(harness
+            .query_by_label(&i18n::t("quick_access.action.quick_save"))
+            .is_none());
+
         harness
             .get_by_label(&i18n::t("quick_access.action.copy"))
             .click();
         harness.run();
         harness
-            .get_by_label(&i18n::t("quick_access.action.copy_file"))
-            .click();
-        harness.run();
-        harness
-            .get_by_label(&i18n::t("quick_access.action.quick_save"))
-            .click();
-        harness.run();
-        harness
             .get_by_label(&i18n::t("quick_access.action.pin"))
+            .click();
+        harness.run();
+
+        // 通过「更多」菜单触发快存与复制为文件，且菜单项完全落在浮窗内。
+        let bounds = Rect::from_min_size(Pos2::ZERO, size);
+        harness
+            .get_by_label(&i18n::t("quick_access.action.more"))
+            .click();
+        harness.run_steps(2);
+        let quick_save_label = i18n::t("quick_access.action.quick_save");
+        let quick_save_node = harness.get_by_label(&quick_save_label);
+        assert!(
+            bounds.contains_rect(quick_save_node.rect()),
+            "quick_save menu item {:?} must fit inside {bounds:?}",
+            quick_save_node.rect()
+        );
+        quick_save_node.click();
+        harness.run_steps(2);
+
+        harness
+            .get_by_label(&i18n::t("quick_access.action.more"))
+            .click();
+        harness.run_steps(2);
+        let copy_file_label = i18n::t("quick_access.action.copy_file");
+        let copy_file_node = harness.get_by_label(&copy_file_label);
+        assert!(
+            bounds.contains_rect(copy_file_node.rect()),
+            "copy_file menu item {:?} must fit inside {bounds:?}",
+            copy_file_node.rect()
+        );
+        copy_file_node.click();
+        harness.run_steps(2);
+
+        // 展开「更多」菜单时按 Esc 仅收起菜单，不误关浮窗。
+        harness
+            .get_by_label(&i18n::t("quick_access.action.more"))
+            .click();
+        harness.run_steps(2);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(
+            !harness.state().view.is_empty(),
+            "Esc should close open more menu without dismissing cards"
+        );
+
+        harness
+            .get_by_label(&i18n::t("quick_access.action.edit"))
             .click();
         harness.run();
         harness
@@ -914,11 +902,76 @@ mod tests {
             harness.state().commands,
             vec![
                 QuickAccessCommand::Copy { id },
-                QuickAccessCommand::CopyFile { id },
-                QuickAccessCommand::QuickSave { id },
                 QuickAccessCommand::Pin { id },
+                QuickAccessCommand::QuickSave { id },
+                QuickAccessCommand::CopyFile { id },
+                QuickAccessCommand::OpenPreview { id },
                 QuickAccessCommand::Dismiss { id },
             ]
+        );
+    }
+
+    #[test]
+    fn quick_access_thumbnail_drag_out_emits_drag_out() {
+        struct State {
+            view: QuickAccessView,
+            now: Instant,
+            commands: Vec<QuickAccessCommand>,
+        }
+        let start = Instant::now();
+        let mut view = QuickAccessView::new(QuickAccessSettings {
+            enabled: true,
+            corner: QuickAccessCorner::BottomRight,
+            duration_secs: 8,
+        });
+        let id = view.push(item([30, 140, 220, 255]), start);
+        let size = view.size();
+        let mut harness = Harness::builder()
+            .with_size(size)
+            .with_context_setup(|ctx| ctx.set_fonts(test_fonts()))
+            .build_ui_state(
+                |ui, state: &mut State| {
+                    if let QuickAccessOutcome::Commands(cmds) = state.view.ui(ui, state.now) {
+                        state.commands.extend(cmds);
+                    }
+                },
+                State {
+                    view,
+                    now: start,
+                    commands: Vec::new(),
+                },
+            );
+        harness.run();
+        let thumb_rect = harness
+            .get_by_label(&i18n::t("quick_access.action.preview"))
+            .rect();
+        let from = thumb_rect.center();
+        let to = from + Vec2::new(24.0, 12.0);
+        harness.hover_at(from);
+        harness.step();
+        harness.event(egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        harness.hover_at(to);
+        harness.step();
+        harness.event(egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+        assert!(
+            harness
+                .state()
+                .commands
+                .contains(&QuickAccessCommand::DragOut { id }),
+            "dragging thumbnail must emit DragOut: {:?}",
+            harness.state().commands
         );
     }
 }

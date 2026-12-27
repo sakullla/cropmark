@@ -216,11 +216,10 @@ impl DelayView {
                                                 .size(11.5)
                                                 .color(palette.ink),
                                         )
-                                        .fill(palette.panel)
-                                        .stroke(Stroke::new(1.0, palette.line))
                                         .corner_radius(CornerRadius::same(11))
                                         .min_size(Vec2::new(48.0, 24.0)),
                                     )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
                                     outcome = DelayOutcome::Cancel;
@@ -284,9 +283,7 @@ fn progress_ring(ui: &mut Ui, palette: Palette, progress: f32) {
     let center = rect.center();
     let radius = 12.5;
     ui.painter()
-        .circle_filled(center, radius, palette.accent_soft.gamma_multiply(0.45));
-    ui.painter()
-        .circle_stroke(center, radius, Stroke::new(2.5, palette.line));
+        .circle_filled(center, radius, palette.accent_soft.gamma_multiply(0.55));
     let clamped = progress.clamp(0.0, 1.0);
     if clamped > 0.0 {
         let start = -std::f32::consts::FRAC_PI_2;
@@ -299,7 +296,7 @@ fn progress_ring(ui: &mut Ui, palette: Palette, progress: f32) {
             })
             .collect();
         ui.painter()
-            .add(Shape::line(points, Stroke::new(2.5, palette.accent)));
+            .add(Shape::line(points, Stroke::new(2.2, palette.accent)));
     }
     design::paint(ui, "timer", center, Vec2::splat(14.0), palette.accent);
 }

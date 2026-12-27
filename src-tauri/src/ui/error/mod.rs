@@ -156,7 +156,7 @@ impl ErrorView {
                             ui.add_space(10.0);
                             Frame::new()
                                 .fill(palette.panel)
-                                .stroke(Stroke::new(1.0, palette.line))
+                                .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(10))
                                 .inner_margin(Margin::symmetric(12, 10))
                                 .show(ui, |ui| {
@@ -222,8 +222,6 @@ impl ErrorView {
 fn secondary_button(ui: &mut Ui, palette: Palette, text: &str) -> egui::Response {
     ui.add(
         egui::Button::new(RichText::new(text).size(13.5).color(palette.ink))
-            .fill(palette.panel)
-            .stroke(Stroke::new(1.0, palette.line_strong))
             .corner_radius(CornerRadius::same(9))
             .min_size(Vec2::new(72.0, 34.0)),
     )
@@ -231,14 +229,10 @@ fn secondary_button(ui: &mut Ui, palette: Palette, text: &str) -> egui::Response
 }
 
 fn alert_icon(ui: &mut Ui, palette: Palette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-    ui.painter().circle(
-        rect.center(),
-        19.5,
-        palette.danger_soft,
-        Stroke::new(1.0, palette.danger.gamma_multiply(0.32)),
-    );
-    design::paint(ui, "alert", rect.center(), Vec2::splat(22.0), palette.danger);
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), 18.0, palette.danger_soft);
+    design::paint(ui, "alert", rect.center(), Vec2::splat(20.0), palette.danger);
 }
 
 /// 只有键名形态（无空白、全 ASCII、含 `.`/`_`/`:`）的文本不直接展示给用户。

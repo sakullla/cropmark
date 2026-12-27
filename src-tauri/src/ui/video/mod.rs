@@ -24,7 +24,7 @@ use crate::i18n;
 use crate::record::{estimate_export_bytes, ExportScale, RecordExportOptions, RecordFormat};
 use crate::settings::ExportQuality;
 
-use super::design::{self, BadgeTone};
+use super::design;
 use super::theme::Palette;
 
 #[cfg(test)]
@@ -1491,8 +1491,8 @@ impl VideoView {
 
         let loading_text = self.t("record.preview.loading");
         EguiFrame::new()
-            .fill(palette.bg)
-            .stroke(Stroke::new(1.0, palette.line))
+            .fill(palette.panel)
+            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::same(6))
             .show(ui, |ui| {
@@ -1573,9 +1573,11 @@ impl VideoView {
                     .font(FontId::monospace(11.5))
                     .color(palette.ink),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                design::status_badge(ui, &self.label, BadgeTone::Accent);
-            });
+            if !self.label.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(&self.label).small().color(palette.muted));
+                });
+            }
         });
 
         ui.add_space(2.0);

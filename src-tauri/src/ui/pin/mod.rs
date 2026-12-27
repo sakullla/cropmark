@@ -178,9 +178,6 @@ pub struct PinView {
     toolbar_focused: bool,
     /// 右下角缩放手柄持续拖拽态：跨帧窗口尺寸变化导致手柄矩形位移时保持不中断。
     resizing_handle: bool,
-    /// 原生文件拖出手柄拖拽起点与本轮已触发标记（R2）。
-    drag_out_origin: Option<Pos2>,
-    drag_out_triggered: bool,
     wheel: f32,
     wheel_at: Option<Instant>,
     dirty: bool,
@@ -210,8 +207,6 @@ impl PinView {
             toolbar_visible: false,
             toolbar_focused: false,
             resizing_handle: false,
-            drag_out_origin: None,
-            drag_out_triggered: false,
             wheel: 0.0,
             wheel_at: None,
             dirty: true,
@@ -1384,7 +1379,7 @@ fn paint_resize_cue(ui: &Ui, rect: Rect, palette: Palette, alpha: f32) {
     }
 }
 
-/// 左上角状态标识：点击穿透始终可见（穿透窗收不到悬停），锁定与编组在悬停或菜单打开时可见。
+/// 左上角状态标识：仅点击穿透保留强警示角标（穿透窗收不到悬停），锁定与编组在悬停/菜单时以极简无框文本提示，避免多枚胶囊堆砌。
 fn state_badges_ui(ui: &mut Ui, view: &PinView, toolbar_alpha: f32) {
     let show_click_through = view.state.click_through;
     let show_locked = view.state.locked && (toolbar_alpha > 0.01 || view.menu_open);
@@ -1402,7 +1397,7 @@ fn state_badges_ui(ui: &mut Ui, view: &PinView, toolbar_alpha: f32) {
         .interactable(false)
         .show(ui.ctx(), |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if show_click_through {
                     design::status_badge(
                         ui,
@@ -1410,19 +1405,43 @@ fn state_badges_ui(ui: &mut Ui, view: &PinView, toolbar_alpha: f32) {
                         BadgeTone::Warning,
                     );
                 }
-                if show_locked {
+                if show_locked || show_grouped {
                     let alpha = if view.menu_open { 1.0 } else { toolbar_alpha };
                     ui.multiply_opacity(alpha);
-                    design::status_badge(ui, &i18n::t("pin.badge.locked"), BadgeTone::Neutral);
-                }
-                if show_grouped {
-                    let alpha = if view.menu_open { 1.0 } else { toolbar_alpha };
-                    ui.multiply_opacity(alpha);
-                    let text = match view.state.group_number {
-                        Some(num) => format!("{} #{num}", i18n::t("pin.badge.grouped")),
-                        None => i18n::t("pin.badge.grouped"),
-                    };
-                    design::status_badge(ui, &text, BadgeTone::Accent);
+                    let palette = Palette::from_ui(ui);
+                    Frame::new()
+                        .fill(palette.elevated.gamma_multiply(0.84))
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if show_locked {
+                                    ui.label(
+                                        RichText::new(i18n::t("pin.badge.locked"))
+                                            .size(11.0)
+                                            .color(palette.muted),
+                                    );
+                                }
+                                if show_locked && show_grouped {
+                                    ui.label(
+                                        RichText::new("·").size(11.0).color(palette.muted),
+                                    );
+                                }
+                                if show_grouped {
+                                    let text = match view.state.group_number {
+                                        Some(num) => {
+                                            format!("{} #{num}", i18n::t("pin.badge.grouped"))
+                                        }
+                                        None => i18n::t("pin.badge.grouped"),
+                                    };
+                                    ui.label(
+                                        RichText::new(text).size(11.0).color(palette.accent),
+                                    );
+                                }
+                            });
+                        });
                 }
             });
         });
@@ -1465,7 +1484,8 @@ fn toolbar_ui(
                         "pin.toolbar.copy_title"
                     };
 
-                    if max_width >= 260.0 {
+                    // 悬停胶囊精简为复制 / 保存 / 标注 / 更多 / 关闭 5 项高频动作，窄贴图按宽逐步收拢。
+                    if max_width >= 184.0 {
                         let copy = design::icon_button_with_tip(
                             ui,
                             "copy",
@@ -1488,82 +1508,6 @@ fn toolbar_ui(
                             commands.push(PinCommand::Save);
                         }
 
-                        if max_width >= 304.0 {
-                            let drag_label = i18n::t("pin.toolbar.drag_out");
-                            let drag_tip = i18n::t("pin.toolbar.drag_out_title");
-                            let (rect, drag_resp) = ui.allocate_exact_size(
-                                Vec2::splat(26.0),
-                                egui::Sense::click_and_drag(),
-                            );
-                            drag_resp.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::accesskit::Role::Button,
-                                    true,
-                                    drag_label.clone(),
-                                )
-                            });
-                            let fg = if drag_resp.hovered() || drag_resp.dragged() {
-                                palette.accent
-                            } else {
-                                palette.muted
-                            };
-                            if drag_resp.hovered() || drag_resp.dragged() {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    egui::CornerRadius::same(7),
-                                    palette.panel,
-                                );
-                            }
-                            design::paint(ui, "export", rect.center(), Vec2::splat(14.5), fg);
-                            if drag_resp.drag_started() {
-                                view.drag_out_origin = ui.input(|i| i.pointer.interact_pos());
-                                view.drag_out_triggered = false;
-                            }
-                            if drag_resp.dragged() && !view.drag_out_triggered {
-                                if let (Some(origin), Some(curr)) = (
-                                    view.drag_out_origin,
-                                    ui.input(|i| i.pointer.interact_pos()),
-                                ) {
-                                    if origin.distance(curr) >= 6.0 {
-                                        view.drag_out_triggered = true;
-                                        commands.push(PinCommand::DragOut);
-                                    }
-                                }
-                            }
-                            if !ui.input(|i| i.pointer.primary_down()) {
-                                view.drag_out_origin = None;
-                                view.drag_out_triggered = false;
-                            }
-                            let drag_resp = drag_resp
-                                .on_hover_text(drag_tip)
-                                .on_hover_cursor(egui::CursorIcon::Grab);
-                            track(&drag_resp);
-                        }
-
-                        let ocr = design::icon_button_with_tip(
-                            ui,
-                            "ocr",
-                            &i18n::t("pin.toolbar.ocr"),
-                            &i18n::t("pin.toolbar.ocr_title"),
-                        );
-                        track(&ocr);
-                        if ocr.clicked() {
-                            commands.push(PinCommand::Ocr);
-                        }
-
-                        if max_width >= 344.0 {
-                            let picker = design::icon_button_with_tip(
-                                ui,
-                                "eyedropper",
-                                &i18n::t("pin.toolbar.color_picker"),
-                                &i18n::t("pin.toolbar.color_picker_title"),
-                            );
-                            track(&picker);
-                            if picker.clicked() {
-                                commands.push(PinCommand::ToggleColorPicker);
-                            }
-                        }
-
                         let annotate = design::icon_button_with_tip(
                             ui,
                             "edit",
@@ -1574,77 +1518,7 @@ fn toolbar_ui(
                         if annotate.clicked() {
                             commands.push(PinCommand::Annotate);
                         }
-
-                        if !view.is_default_zoom() && max_width >= 348.0 {
-                            let zoom_pct = view.zoom_percent().round() as i32;
-                            let zoom_btn = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("{zoom_pct}%"))
-                                            .font(FontId::monospace(11.5))
-                                            .color(palette.accent),
-                                    )
-                                    .fill(palette.accent_soft)
-                                    .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.35)))
-                                    .corner_radius(CornerRadius::same(12))
-                                    .min_size(Vec2::new(42.0, 26.0)),
-                                )
-                                .on_hover_text(i18n::t("pin.menu.reset"));
-                            track(&zoom_btn);
-                            if zoom_btn.clicked() {
-                                view.show_zoom_badge(100);
-                                commands.push(PinCommand::ResetZoom);
-                            }
-                        }
-
-                        let percent = (view.state.opacity * 100.0).round() as i32;
-                        let next = next_opacity(view.state.opacity);
-                        let opacity_tip = i18n::tp(
-                            "pin.toolbar.opacity_cycle",
-                            &[
-                                ("current", &percent.to_string()),
-                                ("next", &((next * 100.0).round() as i32).to_string()),
-                            ],
-                        );
-                        let opacity = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(format!("{percent}%"))
-                                        .size(12.0)
-                                        .color(palette.ink),
-                                )
-                                .fill(palette.panel)
-                                .stroke(Stroke::new(1.0, palette.line))
-                                .corner_radius(CornerRadius::same(12))
-                                .min_size(Vec2::new(40.0, 26.0)),
-                            )
-                            .on_hover_text(opacity_tip);
-                        track(&opacity);
-                        if opacity.clicked() {
-                            view.show_opacity_badge(next);
-                            commands.push(PinCommand::SetOpacity(next));
-                        }
-
-                        let blocked = view.click_through_blocked();
-                        let reason = view.click_through_disabled_reason();
-                        let mut ct = ui
-                            .add_enabled_ui(!blocked, |ui| {
-                                design::icon_button_with_tip(
-                                    ui,
-                                    "cursor",
-                                    &i18n::t("pin.toolbar.click_through"),
-                                    &i18n::t("pin.toolbar.click_through_title"),
-                                )
-                            })
-                            .inner;
-                        if let Some(reason) = reason.as_deref() {
-                            ct = ct.on_disabled_hover_text(reason);
-                        }
-                        track(&ct);
-                        if ct.clicked() {
-                            commands.push(PinCommand::SetClickThrough(!view.state.click_through));
-                        }
-                    } else if max_width >= 144.0 {
+                    } else if max_width >= 120.0 {
                         let copy = design::icon_button_with_tip(
                             ui,
                             "copy",
@@ -1815,6 +1689,15 @@ fn output_actions(
     );
     menu_button(
         ui,
+        &i18n::t("pin.toolbar.drag_out"),
+        true,
+        None,
+        row_height,
+        PinCommand::DragOut,
+        commands,
+    );
+    menu_button(
+        ui,
         &i18n::t("pin.menu.save"),
         true,
         None,
@@ -1974,11 +1857,11 @@ fn text_style_choices_ui(
                             .size(11.5)
                             .color(if active { palette.accent } else { palette.ink }),
                     )
-                    .fill(if active { palette.accent_soft } else { palette.card })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if active { palette.accent } else { palette.line },
-                    ))
+                    .fill(if active {
+                        palette.accent_soft
+                    } else {
+                        Color32::TRANSPARENT
+                    })
                     .corner_radius(CornerRadius::same(10))
                     .min_size(Vec2::new(42.0, 22.0)),
                 )
@@ -2000,11 +1883,11 @@ fn text_style_choices_ui(
                             .size(11.5)
                             .color(if active { palette.accent } else { palette.ink }),
                     )
-                    .fill(if active { palette.accent_soft } else { palette.card })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if active { palette.accent } else { palette.line },
-                    ))
+                    .fill(if active {
+                        palette.accent_soft
+                    } else {
+                        Color32::TRANSPARENT
+                    })
                     .corner_radius(CornerRadius::same(10))
                     .min_size(Vec2::new(36.0, 22.0)),
                 )
@@ -2042,18 +1925,12 @@ fn opacity_choices_ui(
             let fill = if current {
                 palette.accent_soft
             } else {
-                palette.card
-            };
-            let stroke = if current {
-                Stroke::new(1.0, palette.accent)
-            } else {
-                Stroke::new(1.0, palette.line)
+                Color32::TRANSPARENT
             };
             let response = ui
                 .add(
                     egui::Button::new(RichText::new(&label).size(12.0).color(fg))
                         .fill(fill)
-                        .stroke(stroke)
                         .corner_radius(CornerRadius::same(12))
                         .min_size(Vec2::new(44.0, 24.0)),
                 )
@@ -2157,11 +2034,11 @@ fn window_actions(
                                 .size(11.0)
                                 .color(if active { palette.accent } else { palette.ink }),
                         )
-                        .fill(if active { palette.accent_soft } else { palette.card })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if active { palette.accent } else { palette.line },
-                        ))
+                        .fill(if active {
+                            palette.accent_soft
+                        } else {
+                            Color32::TRANSPARENT
+                        })
                         .corner_radius(CornerRadius::same(10))
                         .min_size(Vec2::new(34.0, 22.0)),
                     )
@@ -2224,6 +2101,7 @@ fn menu_button(
             }),
         ),
         PinCommand::CopyFile => ("folder", None),
+        PinCommand::DragOut => ("export", None),
         PinCommand::Save => (
             "save",
             Some(if cfg!(target_os = "macos") {

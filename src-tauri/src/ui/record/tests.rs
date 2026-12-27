@@ -371,6 +371,13 @@ fn ready_state_switches_format_and_fps_and_preserves_compact_actions() {
     let mut harness = make_harness(view);
     harness.run();
 
+    // 默认紧凑态收拢格式/帧率选项，点击「选项」展开后可切换。
+    assert!(harness.query_by_label("GIF").is_none());
+    assert!(harness.query_by_label("15fps").is_none());
+
+    harness.get_by_label(&i18n::t("record.bar.options")).click();
+    harness.run();
+
     harness.get_by_label("GIF").click();
     harness.run();
     assert_eq!(
@@ -606,6 +613,13 @@ fn recording_bar_toggles_click_highlight_and_keystrokes_mid_session() {
         settings,
     );
     let mut harness = make_harness(view);
+    harness.run();
+
+    // 默认紧凑态收拢点击/按键叠加开关，点击「选项」按需展开。
+    assert!(harness.query_by_label(&i18n::t("record.bar.clicks")).is_none());
+    assert!(harness.query_by_label(&i18n::t("record.bar.keys")).is_none());
+
+    harness.get_by_label(&i18n::t("record.bar.options")).click();
     harness.run();
 
     let clicks_supported = crate::record::input_overlay::clicks_supported();
@@ -1507,7 +1521,7 @@ fn record_control_420px_bounds_have_no_horizontal_or_vertical_clipping_in_zh_and
 
     let settings = RecordingSettings::default();
     for lang in [Language::ZhCn, Language::En] {
-        // 0) 就绪态（Ready）：格式/帧率行 + Start/Cancel + Clicks/Keys 均不越界
+        // 0) 就绪态（Ready）：紧凑态仅 Start/Cancel/Options，展开选项后格式/帧率与 Clicks/Keys 均不越界
         {
             let mut view = RecordView::new(settings);
             view.set_test_language(lang);
@@ -1520,20 +1534,34 @@ fn record_control_420px_bounds_have_no_horizontal_or_vertical_clipping_in_zh_and
             let h = view.desired_height();
             let mut harness = make_sized_harness(view, h);
             harness.run();
-            let ctx = format!("{lang:?} ready");
+            let ctx = format!("{lang:?} ready compact");
             for key in [
                 "record.bar.start_ready",
                 "record.bar.cancel",
-                "record.bar.clicks",
-                "record.bar.keys",
+                "record.bar.options",
             ] {
                 let label = i18n::tr(lang, key);
                 let rect = harness.get_by_label(&label).rect();
                 assert_inside(&label, rect, h, &ctx);
             }
+
+            // 展开选项后调整视口为新 desired_height，验证全部选项行不越界。
+            harness
+                .get_by_label(&i18n::tr(lang, "record.bar.options"))
+                .click();
+            harness.run();
+            let opt_h = harness.state().0.desired_height();
+            harness.set_size(egui::vec2(CONTROL_WIDTH, opt_h));
+            harness.run();
+            let opt_ctx = format!("{lang:?} ready options");
+            for key in ["record.bar.clicks", "record.bar.keys"] {
+                let label = i18n::tr(lang, key);
+                let rect = harness.get_by_label(&label).rect();
+                assert_inside(&label, rect, opt_h, &opt_ctx);
+            }
             for pill in ["MP4", "GIF", "WebP", "10fps", "15fps", "30fps"] {
                 let rect = harness.get_by_label(pill).rect();
-                assert_inside(pill, rect, h, &ctx);
+                assert_inside(pill, rect, opt_h, &opt_ctx);
             }
         }
 
@@ -1551,6 +1579,12 @@ fn record_control_420px_bounds_have_no_horizontal_or_vertical_clipping_in_zh_and
             let mut harness = make_sized_harness(view, h);
             harness.run();
             let ctx = format!("{lang:?} recording(interactive={interactive})");
+            assert!(
+                harness
+                    .query_by_label(&i18n::tr(lang, "record.hud.keys_hint"))
+                    .is_none(),
+                "{ctx}: keys_hint should not permanently occupy the compact bar"
+            );
             for key in [
                 "record.bar.pause",
                 "record.bar.stop",
@@ -1559,16 +1593,29 @@ fn record_control_420px_bounds_have_no_horizontal_or_vertical_clipping_in_zh_and
                 } else {
                     "record.bar.draw"
                 },
-                "record.bar.clicks",
-                "record.bar.keys",
+                "record.bar.options",
             ] {
                 let label = i18n::tr(lang, key);
                 let rect = harness.get_by_label(&label).rect();
                 assert_inside(&label, rect, h, &ctx);
             }
+
+            harness
+                .get_by_label(&i18n::tr(lang, "record.bar.options"))
+                .click();
+            harness.run();
+            let opt_h = harness.state().0.desired_height();
+            harness.set_size(egui::vec2(CONTROL_WIDTH, opt_h));
+            harness.run();
+            let opt_ctx = format!("{lang:?} recording options(interactive={interactive})");
+            for key in ["record.bar.clicks", "record.bar.keys"] {
+                let label = i18n::tr(lang, key);
+                let rect = harness.get_by_label(&label).rect();
+                assert_inside(&label, rect, opt_h, &opt_ctx);
+            }
         }
 
-        // 3) 展开预览 + 裁剪态（含 Set start / Set end / Reset / 缩放 / 画质档位）
+        // 3) 展开预览 + 裁剪态（含 Set start / Set end / Reset / 缩放 / 画质档位，且无重复 GIF 独立角标）
         let mut view = RecordView::new(settings);
         view.set_test_language(lang);
         view.set_preview(RecordingPreviewInfo {
@@ -1587,6 +1634,10 @@ fn record_control_420px_bounds_have_no_horizontal_or_vertical_clipping_in_zh_and
         let mut harness = make_sized_harness(view, h);
         harness.run();
         let ctx = format!("{lang:?} expanded trimmed preview");
+        assert!(
+            harness.query_by_label("GIF").is_none(),
+            "{ctx}: VideoView inside RecordView should not show a duplicate GIF badge"
+        );
         for key in [
             "record.bar.save",
             "record.pending.discard",
@@ -1653,12 +1704,12 @@ fn record_control_window_initial_size_fits_two_row_recording_bar_without_clippin
                 (view, Vec::new()),
             );
         harness.run();
+        harness.check_accessibility();
         for key in [
             "record.bar.pause",
             "record.bar.stop",
             "record.bar.draw",
-            "record.bar.clicks",
-            "record.bar.keys",
+            "record.bar.options",
         ] {
             let label = i18n::tr(lang, key);
             let rect = harness.get_by_label(&label).rect();

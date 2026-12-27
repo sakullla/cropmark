@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::capture::scroll::{self, CaptureAxis, ScrollPreviewThumbnail, ScrollStatus};
 use crate::i18n;
 
-use super::design::{self, BadgeTone};
+use super::design;
 use super::theme::Palette;
 
 #[cfg(test)]
@@ -383,7 +383,6 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
 
         design::panel_title(ui, "long", view.t("scroll.title"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
             if let Some(status) = &view.status {
                 if status.appended > 0 {
                     let key = if status.axis == CaptureAxis::Horizontal {
@@ -391,21 +390,18 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                     } else {
                         "scroll.appended"
                     };
-                    design::status_badge(
-                        ui,
-                        &view.tp(key, &[("count", &status.appended.to_string())]),
-                        BadgeTone::Accent,
+                    ui.label(
+                        RichText::new(view.tp(key, &[("count", &status.appended.to_string())]))
+                            .font(FontId::monospace(11.5))
+                            .color(palette.accent),
                     );
                 } else {
-                    design::status_badge(
-                        ui,
-                        &format!("{} × {}", status.width, status.height),
-                        BadgeTone::Neutral,
+                    ui.label(
+                        RichText::new(format!("{} × {}", status.width, status.height))
+                            .font(FontId::monospace(11.5))
+                            .color(palette.muted),
                     );
                 }
-            }
-            if locked {
-                design::status_badge(ui, &view.t("scroll.axis.locked"), BadgeTone::Neutral);
             }
         });
     });
@@ -415,65 +411,75 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
         .auto_shrink([false, false])
         .max_height(height)
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 5.0;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let locked_tip = view.t("scroll.axis.locked");
                 for (axis, key) in [
                     (CaptureAxis::Vertical, "scroll.axis.vertical"),
                     (CaptureAxis::Horizontal, "scroll.axis.horizontal"),
                 ] {
                     let response = ui
                         .add_enabled_ui(!locked && !finishing, |ui| {
-                            design::pill_filter(ui, &view.t(key), axis == view.axis, None)
+                            design::choice(ui, &view.t(key), axis == view.axis, None)
                         })
-                        .inner;
+                        .inner
+                        .on_disabled_hover_text(&locked_tip);
                     if response.clicked() && axis != view.axis {
                         view.axis = axis;
                         view.dirty = true;
                         commands.push(ScrollCommand::SetAxis(axis));
                     }
                 }
-                let auto_resp = ui
-                    .add_enabled_ui(!finishing && view.auto_scroll_supported, |ui| {
-                        design::pill_filter(
-                            ui,
-                            &view.t("scroll.auto_scroll"),
-                            view.auto_scroll && view.auto_scroll_supported,
-                            None,
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let options_btn = ui
+                        .add_enabled(
+                            !finishing,
+                            egui::Button::new(
+                                RichText::new(view.t("scroll.options"))
+                                    .size(12.5)
+                                    .color(palette.ink),
+                            )
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(48.0, 26.0)),
                         )
-                    })
-                    .inner;
-                let auto_tip = view
-                    .auto_scroll_notice
-                    .map(|key| view.t(key))
-                    .unwrap_or_else(|| view.t("scroll.auto_scroll_hint"));
-                if auto_resp
-                    .on_hover_text(&auto_tip)
-                    .on_disabled_hover_text(&auto_tip)
-                    .clicked()
-                {
-                    view.auto_scroll = !view.auto_scroll;
-                    view.dirty = true;
-                    commands.push(ScrollCommand::SetAutoScroll(view.auto_scroll));
-                }
-                let auto_finish_resp = ui
-                    .add_enabled_ui(!finishing, |ui| {
-                        design::pill_filter(
-                            ui,
-                            &view.t("scroll.auto_finish"),
-                            view.auto_finish,
-                            None,
-                        )
-                    })
-                    .inner;
-                if auto_finish_resp
-                    .on_hover_text(view.t("scroll.auto_finish_hint"))
-                    .clicked()
-                {
-                    view.auto_finish = !view.auto_finish;
-                    view.dirty = true;
-                    commands.push(ScrollCommand::SetAutoFinish(view.auto_finish));
-                }
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    egui::Popup::menu(&options_btn)
+                        .id(Id::unique("cropmark-scroll-options-menu"))
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(156.0);
+                            let auto_tip = view
+                                .auto_scroll_notice
+                                .map(|key| view.t(key))
+                                .unwrap_or_else(|| view.t("scroll.auto_scroll_hint"));
+                            let mut auto_scroll = view.auto_scroll && view.auto_scroll_supported;
+                            let auto_resp = ui
+                                .add_enabled(
+                                    !finishing && view.auto_scroll_supported,
+                                    egui::Checkbox::new(&mut auto_scroll, view.t("scroll.auto_scroll")),
+                                )
+                                .on_hover_text(&auto_tip)
+                                .on_disabled_hover_text(&auto_tip);
+                            if auto_resp.changed() {
+                                view.auto_scroll = auto_scroll;
+                                view.dirty = true;
+                                commands.push(ScrollCommand::SetAutoScroll(view.auto_scroll));
+                            }
+                            let mut auto_finish = view.auto_finish;
+                            let finish_resp = ui
+                                .add_enabled(
+                                    !finishing,
+                                    egui::Checkbox::new(&mut auto_finish, view.t("scroll.auto_finish")),
+                                )
+                                .on_hover_text(view.t("scroll.auto_finish_hint"));
+                            if finish_resp.changed() {
+                                view.auto_finish = auto_finish;
+                                view.dirty = true;
+                                commands.push(ScrollCommand::SetAutoFinish(view.auto_finish));
+                            }
+                        });
+                });
             });
 
             let (status_text, attention) = view.status_text();
@@ -493,22 +499,15 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
             } else {
                 palette.accent
             };
-            let card_border = if is_failed {
-                palette.danger.gamma_multiply(0.45)
-            } else if attention {
-                palette.warning.gamma_multiply(0.45)
-            } else {
-                palette.line
-            };
 
             Frame::new()
                 .fill(palette.panel)
-                .stroke(Stroke::new(1.0, card_border))
+                .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(10, 6))
+                .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     if !status_text.is_empty() {
                         let color = if state_name == "failed" {
                             palette.danger
@@ -516,6 +515,26 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                             palette.warning
                         } else {
                             palette.ink
+                        };
+                        let hint_key = if view.axis == CaptureAxis::Horizontal {
+                            "scroll.hint.horizontal"
+                        } else {
+                            "scroll.hint"
+                        };
+                        let status_tip = if let Some(status) = &view.status {
+                            format!(
+                                "{}\n{}",
+                                view.t(hint_key),
+                                view.tp(
+                                    "scroll.watching",
+                                    &[
+                                        ("width", &status.width.to_string()),
+                                        ("height", &status.height.to_string()),
+                                    ],
+                                )
+                            )
+                        } else {
+                            view.t(hint_key)
                         };
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -532,7 +551,8 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                                     RichText::new(status_text).size(13.0).color(color),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Wrap),
-                            );
+                            )
+                            .on_hover_text(status_tip);
                         });
                     }
 
@@ -610,28 +630,22 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                                 view.preview_texture = Some((thumb.revision, handle));
                             }
                             if let Some((_, handle)) = view.preview_texture.as_ref() {
-                                let max_w = (ui.available_width() - 8.0).max(40.0);
-                                let max_h = 68.0_f32;
+                                let max_w = ui.available_width().max(40.0);
+                                let max_h = 72.0_f32;
                                 let aspect = thumb.width as f32 / thumb.height as f32;
                                 let (draw_w, draw_h) = if max_w / max_h > aspect {
                                     ((max_h * aspect).max(8.0), max_h)
                                 } else {
                                     (max_w, (max_w / aspect).max(8.0))
                                 };
-                                Frame::new()
-                                    .fill(palette.card)
-                                    .stroke(Stroke::new(1.0, palette.line))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::same(3))
-                                    .show(ui, |ui| {
-                                        ui.vertical_centered(|ui| {
-                                            ui.add(
-                                                egui::Image::from_texture(handle)
-                                                    .fit_to_exact_size(Vec2::new(draw_w, draw_h)),
-                                            )
-                                            .on_hover_text(view.t("scroll.preview.title"));
-                                        });
-                                    });
+                                ui.vertical_centered(|ui| {
+                                    ui.add(
+                                        egui::Image::from_texture(handle)
+                                            .fit_to_exact_size(Vec2::new(draw_w, draw_h))
+                                            .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .on_hover_text(view.t("scroll.preview.title"));
+                                });
                             }
                         }
                     }
@@ -656,27 +670,6 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                                 )
                                 .wrap(),
                             );
-                        }
-                    } else if let Some(status) = &view.status {
-                        if !attention && !finishing {
-                            let hint = if view.axis == CaptureAxis::Horizontal {
-                                "scroll.hint.horizontal"
-                            } else {
-                                "scroll.hint"
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(view.t(hint)).small().color(palette.muted),
-                                )
-                                .wrap(),
-                            )
-                            .on_hover_text(view.tp(
-                                "scroll.watching",
-                                &[
-                                    ("width", &status.width.to_string()),
-                                    ("height", &status.height.to_string()),
-                                ],
-                            ));
                         }
                     }
                 });
@@ -733,8 +726,6 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
             let cancel = ui.add_enabled(
                 !finishing,
                 egui::Button::new(RichText::new(view.t("scroll.cancel")).color(palette.ink))
-                    .fill(palette.panel)
-                    .stroke(Stroke::new(1.0, palette.line))
                     .corner_radius(CornerRadius::same(9))
                     .min_size(Vec2::new(50.0, 30.0)),
             );

@@ -406,7 +406,7 @@ mod tests {
                 crate::ui::record::RECORDING_COMPACT_HEIGHT,
             )
         );
-        assert_eq!(record.initial_size, (420.0, 140.0));
+        assert_eq!(record.initial_size, (420.0, 104.0));
         assert!(!record.resizable);
         assert!(!record.decorations);
         assert!(record.always_on_top);
