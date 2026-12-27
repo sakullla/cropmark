@@ -1,0 +1,18 @@
+[package]
+name = "cropmark-media"
+version = "0.6.2"
+license = "GPL-3.0-only"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+cropmark-core = { path = "../cropmark-core" }
+gif = "0.14.2"
+log = "0.4"
+mp4 = "0.14.0"
+openh264 = "0.9.8"
+webp = { version = "0.3.1", default-features = false }

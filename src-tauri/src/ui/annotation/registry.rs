@@ -468,42 +468,12 @@ pub fn tool_for_key(key: char) -> Option<(ToolId, Option<ToolMode>)> {
         .map(|definition| (definition.id, None))
 }
 
-/// 样式预设（颜色/线宽/字号/序号起点），涵盖亮/暗背景常用高对比色（含紫与纯白）。
-pub const STYLE_COLORS: [&str; 7] = [
-    "#e11d48", "#2563eb", "#f59e0b", "#10b981", "#7c3aed", "#111827", "#ffffff",
-];
-pub const STYLE_WIDTHS: [f64; 3] = [2.0, 3.0, 5.0];
-pub const STYLE_TEXT_SIZES: [f64; 3] = [14.0, 22.0, 32.0];
-pub const MIN_NUMBER_START: u32 = 1;
-pub const MAX_NUMBER_START: u32 = 999;
-pub const DEFAULT_TEXT_SIZE: f64 = 22.0;
-/// 贴纸 id 与 i18n 词条；渲染由 `crate::annotate::stickers` 导出时完成。
-pub const STICKERS: [&str; 6] = ["star", "heart", "check", "cross", "exclaim", "smile"];
-
-pub fn sticker_label(id: &str) -> String {
-    let key = match id {
-        "star" => "preview.sticker.star",
-        "heart" => "preview.sticker.heart",
-        "check" => "preview.sticker.check",
-        "cross" => "preview.sticker.cross",
-        "exclaim" => "preview.sticker.exclaim",
-        "smile" => "preview.sticker.smile",
-        _ => "preview.sticker.star",
-    };
-    i18n::t(key)
-}
-
-/// 画布上贴纸的近似字形；导出时由 Rust 贴纸素材替换。
-pub fn sticker_glyph(id: &str) -> &'static str {
-    match id {
-        "heart" => "♥",
-        "check" => "✓",
-        "cross" => "✕",
-        "exclaim" => "!",
-        "smile" => "☺",
-        _ => "★",
-    }
-}
+/// 样式预设（颜色/线宽/字号/序号起点），复用底层 `cropmark_imaging` 与 `cropmark_core` 契约。
+pub use cropmark_core::{MAX_NUMBER_START, MIN_NUMBER_START};
+pub use cropmark_imaging::annotate::{
+    sticker_glyph, sticker_label, DEFAULT_TEXT_SIZE, STICKER_IDS as STICKERS, STYLE_COLORS,
+    STYLE_TEXT_SIZES, STYLE_WIDTHS,
+};
 
 #[cfg(test)]
 mod tests {

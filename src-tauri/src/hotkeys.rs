@@ -13,22 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CaptureMode {
-    Region,
-    Window,
-    Fullscreen,
-    /// R1 手动滚动长截图:入口在托盘与选区壳(设置开关控制),无全局快捷键。
-    LongCapture,
-    /// R3 录屏:入口在托盘与选区壳(设置录屏开关控制),无全局快捷键。
-    Recording,
-}
-
-impl CaptureMode {
-    /// 可绑定全局快捷键的模式集合(R1 长截图与 R3 录屏无热键,不在此列)。
-    pub const ALL: [CaptureMode; 3] = [Self::Region, Self::Window, Self::Fullscreen];
-}
+pub use cropmark_core::error::CaptureMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

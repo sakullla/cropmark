@@ -1,0 +1,23 @@
+[package]
+name = "cropmark-ocr"
+version = "0.6.2"
+license = "GPL-3.0-only"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+cropmark-core = { path = "../cropmark-core" }
+cropmark-imaging = { path = "../cropmark-imaging" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+log = "0.4"
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["ndarray", "std", "tracing", "download-binaries"] }
+paddle-ocr-rs = { version = "0.6.1", default-features = false, features = ["download-binaries"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"

@@ -6,51 +6,56 @@ use crate::ui::icons::Icon as IconName;
 #[cfg(test)]
 use std::sync::Arc;
 
-impl IconName {
-    #[cfg(test)]
+#[cfg(test)]
+trait IconNameTestExt {
+    fn tinted(self, size: u32, ink: [u8; 4]) -> Vec<u8>;
+}
+
+#[cfg(test)]
+impl IconNameTestExt for IconName {
     fn tinted(self, size: u32, ink: [u8; 4]) -> Vec<u8> {
         self.coverage(size)
             .iter()
             .flat_map(|a| tint(*a, ink))
             .collect()
     }
+}
 
-    pub fn for_action(action: SelectionAction) -> Self {
-        match action {
-            SelectionAction::Copy => Self::Copy,
-            SelectionAction::Save => Self::Save,
-            SelectionAction::QuickSave => Self::QuickSave,
-            SelectionAction::Pin => Self::Pin,
-            SelectionAction::Annotate => Self::Edit,
-            SelectionAction::Ocr => Self::Ocr,
-            SelectionAction::Qr => Self::Qr,
-            SelectionAction::Cancel => Self::Close,
-            SelectionAction::Tool(AnnotationTool::Rect) => Self::Rect,
-            SelectionAction::Tool(AnnotationTool::Ellipse) => Self::Ellipse,
-            SelectionAction::Tool(AnnotationTool::Arrow) => Self::Arrow,
-            SelectionAction::Tool(AnnotationTool::Number) => Self::Number,
-            SelectionAction::Tool(AnnotationTool::Text) => Self::Text,
-            SelectionAction::Tool(AnnotationTool::Highlighter) => Self::Highlighter,
-            SelectionAction::Tool(AnnotationTool::Mosaic) => Self::Mosaic,
-            SelectionAction::Tool(AnnotationTool::Spotlight) => Self::Spotlight,
-            SelectionAction::Tool(AnnotationTool::Magnifier) => Self::Magnifier,
-            SelectionAction::Tool(AnnotationTool::Bubble) => Self::Bubble,
-            SelectionAction::Tool(AnnotationTool::Sticker) => Self::Sticker,
-            SelectionAction::Tool(AnnotationTool::Erase) => Self::Erase,
-            SelectionAction::Mode(ToolMode::Arrow) => Self::Arrow,
-            SelectionAction::Mode(ToolMode::Line) => Self::Line,
-            SelectionAction::Mode(ToolMode::Highlighter) => Self::Highlighter,
-            SelectionAction::Mode(ToolMode::Pen) => Self::Pen,
-            SelectionAction::Mode(ToolMode::Mosaic) => Self::Mosaic,
-            SelectionAction::Mode(ToolMode::Blur) => Self::Blur,
-            SelectionAction::Undo => Self::Undo,
-            SelectionAction::Redo => Self::Redo,
-            SelectionAction::Delete => Self::Trash,
-            SelectionAction::More => Self::More,
-            SelectionAction::LongCapture => Self::Long,
-            SelectionAction::Recording => Self::Video,
-            SelectionAction::CopyColor => Self::Eyedropper,
-        }
+pub fn icon_for_action(action: SelectionAction) -> IconName {
+    match action {
+        SelectionAction::Copy => IconName::Copy,
+        SelectionAction::Save => IconName::Save,
+        SelectionAction::QuickSave => IconName::QuickSave,
+        SelectionAction::Pin => IconName::Pin,
+        SelectionAction::Annotate => IconName::Edit,
+        SelectionAction::Ocr => IconName::Ocr,
+        SelectionAction::Qr => IconName::Qr,
+        SelectionAction::Cancel => IconName::Close,
+        SelectionAction::Tool(AnnotationTool::Rect) => IconName::Rect,
+        SelectionAction::Tool(AnnotationTool::Ellipse) => IconName::Ellipse,
+        SelectionAction::Tool(AnnotationTool::Arrow) => IconName::Arrow,
+        SelectionAction::Tool(AnnotationTool::Number) => IconName::Number,
+        SelectionAction::Tool(AnnotationTool::Text) => IconName::Text,
+        SelectionAction::Tool(AnnotationTool::Highlighter) => IconName::Highlighter,
+        SelectionAction::Tool(AnnotationTool::Mosaic) => IconName::Mosaic,
+        SelectionAction::Tool(AnnotationTool::Spotlight) => IconName::Spotlight,
+        SelectionAction::Tool(AnnotationTool::Magnifier) => IconName::Magnifier,
+        SelectionAction::Tool(AnnotationTool::Bubble) => IconName::Bubble,
+        SelectionAction::Tool(AnnotationTool::Sticker) => IconName::Sticker,
+        SelectionAction::Tool(AnnotationTool::Erase) => IconName::Erase,
+        SelectionAction::Mode(ToolMode::Arrow) => IconName::Arrow,
+        SelectionAction::Mode(ToolMode::Line) => IconName::Line,
+        SelectionAction::Mode(ToolMode::Highlighter) => IconName::Highlighter,
+        SelectionAction::Mode(ToolMode::Pen) => IconName::Pen,
+        SelectionAction::Mode(ToolMode::Mosaic) => IconName::Mosaic,
+        SelectionAction::Mode(ToolMode::Blur) => IconName::Blur,
+        SelectionAction::Undo => IconName::Undo,
+        SelectionAction::Redo => IconName::Redo,
+        SelectionAction::Delete => IconName::Trash,
+        SelectionAction::More => IconName::More,
+        SelectionAction::LongCapture => IconName::Long,
+        SelectionAction::Recording => IconName::Video,
+        SelectionAction::CopyColor => IconName::Eyedropper,
     }
 }
 
@@ -109,7 +114,7 @@ pub fn draw(
     size: i32,
     ink: [u8; 4],
 ) {
-    draw_icon(rgba, w, h, IconName::for_action(action), cx, cy, size, ink);
+    draw_icon(rgba, w, h, icon_for_action(action), cx, cy, size, ink);
 }
 
 #[cfg(test)]
@@ -284,7 +289,7 @@ mod tests {
                 IconName::Erase => SelectionAction::Tool(AnnotationTool::Erase),
                 _ => continue,
             };
-            assert_eq!(IconName::for_action(action), name);
+            assert_eq!(icon_for_action(action), name);
             for size in [14i32, 18, 22] {
                 let (w, h) = (48u32, 48u32);
                 let mut buf = vec![0u8; (w * h * 4) as usize];

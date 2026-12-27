@@ -14,19 +14,41 @@ rust-version = "1.85"
 # `cargo run -p xtask` 不会编译主 crate 的桌面依赖，也不需要 WebKitGTK 开发包。
 # default-members 保留 `cargo test` 同时覆盖主 crate 与 xtask 测试。
 [workspace]
-members = [".", "xtask"]
-default-members = [".", "xtask"]
+members = [
+  ".",
+  "crates/cropmark-core",
+  "crates/cropmark-imaging",
+  "crates/cropmark-ocr",
+  "crates/cropmark-updater",
+  "crates/cropmark-media",
+  "xtask",
+]
+default-members = [
+  ".",
+  "crates/cropmark-core",
+  "crates/cropmark-imaging",
+  "crates/cropmark-ocr",
+  "crates/cropmark-updater",
+  "crates/cropmark-media",
+  "xtask",
+]
 resolver = "2"
 
 [lib]
 name = "cropmark_lib"
 # 纯桌面应用：bin 经 rlib 链接本库；不再产出移动端静态库归档。
 crate-type = ["rlib"]
+doctest = false
 
 [build-dependencies]
 cc = "1"
 
 [dependencies]
+cropmark-core = { path = "crates/cropmark-core" }
+cropmark-imaging = { path = "crates/cropmark-imaging" }
+cropmark-media = { path = "crates/cropmark-media" }
+cropmark-ocr = { path = "crates/cropmark-ocr" }
+cropmark-updater = { path = "crates/cropmark-updater" }
 ab_glyph = "0.2.32"
 arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 base64 = "0.22"
@@ -60,38 +82,18 @@ webp = { version = "0.3.1", default-features = false }
 global-hotkey = "0.8.0"
 # R6:打开 URL/目录；只调用系统默认程序。
 open = "5.4"
-# paddle-ocr-rs 默认会打开 ort/copy-dylibs。ort-sys 2.0.0-rc.10 把
-# OUT_DIR 向上数 3 级当成 target/<profile>；Cargo 1.100 在中间多了
-# <package>/<hash>，Windows 上会把 DirectML.dll 拷进不存在的
-# build/examples 并 panic。静态库本身不需要这个 feature，DLL 由 build.rs 放置。
-paddle-ocr-rs = { version = "0.6.1", default-features = false, features = ["download-binaries"] }
-ort = { version = "=2.0.0-rc.10", default-features = false, features = ["ndarray", "std", "tracing", "download-binaries"] }
-ndarray = "0.16"
 # R16:结构化日志、有界轮转，以及从设置/帮助打开日志目录。
 log = "0.4"
-# R15/ADR-8:自研更新器。清单、下载与平台
-# 安装计划见 src/updater;验签沿用现有 minisign 公钥与 latest.json。
-minisign-verify = "0.3"
-# macOS .app 更新包为 .app.tar.gz;AppImage/NSIS 直接使用下载文件。
-flate2 = "1"
-tar = "0.4"
 tempfile = "3"
-# R4:纯本地二维码解码(无网络、无运行时资源);仅解码二维码,不含一维条码。
-rqrr = { version = "0.11.0", default-features = false }
-# R3:录屏编码。GIF 流式编码、纯 Rust MP4 muxer,以及构建期随包编译的
-# H.264 编码器;三者都不在运行时下载任何资源。
+# R3:录屏视频预览解码（GIF / 动画 WebP / H.264 MP4）。
 gif = "0.14.2"
 mp4 = "0.14.0"
 openh264 = "0.9.8"
-# 检查更新:复用 ort-sys 已锁定的 ureq 3 + native-tls(Windows SChannel、
-# macOS Security、Linux 系统 OpenSSL),不引入锁外 crate 与 rustls/ring。
-ureq = { version = "3.4", default-features = false, features = ["native-tls"] }
 # 最新发布 tag 与当前版本的语义化比对;已在锁文件内。
 semver = "1"
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4"
-winreg = "0.55"
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
   "Win32_Foundation",
@@ -121,7 +123,6 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-smappservice-rs = "0.1.3"
 # 单实例(single_instance/unix.rs):flock 锁文件与 uid 派生实例名。
 libc = "0.2"
 # 区域选区壳(macos.rs):无边框 NSWindow + CG 位图呈现 + NSEvent 转发。
@@ -198,14 +199,23 @@ smithay-client-toolkit = { version = "0.20", default-features = false, features 
 x11rb = { version = "0.13", features = ["randr", "shm", "xtest"] }
 libc = "0.2"
 
-# R4 测试:按内容生成二维码样例图,验证解码成功/失败路径(仅测试构建,不随包分发)。
 [dev-dependencies]
-qrcode = { version = "0.14.1", default-features = false }
+cropmark-core = { path = "crates/cropmark-core", features = ["test-default-zh"] }
 # R2/R13:普通窗口的无头交互测试(键盘焦点、AccessKit 角色与标签)。
 egui_kittest = "0.38"
 
-# Keep the app debuggable without running full-resolution image codecs unoptimized.
-[profile.dev.package.cropmark]
+# 仅对计算密集型底层子 crate 与热第三方编解码/OCR 依赖启用 dev 优化，
+# 让高频改动的根包 cropmark（含 UI）保持默认 opt-level = 0 以加速增量编译。
+[profile.dev.package.cropmark-core]
+opt-level = 2
+
+[profile.dev.package.cropmark-imaging]
+opt-level = 3
+
+[profile.dev.package.cropmark-ocr]
+opt-level = 3
+
+[profile.dev.package.cropmark-media]
 opt-level = 3
 
 [profile.dev.package.image]

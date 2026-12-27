@@ -1,0 +1,29 @@
+[package]
+name = "cropmark-updater"
+version = "0.6.2"
+license = "GPL-3.0-only"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+base64 = "0.22"
+cropmark-core = { path = "../cropmark-core" }
+log = "0.4"
+minisign-verify = "0.3"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+ureq = { version = "3.4", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(unix)'.dependencies]
+flate2 = "1"
+tar = "0.4"
+
+[dev-dependencies]
+flate2 = "1"
+tar = "0.4"

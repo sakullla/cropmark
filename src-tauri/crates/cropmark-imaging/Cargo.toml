@@ -1,0 +1,25 @@
+[package]
+name = "cropmark-imaging"
+version = "0.6.2"
+license = "GPL-3.0-only"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ab_glyph = "0.2.32"
+cropmark-core = { path = "../cropmark-core" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+log = "0.4"
+resvg = { version = "0.51", default-features = false }
+rqrr = { version = "0.11.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+webp = { version = "0.3.1", default-features = false }
+
+[dev-dependencies]
+qrcode = { version = "0.14.1", default-features = false }
+serde_json = "1"
+tempfile = "3"

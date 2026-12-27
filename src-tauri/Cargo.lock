@@ -911,11 +911,15 @@ dependencies = [
  "block2 0.6.2",
  "cc",
  "clipboard-win",
+ "cropmark-core",
+ "cropmark-imaging",
+ "cropmark-media",
+ "cropmark-ocr",
+ "cropmark-updater",
  "egui",
  "egui-wgpu",
  "egui-winit",
  "egui_kittest",
- "flate2",
  "gif",
  "global-hotkey",
  "image",
@@ -923,9 +927,7 @@ dependencies = [
  "ksni",
  "libc",
  "log",
- "minisign-verify",
  "mp4",
- "ndarray",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -933,31 +935,104 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "open",
  "openh264",
- "ort",
- "paddle-ocr-rs",
  "pollster",
- "qrcode",
  "resvg",
  "rfd",
- "rqrr",
  "semver",
  "serde",
  "serde_json",
- "smappservice-rs",
  "smithay-client-toolkit 0.20.0",
- "tar",
  "tempfile",
  "tokio",
  "tray-icon",
- "ureq",
  "url",
  "webp",
  "wgpu",
  "windows",
  "windows-core",
  "winit",
- "winreg",
  "x11rb",
+]
+
+[[package]]
+name = "cropmark-core"
+version = "0.6.2"
+dependencies = [
+ "ab_glyph",
+ "image",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "serde",
+ "serde_json",
+ "smappservice-rs",
+ "tempfile",
+ "webp",
+ "windows",
+ "winreg",
+]
+
+[[package]]
+name = "cropmark-imaging"
+version = "0.6.2"
+dependencies = [
+ "ab_glyph",
+ "cropmark-core",
+ "image",
+ "log",
+ "qrcode",
+ "resvg",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "webp",
+]
+
+[[package]]
+name = "cropmark-media"
+version = "0.6.2"
+dependencies = [
+ "cropmark-core",
+ "gif",
+ "log",
+ "mp4",
+ "openh264",
+ "webp",
+]
+
+[[package]]
+name = "cropmark-ocr"
+version = "0.6.2"
+dependencies = [
+ "cropmark-core",
+ "cropmark-imaging",
+ "image",
+ "log",
+ "ort",
+ "paddle-ocr-rs",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "cropmark-updater"
+version = "0.6.2"
+dependencies = [
+ "base64 0.22.1",
+ "cropmark-core",
+ "flate2",
+ "log",
+ "minisign-verify",
+ "semver",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

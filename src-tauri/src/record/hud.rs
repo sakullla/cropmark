@@ -355,27 +355,7 @@ fn visible_region_notice(
     }
 }
 
-/// 屏幕物理像素矩形。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScreenRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
-
-impl ScreenRect {
-    fn intersects(self, other: Self) -> bool {
-        self.width > 0
-            && self.height > 0
-            && other.width > 0
-            && other.height > 0
-            && self.x < other.x + other.width
-            && self.x + self.width > other.x
-            && self.y < other.y + other.height
-            && self.y + self.height > other.y
-    }
-}
+pub use cropmark_core::record::ScreenRect;
 
 /// 边框和控制条的放置参数,单位是物理像素。
 #[derive(Debug, Clone, Copy)]

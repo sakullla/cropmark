@@ -8,8 +8,7 @@ use crate::hotkeys::Hotkeys;
 use crate::i18n;
 
 /// 序号工具起始值允许范围；超出时钳制。
-pub const MIN_NUMBER_START: u32 = 1;
-pub const MAX_NUMBER_START: u32 = 999;
+pub use cropmark_core::{MAX_NUMBER_START, MIN_NUMBER_START};
 /// 选区工具与录屏格式的一次性迁移修订号。写过之后不再猜测旧默认。
 pub const CHROME_REVISION: u32 = 2;
 /// 导出配置文件包格式版本号。导入高于此版本的文件将被安全拒绝，防止误覆盖当前设置。

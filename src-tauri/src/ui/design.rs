@@ -139,7 +139,7 @@ fn artwork(ui: &Ui, name: &str, width: u32, height: u32) -> TextureHandle {
         return handle;
     }
     let image = if let Some(symbol) = super::icons::Icon::from_slug(name) {
-        symbol.image(width)
+        super::icons::icon_image(symbol, width)
     } else {
         let svg = match name {
             "guide-scene" => include_str!("../../assets/guide-scene.svg"),

@@ -4,9 +4,18 @@
 MACOSX_DEPLOYMENT_TARGET = "14.0"
 
 # Cargo 1.100 起，Windows 测试可执行文件不在 target/<profile>/deps。
-# 静态导入的 DirectML.dll 必须位于 exe 同目录，runner 在启动前完成拷贝。
+# 静态导入的 DirectML.dll 必须位于 exe 同目录，runner 从任意子 crate 目录向上
+# 定位 windows/directml-runner.ps1，并用 Win32 原始 argv 转发避免空格拆参。
 [target.'cfg(windows)']
-runner = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "windows/directml-runner.ps1"]
+runner = [
+  "powershell.exe",
+  "-NoProfile",
+  "-ExecutionPolicy",
+  "Bypass",
+  "-Command",
+  "$d=(Get-Location).Path;$s=$null;while($d){foreach($rel in @('windows\\directml-runner.ps1','src-tauri\\windows\\directml-runner.ps1')){$c=Join-Path $d $rel;if(Test-Path -LiteralPath $c){$s=$c;break}};if($s){break};$p=Split-Path -Parent $d;if(-not $p -or $p -eq $d){break};$d=$p};if(-not $s){Write-Error 'directml-runner.ps1 not found';exit 1};$a=[Environment]::GetCommandLineArgs();$i=[Array]::IndexOf($a,'--')+1;$r=if($i -gt 0 -and $i -lt $a.Length){$a[$i..($a.Length-1)]}else{@()};& $s @r;exit $LASTEXITCODE;#",
+  "--",
+]
 
 # Release path sanitization. Build scripts and the release workflow export
 # CROPMARK_REMAP_* before cargo/tauri build. Unset variables stay on the

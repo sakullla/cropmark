@@ -6445,14 +6445,7 @@ fn system_prefers_dark() -> Option<bool> {
 
 #[cfg(windows)]
 fn windows_prefers_dark() -> Option<bool> {
-    use winreg::enums::HKEY_CURRENT_USER;
-    use winreg::RegKey;
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let key = hkcu
-        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-        .ok()?;
-    let light: u32 = key.get_value("AppsUseLightTheme").ok()?;
-    Some(light == 0)
+    cropmark_core::theme::windows_prefers_dark()
 }
 
 #[cfg(target_os = "macos")]

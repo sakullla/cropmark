@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::xtask::util;
 
-#[path = "../src/ocr/models.rs"]
+#[path = "../crates/cropmark-ocr/src/models.rs"]
 mod models;
 pub use models::MODELS;
 
@@ -235,12 +235,18 @@ fn check_nsis_ascii(path: &Path, checked: &mut Checked) -> Result<(), String> {
 
 /// 打包签名与更新器验签必须使用同一把 minisign 公钥。
 fn check_signing_key(src_tauri: &Path, checked: &mut Checked) -> Result<(), String> {
-    let source = util::read_to_string(&src_tauri.join("src").join("updater").join("mod.rs"))?;
+    let source = util::read_to_string(
+        &src_tauri
+            .join("crates")
+            .join("cropmark-updater")
+            .join("src")
+            .join("lib.rs"),
+    )?;
     let upstream = extract_public_key(&source)
-        .ok_or_else(|| "src/updater/mod.rs 缺少 PUBLIC_KEY_B64".to_string())?;
+        .ok_or_else(|| "crates/cropmark-updater/src/lib.rs 缺少 PUBLIC_KEY_B64".to_string())?;
     if upstream != crate::xtask::sign::PUBLIC_KEY_B64 {
         return Err(
-            "xtask 与 src/updater/mod.rs 的 minisign 公钥不一致：更新器会拒绝本次发布的签名"
+            "xtask 与 crates/cropmark-updater/src/lib.rs 的 minisign 公钥不一致：更新器会拒绝本次发布的签名"
                 .to_string(),
         );
     }
@@ -290,16 +296,19 @@ mod tests {
         fs::create_dir_all(&stickers).expect("stickers");
         fs::write(stickers.join("star.png"), PNG_MAGIC).expect("sticker");
 
-        let updater = src_tauri.join("src").join("updater");
+        let updater = src_tauri
+            .join("crates")
+            .join("cropmark-updater")
+            .join("src");
         fs::create_dir_all(&updater).expect("updater");
         fs::write(
-            updater.join("mod.rs"),
+            updater.join("lib.rs"),
             format!(
                 "pub const PUBLIC_KEY_B64: &str = \"{}\";\n",
                 crate::xtask::sign::PUBLIC_KEY_B64
             ),
         )
-        .expect("updater mod");
+        .expect("updater lib");
 
         fs::write(root.join("LICENSE"), "GPL").expect("license");
         fs::write(
@@ -403,7 +412,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         build_tree(dir.path(), None);
         fs::write(
-            dir.path().join("src-tauri/src/updater/mod.rs"),
+            dir.path()
+                .join("src-tauri/crates/cropmark-updater/src/lib.rs"),
             "pub const PUBLIC_KEY_B64: &str = \"different\";\n",
         )
         .expect("updater key");

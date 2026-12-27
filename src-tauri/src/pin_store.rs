@@ -32,7 +32,7 @@ pub const PIN_DIR_NAME: &str = "pins";
 pub const INDEX_FILE_NAME: &str = "index.json";
 pub const INDEX_VERSION: u32 = 1;
 /// 透明度下限:0 会让贴图完全不可见且难以再选中。
-pub const MIN_PIN_OPACITY: f32 = 0.05;
+pub use cropmark_core::PIN_MIN_OPACITY as MIN_PIN_OPACITY;
 
 /// 单张贴图的持久化状态;`id` 同时决定内容文件名 `<id>.png`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

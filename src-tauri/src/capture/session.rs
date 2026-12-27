@@ -27,13 +27,7 @@ use crate::clipboard::{self, ClipboardGuard};
 use crate::hotkeys::CaptureMode;
 use crate::ocr::OcrDocument;
 
-/// 全屏采集目标。热键与关闭多屏开关时保持指针所在屏。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FullscreenTarget {
-    Pointer,
-    Monitor(String),
-    All,
-}
+pub use cropmark_core::error::FullscreenTarget;
 
 pub fn effective_fullscreen_target(
     multi_monitor: bool,
@@ -1146,7 +1140,7 @@ async fn capture_region_native_with(
         if flags.recording || mode == CaptureMode::Recording {
             flags.record_format = Some(recording_format);
             flags.record_fps =
-                crate::record::RecordConfig::from_settings(&handle, recording_format).fps;
+                crate::record::config_from_settings(&handle, recording_format).fps;
         }
         // 区域选区:Unavailable 仍在壳前走自由框选提示。WindowOnly 只记下,
         // 等壳关掉再提示——原生壳盖住原生 toast,提前显示会自隐并吃掉名额。
@@ -1426,7 +1420,7 @@ fn start_recording_from_selection(
     let Some(monitor) = monitor else {
         return cancel_recording_entry(app, expected);
     };
-    let config = crate::record::RecordConfig::from_settings(app, recording_settings.format);
+    let config = crate::record::config_from_settings(app, recording_settings.format);
     let display = crate::record::RecordRegion::new(
         selection.x,
         selection.y,

@@ -3,9 +3,9 @@
 //! 核心模块不含 Tauri/WebView 类型；窗口、托盘、贴图与 HUD 副作用经
 //! [`crate::host`] 投递到 native 主线程。
 
-pub mod buffer;
-pub mod error;
-pub mod geometry;
+pub use cropmark_core::buffer;
+pub use cropmark_core::error;
+pub use cropmark_core::geometry;
 pub mod hide;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub mod native_overlay;
@@ -219,12 +219,6 @@ pub fn open_pin_ocr_preview(host: &impl HostArg, frame: Frame) -> Result<(), Cap
     let host = host.capture_host();
     session::adopt_pin_ocr_frame(&host, frame.clone())?;
     ui::open_preview(&host, &frame)
-}
-
-impl From<CaptureError> for String {
-    fn from(value: CaptureError) -> Self {
-        value.user_message()
-    }
 }
 
 #[cfg(test)]
