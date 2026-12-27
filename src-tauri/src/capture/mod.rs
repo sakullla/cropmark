@@ -24,14 +24,18 @@ pub mod scroll {
     #[allow(unused_imports)]
     pub use cropmark_capture::scroll::{
         auto_finish_enabled, auto_scroll_enabled, auto_scroll_fallback_notice, auto_scroll_speed,
-        auto_scroll_supported, cancel_scroll_capture, finish_scroll_capture,
-        finish_scroll_capture_with, get_scroll_preview, get_scroll_preview_if_newer,
-        get_scroll_status, pause_scroll_capture, resume_scroll_capture, scroll_control_ready,
+        auto_scroll_supported, cancel_scroll_capture, control_layout, control_layout_context,
+        current_control_placement_for_size, finish_scroll_capture, finish_scroll_capture_with,
+        get_scroll_preview, get_scroll_preview_if_newer, get_scroll_status, pause_scroll_capture,
+        resize_control_placement, resume_scroll_capture, scroll_control_ready,
         scroll_session_started, set_auto_finish_enabled, set_auto_scroll_enabled,
         set_auto_scroll_speed, set_scroll_axis, start_scroll_capture, stitch_cap_height,
-        stitch_cap_width, undo_scroll_segment, AutoScrollSpeed, CaptureAxis, ControlPlacement,
-        ScrollFinishAction, ScrollHost, ScrollPreviewThumbnail, ScrollStatus, WINDOW,
+        stitch_cap_width, undo_scroll_segment, AutoScrollSpeed, CaptureAxis, ControlLayoutContext,
+        ControlPlacement, ScrollFinishAction, ScrollPreviewThumbnail, ScrollStatus, CONTROL_GAP,
+        CONTROL_HEIGHT, CONTROL_WIDTH, WINDOW,
     };
+    #[allow(unused_imports)]
+    pub use cropmark_capture::scroll::ScrollHost;
 
     use super::buffer::Frame;
     use super::error::CaptureError;

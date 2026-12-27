@@ -56,6 +56,7 @@ pub struct ScrollPlacement {
 }
 
 static PLACEMENT: Mutex<Option<ScrollPlacement>> = Mutex::new(None);
+static MANUAL_POSITION: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
 fn placement_lock() -> MutexGuard<'static, Option<ScrollPlacement>> {
     PLACEMENT
@@ -63,12 +64,27 @@ fn placement_lock() -> MutexGuard<'static, Option<ScrollPlacement>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn manual_position_lock() -> MutexGuard<'static, Option<(f64, f64)>> {
+    MANUAL_POSITION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn set_placement(placement: ScrollPlacement) {
     *placement_lock() = Some(placement);
+    *manual_position_lock() = None;
 }
 
 pub fn placement() -> Option<ScrollPlacement> {
     *placement_lock()
+}
+
+pub fn set_manual_position(pos: Option<(f64, f64)>) {
+    *manual_position_lock() = pos;
+}
+
+pub fn manual_position() -> Option<(f64, f64)> {
+    *manual_position_lock()
 }
 
 /// 控制窗结果提示。错误常驻到下一次状态/动作覆盖。
@@ -95,6 +111,8 @@ pub struct ScrollView {
     preview_texture: Option<(u64, egui::TextureHandle)>,
     /// 控制窗首次拿到状态后通知核心开始自动滚动计时；只发一次。
     ready_signal: bool,
+    /// 期望窗口高度发生变化（预览首帧到达/消失或手动展开/收起），提醒宿主重算安全外框。
+    height_dirty: bool,
     focused: Option<Id>,
     dirty: bool,
 }
@@ -114,6 +132,7 @@ impl Default for ScrollView {
             preview: None,
             preview_texture: None,
             ready_signal: false,
+            height_dirty: false,
             focused: None,
             dirty: true,
         }
@@ -147,8 +166,12 @@ impl ScrollView {
                 self.ready_signal = true;
             }
         } else {
+            if self.preview.is_some() || self.preview_expanded {
+                self.height_dirty = true;
+            }
             self.preview = None;
             self.preview_texture = None;
+            self.preview_expanded = false;
         }
         if self.status != status {
             self.status = status;
@@ -191,6 +214,15 @@ impl ScrollView {
         }
     }
 
+    /// 取出本帧产生的窗口高度变更请求（展开/收起按钮点击或预览出现/消失时触发）。
+    pub fn take_height_request(&mut self) -> Option<f32> {
+        if std::mem::take(&mut self.height_dirty) {
+            Some(self.desired_window_height())
+        } else {
+            None
+        }
+    }
+
     pub fn set_auto_finish(&mut self, enabled: bool) {
         if self.auto_finish != enabled {
             self.auto_finish = enabled;
@@ -205,10 +237,14 @@ impl ScrollView {
         if incoming_rev == current_rev && preview.is_some() == self.preview.is_some() {
             return;
         }
+        let had_preview = self.preview.is_some();
         if preview.is_none() {
             self.preview_texture = None;
         }
         self.preview = preview;
+        if had_preview != self.preview.is_some() {
+            self.height_dirty = true;
+        }
         self.dirty = true;
     }
 
@@ -680,6 +716,7 @@ pub fn scroll_ui(ui: &mut Ui, view: &mut ScrollView) -> ScrollOutcome {
                                                 .clicked()
                                             {
                                                 view.preview_expanded = !view.preview_expanded;
+                                                view.height_dirty = true;
                                                 view.dirty = true;
                                             }
                                         },

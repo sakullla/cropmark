@@ -234,6 +234,7 @@ fn record_preview_widescreen_window_delivery_commands_and_scroll_speed_selector(
         height: 420,
         rgba: vec![180; 280 * 420 * 4],
     }));
+    assert_eq!(scroll_view.take_height_request(), Some(308.0));
     assert!(scroll_view.desired_window_height() > 260.0);
 
     let mut scroll_harness = Harness::builder()
@@ -250,11 +251,13 @@ fn record_preview_widescreen_window_delivery_commands_and_scroll_speed_selector(
         );
     scroll_harness.run();
     assert!(!scroll_harness.state().0.preview_expanded());
+    assert_eq!(scroll_harness.state_mut().0.take_height_request(), None);
     scroll_harness
         .get_by_label(&i18n::t("scroll.preview.expand"))
         .click();
     scroll_harness.run();
     assert!(scroll_harness.state().0.preview_expanded());
+    assert_eq!(scroll_harness.state_mut().0.take_height_request(), Some(396.0));
     assert!(scroll_harness.state().0.desired_window_height() > 360.0);
     // 打开选项弹层并切换自动滚动速度
     scroll_harness.get_by_label(&i18n::t("scroll.options")).click();

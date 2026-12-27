@@ -1017,6 +1017,10 @@ struct NativeApp {
     record_overlay_hittest: bool,
     /// 用户是否通过顶部抓手手动拖动过录屏控制条（开启后保留手动位置）。
     record_control_user_moved: bool,
+    /// 用户是否通过顶部抓手手动拖动过长截图控制窗（开启后保留安全钳制下的手动位置）。
+    scroll_control_user_moved: bool,
+    /// 长截图控制窗最近一次程序化重定位写入的物理原点，用于区分用户拖拽事件。
+    scroll_programmatic_pos: Option<(i32, i32)>,
     /// 录屏异步保存后台任务结果队列。
     record_jobs: Arc<Mutex<Vec<RecordJob>>>,
     /// 是否正在等待异步保存文件对话框/落盘完成。
@@ -1112,6 +1116,8 @@ impl NativeApp {
             record_interactive: false,
             record_overlay_hittest: false,
             record_control_user_moved: false,
+            scroll_control_user_moved: false,
+            scroll_programmatic_pos: None,
             record_jobs: Arc::new(Mutex::new(Vec::new())),
             record_saving: false,
             record_export_cancel: Arc::new(AtomicBool::new(false)),
@@ -2086,6 +2092,8 @@ impl NativeApp {
         }
         if key == WindowKey::Scroll {
             window_effects::set_content_protected(&window, true);
+            self.scroll_control_user_moved = false;
+            self.scroll_programmatic_pos = None;
             place_scroll_control(&window);
             self.sync_scroll_view(key);
         }
@@ -2709,6 +2717,8 @@ impl NativeApp {
             }
             if key == WindowKey::Scroll {
                 window_effects::set_content_protected(&window, true);
+                self.scroll_control_user_moved = false;
+                self.scroll_programmatic_pos = None;
                 place_scroll_control(&window);
                 restore_scroll_focus(&window);
                 self.sync_scroll_view(key);
@@ -2928,18 +2938,77 @@ impl NativeApp {
             }
         }
         let desired_h = view.desired_window_height();
+        let _ = view.take_height_request();
         // 控制窗首次拿到状态即视为可交互；核心据此开始自动滚动宽限计时。
         if view.take_ready_signal() {
             crate::capture::scroll::scroll_control_ready();
         }
-        if let Some(renderer) = self.renderers.get(&key) {
-            let scale = renderer.window().scale_factor().max(f64::EPSILON);
-            let cur = renderer.window().inner_size().to_logical::<f64>(scale);
-            if (cur.height - f64::from(desired_h)).abs() > 2.0 {
-                let _ = renderer
-                    .window()
-                    .request_inner_size(LogicalSize::new(cur.width.max(320.0), f64::from(desired_h)));
+        self.apply_scroll_window_bounds(key, desired_h);
+    }
+
+    /// R8: 按长截图控制窗布局上下文安全调整窗口位置与尺寸：
+    /// - 防捕获平台（`allow_inside == true`）：底边严格不超出 `monitor_bottom - gap`，
+    ///   232→308→396 增高时先上移再扩容；
+    /// - 非防捕获平台（`allow_inside == false`）：严格钳制在当前不相交安全空间或安全重定位，
+    ///   绝不强行扩宽到 320 或向下侵入选区。
+    fn apply_scroll_window_bounds(&mut self, key: WindowKey, desired_h: f32) {
+        let Some(renderer) = self.renderers.get(&key) else {
+            return;
+        };
+        let window = renderer.window();
+        let scale = window.scale_factor().max(f64::EPSILON);
+        let cur_size = window.inner_size().to_logical::<f64>(scale);
+        let cur_pos = window.outer_position().ok();
+        let manual_pos = self
+            .scroll_control_user_moved
+            .then(crate::ui::scroll::manual_position)
+            .flatten();
+        if let Some(target) = crate::capture::scroll::current_control_placement_for_size(
+            crate::capture::scroll::CONTROL_WIDTH,
+            f64::from(desired_h),
+            manual_pos,
+        ) {
+            let target_pos = (
+                target.physical_x.round() as i32,
+                target.physical_y.round() as i32,
+            );
+            let pos_changed = cur_pos.is_none_or(|p| {
+                (p.x - target_pos.0).abs() > 1 || (p.y - target_pos.1).abs() > 1
+            });
+            let size_changed = (cur_size.width - target.width).abs() > 1.5
+                || (cur_size.height - target.height).abs() > 1.5;
+            if !pos_changed && !size_changed {
+                return;
             }
+            let growing_taller = target.height > cur_size.height + 0.5;
+            if growing_taller {
+                if pos_changed {
+                    self.scroll_programmatic_pos = Some(target_pos);
+                    window.set_outer_position(PhysicalPosition::new(target_pos.0, target_pos.1));
+                }
+                if size_changed {
+                    let _ = window.request_inner_size(LogicalSize::new(
+                        target.width.max(1.0),
+                        target.height.max(1.0),
+                    ));
+                }
+            } else {
+                if size_changed {
+                    let _ = window.request_inner_size(LogicalSize::new(
+                        target.width.max(1.0),
+                        target.height.max(1.0),
+                    ));
+                }
+                if pos_changed {
+                    self.scroll_programmatic_pos = Some(target_pos);
+                    window.set_outer_position(PhysicalPosition::new(target_pos.0, target_pos.1));
+                }
+            }
+        } else if (cur_size.height - f64::from(desired_h)).abs() > 2.0 {
+            let _ = window.request_inner_size(LogicalSize::new(
+                cur_size.width.max(1.0),
+                f64::from(desired_h).max(1.0),
+            ));
         }
     }
 
@@ -3232,6 +3301,7 @@ impl NativeApp {
                     Ok(())
                 }
                 ScrollCommand::StartDrag => {
+                    self.scroll_control_user_moved = true;
                     if let Some(renderer) = self.renderers.get(&WindowKey::Scroll) {
                         let _ = renderer.window().drag_window();
                     }
@@ -4199,6 +4269,7 @@ impl NativeApp {
             .quick_access()
             .and_then(|qa| qa.take_size_request());
         let record_size = view.record().and_then(|record| record.take_size_request());
+        let scroll_height = view.scroll().and_then(|scroll| scroll.take_height_request());
         let pin_menu_size = view.pin_menu().and_then(|menu| menu.take_size_request());
 
         if let Some(request) = outcome.request {
@@ -4390,6 +4461,11 @@ impl NativeApp {
                         window.set_outer_position(LogicalPosition::new(clamped.0, clamped.1));
                     }
                 }
+            }
+        }
+        if let Some(desired_h) = scroll_height {
+            if key == WindowKey::Scroll {
+                self.apply_scroll_window_bounds(key, desired_h);
             }
         }
         if let Some(size) = record_size {
@@ -9097,6 +9173,17 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                 }
             }
             WindowEvent::Moved(position) => {
+                if key == WindowKey::Scroll && self.scroll_control_user_moved {
+                    let pos = (position.x, position.y);
+                    if self.scroll_programmatic_pos == Some(pos) {
+                        self.scroll_programmatic_pos = None;
+                    } else {
+                        crate::ui::scroll::set_manual_position(Some((
+                            f64::from(position.x),
+                            f64::from(position.y),
+                        )));
+                    }
+                }
                 if key == WindowKey::RecordControl && self.record_control_user_moved {
                     let scale = self
                         .renderers

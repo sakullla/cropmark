@@ -477,6 +477,8 @@ fn recognize_inner_ex(
     // R5: Windows DirectML 推理异常时静默切换 CPU ONNX 重试一次。
     if matches!(outcome, Err(OcrError::Failed)) && active_backend == OcrActiveBackend::DirectMl {
         log::warn!("directml ocr inference failed, falling back to cpu onnx");
+        // 先将局部变量切换为 CpuOnnx，避免 CPU ONNX 重载也失败时把 state.active 误写回 DirectMl。
+        active_backend = OcrActiveBackend::CpuOnnx;
         {
             let mut state = lock(&runtime.backend);
             if state.preference == preference {
@@ -493,7 +495,6 @@ fn recognize_inner_ex(
                 slot.loaded_preference = Some(OcrBackendPreference::CpuOnnx);
                 slot.last_used = Some(Instant::now());
             }
-            active_backend = OcrActiveBackend::CpuOnnx;
             let mut engine = lock(&arc);
             outcome = engine.recognize_reporting_cancellable(frame, true, on_stage, cancel);
         }
@@ -761,15 +762,19 @@ mod tests {
         .unwrap();
 
         let runtime = OcrRuntime::default();
-        // Auto mode uses Apple Vision without loading ONNX models.
-        let vision_doc =
-            recognize_detached(&runtime, &frame, &dir, &mut |_| {}, None).expect("vision ocr");
+        // Auto mode uses Apple Vision even when ONNX models are absent.
+        let vision_doc = recognize_detached(&runtime, &frame, Path::new(""), &mut |_| {}, None)
+            .expect("vision ocr without onnx models");
         assert_eq!(runtime.active_backend(), OcrActiveBackend::AppleVision);
         assert!(!runtime.is_loaded(), "Apple Vision should not load ONNX models");
         assert!(vision_doc.full_text.contains("截图工具"));
 
-        // Switching to CpuOnnx seamlessly runs bundled CPU ONNX.
+        // Switching to CpuOnnx with missing models returns MissingModels, and succeeds with valid dir.
         runtime.set_backend_preference(OcrBackendPreference::CpuOnnx);
+        assert_eq!(
+            recognize_detached(&runtime, &frame, Path::new(""), &mut |_| {}, None),
+            Err(OcrError::MissingModels)
+        );
         let cpu_doc =
             recognize_detached(&runtime, &frame, &dir, &mut |_| {}, None).expect("cpu onnx ocr");
         assert_eq!(runtime.active_backend(), OcrActiveBackend::CpuOnnx);

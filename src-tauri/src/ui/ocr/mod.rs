@@ -82,9 +82,6 @@ pub fn model_dir() -> PathBuf {
 /// 识别当前帧。阻塞调用，放在运行时后台线程执行；失败返回本地化文案。
 pub fn recognize(frame: &Frame) -> Result<OcrDocument, String> {
     let dir = model_dir();
-    if !models_present(&dir) {
-        return Err(core::OcrError::MissingModels.user_message());
-    }
     core::recognize(runtime(), frame, &dir, &mut |_| {})
 }
 
@@ -95,9 +92,6 @@ pub fn recognize_with_progress(
     cancel: &AtomicBool,
 ) -> Result<OcrDocument, OcrError> {
     let dir = model_dir();
-    if !models_present(&dir) {
-        return Err(OcrError::MissingModels);
-    }
     core::recognize_cancellable(runtime(), frame, &dir, on_stage, Some(cancel))
 }
 
@@ -108,9 +102,6 @@ pub fn recognize_detached_with_progress(
     cancel: &AtomicBool,
 ) -> Result<OcrDocument, OcrError> {
     let dir = model_dir();
-    if !models_present(&dir) {
-        return Err(OcrError::MissingModels);
-    }
     core::recognize_detached(runtime(), frame, &dir, on_stage, Some(cancel))
 }
 

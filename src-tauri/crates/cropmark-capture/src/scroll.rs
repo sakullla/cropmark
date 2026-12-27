@@ -150,13 +150,13 @@ const MAX_UNDO_SEGMENTS: usize = 8;
 pub const MAX_STITCH_PIXELS: u64 = 90_000_000;
 
 /// 控制窗期望逻辑尺寸(含 R5 方向选择一行与开始按钮)。
-const CONTROL_WIDTH: f64 = 320.0;
-const CONTROL_HEIGHT: f64 = 232.0;
+pub const CONTROL_WIDTH: f64 = 320.0;
+pub const CONTROL_HEIGHT: f64 = 232.0;
 /// 收缩放置允许的最小可用逻辑尺寸(再小则改用其他显示器或明确失败)。
 const MIN_CONTROL_WIDTH: f64 = 160.0;
 const MIN_CONTROL_HEIGHT: f64 = 80.0;
 /// 控制窗与选区之间的间距(逻辑像素)。
-const CONTROL_GAP: f64 = 10.0;
+pub const CONTROL_GAP: f64 = 10.0;
 
 // 滚动会话状态机(全局单会话;命令线程只投递请求,会话线程执行清理)。
 const STATE_IDLE: u8 = 0;
@@ -265,6 +265,7 @@ static SCROLL_STATE: AtomicU8 = AtomicU8::new(STATE_IDLE);
 static SCROLL_GENERATION: AtomicU64 = AtomicU64::new(0);
 static LAST_STATUS: Mutex<Option<ScrollStatus>> = Mutex::new(None);
 static LAST_PREVIEW: Mutex<Option<ScrollPreviewThumbnail>> = Mutex::new(None);
+static LAST_CONTROL_LAYOUT: Mutex<Option<ControlLayoutContext>> = Mutex::new(None);
 static PREVIEW_REVISION: AtomicU64 = AtomicU64::new(0);
 static LAST_EMITTED_PREVIEW_REV: AtomicU64 = AtomicU64::new(0);
 /// 控制窗请求的滚动轴:会话线程在下一次循环应用到拼接器;首个内容变化后
@@ -1837,21 +1838,27 @@ fn placement_on(
     }
 }
 
-/// 控制窗放置:优先贴选区右侧,右侧放不下改左侧、下侧、上侧;都放不下时
-/// 放到其他显示器;仍放不下则在本显示器上收缩到可用下限以上贴边。
-///
-/// 当 `allow_inside == true`（Windows `WDA_EXCLUDEFROMCAPTURE` / macOS
-/// `NSWindowSharingType::None` 防捕获保护平台）且选区外部无任何合法空间时，
-/// 允许退回选区内部右下角安全停靠（控制窗自身已被平台排除出抓取，不污染拼接图）；
-/// 当 `allow_inside == false`（无防捕获保证的平台）时仍严格要求与选区不相交，
-/// 放不下返回 `None`。
-pub fn control_placement(
+/// 控制窗动态重算外框所需的布局上下文：记录显示器集合、选区显示器、选区矩形、
+/// 防捕获内嵌权限与初始安全放置，确保 232→308→396 增高与收起时既不溢出屏幕底边，
+/// 也不在非防捕获平台上侵入截取区域。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControlLayoutContext {
+    pub monitors: Vec<MonitorGeom>,
+    pub region_monitor: MonitorGeom,
+    pub region: RegionSelection,
+    pub allow_inside: bool,
+    pub initial: ControlPlacement,
+    /// 初始放置实际所在的显示器（可能为选区屏或其他显示器）。
+    pub control_monitor: MonitorGeom,
+}
+
+fn control_placement_with_monitor(
     monitors: &[MonitorGeom],
     region_monitor: &MonitorGeom,
     region: &RegionSelection,
     window: (f64, f64),
     allow_inside: bool,
-) -> Option<ControlPlacement> {
+) -> Option<(ControlPlacement, MonitorGeom)> {
     let (ww, wh) = window;
     let region_rect: PhysicalRect = (
         region_monitor.physical_x as f64 + region.x as f64,
@@ -1877,7 +1884,10 @@ pub fn control_placement(
         (rx, ry - full_h - gap),
     ] {
         if fits((x, y, full_w, full_h)) {
-            return Some(placement_on(region_monitor, x, y, ww, wh));
+            return Some((
+                placement_on(region_monitor, x, y, ww, wh),
+                region_monitor.clone(),
+            ));
         }
     }
 
@@ -1898,7 +1908,7 @@ pub fn control_placement(
         let x = (region_center.0 - ow / 2.0).clamp(orect.0 + og, orect.0 + orect.2 - ow - og);
         let y = (region_center.1 - oh / 2.0).clamp(orect.1 + og, orect.1 + orect.3 - oh - og);
         if !rects_intersect((x, y, ow, oh), region_rect) {
-            return Some(placement_on(other, x, y, ww, wh));
+            return Some((placement_on(other, x, y, ww, wh), other.clone()));
         }
     }
 
@@ -1911,7 +1921,10 @@ pub fn control_placement(
         let x = rx + rw + gap;
         let y = ry.clamp(mrect.1 + gap, mrect.1 + mrect.3 - full_h - gap);
         if fits((x, y, width, full_h)) {
-            return Some(placement_on(region_monitor, x, y, width / scale, wh));
+            return Some((
+                placement_on(region_monitor, x, y, width / scale, wh),
+                region_monitor.clone(),
+            ));
         }
     }
     // 左侧。
@@ -1920,7 +1933,10 @@ pub fn control_placement(
         let x = rx - gap - width;
         let y = ry.clamp(mrect.1 + gap, mrect.1 + mrect.3 - full_h - gap);
         if fits((x, y, width, full_h)) {
-            return Some(placement_on(region_monitor, x, y, width / scale, wh));
+            return Some((
+                placement_on(region_monitor, x, y, width / scale, wh),
+                region_monitor.clone(),
+            ));
         }
     }
     // 下方:高度受选区下边界限制。
@@ -1930,12 +1946,9 @@ pub fn control_placement(
         let y = ry + rh + gap;
         let x = rx.clamp(mrect.0 + gap, mrect.0 + mrect.2 - width - gap);
         if fits((x, y, width, height)) {
-            return Some(placement_on(
-                region_monitor,
-                x,
-                y,
-                width / scale,
-                height / scale,
+            return Some((
+                placement_on(region_monitor, x, y, width / scale, height / scale),
+                region_monitor.clone(),
             ));
         }
     }
@@ -1946,12 +1959,9 @@ pub fn control_placement(
         let y = ry - gap - height;
         let x = rx.clamp(mrect.0 + gap, mrect.0 + mrect.2 - width - gap);
         if fits((x, y, width, height)) {
-            return Some(placement_on(
-                region_monitor,
-                x,
-                y,
-                width / scale,
-                height / scale,
+            return Some((
+                placement_on(region_monitor, x, y, width / scale, height / scale),
+                region_monitor.clone(),
             ));
         }
     }
@@ -1972,17 +1982,351 @@ pub fn control_placement(
             let y = (ry + rh - dock_h - margin).clamp(min_y, max_y);
             let inner_rect = (x, y, dock_w, dock_h);
             if rect_contains(mrect, inner_rect) {
-                return Some(placement_on(
-                    region_monitor,
-                    x,
-                    y,
-                    dock_w / scale,
-                    dock_h / scale,
+                return Some((
+                    placement_on(region_monitor, x, y, dock_w / scale, dock_h / scale),
+                    region_monitor.clone(),
                 ));
             }
         }
     }
     None
+}
+
+/// 控制窗放置:优先贴选区右侧,右侧放不下改左侧、下侧、上侧;都放不下时
+/// 放到其他显示器;仍放不下则在本显示器上收缩到可用下限以上贴边。
+///
+/// 当 `allow_inside == true`（Windows `WDA_EXCLUDEFROMCAPTURE` / macOS
+/// `NSWindowSharingType::None` 防捕获保护平台）且选区外部无任何合法空间时，
+/// 允许退回选区内部右下角安全停靠（控制窗自身已被平台排除出抓取，不污染拼接图）；
+/// 当 `allow_inside == false`（无防捕获保证的平台）时仍严格要求与选区不相交，
+/// 放不下返回 `None`。
+pub fn control_placement(
+    monitors: &[MonitorGeom],
+    region_monitor: &MonitorGeom,
+    region: &RegionSelection,
+    window: (f64, f64),
+    allow_inside: bool,
+) -> Option<ControlPlacement> {
+    control_placement_with_monitor(monitors, region_monitor, region, window, allow_inside)
+        .map(|(placement, _)| placement)
+}
+
+/// 计算控制窗初始安全放置并构建布局上下文，供后续动态增高/收起安全重定位复用。
+pub fn control_layout_context(
+    monitors: &[MonitorGeom],
+    region_monitor: &MonitorGeom,
+    region: &RegionSelection,
+    window: (f64, f64),
+    allow_inside: bool,
+) -> Option<ControlLayoutContext> {
+    let (initial, control_monitor) =
+        control_placement_with_monitor(monitors, region_monitor, region, window, allow_inside)?;
+    Some(ControlLayoutContext {
+        monitors: monitors.to_vec(),
+        region_monitor: region_monitor.clone(),
+        region: *region,
+        allow_inside,
+        initial,
+        control_monitor,
+    })
+}
+
+fn monitor_for_physical_point<'a>(
+    monitors: &'a [MonitorGeom],
+    fallback: &'a MonitorGeom,
+    point: (f64, f64),
+) -> &'a MonitorGeom {
+    monitors
+        .iter()
+        .find(|m| {
+            let r = monitor_rect(m);
+            point.0 >= r.0 && point.0 < r.0 + r.2 && point.1 >= r.1 && point.1 < r.1 + r.3
+        })
+        .unwrap_or(fallback)
+}
+
+fn clamp_cross_span(
+    min_edge: f64,
+    span: f64,
+    gap: f64,
+    base_start: f64,
+    base_len: f64,
+    desired_len: f64,
+) -> (f64, f64) {
+    let span = span.max(1.0);
+    let avail = if span >= 2.0 * gap + base_len.min(desired_len) {
+        (span - 2.0 * gap).max(1.0)
+    } else {
+        span
+    };
+    let len = desired_len.min(avail).min(span).max(1.0);
+    let pad = gap.min((span - len).max(0.0) / 2.0);
+    let lo = if base_start < min_edge + pad {
+        base_start.max(min_edge)
+    } else {
+        min_edge + pad
+    };
+    let hi = (min_edge + span - len - pad)
+        .min(min_edge + span - len)
+        .max(lo);
+    (base_start.clamp(lo, hi), len)
+}
+
+/// R8: 按目标逻辑宽高 `(desired_width, desired_height)` 为长截图控制窗计算安全外框
+/// （物理原点 + 逻辑宽高）：
+/// - `allow_inside == true`（Win/macOS 防捕获平台）：钳制目标宽高在所在显示器可用空间内
+///   （扣除上下/左右 `CONTROL_GAP`），确保 `y >= monitor_top + gap` 且底边严格
+///   `<= monitor_bottom - gap`；底边不足时自动向上平移 `y`，保障 232→308→396 底部操作栏始终可见；
+/// - `allow_inside == false`（Linux 等非防捕获平台）：严格满足显示器边界内且与 `region_rect`
+///   零相交；优先在当前不相交侧保持锚点并按安全空间钳制（上方向上延展、左侧向左延展、
+///   右侧/下方严格不越界），若当前侧放不下完整期望尺寸且未手动拖动，则尝试按目标尺寸重算
+///   `control_placement(..., false)` 寻找可容纳完整尺寸的新安全位置，否则保持当前安全不相交空间。
+pub fn resize_control_placement(
+    ctx: &ControlLayoutContext,
+    desired_width: f64,
+    desired_height: f64,
+    manual_physical_origin: Option<(f64, f64)>,
+) -> ControlPlacement {
+    let desired_w = if desired_width.is_finite() && desired_width > 0.0 {
+        desired_width
+    } else {
+        ctx.initial.width.max(1.0)
+    };
+    let desired_h = if desired_height.is_finite() && desired_height > 0.0 {
+        desired_height
+    } else {
+        ctx.initial.height.max(1.0)
+    };
+    let region_rect: PhysicalRect = (
+        ctx.region_monitor.physical_x as f64 + ctx.region.x as f64,
+        ctx.region_monitor.physical_y as f64 + ctx.region.y as f64,
+        ctx.region.width as f64,
+        ctx.region.height as f64,
+    );
+
+    if ctx.allow_inside {
+        let monitor = manual_physical_origin
+            .map(|pt| monitor_for_physical_point(&ctx.monitors, &ctx.control_monitor, pt))
+            .unwrap_or(&ctx.control_monitor);
+        let scale = monitor_scale(monitor);
+        let mrect = monitor_rect(monitor);
+        let gap = CONTROL_GAP * scale;
+        let avail_w = (mrect.2 - 2.0 * gap).max(1.0).min(mrect.2.max(1.0));
+        let avail_h = (mrect.3 - 2.0 * gap).max(1.0).min(mrect.3.max(1.0));
+        let target_w = (desired_w * scale).min(avail_w);
+        let target_h = (desired_h * scale).min(avail_h);
+        let pad_x = gap.min((mrect.2 - target_w).max(0.0) / 2.0);
+        let pad_y = gap.min((mrect.3 - target_h).max(0.0) / 2.0);
+        let min_x = mrect.0 + pad_x;
+        let max_x = (mrect.0 + mrect.2 - target_w - pad_x).max(min_x);
+        let min_y = mrect.1 + pad_y;
+        let max_y = (mrect.1 + mrect.3 - target_h - pad_y).max(min_y);
+
+        let (x, y) = if let Some((mx, my)) = manual_physical_origin {
+            (mx.clamp(min_x, max_x), my.clamp(min_y, max_y))
+        } else {
+            let init_scale = monitor_scale(&ctx.control_monitor);
+            let init_bottom = ctx.initial.physical_y + ctx.initial.height * init_scale;
+            let placed_above_region = monitor_rect(monitor) == monitor_rect(&ctx.region_monitor)
+                && init_bottom <= region_rect.1 + 0.5;
+            let desired_y = if placed_above_region {
+                init_bottom - target_h
+            } else {
+                ctx.initial.physical_y
+            };
+            (
+                ctx.initial.physical_x.clamp(min_x, max_x),
+                desired_y.clamp(min_y, max_y),
+            )
+        };
+        return placement_on(monitor, x, y, target_w / scale, target_h / scale);
+    }
+
+    // 非防捕获平台（allow_inside == false）：绝不得与 region_rect 相交或越出显示器。
+    let (base_monitor, base_rect) = if let Some((mx, my)) = manual_physical_origin {
+        let mon = monitor_for_physical_point(&ctx.monitors, &ctx.control_monitor, (mx, my));
+        let s = monitor_scale(mon);
+        let probe = (mx, my, ctx.initial.width * s, ctx.initial.height * s);
+        if !rects_intersect(probe, region_rect) {
+            (mon, probe)
+        } else {
+            let s0 = monitor_scale(&ctx.control_monitor);
+            (
+                &ctx.control_monitor,
+                (
+                    ctx.initial.physical_x,
+                    ctx.initial.physical_y,
+                    ctx.initial.width * s0,
+                    ctx.initial.height * s0,
+                ),
+            )
+        }
+    } else {
+        let s0 = monitor_scale(&ctx.control_monitor);
+        (
+            &ctx.control_monitor,
+            (
+                ctx.initial.physical_x,
+                ctx.initial.physical_y,
+                ctx.initial.width * s0,
+                ctx.initial.height * s0,
+            ),
+        )
+    };
+
+    let scale = monitor_scale(base_monitor);
+    let mrect = monitor_rect(base_monitor);
+    let gap = CONTROL_GAP * scale;
+    let des_w = desired_w * scale;
+    let des_h = desired_h * scale;
+    let (rx, ry, rw, rh) = region_rect;
+
+    let in_place: Option<PhysicalRect> = if !rects_intersect(mrect, region_rect) {
+        let (x, w) = clamp_cross_span(mrect.0, mrect.2, gap, base_rect.0, base_rect.2, des_w);
+        let (y, h) = clamp_cross_span(mrect.1, mrect.3, gap, base_rect.1, base_rect.3, des_h);
+        Some((x, y, w, h))
+    } else if base_rect.0 >= rx + rw {
+        // 位于选区右侧：绝不向左越过 rx + rw (+ gap)，绝不超出显示器右缘。
+        let min_safe_left = rx + rw + gap;
+        let safe_left = if base_rect.0 >= min_safe_left {
+            min_safe_left
+        } else {
+            base_rect.0
+        };
+        let avail_w = (mrect.0 + mrect.2 - safe_left).max(0.0);
+        if avail_w >= 1.0 {
+            let w = des_w.min(avail_w);
+            let max_x = (mrect.0 + mrect.2 - w).max(safe_left);
+            let x = base_rect.0.clamp(safe_left, max_x);
+            let (y, h) = clamp_cross_span(mrect.1, mrect.3, gap, base_rect.1, base_rect.3, des_h);
+            Some((x, y, w, h))
+        } else {
+            None
+        }
+    } else if base_rect.0 + base_rect.2 <= rx {
+        // 位于选区左侧：锚定右侧边界向左延展，绝不向右越过 rx (- gap)。
+        let max_safe_right = rx - gap;
+        let base_right = base_rect.0 + base_rect.2;
+        let safe_right = if base_right <= max_safe_right {
+            max_safe_right
+        } else {
+            base_right
+        };
+        let avail_w = (safe_right - mrect.0).max(0.0);
+        if avail_w >= 1.0 {
+            let w = des_w.min(avail_w);
+            let anchor_right = base_right.min(safe_right);
+            let max_x = (safe_right - w).max(mrect.0);
+            let x = (anchor_right - w).clamp(mrect.0, max_x);
+            let (y, h) = clamp_cross_span(mrect.1, mrect.3, gap, base_rect.1, base_rect.3, des_h);
+            Some((x, y, w, h))
+        } else {
+            None
+        }
+    } else if base_rect.1 + base_rect.3 <= ry {
+        // 位于选区上方：锚定底边向上延展，绝不向下侵入选区。
+        let max_safe_bottom = ry - gap;
+        let base_bottom = base_rect.1 + base_rect.3;
+        let safe_bottom = if base_bottom <= max_safe_bottom {
+            max_safe_bottom
+        } else {
+            base_bottom
+        };
+        let avail_h = (safe_bottom - mrect.1).max(0.0);
+        if avail_h >= 1.0 {
+            let h = des_h.min(avail_h);
+            let anchor_bottom = base_bottom.min(safe_bottom);
+            let max_y = (safe_bottom - h).max(mrect.1);
+            let y = (anchor_bottom - h).clamp(mrect.1, max_y);
+            let (x, w) = clamp_cross_span(mrect.0, mrect.2, gap, base_rect.0, base_rect.2, des_w);
+            Some((x, y, w, h))
+        } else {
+            None
+        }
+    } else if base_rect.1 >= ry + rh {
+        // 位于选区下方：绝不向上侵入选区，绝不超出显示器底边。
+        let min_safe_top = ry + rh + gap;
+        let safe_top = if base_rect.1 >= min_safe_top {
+            min_safe_top
+        } else {
+            base_rect.1
+        };
+        let avail_h = (mrect.1 + mrect.3 - safe_top).max(0.0);
+        if avail_h >= 1.0 {
+            let h = des_h.min(avail_h);
+            let max_y = (mrect.1 + mrect.3 - h).max(safe_top);
+            let y = base_rect.1.clamp(safe_top, max_y);
+            let (x, w) = clamp_cross_span(mrect.0, mrect.2, gap, base_rect.0, base_rect.2, des_w);
+            Some((x, y, w, h))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let valid_in_place = in_place
+        .filter(|&r| rect_contains(mrect, r) && !rects_intersect(r, region_rect))
+        .map(|r| placement_on(base_monitor, r.0, r.1, r.2 / scale, r.3 / scale));
+
+    if let Some(candidate) = valid_in_place {
+        let fits_full = candidate.width + 0.5 >= desired_w && candidate.height + 0.5 >= desired_h;
+        if fits_full || manual_physical_origin.is_some() {
+            return candidate;
+        }
+        // 当前安全侧无法容纳完整期望尺寸时，仅当存在另一侧或其他显示器可完整容纳
+        // (desired_w, desired_h) 且零相交时才迁移；否则保留当前锚点与安全钳制尺寸。
+        if let Some((recomputed, _)) = control_placement_with_monitor(
+            &ctx.monitors,
+            &ctx.region_monitor,
+            &ctx.region,
+            (desired_w, desired_h),
+            false,
+        ) {
+            if recomputed.width + 0.5 >= desired_w && recomputed.height + 0.5 >= desired_h {
+                return recomputed;
+            }
+        }
+        return candidate;
+    }
+
+    control_placement(
+        &ctx.monitors,
+        &ctx.region_monitor,
+        &ctx.region,
+        (desired_w, desired_h),
+        false,
+    )
+    .unwrap_or(ctx.initial)
+}
+
+fn set_control_layout(layout: Option<ControlLayoutContext>) {
+    *LAST_CONTROL_LAYOUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = layout;
+}
+
+/// 读取当前活跃长截图控制窗的布局上下文。
+pub fn control_layout() -> Option<ControlLayoutContext> {
+    LAST_CONTROL_LAYOUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// 按当前活跃长截图控制窗布局上下文计算目标逻辑尺寸下的安全外框。
+pub fn current_control_placement_for_size(
+    desired_width: f64,
+    desired_height: f64,
+    manual_physical_origin: Option<(f64, f64)>,
+) -> Option<ControlPlacement> {
+    let ctx = control_layout()?;
+    Some(resize_control_placement(
+        &ctx,
+        desired_width,
+        desired_height,
+        manual_physical_origin,
+    ))
 }
 
 /// 只读:滚动会话是否已经开始。不改滚动、拼接或贴图状态。
@@ -2283,7 +2627,7 @@ fn open_control_window(
     monitor: &MonitorGeom,
     region: &RegionSelection,
 ) -> Result<(), CaptureError> {
-    let placement = control_placement(
+    let layout = control_layout_context(
         monitors,
         monitor,
         region,
@@ -2291,7 +2635,8 @@ fn open_control_window(
         host.control_window_protected(),
     )
     .ok_or_else(|| CaptureError::unavailable("error.capture.scroll_no_space"))?;
-    host.open_scroll_control(&placement)
+    set_control_layout(Some(layout.clone()));
+    host.open_scroll_control(&layout.initial)
 }
 
 /// 点击控制窗会把本进程变成前台。macOS 上滚轮跟着前台走,所以把焦点还回去。
@@ -2308,6 +2653,7 @@ fn dismiss_control_window_now() {
         host.dismiss_scroll_control();
     }
     clear_status();
+    set_control_layout(None);
     #[cfg(target_os = "macos")]
     {
         crate::native_overlay::disarm_scroll_focus_restore();
@@ -3317,5 +3663,260 @@ mod tests {
             "horizontal tail preview should show rightmost green tail, got {:?}",
             &h_thumb.rgba[hmid..hmid + 4]
         );
+    }
+
+    #[test]
+    fn scroll_control_dynamic_resize_clamps_fullscreen_dock_and_keeps_disjoint_safe() {
+        let primary = MonitorGeom {
+            id: "m1".into(),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            physical_x: 0,
+            physical_y: 0,
+            physical_width: 1920,
+            physical_height: 1080,
+            scale: 1.0,
+        };
+        let retina = MonitorGeom {
+            id: "m-retina".into(),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 1440,
+            logical_height: 900,
+            physical_x: 0,
+            physical_y: 0,
+            physical_width: 2880,
+            physical_height: 1800,
+            scale: 2.0,
+        };
+
+        // (a) R8: Win/macOS 防捕获平台全屏右下角停靠，232 → 308 → 396 向上平移且底边严格 <= monitor_bottom - gap。
+        let full = RegionSelection {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let ctx_full = control_layout_context(
+            std::slice::from_ref(&primary),
+            &primary,
+            &full,
+            (CONTROL_WIDTH, CONTROL_HEIGHT),
+            true,
+        )
+        .expect("fullscreen protected dock layout");
+        let p232 = resize_control_placement(&ctx_full, CONTROL_WIDTH, 232.0, None);
+        let p308 = resize_control_placement(&ctx_full, CONTROL_WIDTH, 308.0, None);
+        let p396 = resize_control_placement(&ctx_full, CONTROL_WIDTH, 396.0, None);
+        let gap = CONTROL_GAP * primary.scale;
+        let mon_top = primary.physical_y as f64;
+        let mon_bottom = (primary.physical_y + primary.physical_height as i32) as f64;
+        assert!(p308.physical_y < p232.physical_y, "308 must shift upward from 232");
+        assert!(p396.physical_y < p308.physical_y, "396 must shift upward from 308");
+        for (label, p, expected_h) in [("232", p232, 232.0), ("308", p308, 308.0), ("396", p396, 396.0)] {
+            assert_eq!(p.width, CONTROL_WIDTH, "{label} width");
+            assert_eq!(p.height, expected_h, "{label} height");
+            assert!(p.physical_y >= mon_top + gap, "{label} top inside monitor + gap");
+            assert!(
+                p.physical_y + p.height * primary.scale <= mon_bottom - gap + 1e-6,
+                "{label} bottom must stay <= monitor_bottom - gap, got {}",
+                p.physical_y + p.height * primary.scale
+            );
+            assert!(rect_contains(
+                monitor_rect(&primary),
+                (p.physical_x, p.physical_y, p.width, p.height)
+            ));
+        }
+
+        // Retina 2x 全屏右下角停靠同样满足物理像素边界与 gap 约束。
+        let full_retina = RegionSelection {
+            x: 0,
+            y: 0,
+            width: 2880,
+            height: 1800,
+        };
+        let ctx_retina = control_layout_context(
+            std::slice::from_ref(&retina),
+            &retina,
+            &full_retina,
+            (CONTROL_WIDTH, CONTROL_HEIGHT),
+            true,
+        )
+        .expect("retina fullscreen dock");
+        let r396 = resize_control_placement(&ctx_retina, CONTROL_WIDTH, 396.0, None);
+        let rgap = CONTROL_GAP * retina.scale;
+        assert!(r396.physical_y >= rgap);
+        assert!(r396.physical_y + r396.height * retina.scale <= 1800.0 - rgap + 1e-6);
+
+        // 矮屏（360px）防捕获模式下目标高度 396 被安全钳制在可用高度内。
+        let short_mon = MonitorGeom {
+            id: "short".into(),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 800,
+            logical_height: 360,
+            physical_x: 0,
+            physical_y: 0,
+            physical_width: 800,
+            physical_height: 360,
+            scale: 1.0,
+        };
+        let short_full = RegionSelection {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 360,
+        };
+        let ctx_short = control_layout_context(
+            std::slice::from_ref(&short_mon),
+            &short_mon,
+            &short_full,
+            (CONTROL_WIDTH, CONTROL_HEIGHT),
+            true,
+        )
+        .expect("short monitor dock");
+        let s396 = resize_control_placement(&ctx_short, CONTROL_WIDTH, 396.0, None);
+        assert!(s396.height <= 340.0 + 1e-6);
+        assert!(s396.physical_y >= CONTROL_GAP);
+        assert!(s396.physical_y + s396.height <= 360.0 - CONTROL_GAP + 1e-6);
+
+        // (b-1) 非防捕获平台（allow_inside=false）置于选区上方（宽裕空间与紧缩空间）：
+        // 增高至 308/396 必须向上延展或钳制，绝不向下侵入选区或越出屏幕顶边。
+        let region_below_roomy = RegionSelection {
+            x: 0,
+            y: 420,
+            width: 1920,
+            height: 660,
+        };
+        let ctx_above_roomy = control_layout_context(
+            std::slice::from_ref(&primary),
+            &primary,
+            &region_below_roomy,
+            (CONTROL_WIDTH, CONTROL_HEIGHT),
+            false,
+        )
+        .expect("placed above region");
+        assert!(ctx_above_roomy.initial.physical_y + ctx_above_roomy.initial.height <= 420.0);
+        let region_roomy_rect = (0.0, 420.0, 1920.0, 660.0);
+        for target_h in [308.0, 396.0] {
+            let resized = resize_control_placement(&ctx_above_roomy, CONTROL_WIDTH, target_h, None);
+            let rect = (resized.physical_x, resized.physical_y, resized.width, resized.height);
+            assert_eq!(resized.height, target_h);
+            assert!(rect_contains(monitor_rect(&primary), rect));
+            assert!(
+                !rects_intersect(rect, region_roomy_rect),
+                "expanded control above region must never intersect region: {rect:?}"
+            );
+            assert!(resized.physical_y + resized.height <= 420.0 - CONTROL_GAP + 1e-6);
+        }
+
+        let region_below_tight = RegionSelection {
+            x: 0,
+            y: 260,
+            width: 1920,
+            height: 820,
+        };
+        let ctx_above_tight = control_layout_context(
+            std::slice::from_ref(&primary),
+            &primary,
+            &region_below_tight,
+            (CONTROL_WIDTH, CONTROL_HEIGHT),
+            false,
+        )
+        .expect("placed above tight region");
+        let region_tight_rect = (0.0, 260.0, 1920.0, 820.0);
+        for target_h in [308.0, 396.0] {
+            let resized = resize_control_placement(&ctx_above_tight, CONTROL_WIDTH, target_h, None);
+            let rect = (resized.physical_x, resized.physical_y, resized.width, resized.height);
+            assert!(rect_contains(monitor_rect(&primary), rect));
+            assert!(
+                !rects_intersect(rect, region_tight_rect),
+                "tight above region must clamp instead of intruding into region: {rect:?}"
+            );
+            assert!(resized.physical_y + resized.height <= 260.0 - CONTROL_GAP + 1e-6);
+        }
+
+        // (b-2) 非防捕获平台（allow_inside=false）置于选区右侧窄缝（width < 320）：
+        // 扩高至 308/396 时不得强行扩宽到 320，也不得与选区相交或越出屏底。
+        let region_narrow_right = RegionSelection {
+            x: 0,
+            y: 0,
+            width: 1650,
+            height: 1080,
+        };
+        let ctx_narrow_right = control_layout_context(
+            std::slice::from_ref(&primary),
+            &primary,
+            &region_narrow_right,
+            (CONTROL_WIDTH, CONTROL_HEIGHT),
+            false,
+        )
+        .expect("placed in narrow right gap");
+        assert!(
+            ctx_narrow_right.initial.width < CONTROL_WIDTH,
+            "narrow right gap initial width should be < 320, got {}",
+            ctx_narrow_right.initial.width
+        );
+        let region_narrow_rect = (0.0, 0.0, 1650.0, 1080.0);
+        for target_h in [308.0, 396.0] {
+            let resized =
+                resize_control_placement(&ctx_narrow_right, CONTROL_WIDTH, target_h, None);
+            let rect = (resized.physical_x, resized.physical_y, resized.width, resized.height);
+            assert!(
+                resized.width <= 260.0 + 1e-6,
+                "narrow right gap must not expand width to 320, got {}",
+                resized.width
+            );
+            assert_eq!(resized.height, target_h);
+            assert!(rect_contains(monitor_rect(&primary), rect));
+            assert!(
+                !rects_intersect(rect, region_narrow_rect),
+                "narrow right gap resize must never intersect region: {rect:?}"
+            );
+            assert!(resized.physical_x >= 1650.0 + CONTROL_GAP - 1e-6);
+
+            // 若用户将右侧窄缝控制窗拖至贴近屏底，扩高时同样向上平移保底且绝不扩宽侵入选区。
+            let dragged = resize_control_placement(
+                &ctx_narrow_right,
+                CONTROL_WIDTH,
+                target_h,
+                Some((1660.0, 840.0)),
+            );
+            let drect = (dragged.physical_x, dragged.physical_y, dragged.width, dragged.height);
+            assert!(dragged.width <= 260.0 + 1e-6);
+            assert!(rect_contains(monitor_rect(&primary), drect));
+            assert!(!rects_intersect(drect, region_narrow_rect));
+            assert!(dragged.physical_y + dragged.height <= 1080.0 - CONTROL_GAP + 1e-6);
+        }
+
+        // (b-3) 非防捕获平台置于选区左侧窄缝（width < 320）：绝不向右扩宽侵入选区。
+        let region_narrow_left = RegionSelection {
+            x: 270,
+            y: 0,
+            width: 1650,
+            height: 1080,
+        };
+        let ctx_narrow_left = control_layout_context(
+            std::slice::from_ref(&primary),
+            &primary,
+            &region_narrow_left,
+            (CONTROL_WIDTH, CONTROL_HEIGHT),
+            false,
+        )
+        .expect("placed in narrow left gap");
+        let region_left_rect = (270.0, 0.0, 1650.0, 1080.0);
+        let resized_left = resize_control_placement(&ctx_narrow_left, CONTROL_WIDTH, 396.0, None);
+        let lrect = (
+            resized_left.physical_x,
+            resized_left.physical_y,
+            resized_left.width,
+            resized_left.height,
+        );
+        assert!(resized_left.width <= 260.0 + 1e-6);
+        assert!(rect_contains(monitor_rect(&primary), lrect));
+        assert!(!rects_intersect(lrect, region_left_rect));
+        assert!(resized_left.physical_x + resized_left.width <= 270.0 - CONTROL_GAP + 1e-6);
     }
 }
