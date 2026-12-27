@@ -647,30 +647,63 @@ pub struct PanelMatch {
     pub fragment: String,
 }
 
-/// 字面搜索(ASCII 大小写不敏感)。空查询无命中;命中不跨字符边界。
+/// 字面搜索（全 Unicode 大小写不敏感）。空查询无命中；返回原字符串中严格对齐 UTF-8 字符边界的字节区间。
 pub fn find_keyword_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
     let query = query.trim();
     if query.is_empty() || text.is_empty() {
         return Vec::new();
     }
-    let query_len = query.len();
-    let mut matches = Vec::new();
-    let mut index = 0;
-    while index < text.len() {
-        let Some(ch) = text[index..].chars().next() else {
-            break;
-        };
-        if index + query_len <= text.len()
-            && text.is_char_boundary(index + query_len)
-            && text[index..index + query_len].eq_ignore_ascii_case(query)
-        {
-            matches.push((index, index + query_len));
-            index += query_len;
-            continue;
+    let query_folded: Vec<char> = query.chars().flat_map(fold_char).collect();
+    if query_folded.is_empty() {
+        return Vec::new();
+    }
+
+    struct FoldedSlot {
+        ch: char,
+        byte_start: usize,
+        byte_end: usize,
+        is_start: bool,
+        is_end: bool,
+    }
+
+    let mut slots = Vec::with_capacity(text.len());
+    for (byte_start, ch) in text.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        let mut iter = fold_char(ch).peekable();
+        let mut first = true;
+        while let Some(folded) = iter.next() {
+            let last = iter.peek().is_none();
+            slots.push(FoldedSlot {
+                ch: folded,
+                byte_start,
+                byte_end,
+                is_start: first,
+                is_end: last,
+            });
+            first = false;
         }
-        index += ch.len_utf8();
+    }
+
+    let qlen = query_folded.len();
+    let mut matches = Vec::new();
+    let mut i = 0;
+    while i + qlen <= slots.len() {
+        if slots[i].is_start
+            && slots[i + qlen - 1].is_end
+            && (0..qlen).all(|k| slots[i + k].ch == query_folded[k])
+        {
+            matches.push((slots[i].byte_start, slots[i + qlen - 1].byte_end));
+            i += qlen;
+        } else {
+            i += 1;
+        }
     }
     matches
+}
+
+fn fold_char(ch: char) -> impl Iterator<Item = char> {
+    let normalized = if ch == 'ς' { 'σ' } else { ch };
+    normalized.to_lowercase()
 }
 
 /// 命中所在的整行,不含换行符。不把同一行拆成两段。
@@ -770,5 +803,55 @@ mod tests {
         );
         assert_eq!((flipped_v.spans[0].x, flipped_v.spans[0].y), (10.0, 28.0));
         assert_eq!((flipped_v.spans[0].width, flipped_v.spans[0].height), (30.0, 12.0));
+    }
+
+    #[test]
+    fn find_keyword_matches_supports_unicode_case_folding_and_utf8_boundaries() {
+        let text = "Café ÜBER Привет ΟΔΟΣ 中文测试 İSTANBUL Straße STRAẞE";
+
+        let assert_slices = |query: &str, expected: &[&str]| {
+            let ranges = find_keyword_matches(text, query);
+            let slices: Vec<&str> = ranges
+                .iter()
+                .map(|&(s, e)| {
+                    assert!(text.is_char_boundary(s), "start {s} not char boundary");
+                    assert!(text.is_char_boundary(e), "end {e} not char boundary");
+                    &text[s..e]
+                })
+                .collect();
+            assert_eq!(slices, expected, "query={query:?}");
+        };
+
+        // Accented Latin
+        assert_slices("café", &["Café"]);
+        assert_slices("CAFÉ", &["Café"]);
+        assert_slices("über", &["ÜBER"]);
+        // Cyrillic
+        assert_slices("привет", &["Привет"]);
+        assert_slices("ПРИВЕТ", &["Привет"]);
+        // Greek (including final sigma equivalence)
+        assert_slices("οδος", &["ΟΔΟΣ"]);
+        assert_slices("οδός", &[]);
+        // CJK
+        assert_slices("中文测试", &["中文测试"]);
+        // Turkish dotted İ (1 char / 2 UTF-8 bytes -> 2 folded chars / 3 UTF-8 bytes)
+        assert_slices("i\u{0307}stanbul", &["İSTANBUL"]);
+        assert_slices("istanbul", &[]);
+        assert_slices("İ", &["İ"]);
+        // German capital sharp S (ẞ 3 bytes <-> ß 2 bytes)
+        assert_slices("straße", &["Straße", "STRAẞE"]);
+        assert_slices("straẞe", &["Straße", "STRAẞE"]);
+
+        // Panel matches character indices stay accurate across multi-byte scripts
+        let panel = panel_matches("中文\nCafé ÜBER", "über");
+        assert_eq!(panel.len(), 1);
+        assert_eq!(panel[0].fragment, "Café ÜBER");
+        let full = "中文\nCafé ÜBER";
+        let matched: String = full
+            .chars()
+            .skip(panel[0].start)
+            .take(panel[0].end - panel[0].start)
+            .collect();
+        assert_eq!(matched, "ÜBER");
     }
 }

@@ -9,6 +9,9 @@ publish = false
 [lib]
 doctest = false
 
+[build-dependencies]
+cc = "1"
+
 [dependencies]
 cropmark-core = { version = "0.6.3", path = "../cropmark-core" }
 cropmark-imaging = { version = "0.6.3", path = "../cropmark-imaging" }
@@ -17,6 +20,9 @@ log = "0.4"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["ndarray", "std", "tracing", "download-binaries"] }
 paddle-ocr-rs = { version = "0.6.1", default-features = false, features = ["download-binaries"] }
 serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["directml"] }
 
 [dev-dependencies]
 serde_json = "1"

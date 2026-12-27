@@ -2,6 +2,7 @@ mod engine;
 pub mod hit;
 pub mod models;
 pub mod redact;
+pub mod vision;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +14,10 @@ use serde::Serialize;
 use cropmark_core::buffer::Frame;
 use cropmark_core::i18n;
 
-pub use engine::{crate_model_dir, models_present, resolve_model_dir, OcrStage};
+pub use engine::{
+    crate_model_dir, models_present, resolve_model_dir, OcrActiveBackend, OcrBackendPreference,
+    OcrStage,
+};
 use engine::Engine;
 use hit::{
     all_indices, hit_point, hit_rect, join_spans, panel_matches, panel_text_for, PanelMatch, Rect,
@@ -104,7 +108,15 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Default)]
 struct OcrEngineSlot {
     engine: Option<Arc<Mutex<Engine>>>,
+    loaded_preference: Option<OcrBackendPreference>,
     last_used: Option<Instant>,
+}
+
+#[derive(Default)]
+struct OcrBackendState {
+    preference: OcrBackendPreference,
+    active: Option<OcrActiveBackend>,
+    directml_failed: bool,
 }
 
 #[derive(Default)]
@@ -115,9 +127,78 @@ pub struct OcrRuntime {
     engine: Mutex<OcrEngineSlot>,
     /// 最近一次识别结果与写入代数。
     last: Mutex<OcrLast>,
+    /// 离线识别后端偏好与当前生效状态（R5）。
+    backend: Mutex<OcrBackendState>,
+    #[cfg(all(test, target_os = "macos"))]
+    force_vision_error: AtomicBool,
+}
+
+fn expected_auto_backend(directml_failed: bool) -> OcrActiveBackend {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = directml_failed;
+        if vision::is_available() {
+            OcrActiveBackend::AppleVision
+        } else {
+            OcrActiveBackend::CpuOnnx
+        }
+    }
+    #[cfg(windows)]
+    {
+        if directml_failed {
+            OcrActiveBackend::CpuOnnx
+        } else {
+            OcrActiveBackend::DirectMl
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = directml_failed;
+        OcrActiveBackend::CpuOnnx
+    }
 }
 
 impl OcrRuntime {
+    /// 读取用户偏好的离线 OCR 后端策略（默认 `OcrBackendPreference::Auto`）。
+    pub fn backend_preference(&self) -> OcrBackendPreference {
+        lock(&self.backend).preference
+    }
+
+    /// 切换离线 OCR 后端偏好；若当前已加载的 ONNX 引擎空闲且与新偏好不一致则释放以便下次重载。
+    pub fn set_backend_preference(&self, preference: OcrBackendPreference) {
+        {
+            let mut state = lock(&self.backend);
+            if state.preference == preference {
+                return;
+            }
+            state.preference = preference;
+            state.active = None;
+            state.directml_failed = false;
+        }
+        let mut slot = lock(&self.engine);
+        let should_drop = slot.loaded_preference != Some(preference)
+            && slot
+                .engine
+                .as_ref()
+                .is_some_and(|engine| Arc::strong_count(engine) == 1);
+        if should_drop {
+            slot.engine = None;
+            slot.loaded_preference = None;
+            slot.last_used = None;
+        }
+    }
+
+    /// 查询当前实际生效（或预期默认生效）的离线 OCR 后端枚举。
+    pub fn active_backend(&self) -> OcrActiveBackend {
+        let state = lock(&self.backend);
+        if state.preference == OcrBackendPreference::CpuOnnx {
+            return OcrActiveBackend::CpuOnnx;
+        }
+        state
+            .active
+            .unwrap_or_else(|| expected_auto_backend(state.directml_failed))
+    }
+
     /// 清空最近一次识别结果（预览会话关闭时调用），并推进代数防止旧识别回写。
     pub fn clear_last(&self) {
         let mut last = lock(&self.last);
@@ -140,6 +221,7 @@ impl OcrRuntime {
             return false;
         }
         slot.engine = None;
+        slot.loaded_preference = None;
         slot.last_used = None;
         log::info!("ocr engine unloaded");
         true
@@ -165,6 +247,7 @@ impl OcrRuntime {
             return false;
         }
         slot.engine = None;
+        slot.loaded_preference = None;
         slot.last_used = None;
         log::info!("ocr engine unloaded after idle");
         true
@@ -196,8 +279,6 @@ pub fn prepared_clipboard_text(text: &str, empty: OcrError) -> Result<&str, OcrE
         Ok(text)
     }
 }
-
-
 
 /// 识别整帧并写回最近结果。阶段回调由宿主转发到自己的窗口/事件;
 /// 模型目录由宿主解析后传入,核心不再查询平台路径。
@@ -265,14 +346,88 @@ fn recognize_inner_ex(
     } else {
         0
     };
+
+    let (preference, directml_failed) = {
+        let state = lock(&runtime.backend);
+        (state.preference, state.directml_failed)
+    };
+
+    // R5: macOS 自动模式优先调用本地 Apple Vision（100% 离线，无需加载 ONNX 模型）；
+    // 若系统不可用或 Vision 报错则静默回退至随包 CPU ONNX。
+    #[cfg(target_os = "macos")]
+    if preference == OcrBackendPreference::Auto && vision::is_available() {
+        #[cfg(test)]
+        let vision_result = if runtime.force_vision_error.load(Ordering::Acquire) {
+            Err(OcrError::Failed)
+        } else {
+            vision::recognize_frame(frame, on_stage, cancel)
+        };
+        #[cfg(not(test))]
+        let vision_result = vision::recognize_frame(frame, on_stage, cancel);
+        match vision_result {
+            Ok(doc) => {
+                if is_cancelled() {
+                    return Err(OcrError::Cancelled);
+                }
+                lock(&runtime.backend).active = Some(OcrActiveBackend::AppleVision);
+                log::info!(
+                    "ocr recognized backend=apple_vision spans={} chars={} size={}x{} detached={}",
+                    doc.spans.len(),
+                    doc.full_text.chars().count(),
+                    frame.width,
+                    frame.height,
+                    !write_last
+                );
+                if write_last {
+                    store_recognized(runtime, revision, Some(doc.clone()));
+                }
+                return Ok(doc);
+            }
+            Err(OcrError::NoText) => {
+                lock(&runtime.backend).active = Some(OcrActiveBackend::AppleVision);
+                if write_last {
+                    store_recognized(runtime, revision, None);
+                }
+                return Err(OcrError::NoText);
+            }
+            Err(OcrError::Cancelled) => {
+                log::info!("ocr cancelled (apple_vision)");
+                return Err(OcrError::Cancelled);
+            }
+            Err(_) => {
+                log::warn!("apple vision ocr failed, falling back to bundled cpu onnx");
+            }
+        }
+    }
+
+    let onnx_pref = if preference == OcrBackendPreference::CpuOnnx
+        || directml_failed
+        || cfg!(target_os = "macos")
+    {
+        OcrBackendPreference::CpuOnnx
+    } else {
+        preference
+    };
+
     // 引擎槽锁只护住加载本身;随后释放,推理在内层引擎锁上进行。
-    let engine = {
+    let (engine, loaded_backend) = {
         let mut slot = lock(&runtime.engine);
-        if slot.engine.is_none() {
-            match Engine::load(model_dir) {
+        let needs_load = slot.engine.is_none() || slot.loaded_preference != Some(onnx_pref);
+        if needs_load {
+            match Engine::load_with_preference(model_dir, onnx_pref) {
                 Ok(engine) => {
-                    log::info!("ocr loaded");
+                    let active = engine.active_backend();
+                    log::info!("ocr loaded backend={active:?}");
                     slot.engine = Some(Arc::new(Mutex::new(engine)));
+                    slot.loaded_preference = Some(onnx_pref);
+                    let mut state = lock(&runtime.backend);
+                    state.active = Some(active);
+                    if cfg!(windows)
+                        && onnx_pref == OcrBackendPreference::Auto
+                        && active == OcrActiveBackend::CpuOnnx
+                    {
+                        state.directml_failed = true;
+                    }
                 }
                 Err(error) => {
                     log::warn!("ocr load failed kind={}", error.key());
@@ -284,19 +439,49 @@ fn recognize_inner_ex(
             }
         }
         slot.last_used = Some(Instant::now());
-        Arc::clone(slot.engine.as_ref().expect("ocr engine loaded"))
+        let arc = Arc::clone(slot.engine.as_ref().expect("ocr engine loaded"));
+        let active = lock(&arc).active_backend();
+        (arc, active)
     };
     if is_cancelled() {
         return Err(OcrError::Cancelled);
     }
+
     let width = frame.width;
     let height = frame.height;
-    let outcome = {
+    let mut active_backend = loaded_backend;
+    let mut outcome = {
         let mut engine = lock(&engine);
         engine.recognize_reporting_cancellable(frame, true, on_stage, cancel)
     };
+
+    // R5: Windows DirectML 推理异常时静默切换 CPU ONNX 重试一次。
+    if matches!(outcome, Err(OcrError::Failed)) && active_backend == OcrActiveBackend::DirectMl {
+        log::warn!("directml ocr inference failed, falling back to cpu onnx");
+        {
+            let mut state = lock(&runtime.backend);
+            state.directml_failed = true;
+            state.active = Some(OcrActiveBackend::CpuOnnx);
+        }
+        if let Ok(cpu_engine) = Engine::load_with_preference(model_dir, OcrBackendPreference::CpuOnnx)
+        {
+            let arc = Arc::new(Mutex::new(cpu_engine));
+            {
+                let mut slot = lock(&runtime.engine);
+                slot.engine = Some(Arc::clone(&arc));
+                slot.loaded_preference = Some(OcrBackendPreference::CpuOnnx);
+                slot.last_used = Some(Instant::now());
+            }
+            active_backend = OcrActiveBackend::CpuOnnx;
+            let mut engine = lock(&arc);
+            outcome = engine.recognize_reporting_cancellable(frame, true, on_stage, cancel);
+        }
+    }
+
     // 推理完成后刷新最近使用时间，防止耗时推理刚结束就被判定空闲。
     lock(&runtime.engine).last_used = Some(Instant::now());
+    lock(&runtime.backend).active = Some(active_backend);
+
     // 结果写回在引擎锁释放前完成:并发识别后完成者后写入,与拆锁前的
     // 单锁串行顺序一致。
     match outcome {
@@ -305,7 +490,7 @@ fn recognize_inner_ex(
                 return Err(OcrError::Cancelled);
             }
             log::info!(
-                "ocr recognized spans={} chars={} size={width}x{height} detached={}",
+                "ocr recognized backend={active_backend:?} spans={} chars={} size={width}x{height} detached={}",
                 doc.spans.len(),
                 doc.full_text.chars().count(),
                 !write_last
@@ -429,14 +614,29 @@ mod tests {
 
     #[test]
     fn ocr_runtime_session_cancellation_revision_and_idle_unload() {
-        assert_eq!(prepared_clipboard_text(" \n ", OcrError::NoText), Err(OcrError::NoText));
+        assert_eq!(
+            prepared_clipboard_text(" \n ", OcrError::NoText),
+            Err(OcrError::NoText)
+        );
         assert_eq!(prepared_clipboard_text("中文", OcrError::NoText), Ok("中文"));
-        assert_eq!(accepted_fragment("Hello\r\nWorld", "Hello\nWorld").as_deref(), Ok("Hello\nWorld"));
-        assert_eq!(accepted_fragment("Hello", "Missing"), Err(OcrError::NoSelection));
+        assert_eq!(
+            accepted_fragment("Hello\r\nWorld", "Hello\nWorld").as_deref(),
+            Ok("Hello\nWorld")
+        );
+        assert_eq!(
+            accepted_fragment("Hello", "Missing"),
+            Err(OcrError::NoSelection)
+        );
 
         let runtime = OcrRuntime::default();
         let doc = OcrDocument {
-            spans: vec![TextSpan { text: "测试".into(), x: 0.0, y: 0.0, width: 40.0, height: 20.0 }],
+            spans: vec![TextSpan {
+                text: "测试".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 40.0,
+                height: 20.0,
+            }],
             full_text: "测试".into(),
         };
         store_document(&runtime, Some(doc.clone()));
@@ -446,9 +646,20 @@ mod tests {
         assert_eq!(search(&runtime, "测试").len(), 1);
 
         let cancel = AtomicBool::new(true);
-        let dummy_frame = Frame { width: 4, height: 4, rgba: vec![255; 64], scale: 1.0 };
-        let err = recognize_cancellable(&runtime, &dummy_frame, Path::new("."), &mut |_| {}, Some(&cancel))
-            .unwrap_err();
+        let dummy_frame = Frame {
+            width: 4,
+            height: 4,
+            rgba: vec![255; 64],
+            scale: 1.0,
+        };
+        let err = recognize_cancellable(
+            &runtime,
+            &dummy_frame,
+            Path::new("."),
+            &mut |_| {},
+            Some(&cancel),
+        )
+        .unwrap_err();
         assert_eq!(err, OcrError::Cancelled);
         // Cancelled run must not wipe existing document
         assert!(document_snapshot(&runtime).is_some());
@@ -464,10 +675,93 @@ mod tests {
         {
             let mut slot = lock(&runtime.engine);
             slot.engine = Some(Arc::new(Mutex::new(Engine::dummy_for_test())));
+            slot.loaded_preference = Some(OcrBackendPreference::CpuOnnx);
             slot.last_used = Some(Instant::now() - Duration::from_secs(120));
         }
         assert!(runtime.is_loaded());
         assert!(runtime.unload_idle(Duration::from_secs(60)));
         assert!(!runtime.is_loaded());
+    }
+
+    #[test]
+    fn ocr_runtime_backend_preference_and_active_backend_queries() {
+        let runtime = OcrRuntime::default();
+        assert_eq!(runtime.backend_preference(), OcrBackendPreference::Auto);
+
+        #[cfg(target_os = "macos")]
+        assert_eq!(runtime.active_backend(), OcrActiveBackend::AppleVision);
+        #[cfg(windows)]
+        assert_eq!(runtime.active_backend(), OcrActiveBackend::DirectMl);
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert_eq!(runtime.active_backend(), OcrActiveBackend::CpuOnnx);
+
+        assert_eq!(
+            OcrActiveBackend::AppleVision.i18n_key(),
+            "settings.ocr.engine.apple_vision"
+        );
+        assert_eq!(
+            OcrActiveBackend::DirectMl.i18n_key(),
+            "settings.ocr.engine.directml"
+        );
+        assert_eq!(
+            OcrActiveBackend::CpuOnnx.i18n_key(),
+            "settings.ocr.engine.cpu_onnx"
+        );
+
+        runtime.set_backend_preference(OcrBackendPreference::CpuOnnx);
+        assert_eq!(runtime.backend_preference(), OcrBackendPreference::CpuOnnx);
+        assert_eq!(runtime.active_backend(), OcrActiveBackend::CpuOnnx);
+
+        runtime.set_backend_preference(OcrBackendPreference::Auto);
+        assert_eq!(runtime.backend_preference(), OcrBackendPreference::Auto);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_runtime_switches_between_apple_vision_and_cpu_onnx_seamlessly() {
+        use cropmark_core::buffer::{accept_buffer, RawBuffer};
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let image = image::load_from_memory(include_bytes!("fixtures/chinese.png"))
+            .unwrap()
+            .into_rgba8();
+        let frame = accept_buffer(RawBuffer::ready(
+            image.width(),
+            image.height(),
+            image.into_raw(),
+        ))
+        .unwrap();
+
+        let runtime = OcrRuntime::default();
+        // Auto mode uses Apple Vision without loading ONNX models.
+        let vision_doc =
+            recognize_detached(&runtime, &frame, &dir, &mut |_| {}, None).expect("vision ocr");
+        assert_eq!(runtime.active_backend(), OcrActiveBackend::AppleVision);
+        assert!(!runtime.is_loaded(), "Apple Vision should not load ONNX models");
+        assert!(vision_doc.full_text.contains("截图工具"));
+
+        // Switching to CpuOnnx seamlessly runs bundled CPU ONNX.
+        runtime.set_backend_preference(OcrBackendPreference::CpuOnnx);
+        let cpu_doc =
+            recognize_detached(&runtime, &frame, &dir, &mut |_| {}, None).expect("cpu onnx ocr");
+        assert_eq!(runtime.active_backend(), OcrActiveBackend::CpuOnnx);
+        assert!(runtime.is_loaded());
+        assert!(cpu_doc.full_text.contains("截图工具"));
+
+        // Switching back to Auto restores Apple Vision and unloads idle ONNX engine.
+        runtime.set_backend_preference(OcrBackendPreference::Auto);
+        assert!(!runtime.is_loaded());
+        let again_doc =
+            recognize_detached(&runtime, &frame, &dir, &mut |_| {}, None).expect("vision again");
+        assert_eq!(runtime.active_backend(), OcrActiveBackend::AppleVision);
+        assert!(again_doc.full_text.contains("截图工具"));
+
+        // If Apple Vision errors at runtime, Auto seamlessly falls back to bundled CPU ONNX.
+        runtime.force_vision_error.store(true, Ordering::Release);
+        let fallback_doc = recognize_detached(&runtime, &frame, &dir, &mut |_| {}, None)
+            .expect("fallback to cpu onnx");
+        assert_eq!(runtime.active_backend(), OcrActiveBackend::CpuOnnx);
+        assert!(runtime.is_loaded());
+        assert!(fallback_doc.full_text.contains("截图工具"));
     }
 }

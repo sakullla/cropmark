@@ -1,7 +1,20 @@
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        stage_directml();
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => stage_directml(),
+        Ok("macos") => compile_macos_vision(),
+        _ => {}
     }
+}
+
+fn compile_macos_vision() {
+    println!("cargo:rustc-link-lib=framework=Vision");
+    println!("cargo:rustc-link-lib=framework=CoreGraphics");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rerun-if-changed=src/macos_vision.m");
+    cc::Build::new()
+        .file("src/macos_vision.m")
+        .flag("-fobjc-arc")
+        .compile("cropmark_vision");
 }
 
 /// Cargo 1.100 的构建目录是 `target/<profile>/build/<package>/<hash>/out`。
