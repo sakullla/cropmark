@@ -1412,6 +1412,7 @@ impl VideoView {
             scale: self.scale,
             quality: self.quality,
             source_quality: self.source_quality,
+            target_format: None,
         }
     }
 

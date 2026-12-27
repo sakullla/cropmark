@@ -4,7 +4,9 @@ use serde::Serialize;
 
 use crate::annotate::{rasterize, Annotation};
 use crate::beautify;
-use crate::capture::buffer::{encode_jpeg, encode_png, encode_webp, Frame};
+use crate::capture::buffer::{
+    downsample_to_logical_1x, encode_jpeg, encode_png_with_scale, encode_webp, Frame,
+};
 use crate::capture::error::CaptureError;
 use crate::filename_template::{self, NameParts};
 use crate::hotkeys::CaptureMode;
@@ -55,7 +57,7 @@ pub(crate) fn annotated_frame(frame: Frame, annotations: &[Annotation]) -> Resul
 
 fn encode_for_export(frame: &Frame, format: ExportFormat, quality: u8) -> Result<Vec<u8>, String> {
     let encoded = match format {
-        ExportFormat::Png => encode_png(frame),
+        ExportFormat::Png => encode_png_with_scale(frame, frame.scale),
         ExportFormat::Jpeg => encode_jpeg(frame, quality),
         ExportFormat::Webp => encode_webp(frame, quality),
     };
@@ -133,11 +135,85 @@ pub(crate) fn compose_pin_frame(
     compose_output(rendered, export)
 }
 
-/// 预览保存套用文件名模板;静默保存保持时间戳命名。两者都不覆盖已有文件。
+/// 高分屏 1× 逻辑分辨率导出缩放（R10）：
+/// 开启 `export.export_1x` 且 `frame.scale > 1.0` 时按 Lanczos3 高质量降采样为 1× 逻辑尺寸；
+/// 关闭或非高分屏原样返回。
+pub(crate) fn apply_export_scale(
+    frame: Frame,
+    export: &crate::settings::ExportSettings,
+) -> Result<Frame, String> {
+    if export.export_1x && frame.scale.is_finite() && frame.scale > 1.0 {
+        downsample_to_logical_1x(&frame).map_err(fail)
+    } else {
+        Ok(frame)
+    }
+}
+
+/// 导出落盘成品统一管线（R10）：先按 `export_1x` 决定是否降采样至 1× 逻辑尺寸，
+/// 再按 `apply_beautify` 决定是否套用美化合成。供预览保存、静默保存、贴图保存与快存统一复用。
+pub(crate) fn prepare_export_frame(
+    frame: Frame,
+    export: &crate::settings::ExportSettings,
+    apply_beautify: bool,
+) -> Result<Frame, String> {
+    let scaled = apply_export_scale(frame, export)?;
+    if apply_beautify {
+        compose_output(scaled, export)
+    } else {
+        Ok(scaled)
+    }
+}
+
+/// 模板扩展变量来源元数据（R10）：源应用名、窗口标题与导出成品像素宽高。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportSourceMeta {
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl ExportSourceMeta {
+    pub fn from_frame(frame: &Frame) -> Self {
+        Self {
+            app: None,
+            title: None,
+            width: Some(frame.width),
+            height: Some(frame.height),
+        }
+    }
+
+    pub fn with_source(mut self, app: Option<String>, title: Option<String>) -> Self {
+        self.app = app;
+        self.title = title;
+        self
+    }
+
+    pub fn with_dimensions(mut self, width: u32, height: u32) -> Self {
+        self.width = Some(width);
+        self.height = Some(height);
+        self
+    }
+}
+
+fn build_name_parts(mode: Option<CaptureMode>, meta: Option<&ExportSourceMeta>) -> NameParts {
+    let mode_token = mode.map(capture_mode_token).unwrap_or("region");
+    let mut parts = NameParts::now(mode_token);
+    if let Some(meta) = meta {
+        parts = parts.with_source(meta.app.as_deref(), meta.title.as_deref());
+        if let (Some(w), Some(h)) = (meta.width, meta.height) {
+            parts = parts.with_dimensions(w, h);
+        }
+    }
+    parts
+}
+
+/// 预览保存、静默保存与贴图保存统一复用文件名模板（R10）；均不覆盖已有文件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileNaming {
     Preview,
     Quiet,
+    Pin,
 }
 
 /// 保存对话框默认文件名:本地时间戳,避免每次都叫 `cropmark.png` 互相覆盖。
@@ -151,7 +227,15 @@ pub fn default_capture_file_name(extension: &str) -> String {
 }
 
 pub fn default_pin_file_name() -> String {
-    format!("Cropmark_pin_{}.png", filename_template::local_stamp())
+    default_pin_file_name_with_ext("png")
+}
+
+pub fn default_pin_file_name_with_ext(extension: &str) -> String {
+    format!(
+        "Cropmark_pin_{}.{}",
+        filename_template::local_stamp(),
+        extension
+    )
 }
 
 /// `{mode}` 的稳定英文 token。长截图是 `long`,不是 serde 的 `longcapture`。
@@ -166,27 +250,103 @@ pub fn capture_mode_token(mode: CaptureMode) -> &'static str {
     }
 }
 
+/// 返回模板展开后的相对路径（允许安全 `/` 子目录，拒绝绝对路径与 `..` 穿越）。
+pub(crate) fn suggested_relative_path(
+    directory: Option<&Path>,
+    export: &crate::settings::ExportSettings,
+    mode: Option<CaptureMode>,
+    naming: FileNaming,
+    meta: Option<&ExportSourceMeta>,
+    extension: &str,
+) -> String {
+    if !export.use_filename_template {
+        let fallback = if naming == FileNaming::Pin {
+            default_pin_file_name_with_ext(extension)
+        } else {
+            default_capture_file_name(extension)
+        };
+        return uniquify_suggested_name(directory, &fallback);
+    }
+    let parts = build_name_parts(mode, meta);
+    filename_template::suggest_with(
+        directory,
+        true,
+        &export.filename_template,
+        &parts,
+        extension,
+    )
+}
+
+/// 返回供保存对话框 `set_file_name` 使用的纯文件名（不含相对子目录前缀）。
+/// R10：预览保存、静默保存与贴图保存统一复用 `export.use_filename_template`。
 pub(crate) fn suggested_file_name(
     export: &crate::settings::ExportSettings,
     mode: Option<CaptureMode>,
     naming: FileNaming,
     extension: &str,
 ) -> String {
-    let template_on = naming == FileNaming::Preview && export.use_filename_template;
-    if !template_on {
-        return uniquify_suggested_name(
-            export.existing_directory(),
-            &default_capture_file_name(extension),
-        );
-    }
-    let mode = mode.map(capture_mode_token).unwrap_or("region");
-    filename_template::suggest_with(
+    suggested_file_name_with_meta(export, mode, naming, None, extension)
+}
+
+/// 带源窗口/尺寸元数据的保存对话框默认文件名（自动剥离相对子目录前缀，避免对话框拒绝 `/`）。
+pub(crate) fn suggested_file_name_with_meta(
+    export: &crate::settings::ExportSettings,
+    mode: Option<CaptureMode>,
+    naming: FileNaming,
+    meta: Option<&ExportSourceMeta>,
+    extension: &str,
+) -> String {
+    let relative = suggested_relative_path(
         export.existing_directory(),
-        true,
-        &export.filename_template,
-        &NameParts::now(mode),
+        export,
+        mode,
+        naming,
+        meta,
         extension,
-    )
+    );
+    relative
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&relative)
+        .to_string()
+}
+
+/// 解析保存对话框的起始目录与默认文件名：若模板含相对子目录且基目录存在，
+/// 自动在基目录下安全创建相对子目录并返回该子目录作为对话框起始位置。
+#[allow(dead_code)]
+pub(crate) fn suggested_dialog_target(
+    export: &crate::settings::ExportSettings,
+    mode: Option<CaptureMode>,
+    naming: FileNaming,
+    meta: Option<&ExportSourceMeta>,
+    extension: &str,
+) -> (Option<PathBuf>, String) {
+    let base = export.existing_directory();
+    let relative = suggested_relative_path(base, export, mode, naming, meta, extension);
+    if let Some(base_dir) = base {
+        if let Some(joined) = filename_template::safe_join_relative(base_dir, &relative) {
+            if let Some(parent) = joined.parent() {
+                if parent != base_dir {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if parent.is_dir() {
+                    let leaf = joined
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| default_capture_file_name(extension));
+                    return (Some(parent.to_path_buf()), leaf);
+                }
+            }
+        }
+    }
+    let leaf = relative
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&relative)
+        .to_string();
+    (base.map(Path::to_path_buf), leaf)
 }
 
 fn uniquify_suggested_name(directory: Option<&Path>, file_name: &str) -> String {
@@ -251,7 +411,8 @@ fn default_quick_save_dir() -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
-/// 一键快存（R2）：按默认目录 + 格式/质量 + 文件名模板自动避重名静默写盘，不弹出保存框。
+/// 一键快存（R2/R10）：按默认目录 + 格式/质量 + 1× 逻辑缩放 + 文件名模板（含安全相对子目录自动建盘）
+/// 自动避重名静默写盘，不弹出保存框。
 pub fn quick_save_frame(
     frame: Frame,
     export: &crate::settings::ExportSettings,
@@ -259,7 +420,20 @@ pub fn quick_save_frame(
     apply_beautify: bool,
 ) -> Result<QuickSaveOutcome, String> {
     let dir = resolve_quick_save_dir(export)?;
-    quick_save_frame_to_dir(frame, export, mode, apply_beautify, &dir)
+    quick_save_frame_to_dir_with_meta(frame, export, mode, None, apply_beautify, &dir)
+}
+
+/// 带源窗口元信息的一键快存（支持 `{app}` / `{title}` / `{width}` / `{height}` 与相对子目录）。
+#[allow(dead_code)]
+pub fn quick_save_frame_with_meta(
+    frame: Frame,
+    export: &crate::settings::ExportSettings,
+    mode: Option<CaptureMode>,
+    meta: Option<&ExportSourceMeta>,
+    apply_beautify: bool,
+) -> Result<QuickSaveOutcome, String> {
+    let dir = resolve_quick_save_dir(export)?;
+    quick_save_frame_to_dir_with_meta(frame, export, mode, meta, apply_beautify, &dir)
 }
 
 /// 指定目录的一键快存核心实现（自动避重名，便于单元测试与可控调用）。
@@ -270,32 +444,52 @@ pub fn quick_save_frame_to_dir(
     apply_beautify: bool,
     dir: &Path,
 ) -> Result<QuickSaveOutcome, String> {
+    quick_save_frame_to_dir_with_meta(frame, export, mode, None, apply_beautify, dir)
+}
+
+/// 指定目录 + 源窗口元数据的一键快存核心实现（R10）：
+/// - 应用 `export_1x` 降采样与可选美化，并将实际成品尺寸写入 `{width}`/`{height}`；
+/// - 允许相对 `/` 子目录并仅在 `safe_join_relative(dir, ...)` 校验通过后自动建盘；
+/// - 严格拒绝绝对路径与 `..` 路径穿越，绝不越界写盘。
+pub fn quick_save_frame_to_dir_with_meta(
+    frame: Frame,
+    export: &crate::settings::ExportSettings,
+    mode: Option<CaptureMode>,
+    meta: Option<&ExportSourceMeta>,
+    apply_beautify: bool,
+    dir: &Path,
+) -> Result<QuickSaveOutcome, String> {
     if !dir.is_dir() {
         return Err(i18n::tp(
             "error.capture.quick_save_dir_missing",
             &[("path", &dir.display().to_string())],
         ));
     }
+    let output = prepare_export_frame(frame, export, apply_beautify)?;
     let format = export.last_format;
     let ext = format.extension();
-    let suggested = if export.use_filename_template {
-        let mode_token = mode.map(capture_mode_token).unwrap_or("region");
-        filename_template::suggest_with(
-            Some(dir),
-            true,
-            &export.filename_template,
-            &NameParts::now(mode_token),
-            ext,
-        )
-    } else {
-        default_capture_file_name(ext)
+    let effective_meta = ExportSourceMeta {
+        app: meta.and_then(|m| m.app.clone()),
+        title: meta.and_then(|m| m.title.clone()),
+        width: Some(output.width),
+        height: Some(output.height),
     };
-    let path = filename_template::unique_path(&dir.join(suggested));
-    let output = if apply_beautify {
-        compose_output(frame, export)?
-    } else {
-        frame
-    };
+    let relative = suggested_relative_path(
+        Some(dir),
+        export,
+        mode,
+        FileNaming::Preview,
+        Some(&effective_meta),
+        ext,
+    );
+    let target = filename_template::safe_join_relative(dir, &relative)
+        .unwrap_or_else(|| dir.join(default_capture_file_name(ext)));
+    if let Some(parent) = target.parent() {
+        if parent != dir {
+            std::fs::create_dir_all(parent).map_err(|error| save_error(parent, &error))?;
+        }
+    }
+    let path = filename_template::unique_path(&target);
     write_export(&path, &output, format, export.quality.value())?;
     let name = path
         .file_name()
@@ -425,5 +619,96 @@ mod tests {
         pin_export.apply_beautify = true;
         let beautified_pin = compose_pin_frame(solid(24, 16, [10, 80, 200, 255]), &[], &pin_export).unwrap();
         assert_eq!((beautified_pin.width, beautified_pin.height), (44, 36));
+    }
+
+    #[test]
+    fn export_1x_downscale_relative_subdir_creation_and_unified_naming() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. 2x Retina 800x600 with export_1x=true -> 400x300; export_1x=false -> 800x600
+        let mut retina = solid(80, 60, [20, 120, 220, 255]);
+        retina.scale = 2.0;
+
+        let export_1x = crate::settings::ExportSettings {
+            last_format: ExportFormat::Png,
+            use_filename_template: true,
+            filename_template: "{date}/{app}_{width}x{height}_{seq}".into(),
+            export_1x: true,
+            ..Default::default()
+        };
+        let meta = ExportSourceMeta::default()
+            .with_source(Some("Safari".into()), Some("Docs".into()));
+
+        let out_1x = quick_save_frame_to_dir_with_meta(
+            retina.clone(),
+            &export_1x,
+            Some(CaptureMode::Window),
+            Some(&meta),
+            false,
+            dir.path(),
+        )
+        .expect("quick save 1x with subdir");
+        assert!(out_1x.path.is_file());
+        assert_ne!(out_1x.path.parent(), Some(dir.path()), "must create date subdir");
+        assert!(out_1x.path.starts_with(dir.path()));
+        assert_eq!(out_1x.name, "Safari_40x30_1.png");
+        let decoded_1x = decode_png(&std::fs::read(&out_1x.path).unwrap()).unwrap();
+        assert_eq!((decoded_1x.width, decoded_1x.height), (40, 30));
+
+        // Second save increments {seq} inside the same auto-created subdir
+        let out_1x_second = quick_save_frame_to_dir_with_meta(
+            retina.clone(),
+            &export_1x,
+            Some(CaptureMode::Window),
+            Some(&meta),
+            false,
+            dir.path(),
+        )
+        .expect("second save");
+        assert_eq!(out_1x_second.name, "Safari_40x30_2.png");
+
+        // export_1x = false preserves full 2x physical dimensions (80x60)
+        let export_2x = crate::settings::ExportSettings {
+            export_1x: false,
+            ..export_1x.clone()
+        };
+        let out_2x = quick_save_frame_to_dir_with_meta(
+            retina,
+            &export_2x,
+            Some(CaptureMode::Window),
+            Some(&meta),
+            false,
+            dir.path(),
+        )
+        .expect("quick save 2x");
+        assert_eq!(out_2x.name, "Safari_80x60_1.png");
+        let decoded_2x = decode_png(&std::fs::read(&out_2x.path).unwrap()).unwrap();
+        assert_eq!((decoded_2x.width, decoded_2x.height), (80, 60));
+
+        // 2. Traversal / absolute template safely falls back inside base dir
+        let bad_export = crate::settings::ExportSettings {
+            use_filename_template: true,
+            filename_template: "../escape/evil".into(),
+            ..Default::default()
+        };
+        let safe_out = quick_save_frame_to_dir(
+            solid(10, 10, [1, 2, 3, 255]),
+            &bad_export,
+            Some(CaptureMode::Region),
+            false,
+            dir.path(),
+        )
+        .expect("fallback inside dir");
+        assert_eq!(safe_out.path.parent(), Some(dir.path()));
+
+        // 3. Quiet, Preview, and Pin naming all honor use_filename_template and strip subdirs for dialogs
+        let quiet_name = suggested_file_name(&export_1x, Some(CaptureMode::Region), FileNaming::Quiet, "png");
+        let preview_name = suggested_file_name(&export_1x, Some(CaptureMode::Region), FileNaming::Preview, "png");
+        let pin_name = suggested_file_name(&export_1x, None, FileNaming::Pin, "png");
+        for name in [&quiet_name, &preview_name, &pin_name] {
+            assert!(!name.contains('/'), "dialog filename must not contain '/': {name}");
+            assert!(name.ends_with(".png"), "expected .png: {name}");
+            assert!(name.contains("Cropmark_"), "expected template applied: {name}");
+        }
     }
 }

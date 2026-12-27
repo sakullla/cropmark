@@ -1160,19 +1160,31 @@ pub(crate) fn native_open_png(
     native_open_pin(frame, None, cursor, work)
 }
 
-/// 关闭贴图：已编组时整组关闭。返回实际关闭的 label（用于销毁窗口）。
+/// 关闭单张贴图（R6：已编组贴图默认仅关闭当前焦点单张，避免误关整组；
+/// 剩余成员不足 2 张时自动消散孤立组）。返回实际关闭的 label（用于销毁窗口）。
 /// 关闭即从索引与磁盘删除，不会在下次恢复时重现。
 pub(crate) fn native_close_pin(label: &str) -> Vec<String> {
+    native_close_labels(&[label.to_string()])
+}
+
+/// 关闭指定贴图所在的整组贴图（R6：显式「关闭整组」菜单项调用）；
+/// 若未编组则仅关闭当前贴图。返回实际关闭的全部 label。
+#[allow(dead_code)]
+pub(crate) fn native_close_pin_group(label: &str) -> Vec<String> {
     let targets = close_targets(label);
     let targets = if targets.is_empty() {
         vec![label.to_string()]
     } else {
         targets
     };
+    native_close_labels(&targets)
+}
+
+fn native_close_labels(targets: &[String]) -> Vec<String> {
     let mut ids = Vec::new();
     let mut closed = Vec::new();
     for target in targets {
-        let Some(slot) = slot_from_label(&target) else {
+        let Some(slot) = slot_from_label(target) else {
             continue;
         };
         let removed = with_store(|slots| slots[slot].take());
@@ -1181,7 +1193,7 @@ pub(crate) fn native_close_pin(label: &str) -> Vec<String> {
         };
         push_closed_pin(&entry);
         ids.push(entry.id);
-        closed.push(target);
+        closed.push(target.clone());
     }
     if closed.is_empty() {
         return closed;
@@ -1603,16 +1615,15 @@ pub(crate) fn native_exit_click_through() -> Vec<String> {
     })
 }
 
-/// 编组全部贴图（至少两张）；组 id 随索引持久化。
+/// 编组全部贴图（至少两张），统一归入明确编号组 `g1`（与 G1..G4 体系一致，R6）。
 pub(crate) fn native_group_all_pins() -> Result<usize, String> {
     let count = native_pin_count();
     if count < 2 {
         return Err(i18n::t("pin.error.group_need_two"));
     }
-    let group = next_token('g');
     with_store(|slots| {
         for entry in slots.iter_mut().flatten() {
-            entry.group = Some(group.clone());
+            entry.group = Some("g1".to_string());
         }
     });
     schedule_native_persist();
@@ -2123,15 +2134,22 @@ mod tests {
         close_all_for_test();
         assert_eq!(native_pin_count(), 0);
 
-        // 编组联动移动、缩放、旋转、镜像、不透明度、点击穿透清理与整组关闭
+        // 编组联动移动、缩放、旋转、镜像、不透明度、点击穿透清理、统一 g1、默认单张关闭与显式整组关闭（R6）
         let first = open_native(1);
         let second = open_native(2);
-        assert_eq!(native_group_all_pins().unwrap(), 2);
-        assert_eq!(native_move_pin(first.label(), (first.position.0 + 30.0, first.position.1 + 20.0)).len(), 2);
+        let third = open_native(3);
+        assert_eq!(native_group_all_pins().unwrap(), 3);
+        for p in native_pins() {
+            assert_eq!(p.state.group.as_deref(), Some("g1"));
+            assert_eq!(p.state.group_number, Some(1));
+            assert!(p.state.grouped);
+            assert_eq!(p.state.group_size, 3);
+        }
+        assert_eq!(native_move_pin(first.label(), (first.position.0 + 30.0, first.position.1 + 20.0)).len(), 3);
         let partner = native_pin(second.label()).unwrap();
         assert!((partner.position.0 - (second.position.0 + 30.0)).abs() < 1e-6);
         let before_w = native_pin(first.label()).unwrap().state.window_width;
-        assert_eq!(native_zoom_pin(first.label(), true, None).unwrap().len(), 2);
+        assert_eq!(native_zoom_pin(first.label(), true, None).unwrap().len(), 3);
         assert!(native_pin(first.label()).unwrap().state.window_width > before_w);
         native_reset_zoom(first.label()).unwrap();
         assert!((native_pin(first.label()).unwrap().state.window_width - 2.0).abs() < 1e-6);
@@ -2142,8 +2160,19 @@ mod tests {
         let cleared = native_exit_click_through();
         assert!(!cleared.is_empty());
         assert!(native_pins().iter().all(|p| !p.state.click_through));
-        let closed = native_close_pin(first.label());
-        assert!(closed.contains(&second.label().to_owned()));
+
+        // R6: native_close_pin 默认仅关闭当前单张贴图，其余 2 张保留且仍属 g1
+        let closed_single = native_close_pin(first.label());
+        assert_eq!(closed_single, vec![first.label().to_owned()]);
+        assert_eq!(native_pin_count(), 2);
+        assert_eq!(native_pin(second.label()).unwrap().state.group_number, Some(1));
+        assert_eq!(native_pin(third.label()).unwrap().state.group_number, Some(1));
+
+        // R6: native_close_pin_group 显式关闭整组
+        let closed_group = native_close_pin_group(second.label());
+        assert_eq!(closed_group.len(), 2);
+        assert!(closed_group.contains(&second.label().to_owned()));
+        assert!(closed_group.contains(&third.label().to_owned()));
         assert_eq!(native_pin_count(), 0);
 
         // 关闭历史栈 LIFO 恢复

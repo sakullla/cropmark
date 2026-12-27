@@ -53,26 +53,29 @@ pub fn materialize_frame_in(
             ],
         )
     })?;
+    let output = export::prepare_export_frame(frame.clone(), export_settings, apply_beautify)?;
     let format = export_settings.last_format;
     let ext = format.extension();
     let suggested = if export_settings.use_filename_template {
         let mode_token = mode.map(export::capture_mode_token).unwrap_or("region");
-        filename_template::suggest_with(
+        let raw = filename_template::suggest_with(
             Some(dir),
             true,
             &export_settings.filename_template,
-            &NameParts::now(mode_token),
+            &NameParts::now(mode_token).with_frame(&output),
             ext,
-        )
+        );
+        // 拖出临时缓存目录保持扁平，只取模板相对路径的末段文件名，
+        // 确保不会因未建子目录写盘失败且可被 `cleanup_expired_in` 统一清理。
+        raw.rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&raw)
+            .to_string()
     } else {
         export::default_capture_file_name(ext)
     };
     let target = filename_template::unique_path(&dir.join(suggested));
-    let output = if apply_beautify {
-        export::compose_output(frame.clone(), export_settings)?
-    } else {
-        frame.clone()
-    };
     export::write_export(&target, &output, format, export_settings.quality.value())?;
     Ok(target)
 }
@@ -184,6 +187,37 @@ mod tests {
         assert_eq!(
             cleanup_expired_in(&dir.join("missing"), Duration::from_secs(1), future),
             0
+        );
+
+        // R10: 模板含相对子目录时，拖出缓存仍安全扁平落盘并可被过期清理回收。
+        let subdir_export = ExportSettings {
+            last_format: ExportFormat::Png,
+            use_filename_template: true,
+            filename_template: "{date}/drag_{width}x{height}".into(),
+            export_1x: true,
+            ..Default::default()
+        };
+        let mut hi_frame = solid_frame(32, 24, [10, 20, 30, 255]);
+        hi_frame.scale = 2.0;
+        let flat = materialize_frame_in(
+            &dir,
+            &hi_frame,
+            &subdir_export,
+            Some(CaptureMode::Region),
+            false,
+        )
+        .expect("materialize with subdir template");
+        assert_eq!(flat.parent(), Some(dir.as_path()));
+        assert_eq!(
+            flat.file_name().and_then(|n| n.to_str()),
+            Some("drag_16x12.png")
+        );
+        let decoded_flat = decode_png(&std::fs::read(&flat).unwrap()).unwrap();
+        assert_eq!((decoded_flat.width, decoded_flat.height), (16, 12));
+        let mtime2 = std::fs::metadata(&flat).unwrap().modified().unwrap();
+        assert_eq!(
+            cleanup_expired_in(&dir, Duration::from_secs(3600), mtime2 + Duration::from_secs(7200)),
+            1
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

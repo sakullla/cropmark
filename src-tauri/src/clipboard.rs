@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use arboard::Clipboard;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use arboard::ImageData;
 
 #[cfg(windows)]
@@ -21,7 +21,11 @@ pub fn copy_frame(frame: &Frame) -> Result<(), CaptureError> {
         let png = crate::capture::buffer::encode_png(frame)?;
         windows::copy_frame_with_png(frame, &png)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        copy_frame_macos(frame, None)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     copy_frame_native(frame)
 }
 
@@ -30,14 +34,151 @@ pub fn copy_frame_with_png(frame: &Frame, png: &[u8]) -> Result<(), CaptureError
     {
         windows::copy_frame_with_png(frame, png)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        copy_frame_macos(frame, Some(png))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = png;
         copy_frame_native(frame)
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn copy_frame_macos(frame: &Frame, pre_encoded_png: Option<&[u8]>) -> Result<(), CaptureError> {
+    if frame.rgba.is_empty() || frame.width == 0 || frame.height == 0 {
+        return Err(CaptureError::invalid_buffer("error.capture.buffer_empty"));
+    }
+    let png = prepare_macos_clipboard_png(frame, pre_encoded_png)?;
+    let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+    let result = write_png_to_pasteboard(&pasteboard, &png);
+    log_image_result(frame, &result);
+    result
+}
+
+/// 生成供 macOS 剪贴板写入的 PNG 字节（始终携带匹配 `frame.scale` 的 `pHYs` DPI 块）。
+/// 若调用方已预编码不含 `pHYs` 的 PNG，则直接插入 `pHYs` 块避免重复压缩。
+#[cfg(target_os = "macos")]
+fn prepare_macos_clipboard_png(
+    frame: &Frame,
+    pre_encoded_png: Option<&[u8]>,
+) -> Result<Vec<u8>, CaptureError> {
+    let expected_ppm = crate::capture::buffer::png_phys_pixels_per_meter(frame.scale);
+    if let Some(png) = pre_encoded_png {
+        if let Some((x_ppm, y_ppm, unit)) = find_png_phys(png) {
+            if x_ppm == expected_ppm && y_ppm == expected_ppm && unit == 1 {
+                return Ok(png.to_vec());
+            }
+        } else if let Some(with_phys) = insert_png_phys_chunk(png, expected_ppm) {
+            return Ok(with_phys);
+        }
+    }
+    crate::capture::buffer::encode_png_with_scale(frame, frame.scale)
+}
+
+/// R10：macOS 剪贴板**仅写入 `NSPasteboardTypePNG`（`public.png`）**，
+/// 彻底绕开会写 TIFF 的 `arboard::set_image` 且绝不写入 `NSPasteboardTypeTIFF`。
+/// 使用 `NSPasteboardItem` + `writeObjects` 直接声明单一 `public.png` 类型项，
+/// 让接收应用优先并原生读取带 `pHYs` Retina DPI 的 PNG 数据。
+#[cfg(target_os = "macos")]
+fn write_png_to_pasteboard(
+    pasteboard: &objc2_app_kit::NSPasteboard,
+    png: &[u8],
+) -> Result<(), CaptureError> {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{
+        NSPasteboardItem, NSPasteboardTypePNG, NSPasteboardWriting,
+    };
+    use objc2_foundation::{NSArray, NSData};
+
+    pasteboard.clearContents();
+    let data = NSData::with_bytes(png);
+    let item = NSPasteboardItem::new();
+    // SAFETY: `NSPasteboardTypePNG` 是 AppKit 导出的全局常量 NSString (`public.png`)。
+    let png_type = unsafe { NSPasteboardTypePNG };
+    if !item.setData_forType(&data, png_type) {
+        return Err(CaptureError::api("error.capture.clipboard_image"));
+    }
+    let items: [objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>>; 1] =
+        [ProtocolObject::from_retained(item)];
+    let array = NSArray::from_retained_slice(&items);
+    if pasteboard.writeObjects(&array) {
+        Ok(())
+    } else {
+        Err(CaptureError::api("error.capture.clipboard_image"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn find_png_phys(png: &[u8]) -> Option<(u32, u32, u8)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < 33 || &png[..8] != PNG_SIG {
+        return None;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+        let kind = &png[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len)?;
+        if data_end + 4 > png.len() {
+            return None;
+        }
+        if kind == b"pHYs" && len == 9 {
+            let d = &png[data_start..data_end];
+            let x = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+            let y = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+            return Some((x, y, d[8]));
+        }
+        pos = data_end + 4;
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn insert_png_phys_chunk(png: &[u8], ppm: u32) -> Option<Vec<u8>> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < 33 || &png[..8] != PNG_SIG || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let ihdr_len = u32::from_be_bytes([png[8], png[9], png[10], png[11]]) as usize;
+    let insert_pos = 8usize
+        .checked_add(4)?
+        .checked_add(4)?
+        .checked_add(ihdr_len)?
+        .checked_add(4)?;
+    if insert_pos > png.len() {
+        return None;
+    }
+    let mut chunk_body = [0u8; 13];
+    chunk_body[..4].copy_from_slice(b"pHYs");
+    chunk_body[4..8].copy_from_slice(&ppm.to_be_bytes());
+    chunk_body[8..12].copy_from_slice(&ppm.to_be_bytes());
+    chunk_body[12] = 1; // unit = meter
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in &chunk_body {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    let crc = !crc;
+
+    let mut out = Vec::with_capacity(png.len() + 21);
+    out.extend_from_slice(&png[..insert_pos]);
+    out.extend_from_slice(&9u32.to_be_bytes());
+    out.extend_from_slice(&chunk_body);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&png[insert_pos..]);
+    Some(out)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn copy_frame_native(frame: &Frame) -> Result<(), CaptureError> {
     if frame.rgba.is_empty() || frame.width == 0 || frame.height == 0 {
         return Err(CaptureError::invalid_buffer("error.capture.buffer_empty"));
@@ -368,5 +509,73 @@ pub struct ClipboardGuard {
 impl ClipboardGuard {
     pub fn commit_success(&mut self) {
         self.written = true;
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use crate::capture::buffer::{decode_png, encode_png};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
+
+    #[test]
+    fn macos_clipboard_writes_only_png_with_retina_phys_and_no_tiff() {
+        let mut frame = Frame {
+            width: 4,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+            ],
+            scale: 2.0,
+        };
+
+        // 1. Fresh encoding includes 2x pHYs (144 DPI -> 5669 px/m)
+        let png_2x = prepare_macos_clipboard_png(&frame, None).expect("png 2x");
+        assert_eq!(find_png_phys(&png_2x), Some((5669, 5669, 1)));
+        assert_eq!(decode_png(&png_2x).expect("decode 2x").rgba, frame.rgba);
+
+        // 2. Pre-encoded PNG without pHYs gets pHYs inserted without losing pixels
+        let plain = encode_png(&frame).expect("plain png");
+        assert_eq!(find_png_phys(&plain), None);
+        let patched = prepare_macos_clipboard_png(&frame, Some(&plain)).expect("patched png");
+        assert_eq!(find_png_phys(&patched), Some((5669, 5669, 1)));
+        assert_eq!(decode_png(&patched).expect("decode patched").rgba, frame.rgba);
+
+        // 3. 1x scale produces 72 DPI (2835 px/m)
+        frame.scale = 1.0;
+        let png_1x = prepare_macos_clipboard_png(&frame, None).expect("png 1x");
+        assert_eq!(find_png_phys(&png_1x), Some((2835, 2835, 1)));
+
+        // 4. Isolated NSPasteboard receives ONLY public.png (no public.tiff / NeXT TIFF!)
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        write_png_to_pasteboard(&pb, &png_2x).expect("write png to unique pasteboard");
+        let item_types: Vec<String> = pb
+            .pasteboardItems()
+            .map(|items| {
+                items
+                    .iter()
+                    .flat_map(|item| item.types().iter().map(|t| t.to_string()).collect::<Vec<_>>())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(item_types, vec!["public.png".to_string()]);
+        assert!(
+            !item_types
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("tiff")),
+            "pasteboard item must not contain any TIFF type: {item_types:?}"
+        );
+        // Top-level pasteboard types: public.png must be the primary (first) type.
+        let top_types: Vec<String> = pb
+            .types()
+            .map(|arr| arr.iter().map(|t| t.to_string()).collect())
+            .unwrap_or_default();
+        assert_eq!(top_types.first().map(String::as_str), Some("public.png"));
+
+        let png_type = unsafe { NSPasteboardTypePNG };
+        let read_back = pb.dataForType(png_type).expect("png data on pasteboard");
+        assert_eq!(read_back.to_vec(), png_2x);
+        pb.clearContents();
     }
 }

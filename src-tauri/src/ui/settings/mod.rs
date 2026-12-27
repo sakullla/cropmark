@@ -1110,6 +1110,10 @@ fn merge_hotkey_errors(plan: HotkeyErrors, registration: &HotkeyErrors) -> Hotke
         long_capture: plan.long_capture.or(registration.long_capture),
         recording: plan.recording.or(registration.recording),
         toggle_pins: plan.toggle_pins.or(registration.toggle_pins),
+        restore_closed_pin: plan.restore_closed_pin.or(registration.restore_closed_pin),
+        exit_click_through: plan.exit_click_through.or(registration.exit_click_through),
+        open_hub: plan.open_hub.or(registration.open_hub),
+        color_picker: plan.color_picker.or(registration.color_picker),
     }
 }
 

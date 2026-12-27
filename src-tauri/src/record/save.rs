@@ -199,7 +199,7 @@ impl ExportScale {
     }
 }
 
-/// 录屏裁剪/缩放/画质导出参数（R7）。
+/// 录屏裁剪/缩放/画质/跨格式导出参数（R7/R9）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordExportOptions {
     pub trim_start_ms: u64,
@@ -208,6 +208,9 @@ pub struct RecordExportOptions {
     pub quality: ExportQuality,
     /// 原始录屏采集时使用的质量档位（用于判定是否可走零重编码直拷路径与估算体积）。
     pub source_quality: ExportQuality,
+    /// 目标导出格式（R9）：`None` 或与录制源格式一致时保持原格式；
+    /// 源为 MP4 时支持按当前裁剪区间与缩放比例离线跨格式导出为 GIF 或动画 WebP。
+    pub target_format: Option<RecordFormat>,
 }
 
 impl RecordExportOptions {
@@ -218,18 +221,29 @@ impl RecordExportOptions {
             scale: ExportScale::Original,
             quality,
             source_quality: quality,
+            target_format: None,
         }
+    }
+
+    pub fn resolved_format(&self, source_format: RecordFormat) -> RecordFormat {
+        self.target_format.unwrap_or(source_format)
     }
 
     pub fn needs_reencode(&self, total_duration_ms: u64) -> bool {
         let trimmed = self.trim_start_ms > 0 || self.trim_end_ms < total_duration_ms;
         trimmed || self.scale != ExportScale::Original || self.quality != self.source_quality
     }
+
+    pub fn needs_reencode_for(&self, source_format: RecordFormat, total_duration_ms: u64) -> bool {
+        let cross_format = self.resolved_format(source_format) != source_format;
+        cross_format || self.needs_reencode(total_duration_ms)
+    }
 }
 
 /// 流式裁剪重编码导出的成功结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordExportOutcome {
+    pub format: RecordFormat,
     pub width: u32,
     pub height: u32,
     pub frame_count: u64,
@@ -277,9 +291,15 @@ pub fn estimate_export_bytes(
     let area_ratio = options.scale.factor().powi(2);
     // 压缩体积随像素面积呈次线性增长（约 area^0.82），更贴近真实编码率。
     let scale_ratio = area_ratio.powf(0.82);
+    let target_format = options.resolved_format(format);
     let src_q = quality_size_factor(format, options.source_quality).max(0.1);
-    let dst_q = quality_size_factor(format, options.quality);
-    let quality_ratio = dst_q / src_q;
+    let dst_q = quality_size_factor(target_format, options.quality);
+    let format_ratio = match (format, target_format) {
+        (RecordFormat::Mp4, RecordFormat::Gif) => 2.2,
+        (RecordFormat::Mp4, RecordFormat::Webp) => 1.25,
+        _ => 1.0,
+    };
+    let quality_ratio = (dst_q / src_q) * format_ratio;
     ((source_bytes as f64) * time_ratio * scale_ratio * quality_ratio)
         .round()
         .max(1024.0) as u64
@@ -347,12 +367,14 @@ fn export_trimmed_recording_inner(
         trim_end_ms: trim_end,
         ..options
     };
-    if !effective.needs_reencode(total_duration) {
+    let target_format = effective.resolved_format(output.format);
+    if !effective.needs_reencode_for(output.format, total_duration) {
         on_progress(0.2);
         copy_output_atomic_keep_temp(&output.temp_path, target)
             .map_err(RecordExportError::Failed)?;
         on_progress(1.0);
         return Ok(RecordExportOutcome {
+            format: target_format,
             width: output.width,
             height: output.height,
             frame_count: output.frame_count,
@@ -380,10 +402,10 @@ fn export_trimmed_recording_inner(
 
     let (out_w, out_h) = effective
         .scale
-        .scaled_dimensions(clip.width(), clip.height(), output.format);
+        .scaled_dimensions(clip.width(), clip.height(), target_format);
     let reencode_region = RecordRegion::new(0, 0, out_w, out_h);
     let reencode_config = RecordConfig {
-        format: output.format,
+        format: target_format,
         fps: output.fps.max(1),
         quality: effective.quality.value(),
         max_duration_ms: super::MAX_RECORDING_MS,
@@ -449,6 +471,7 @@ fn export_trimmed_recording_inner(
     move_result.map_err(RecordExportError::Failed)?;
     on_progress(1.0);
     Ok(RecordExportOutcome {
+        format: target_format,
         width: out_w,
         height: out_h,
         frame_count: pushed,
@@ -490,4 +513,119 @@ fn save_error(path: &Path, temp_path: &Path, error: &std::io::Error) -> String {
             ("error", &error.to_string()),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::buffer::Frame;
+    use crate::ui::video::VideoFormat;
+
+    fn solid_frame(w: u32, h: u32, color: [u8; 4]) -> Frame {
+        Frame {
+            width: w,
+            height: h,
+            rgba: color.repeat((w * h) as usize),
+            scale: 1.0,
+        }
+    }
+
+    fn make_mp4_output() -> RecordingOutput {
+        let (w, h) = (64, 48);
+        let cfg = RecordConfig {
+            format: RecordFormat::Mp4,
+            fps: 10,
+            quality: ExportQuality::High.value(),
+            max_duration_ms: 10_000,
+            ..RecordConfig::default()
+        };
+        let mut enc = encoder::open(&cfg, RecordRegion::new(0, 0, w, h)).expect("open mp4");
+        let temp_path = enc.temp_path().to_path_buf();
+        let colors = [
+            [220, 40, 40, 255],
+            [40, 200, 60, 255],
+            [40, 80, 220, 255],
+            [220, 200, 40, 255],
+        ];
+        for (i, c) in colors.iter().enumerate() {
+            enc.push(&solid_frame(w, h, *c), i as u64 * 100)
+                .expect("push frame");
+        }
+        enc.finish(400).expect("finish mp4");
+        RecordingOutput {
+            format: RecordFormat::Mp4,
+            temp_path,
+            width: w,
+            height: h,
+            frame_count: 4,
+            duration_ms: 400,
+            fps: 10,
+            auto_stopped: false,
+            interrupted: None,
+        }
+    }
+
+    #[test]
+    fn mp4_cross_format_trimmed_export_to_gif_and_webp() {
+        let output = make_mp4_output();
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 1. Same format untrimmed -> fast copy (no reencode)
+        let copy_path = dir.path().join("fast.mp4");
+        let fast = export_trimmed_recording(
+            &output,
+            &copy_path,
+            RecordExportOptions::untrimmed(output.duration_ms, ExportQuality::High),
+            &cancel,
+            |_| {},
+        )
+        .expect("fast mp4 copy");
+        assert!(!fast.reencoded);
+        assert_eq!(fast.format, RecordFormat::Mp4);
+        assert!(copy_path.is_file());
+
+        // 2. MP4 -> GIF trimmed (100ms..300ms) + 75% scale
+        let gif_path = dir.path().join("trimmed.gif");
+        let gif_opts = RecordExportOptions {
+            trim_start_ms: 100,
+            trim_end_ms: 300,
+            scale: ExportScale::Percent75,
+            quality: ExportQuality::Medium,
+            source_quality: ExportQuality::High,
+            target_format: Some(RecordFormat::Gif),
+        };
+        let gif_out =
+            export_trimmed_recording(&output, &gif_path, gif_opts, &cancel, |_| {}).expect("mp4->gif");
+        assert!(gif_out.reencoded);
+        assert_eq!(gif_out.format, RecordFormat::Gif);
+        assert_eq!((gif_out.width, gif_out.height), (48, 36));
+        assert!(gif_out.frame_count >= 1 && gif_out.frame_count < 4);
+        let gif_clip = VideoClip::open(&gif_path).expect("decode exported gif");
+        assert_eq!(gif_clip.format(), VideoFormat::Gif);
+        assert_eq!((gif_clip.width(), gif_clip.height()), (48, 36));
+
+        // 3. MP4 -> WebP trimmed + 50% scale
+        let webp_path = dir.path().join("trimmed.webp");
+        let webp_opts = RecordExportOptions {
+            trim_start_ms: 0,
+            trim_end_ms: 300,
+            scale: ExportScale::Percent50,
+            quality: ExportQuality::High,
+            source_quality: ExportQuality::High,
+            target_format: Some(RecordFormat::Webp),
+        };
+        let webp_out = export_trimmed_recording(&output, &webp_path, webp_opts, &cancel, |_| {})
+            .expect("mp4->webp");
+        assert!(webp_out.reencoded);
+        assert_eq!(webp_out.format, RecordFormat::Webp);
+        assert_eq!((webp_out.width, webp_out.height), (32, 24));
+        let webp_clip = VideoClip::open(&webp_path).expect("decode exported webp");
+        assert_eq!(webp_clip.format(), VideoFormat::Webp);
+        assert_eq!((webp_clip.width(), webp_clip.height()), (32, 24));
+
+        // Original MP4 temp file remains intact for further exports
+        assert!(output.temp_path.is_file());
+        discard_recording(&output);
+    }
 }

@@ -73,15 +73,26 @@ impl AnnotationDefaults {
 /// 延时合法上限(秒)。
 pub const MAX_DELAY_SECONDS: u32 = 60;
 
-/// 直接区域 OCR 完成后的默认动作偏好（R6）：
-/// - `Preview`：打开预览窗口并自动展开 OCR 检视器（默认）；
-/// - `SilentCopy`：静默识别并自动复制全文，右下角弹出带摘要与「查看检视器」入口的 Toast。
+/// 直接区域 OCR 完成后的默认动作偏好（R5）：
+/// - `SilentCopy`：新配置默认——静默识别并自动复制全文，弹出带摘要与「打开预览」入口的 Toast；
+/// - `Preview`：打开预览窗口并自动展开 OCR 检视器（加载旧版未含该字段的配置时保留此原值）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectOcrMode {
-    #[default]
     Preview,
+    #[default]
     SilentCopy,
+}
+
+fn legacy_direct_ocr_mode() -> DirectOcrMode {
+    DirectOcrMode::Preview
+}
+
+fn legacy_capture_settings() -> CaptureSettings {
+    CaptureSettings {
+        direct_ocr_mode: DirectOcrMode::Preview,
+        ..CaptureSettings::default()
+    }
 }
 
 /// 截取延时与采集普通选项(R9)。完成后去向由浮层工作区决定,不再保存
@@ -102,7 +113,7 @@ pub struct CaptureSettings {
     /// 窗口截图是否保留柔和外投影（macOS 原生投影 / Windows & Linux 透明画布投影）。默认开启。
     pub window_shadow: bool,
     /// 直接区域 OCR 完成后的行为偏好（打开预览检视器 / 静默识别并自动复制）。
-    #[serde(default)]
+    #[serde(default = "legacy_direct_ocr_mode")]
     pub direct_ocr_mode: DirectOcrMode,
 }
 
@@ -114,7 +125,7 @@ impl Default for CaptureSettings {
             multi_monitor: true,
             long_capture: true,
             window_shadow: true,
-            direct_ocr_mode: DirectOcrMode::Preview,
+            direct_ocr_mode: DirectOcrMode::SilentCopy,
         }
     }
 }
@@ -258,6 +269,9 @@ pub struct ExportSettings {
     /// 截后自动复制（完成截图时自动写入剪贴板，默认关闭）。
     #[serde(default)]
     pub auto_copy: bool,
+    /// 高分屏按 1× 逻辑分辨率导出（开启且 frame.scale > 1.0 时按 Lanczos3 高质量降采样，默认关闭，R10）。
+    #[serde(default)]
+    pub export_1x: bool,
 }
 
 impl Default for ExportSettings {
@@ -273,6 +287,7 @@ impl Default for ExportSettings {
             use_filename_template: false,
             auto_save: false,
             auto_copy: false,
+            export_1x: false,
         }
     }
 }
@@ -352,10 +367,23 @@ impl QuickAccessCorner {
     ];
 }
 
-/// 截后角落快捷浮窗配置（R2）：默认关闭，不抢前台焦点。
+fn legacy_quick_access_enabled() -> bool {
+    false
+}
+
+fn legacy_quick_access_settings() -> QuickAccessSettings {
+    QuickAccessSettings {
+        enabled: false,
+        ..QuickAccessSettings::default()
+    }
+}
+
+/// 截后角落快捷浮窗配置（R1）：新配置默认开启，不抢前台焦点；
+/// 加载旧版未含该字段或显式 `enabled: false` 的配置文件时严格保留原状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct QuickAccessSettings {
+    #[serde(default = "legacy_quick_access_enabled")]
     pub enabled: bool,
     pub corner: QuickAccessCorner,
     pub duration_secs: u32,
@@ -364,11 +392,34 @@ pub struct QuickAccessSettings {
 impl Default for QuickAccessSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             corner: QuickAccessCorner::BottomRight,
             duration_secs: DEFAULT_QUICK_ACCESS_SECONDS,
         }
     }
+}
+
+/// 预览画布滚轮行为偏好（R2）：默认平移（Cmd/Ctrl+滚轮缩放），可切换为滚轮直接缩放。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewWheelMode {
+    #[default]
+    Pan,
+    Zoom,
+}
+
+/// 预览与画布偏好（R2）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PreviewSettings {
+    pub wheel_mode: PreviewWheelMode,
+}
+
+/// 离线 OCR 引擎设置（R5）：默认 Auto 优先启用平台本地离线加速，失败自动回退 CPU ONNX。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OcrSettings {
+    pub backend: crate::ocr::OcrBackendPreference,
 }
 
 impl QuickAccessSettings {
@@ -593,14 +644,18 @@ pub struct StoredSettings {
     pub hotkeys: Hotkeys,
     #[serde(default)]
     pub annotation_defaults: AnnotationDefaults,
-    #[serde(default)]
+    #[serde(default = "legacy_capture_settings")]
     pub capture: CaptureSettings,
     #[serde(default)]
     pub history: HistorySettings,
     #[serde(default)]
     pub export: ExportSettings,
-    #[serde(default)]
+    #[serde(default = "legacy_quick_access_settings")]
     pub quick_access: QuickAccessSettings,
+    #[serde(default)]
+    pub preview: PreviewSettings,
+    #[serde(default)]
+    pub ocr: OcrSettings,
     #[serde(default)]
     pub pin: PinSettings,
     #[serde(default)]
@@ -1110,5 +1165,74 @@ mod tests {
             CONFIG_EXPORT_VERSION + 1
         );
         assert!(import_settings_json(&future).is_err());
+    }
+
+    #[test]
+    fn new_defaults_and_legacy_json_preservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh_path = dir.path().join("fresh.json");
+
+        // Fresh install defaults (R1, R2, R5, R10)
+        let fresh = load_from_path(&fresh_path);
+        assert!(fresh.quick_access.enabled);
+        assert_eq!(fresh.capture.direct_ocr_mode, DirectOcrMode::SilentCopy);
+        assert_eq!(fresh.preview.wheel_mode, PreviewWheelMode::Pan);
+        assert_eq!(fresh.ocr.backend, crate::ocr::OcrBackendPreference::Auto);
+        assert!(!fresh.export.export_1x);
+
+        // Save and reload preserves new defaults
+        save_to_path(&fresh_path, &fresh).unwrap();
+        let reloaded = load_from_path(&fresh_path);
+        assert!(reloaded.quick_access.enabled);
+        assert_eq!(reloaded.capture.direct_ocr_mode, DirectOcrMode::SilentCopy);
+        assert_eq!(reloaded.preview.wheel_mode, PreviewWheelMode::Pan);
+        assert_eq!(reloaded.ocr.backend, crate::ocr::OcrBackendPreference::Auto);
+        assert!(!reloaded.export.export_1x);
+
+        // Legacy JSON with explicit old values keeps them untouched
+        let legacy_explicit_path = dir.path().join("legacy_explicit.json");
+        fs::write(
+            &legacy_explicit_path,
+            r#"{
+                "quickAccess": { "enabled": false, "corner": "top_left", "durationSecs": 6 },
+                "capture": { "delaySeconds": 2, "directOcrMode": "preview" },
+                "chromeRevision": 2
+            }"#,
+        )
+        .unwrap();
+        let loaded_explicit = load_from_path(&legacy_explicit_path);
+        assert!(!loaded_explicit.quick_access.enabled);
+        assert_eq!(loaded_explicit.quick_access.corner, QuickAccessCorner::TopLeft);
+        assert_eq!(loaded_explicit.capture.direct_ocr_mode, DirectOcrMode::Preview);
+        assert_eq!(loaded_explicit.preview.wheel_mode, PreviewWheelMode::Pan);
+        assert_eq!(loaded_explicit.ocr.backend, crate::ocr::OcrBackendPreference::Auto);
+        assert!(!loaded_explicit.export.export_1x);
+
+        // Older JSON omitting quickAccess / directOcrMode keeps pre-upgrade behavior
+        let legacy_minimal_path = dir.path().join("legacy_minimal.json");
+        fs::write(
+            &legacy_minimal_path,
+            r#"{
+                "hotkeys": { "region": "Alt+Shift+A", "window": "Alt+Shift+W", "fullscreen": "Alt+Shift+S" },
+                "capture": { "delaySeconds": 1 },
+                "chromeRevision": 2
+            }"#,
+        )
+        .unwrap();
+        let loaded_minimal = load_from_path(&legacy_minimal_path);
+        assert!(!loaded_minimal.quick_access.enabled);
+        assert_eq!(loaded_minimal.capture.direct_ocr_mode, DirectOcrMode::Preview);
+
+        // Custom values roundtrip cleanly
+        let custom_path = dir.path().join("custom.json");
+        let mut custom = StoredSettings::default();
+        custom.preview.wheel_mode = PreviewWheelMode::Zoom;
+        custom.ocr.backend = crate::ocr::OcrBackendPreference::CpuOnnx;
+        custom.export.export_1x = true;
+        save_to_path(&custom_path, &custom).unwrap();
+        let loaded_custom = load_from_path(&custom_path);
+        assert_eq!(loaded_custom.preview.wheel_mode, PreviewWheelMode::Zoom);
+        assert_eq!(loaded_custom.ocr.backend, crate::ocr::OcrBackendPreference::CpuOnnx);
+        assert!(loaded_custom.export.export_1x);
     }
 }

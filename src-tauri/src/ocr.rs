@@ -39,3 +39,31 @@ pub fn copy_fragment(runtime: &OcrRuntime, text: &str) -> Result<String, String>
     clipboard::copy_text(&fragment).map_err(|_| OcrError::Copy.user_message())?;
     Ok(fragment)
 }
+
+/// 将设置里的离线 OCR 后端偏好同步到全局 `OcrRuntime`（R5）。
+pub fn sync_backend_preference(runtime: &OcrRuntime, preference: OcrBackendPreference) {
+    runtime.set_backend_preference(preference);
+}
+
+/// 返回当前生效离线 OCR 后端的本地化名称（供设置页展示）。
+pub fn active_backend_label(runtime: &OcrRuntime) -> String {
+    crate::i18n::t(runtime.active_backend().i18n_key())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocr_backend_preference_sync_and_localized_label() {
+        let runtime = OcrRuntime::default();
+        sync_backend_preference(&runtime, OcrBackendPreference::CpuOnnx);
+        assert_eq!(runtime.active_backend(), OcrActiveBackend::CpuOnnx);
+        let cpu_label = active_backend_label(&runtime);
+        assert!(!cpu_label.is_empty() && cpu_label != "settings.ocr.engine.cpu_onnx");
+
+        sync_backend_preference(&runtime, OcrBackendPreference::Auto);
+        let auto_label = active_backend_label(&runtime);
+        assert!(!auto_label.is_empty());
+    }
+}

@@ -8587,6 +8587,16 @@ impl ApplicationHandler<NativeEvent> for NativeApp {
                         }
                     }
                     HotkeyTarget::TogglePins => MenuCommand::ToggleAllPins,
+                    HotkeyTarget::RestoreClosedPin => {
+                        self.restore_last_closed_pin(event_loop);
+                        return;
+                    }
+                    HotkeyTarget::ExitClickThrough => MenuCommand::ExitClickThrough,
+                    HotkeyTarget::OpenHub => MenuCommand::OpenHub,
+                    HotkeyTarget::ColorPicker => MenuCommand::Capture {
+                        mode: crate::hotkeys::CaptureMode::Region,
+                        delay: crate::system::menu::DelayChoice::Once(0),
+                    },
                 };
                 self.handle_menu_command(event_loop, command);
             }

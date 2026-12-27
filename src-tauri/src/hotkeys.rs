@@ -39,6 +39,18 @@ pub struct Hotkeys {
     /// R8 隐藏/显示全部贴图全局快捷键:可选绑定,默认空串。
     #[serde(default)]
     pub toggle_pins: String,
+    /// R6 恢复最近关闭的贴图全局快捷键:可选绑定,默认空串。
+    #[serde(default)]
+    pub restore_closed_pin: String,
+    /// R6 退出全部贴图穿透全局快捷键:可选绑定,默认空串。
+    #[serde(default)]
+    pub exit_click_through: String,
+    /// R6 打开主中心/历史全局快捷键:可选绑定,默认空串。
+    #[serde(default)]
+    pub open_hub: String,
+    /// R6 独立屏幕取色全局快捷键:可选绑定,默认空串。
+    #[serde(default)]
+    pub color_picker: String,
 }
 
 impl Default for Hotkeys {
@@ -53,6 +65,10 @@ impl Default for Hotkeys {
             long_capture: String::new(),
             recording: String::new(),
             toggle_pins: String::new(),
+            restore_closed_pin: String::new(),
+            exit_click_through: String::new(),
+            open_hub: String::new(),
+            color_picker: String::new(),
         }
     }
 }
@@ -69,12 +85,13 @@ impl Hotkeys {
     }
 
     pub fn set(&mut self, mode: CaptureMode, value: String) {
+        let trimmed = value.trim().to_string();
         match mode {
-            CaptureMode::Region => self.region = value,
-            CaptureMode::Window => self.window = value,
-            CaptureMode::Fullscreen => self.fullscreen = value,
-            CaptureMode::LongCapture => self.long_capture = value.trim().to_string(),
-            CaptureMode::Recording => self.recording = value.trim().to_string(),
+            CaptureMode::Region => self.region = trimmed,
+            CaptureMode::Window => self.window = trimmed,
+            CaptureMode::Fullscreen => self.fullscreen = trimmed,
+            CaptureMode::LongCapture => self.long_capture = trimmed,
+            CaptureMode::Recording => self.recording = trimmed,
         }
     }
 
@@ -126,9 +143,73 @@ impl Hotkeys {
     pub fn set_toggle_pins(&mut self, value: String) {
         self.toggle_pins = value.trim().to_string();
     }
+
+    pub fn restore_closed_pin(&self) -> &str {
+        &self.restore_closed_pin
+    }
+
+    pub fn set_restore_closed_pin(&mut self, value: String) {
+        self.restore_closed_pin = value.trim().to_string();
+    }
+
+    pub fn exit_click_through(&self) -> &str {
+        &self.exit_click_through
+    }
+
+    pub fn set_exit_click_through(&mut self, value: String) {
+        self.exit_click_through = value.trim().to_string();
+    }
+
+    pub fn open_hub(&self) -> &str {
+        &self.open_hub
+    }
+
+    pub fn set_open_hub(&mut self, value: String) {
+        self.open_hub = value.trim().to_string();
+    }
+
+    pub fn color_picker(&self) -> &str {
+        &self.color_picker
+    }
+
+    pub fn set_color_picker(&mut self, value: String) {
+        self.color_picker = value.trim().to_string();
+    }
+
+    pub fn get_target(&self, target: HotkeyTarget) -> &str {
+        match target {
+            HotkeyTarget::Capture(mode) => self.get(mode),
+            HotkeyTarget::ClipboardPin => self.pin_clipboard(),
+            HotkeyTarget::RepeatLastRegion => self.repeat_last_region(),
+            HotkeyTarget::DirectOcr => self.direct_ocr(),
+            HotkeyTarget::LongCapture => self.long_capture(),
+            HotkeyTarget::Recording => self.recording(),
+            HotkeyTarget::TogglePins => self.toggle_pins(),
+            HotkeyTarget::RestoreClosedPin => self.restore_closed_pin(),
+            HotkeyTarget::ExitClickThrough => self.exit_click_through(),
+            HotkeyTarget::OpenHub => self.open_hub(),
+            HotkeyTarget::ColorPicker => self.color_picker(),
+        }
+    }
+
+    pub fn set_target(&mut self, target: HotkeyTarget, value: String) {
+        match target {
+            HotkeyTarget::Capture(mode) => self.set(mode, value),
+            HotkeyTarget::ClipboardPin => self.set_pin_clipboard(value),
+            HotkeyTarget::RepeatLastRegion => self.set_repeat_last_region(value),
+            HotkeyTarget::DirectOcr => self.set_direct_ocr(value),
+            HotkeyTarget::LongCapture => self.set_long_capture(value),
+            HotkeyTarget::Recording => self.set_recording(value),
+            HotkeyTarget::TogglePins => self.set_toggle_pins(value),
+            HotkeyTarget::RestoreClosedPin => self.set_restore_closed_pin(value),
+            HotkeyTarget::ExitClickThrough => self.set_exit_click_through(value),
+            HotkeyTarget::OpenHub => self.set_open_hub(value),
+            HotkeyTarget::ColorPicker => self.set_color_picker(value),
+        }
+    }
 }
 
-/// 热键计划与错误的动作目标:三种采集模式 + 6 个可选全局效率动作(R8)。
+/// 热键计划与错误的动作目标:三种采集模式 + 10 个可选全局效率动作(R6/R8)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyTarget {
     Capture(CaptureMode),
@@ -138,6 +219,10 @@ pub enum HotkeyTarget {
     LongCapture,
     Recording,
     TogglePins,
+    RestoreClosedPin,
+    ExitClickThrough,
+    OpenHub,
+    ColorPicker,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +244,14 @@ pub struct HotkeyErrors {
     pub recording: Option<String>,
     #[serde(default)]
     pub toggle_pins: Option<String>,
+    #[serde(default)]
+    pub restore_closed_pin: Option<String>,
+    #[serde(default)]
+    pub exit_click_through: Option<String>,
+    #[serde(default)]
+    pub open_hub: Option<String>,
+    #[serde(default)]
+    pub color_picker: Option<String>,
 }
 
 impl HotkeyErrors {
@@ -177,6 +270,10 @@ impl HotkeyErrors {
             HotkeyTarget::RepeatLastRegion => self.repeat_last_region = message,
             HotkeyTarget::DirectOcr => self.direct_ocr = message,
             HotkeyTarget::TogglePins => self.toggle_pins = message,
+            HotkeyTarget::RestoreClosedPin => self.restore_closed_pin = message,
+            HotkeyTarget::ExitClickThrough => self.exit_click_through = message,
+            HotkeyTarget::OpenHub => self.open_hub = message,
+            HotkeyTarget::ColorPicker => self.color_picker = message,
         }
     }
 
@@ -193,6 +290,10 @@ impl HotkeyErrors {
             long_capture: self.long_capture.as_deref().map(i18n::t),
             recording: self.recording.as_deref().map(i18n::t),
             toggle_pins: self.toggle_pins.as_deref().map(i18n::t),
+            restore_closed_pin: self.restore_closed_pin.as_deref().map(i18n::t),
+            exit_click_through: self.exit_click_through.as_deref().map(i18n::t),
+            open_hub: self.open_hub.as_deref().map(i18n::t),
+            color_picker: self.color_picker.as_deref().map(i18n::t),
         }
     }
 
@@ -207,6 +308,10 @@ impl HotkeyErrors {
             self.long_capture.is_some(),
             self.recording.is_some(),
             self.toggle_pins.is_some(),
+            self.restore_closed_pin.is_some(),
+            self.exit_click_through.is_some(),
+            self.open_hub.is_some(),
+            self.color_picker.is_some(),
         ]
         .iter()
         .filter(|failed| **failed)
@@ -322,6 +427,9 @@ pub struct PlannedBinding {
     pub display: String,
     pub hotkey: Option<HotKey>,
     pub error: Option<String>,
+    /// 是否属于常见系统截图组合（Cmd+Shift+3/4/5 或 Win+Shift+S），
+    /// R11 不再硬禁止，仅在 OS 注册失败时给出关闭系统快捷键的定向指引。
+    pub is_system_shortcut: bool,
 }
 
 pub fn parse_hotkey(input: &str) -> Result<ParsedHotkey, String> {
@@ -401,7 +509,7 @@ pub fn plan_bindings(hotkeys: &Hotkeys) -> Vec<PlannedBinding> {
             &mut seen,
         ));
     }
-    // R8: 可选全局热键默认未绑定; 空值既不注册也不产生错误提示。
+    // R6/R8: 可选全局热键默认未绑定; 空值既不注册也不产生错误提示。
     for (target, raw) in [
         (HotkeyTarget::ClipboardPin, hotkeys.pin_clipboard()),
         (HotkeyTarget::RepeatLastRegion, hotkeys.repeat_last_region()),
@@ -409,6 +517,10 @@ pub fn plan_bindings(hotkeys: &Hotkeys) -> Vec<PlannedBinding> {
         (HotkeyTarget::LongCapture, hotkeys.long_capture()),
         (HotkeyTarget::Recording, hotkeys.recording()),
         (HotkeyTarget::TogglePins, hotkeys.toggle_pins()),
+        (HotkeyTarget::RestoreClosedPin, hotkeys.restore_closed_pin()),
+        (HotkeyTarget::ExitClickThrough, hotkeys.exit_click_through()),
+        (HotkeyTarget::OpenHub, hotkeys.open_hub()),
+        (HotkeyTarget::ColorPicker, hotkeys.color_picker()),
     ] {
         if !raw.trim().is_empty() {
             planned.push(plan_binding(target, raw, &mut seen));
@@ -424,36 +536,39 @@ fn plan_binding(
     seen: &mut HashMap<ParsedHotkey, HotkeyTarget>,
 ) -> PlannedBinding {
     let raw = raw.trim();
-    let display = if raw.is_empty() {
-        String::new()
-    } else {
-        parse_hotkey(raw)
-            .map(|parsed| parsed.to_display())
-            .unwrap_or_else(|_| raw.to_string())
-    };
+    // R11: 允许清空任何捕获/可选热键（空值视为解绑，不报错）。
+    if raw.is_empty() {
+        return PlannedBinding {
+            target,
+            display: String::new(),
+            hotkey: None,
+            error: None,
+            is_system_shortcut: false,
+        };
+    }
+    let display = parse_hotkey(raw)
+        .map(|parsed| parsed.to_display())
+        .unwrap_or_else(|_| raw.to_string());
 
     match parse_hotkey(raw) {
-        Ok(parsed) if is_system_screenshot(&parsed) => PlannedBinding {
-            target,
-            display,
-            hotkey: None,
-            error: Some("error.hotkey.system".to_string()),
-        },
         Ok(parsed) if !parsed.has_modifier() && !allows_standalone_key(&parsed.key) => {
             PlannedBinding {
                 target,
                 display,
                 hotkey: None,
                 error: Some(modifier_error_key().to_string()),
+                is_system_shortcut: false,
             }
         }
         Ok(parsed) => {
+            let system_shortcut = is_system_screenshot(&parsed);
             if seen.contains_key(&parsed) {
                 return PlannedBinding {
                     target,
                     display,
                     hotkey: None,
                     error: Some("error.hotkey.conflict".to_string()),
+                    is_system_shortcut: system_shortcut,
                 };
             }
             let hotkey = parsed.to_hotkey();
@@ -463,6 +578,7 @@ fn plan_binding(
                     display,
                     hotkey: None,
                     error: Some("error.hotkey.invalid".to_string()),
+                    is_system_shortcut: system_shortcut,
                 };
             }
             seen.insert(parsed, target);
@@ -471,6 +587,7 @@ fn plan_binding(
                 display,
                 hotkey,
                 error: None,
+                is_system_shortcut: system_shortcut,
             }
         }
         Err(error) => PlannedBinding {
@@ -478,6 +595,7 @@ fn plan_binding(
             display,
             hotkey: None,
             error: Some(error),
+            is_system_shortcut: false,
         },
     }
 }
@@ -496,17 +614,98 @@ pub fn finalize_plan(
             continue;
         };
         if register(hotkey, item.target).is_err() {
-            errors.set(item.target, Some("error.hotkey.register".to_string()));
+            let key = if item.is_system_shortcut {
+                "settings.hotkeys.conflict_system_hint"
+            } else {
+                "error.hotkey.register"
+            };
+            errors.set(item.target, Some(key.to_string()));
         }
     }
     errors
+}
+
+/// 热键应用与失败回滚结果（R11）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyApplyOutcome {
+    /// 实际生效的热键快照（注册失败的槽位若成功回滚，保留原可用绑定）。
+    pub effective: Hotkeys,
+    /// 各槽位错误词条键。
+    pub errors: HotkeyErrors,
+    /// 至少有一个槽位因注册失败回滚到了先前的可用绑定。
+    pub rolled_back: bool,
+}
+
+/// 纯可测的热键应用 + 失败回滚引擎（R11）：
+/// 先注销旧绑定避免槽位互换自冲突，再尝试注册新计划；
+/// 对注册失败或非法的槽位，尝试恢复其先前可用绑定，绝不破坏原有可用热键。
+fn apply_plan_with_rollback(
+    active: &mut Vec<(HotKey, HotkeyTarget, String)>,
+    desired: &Hotkeys,
+    mut register: impl FnMut(HotKey, HotkeyTarget) -> Result<(), String>,
+    mut unregister: impl FnMut(HotKey),
+) -> HotkeyApplyOutcome {
+    let mut previous: HashMap<HotkeyTarget, (HotKey, String)> = HashMap::new();
+    for (key, target, accel) in active.drain(..) {
+        unregister(key);
+        previous.insert(target, (key, accel));
+    }
+
+    let mut effective = desired.clone();
+    let mut errors = HotkeyErrors::default();
+    let mut pending_rollback: Vec<(HotkeyTarget, HotKey, String)> = Vec::new();
+
+    for item in plan_bindings(desired) {
+        if let Some(error) = item.error {
+            errors.set(item.target, Some(error));
+            if let Some((prev_key, prev_accel)) = previous.get(&item.target) {
+                pending_rollback.push((item.target, *prev_key, prev_accel.clone()));
+            }
+            continue;
+        }
+        let Some(hotkey) = item.hotkey else {
+            continue;
+        };
+        if register(hotkey, item.target).is_ok() {
+            active.push((hotkey, item.target, item.display));
+        } else {
+            let has_prev = previous.contains_key(&item.target);
+            let error_key = if item.is_system_shortcut || has_prev {
+                "settings.hotkeys.conflict_system_hint"
+            } else {
+                "error.hotkey.register"
+            };
+            errors.set(item.target, Some(error_key.to_string()));
+            if let Some((prev_key, prev_accel)) = previous.get(&item.target) {
+                pending_rollback.push((item.target, *prev_key, prev_accel.clone()));
+            }
+        }
+    }
+
+    let mut rolled_back = false;
+    for (target, prev_key, prev_accel) in pending_rollback {
+        if active.iter().any(|(k, _, _)| k.id() == prev_key.id()) {
+            continue;
+        }
+        if register(prev_key, target).is_ok() {
+            active.push((prev_key, target, prev_accel.clone()));
+            effective.set_target(target, prev_accel);
+            rolled_back = true;
+        }
+    }
+
+    HotkeyApplyOutcome {
+        effective,
+        errors,
+        rolled_back,
+    }
 }
 
 /// Windows 的管理器持有消息窗口，创建、重注册与销毁必须在同一线程。
 #[derive(Default)]
 pub struct NativeHotkeys {
     manager: Option<GlobalHotKeyManager>,
-    active: Vec<(HotKey, HotkeyTarget)>,
+    active: Vec<(HotKey, HotkeyTarget, String)>,
     temp: Vec<(HotKey, usize)>,
 }
 
@@ -561,8 +760,8 @@ impl NativeHotkeys {
     pub fn target(&self, id: u32) -> Option<HotkeyTarget> {
         self.active
             .iter()
-            .find(|(key, _)| key.id() == id)
-            .map(|(_, target)| *target)
+            .find(|(key, _, _)| key.id() == id)
+            .map(|(_, target, _)| *target)
     }
 
     fn ensure_manager(&mut self) -> Result<(), String> {
@@ -603,25 +802,41 @@ impl NativeHotkeys {
     }
 
     pub fn apply(&mut self, hotkeys: &Hotkeys) -> HotkeyErrors {
-        self.unregister_active();
+        self.apply_with_rollback(hotkeys).errors
+    }
+
+    pub fn apply_with_rollback(&mut self, hotkeys: &Hotkeys) -> HotkeyApplyOutcome {
         let _ = self.ensure_manager();
         let manager = self.manager.as_ref();
-        let errors = finalize_plan(plan_bindings(hotkeys), |key, target| {
-            manager
-                .ok_or_else(|| "global hotkey manager unavailable".to_owned())?
-                .register(key)
-                .map_err(|error| error.to_string())?;
-            self.active.push((key, target));
-            Ok(())
-        });
-        crate::context::set_hotkey_registration(hotkeys.clone(), errors.clone());
-        log::info!("native hotkeys applied failed={}", errors.failed_count());
-        errors
+        let outcome = apply_plan_with_rollback(
+            &mut self.active,
+            hotkeys,
+            |key, _target| {
+                manager
+                    .ok_or_else(|| "global hotkey manager unavailable".to_owned())?
+                    .register(key)
+                    .map_err(|error| error.to_string())
+            },
+            |key| {
+                if let Some(manager) = manager {
+                    if let Err(error) = manager.unregister(key) {
+                        log::warn!("global hotkey unregister failed: {error}");
+                    }
+                }
+            },
+        );
+        crate::context::set_hotkey_registration(hotkeys.clone(), outcome.errors.clone());
+        log::info!(
+            "native hotkeys applied failed={} rolled_back={}",
+            outcome.errors.failed_count(),
+            outcome.rolled_back
+        );
+        outcome
     }
 
     pub fn unregister_active(&mut self) {
         if let Some(manager) = &self.manager {
-            for (key, _) in self.active.drain(..) {
+            for (key, _, _) in self.active.drain(..) {
                 if let Err(error) = manager.unregister(key) {
                     log::warn!("global hotkey unregister failed: {error}");
                 }
@@ -790,12 +1005,23 @@ mod tests {
         hotkeys.set_long_capture("Ctrl+Insert".into());
         hotkeys.set_recording("Alt+F13".into());
         hotkeys.set_toggle_pins("F24".into());
+        hotkeys.set_restore_closed_pin("Ctrl+Alt+Z".into());
+        hotkeys.set_exit_click_through("Ctrl+Alt+E".into());
+        hotkeys.set_open_hub("Ctrl+Alt+H".into());
+        hotkeys.set_color_picker("Ctrl+Alt+C".into());
 
         let plan = plan_bindings(&hotkeys);
         let find = |target: HotkeyTarget| plan.iter().find(|i| i.target == target).unwrap();
         assert!(find(HotkeyTarget::Capture(CaptureMode::Region)).error.is_none());
         assert!(i18n::t(find(HotkeyTarget::Capture(CaptureMode::Window)).error.as_deref().unwrap()).contains("冲突"));
-        assert!(i18n::t(find(HotkeyTarget::Capture(CaptureMode::Fullscreen)).error.as_deref().unwrap()).contains("系统截图"));
+        // R11: 系统截图快捷键不再被硬禁止，允许进入实际注册阶段。
+        let fs_item = find(HotkeyTarget::Capture(CaptureMode::Fullscreen));
+        assert!(fs_item.error.is_none());
+        assert!(fs_item.is_system_shortcut);
+        assert_eq!(
+            fs_item.hotkey,
+            Some(HotKey::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyS))
+        );
         assert_eq!(
             find(HotkeyTarget::ClipboardPin).hotkey,
             Some(HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP))
@@ -808,18 +1034,88 @@ mod tests {
             find(HotkeyTarget::TogglePins).hotkey,
             Some(HotKey::new(Some(Modifiers::empty()), Code::F24))
         );
+        assert_eq!(
+            find(HotkeyTarget::RestoreClosedPin).hotkey,
+            Some(HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyZ))
+        );
+        assert_eq!(
+            find(HotkeyTarget::ExitClickThrough).hotkey,
+            Some(HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyE))
+        );
+        assert_eq!(
+            find(HotkeyTarget::OpenHub).hotkey,
+            Some(HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyH))
+        );
+        assert_eq!(
+            find(HotkeyTarget::ColorPicker).hotkey,
+            Some(HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyC))
+        );
+
+        // R11: 允许清空默认捕获热键而不产生错误。
+        let unbound = Hotkeys {
+            region: "Alt+Shift+A".into(),
+            window: String::new(),
+            fullscreen: "   ".into(),
+            ..Hotkeys::default()
+        };
+        let unbound_plan = plan_bindings(&unbound);
+        assert!(unbound_plan.iter().all(|item| item.error.is_none()));
+        assert!(unbound_plan
+            .iter()
+            .find(|i| i.target == HotkeyTarget::Capture(CaptureMode::Fullscreen))
+            .unwrap()
+            .hotkey
+            .is_none());
 
         let mut bindings = NativeHotkeys::default();
         let errors = finalize_plan(plan_bindings(&Hotkeys::default()), |hk, target| {
             if hk.key == Code::KeyA {
                 Err("already registered".into())
             } else {
-                bindings.active.push((hk, target));
+                bindings.active.push((hk, target, String::new()));
                 Ok(())
             }
         });
         assert!(i18n::t(errors.region.as_deref().unwrap()).contains("无法注册"));
         assert!(errors.window.is_none());
+
+        // R11: 尝试绑定被系统占用的 Cmd+Shift+4 失败时，回滚先前可用的 region 绑定并给出系统冲突指引。
+        let mut active = Vec::new();
+        let initial = Hotkeys::default();
+        let first = apply_plan_with_rollback(&mut active, &initial, |_, _| Ok(()), |_| {});
+        assert_eq!(first.errors.failed_count(), 0);
+        assert!(!first.rolled_back);
+
+        let mut take_system = initial.clone();
+        take_system.region = "Cmd+Shift+4".into();
+        let failed = apply_plan_with_rollback(
+            &mut active,
+            &take_system,
+            |hk, _| {
+                if hk.key == Code::Digit4 && hk.mods == (Modifiers::SUPER | Modifiers::SHIFT) {
+                    Err("occupied by system".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        );
+        assert!(failed.rolled_back);
+        assert_eq!(failed.effective.region, "Alt+Shift+A");
+        assert_eq!(
+            failed.errors.region.as_deref(),
+            Some("settings.hotkeys.conflict_system_hint")
+        );
+        let restored_region = parse_hotkey("Alt+Shift+A").unwrap().to_hotkey().unwrap();
+        assert!(active
+            .iter()
+            .any(|(k, t, _)| *k == restored_region && *t == HotkeyTarget::Capture(CaptureMode::Region)));
+
+        // 系统释放占用后，Cmd+Shift+4 注册成功。
+        let succeeded = apply_plan_with_rollback(&mut active, &take_system, |_, _| Ok(()), |_| {});
+        assert_eq!(succeeded.errors.failed_count(), 0);
+        assert!(!succeeded.rolled_back);
+        assert_eq!(succeeded.effective.region, "Cmd+Shift+4");
 
         let mut temp = Vec::new();
         let esc = HotKey::new(None, Code::Escape);

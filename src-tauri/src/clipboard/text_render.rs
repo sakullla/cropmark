@@ -312,21 +312,53 @@ pub fn render_text(text: &str, scale: f64) -> Result<RenderedText, CaptureError>
     render_text_styled(text, scale, TextRenderStyle::default())
 }
 
-/// 带深浅主题与字号档位的文本贴图渲染（R5）。
+/// 带深浅主题与字号档位的文本贴图渲染（R5/R10：接通拉丁回退字体与按词边界折行）。
 pub fn render_text_styled(
     text: &str,
     scale: f64,
     style: TextRenderStyle,
 ) -> Result<RenderedText, CaptureError> {
-    let Some(font) = crate::annotate::raster::ui_font() else {
-        return Err(CaptureError::api("error.capture.text_font_missing"));
+    let fallback = crate::annotate::raster::fallback_latin_font();
+    let (primary, fallback, prefer_latin) = match crate::annotate::raster::ui_font() {
+        Some(primary) => {
+            let prefer_latin = cropmark_core::fonts::system_cjk_font().is_none();
+            (primary, fallback, prefer_latin)
+        }
+        None => match fallback {
+            Some(fb) => (fb, None, false),
+            None => return Err(CaptureError::api("error.capture.text_font_missing")),
+        },
     };
     let (background, text_color) = style.colors();
     let scale = scale.max(0.1) as f32;
     let size = (style.font_size() * scale).max(1.0);
     let px_scale = PxScale::from(size.round());
-    let scaled = font.as_scaled(px_scale);
-    let advance = |ch: char| scaled.h_advance(font.glyph_id(ch));
+    let primary_scaled = primary.as_scaled(px_scale);
+    let fallback_scaled = fallback.as_ref().map(|font| font.as_scaled(px_scale));
+
+    let resolve_glyph = |ch: char| -> (bool, ab_glyph::GlyphId) {
+        let primary_id = primary.glyph_id(ch);
+        if let Some(fb) = fallback.as_ref() {
+            let fb_id = fb.glyph_id(ch);
+            if (prefer_latin && ch.is_ascii() && fb_id.0 != 0)
+                || (primary_id.0 == 0 && fb_id.0 != 0)
+            {
+                return (true, fb_id);
+            }
+        }
+        (false, primary_id)
+    };
+
+    let advance = |ch: char| -> f32 {
+        let (use_fb, glyph_id) = resolve_glyph(ch);
+        if use_fb {
+            if let Some(fb_scaled) = fallback_scaled.as_ref() {
+                return fb_scaled.h_advance(glyph_id);
+            }
+        }
+        primary_scaled.h_advance(glyph_id)
+    };
+
     let normalized = text.replace('\t', "    ");
     let (layout_text, char_capped) = limit_chars(&normalized, MAX_LAYOUT_CHARS);
     let wrapped = wrap_lines(&layout_text, MAX_WIDTH * scale, advance);
@@ -341,14 +373,21 @@ pub fn render_text_styled(
     let mut max_line_width = 0.0f32;
     for line in &lines {
         let mut width = 0.0f32;
-        let mut prev: Option<ab_glyph::GlyphId> = None;
+        let mut prev: Option<(bool, ab_glyph::GlyphId)> = None;
         for ch in line.chars() {
-            let glyph_id = font.glyph_id(ch);
-            if let Some(prev_id) = prev {
-                width += scaled.kern(prev_id, glyph_id);
+            let (use_fb, glyph_id) = resolve_glyph(ch);
+            let active_scaled = if use_fb {
+                fallback_scaled.as_ref().unwrap_or(&primary_scaled)
+            } else {
+                &primary_scaled
+            };
+            if let Some((prev_fb, prev_id)) = prev {
+                if prev_fb == use_fb {
+                    width += active_scaled.kern(prev_id, glyph_id);
+                }
             }
-            width += scaled.h_advance(glyph_id);
-            prev = Some(glyph_id);
+            width += active_scaled.h_advance(glyph_id);
+            prev = Some((use_fb, glyph_id));
         }
         max_line_width = max_line_width.max(width);
     }
@@ -361,19 +400,31 @@ pub fn render_text_styled(
         pixel.copy_from_slice(&background);
     }
 
-    let baseline = scaled.ascent();
+    let baseline = primary_scaled.ascent();
     for (index, line) in lines.iter().enumerate() {
         let mut caret_x = padding.round();
         let caret_y = (padding + index as f32 * line_height + baseline).round();
-        let mut prev: Option<ab_glyph::GlyphId> = None;
+        let mut prev: Option<(bool, ab_glyph::GlyphId)> = None;
         for ch in line.chars() {
-            let glyph_id = font.glyph_id(ch);
-            if let Some(prev_id) = prev {
-                caret_x += scaled.kern(prev_id, glyph_id);
+            let (use_fb, glyph_id) = resolve_glyph(ch);
+            let active_font = if use_fb {
+                fallback.as_ref().unwrap_or(&primary)
+            } else {
+                &primary
+            };
+            let active_scaled = if use_fb {
+                fallback_scaled.as_ref().unwrap_or(&primary_scaled)
+            } else {
+                &primary_scaled
+            };
+            if let Some((prev_fb, prev_id)) = prev {
+                if prev_fb == use_fb {
+                    caret_x += active_scaled.kern(prev_id, glyph_id);
+                }
             }
             let glyph =
                 glyph_id.with_scale_and_position(px_scale, ab_glyph::point(caret_x, caret_y));
-            if let Some(outlined) = font.outline_glyph(glyph) {
+            if let Some(outlined) = active_font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 outlined.draw(|px, py, cover| {
                     let gx = bounds.min.x as i32 + px as i32;
@@ -381,8 +432,8 @@ pub fn render_text_styled(
                     draw_text_pixel(&mut rgba, width, height, gx, gy, text_color, cover);
                 });
             }
-            caret_x += scaled.h_advance(glyph_id);
-            prev = Some(glyph_id);
+            caret_x += active_scaled.h_advance(glyph_id);
+            prev = Some((use_fb, glyph_id));
         }
     }
 
@@ -398,8 +449,63 @@ pub fn render_text_styled(
     })
 }
 
-/// 按测量宽度换行:保留显式换行;单字符超宽时仍单独成行,避免死循环;
-/// 末尾换行不产生多余空行。
+fn is_cjk_breakable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{303F}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+    )
+}
+
+enum WrapToken<'a> {
+    Space(&'a str),
+    Cjk(char),
+    Word(&'a str),
+}
+
+fn tokenize_paragraph(raw: &str) -> Vec<WrapToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut iter = raw.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        if ch.is_whitespace() {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(next_i, next_ch)) = iter.peek() {
+                if next_ch.is_whitespace() {
+                    end = next_i + next_ch.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(WrapToken::Space(&raw[start..end]));
+        } else if is_cjk_breakable(ch) {
+            tokens.push(WrapToken::Cjk(ch));
+        } else {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(next_i, next_ch)) = iter.peek() {
+                if !next_ch.is_whitespace() && !is_cjk_breakable(next_ch) {
+                    end = next_i + next_ch.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(WrapToken::Word(&raw[start..end]));
+        }
+    }
+    tokens
+}
+
+/// 按测量宽度与词边界换行（R10）：
+/// - 英文/数字等连续词优先整体移至下一行，避免在行尾截断单词；
+/// - 中日韩字符按单字可断行；
+/// - 单个超宽词超过 `max_width` 时才降级按字符折行，避免死循环；
+/// - 保留显式换行与段落首行缩进；末尾换行不产生多余空行。
 fn wrap_lines(text: &str, max_width: f32, advance: impl Fn(char) -> f32) -> Vec<String> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines = Vec::new();
@@ -410,14 +516,64 @@ fn wrap_lines(text: &str, max_width: f32, advance: impl Fn(char) -> f32) -> Vec<
         }
         let mut line = String::new();
         let mut width = 0.0f32;
-        for ch in raw.chars() {
-            let step = advance(ch);
-            if !line.is_empty() && width + step > max_width {
-                lines.push(std::mem::take(&mut line));
-                width = 0.0;
+        let mut at_paragraph_start = true;
+        for token in tokenize_paragraph(raw) {
+            match token {
+                WrapToken::Space(spaces) => {
+                    let token_w: f32 = spaces.chars().map(&advance).sum();
+                    if line.is_empty() {
+                        if at_paragraph_start {
+                            line.push_str(spaces);
+                            width += token_w;
+                        }
+                    } else if width + token_w <= max_width {
+                        line.push_str(spaces);
+                        width += token_w;
+                    } else {
+                        lines.push(std::mem::take(&mut line).trim_end().to_string());
+                        width = 0.0;
+                    }
+                }
+                WrapToken::Cjk(ch) => {
+                    let step = advance(ch);
+                    if !line.is_empty() && width + step > max_width {
+                        lines.push(std::mem::take(&mut line).trim_end().to_string());
+                        width = 0.0;
+                    }
+                    line.push(ch);
+                    width += step;
+                }
+                WrapToken::Word(word) => {
+                    let token_w: f32 = word.chars().map(&advance).sum();
+                    if token_w <= max_width {
+                        if !line.is_empty() && width + token_w > max_width {
+                            lines.push(std::mem::take(&mut line).trim_end().to_string());
+                            width = 0.0;
+                        }
+                        line.push_str(word);
+                        width += token_w;
+                    } else {
+                        // 单个超宽词：先结束当前已有内容，再降级按字符折行。
+                        if !line.trim().is_empty() {
+                            lines.push(std::mem::take(&mut line).trim_end().to_string());
+                            width = 0.0;
+                        } else if !line.is_empty() {
+                            line.clear();
+                            width = 0.0;
+                        }
+                        for ch in word.chars() {
+                            let step = advance(ch);
+                            if !line.is_empty() && width + step > max_width {
+                                lines.push(std::mem::take(&mut line));
+                                width = 0.0;
+                            }
+                            line.push(ch);
+                            width += step;
+                        }
+                    }
+                }
             }
-            line.push(ch);
-            width += step;
+            at_paragraph_start = false;
         }
         lines.push(line);
     }
@@ -620,6 +776,21 @@ mod tests {
         assert_eq!(wrap_lines("abcdef\nxy", 35.0, |_| 10.0), vec!["abc", "def", "xy"]);
         assert_eq!(wrap_lines("宽", 5.0, |_| 10.0), vec!["宽"]);
         assert_eq!(wrap_lines("a\n\nb\n", 35.0, |_| 10.0), vec!["a", "", "b"]);
+        // R10: 按词边界折行，英文单词不在行尾被截断；中英混排同样保持英文词完整。
+        assert_eq!(
+            wrap_lines("Hello world test", 105.0, |_| 10.0),
+            vec!["Hello", "world test"]
+        );
+        assert_eq!(
+            wrap_lines("这是一段screenshot测试", 120.0, |ch| {
+                if is_cjk_breakable(ch) { 20.0 } else { 10.0 }
+            }),
+            vec!["这是一段", "screenshot测", "试"]
+        );
+        assert_eq!(
+            wrap_lines("hi superlongword", 50.0, |_| 10.0),
+            vec!["hi", "super", "longw", "ord"]
+        );
 
         let lines: Vec<String> = (0..5).map(|i| format!("line{i}")).collect();
         let (kept, truncated) = truncate_lines(lines, 3);

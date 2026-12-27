@@ -23,6 +23,7 @@ pub mod views;
 pub mod window;
 
 pub mod annotation;
+pub mod color_picker;
 pub mod delay;
 pub mod error;
 pub mod ocr;
