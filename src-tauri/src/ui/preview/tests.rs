@@ -3171,3 +3171,156 @@ fn ocr_panel_unifies_text_area_and_removes_redundant_hints_and_lists() {
         "单击统一只读全文区第一行应定位并选中对应文本块"
     );
 }
+
+#[test]
+fn select_tool_without_selection_skips_style_capsule_and_keeps_viewport_height() {
+    let mut view = view_with(vec![
+        rect(10.0, 10.0, 50.0, 40.0),
+        rect(80.0, 10.0, 50.0, 40.0),
+    ]);
+    view.editor.select_tool(ToolId::Select);
+    assert!(view.editor.selected_annotation().is_none());
+
+    let mut harness = harness(view);
+    harness.run_steps(3);
+    harness.check_accessibility();
+
+    let canvas_rect = harness.state().0.canvas_rect;
+    let island_height = canvas_rect.bottom() - harness.state().0.tool_island_rect.top();
+    let controls_without_selection = harness.state().0.controls_height;
+    assert!(
+        harness
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::unique("preview-style-capsule")))
+            .is_none(),
+        "未选中标注且处于选择工具时，不应渲染空的悬浮样式胶囊"
+    );
+    assert!(
+        (controls_without_selection - island_height).abs() < 0.5,
+        "未渲染样式胶囊时 controls_height ({controls_without_selection}) 应与底部工具岛高度 ({island_height}) 一致"
+    );
+    let viewport_without_selection = harness.state().0.image_viewport(canvas_rect);
+
+    // 选中标注后，选择工具下应立即渲染样式胶囊并展示层级与样式控件。
+    assert!(harness.state_mut().0.editor.select_at(15.0, 15.0));
+    harness.run_steps(3);
+    harness.check_accessibility();
+    assert!(
+        harness
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::unique("preview-style-capsule")))
+            .is_some(),
+        "选中标注时应渲染悬浮样式胶囊"
+    );
+    assert!(
+        harness
+            .query_by_label(&i18n::t("preview.style.bring_to_front"))
+            .is_some(),
+        "选中标注且存在多层图元时应展示 Z 序控制"
+    );
+    let controls_with_selection = harness.state().0.controls_height;
+    assert!(
+        controls_with_selection > island_height + 20.0,
+        "渲染样式胶囊时 controls_height ({controls_with_selection}) 应高于工具岛 ({island_height})"
+    );
+    let viewport_with_selection = harness.state().0.image_viewport(canvas_rect);
+    assert!(
+        viewport_without_selection.height() > viewport_with_selection.height() + 20.0,
+        "无样式胶囊时图像可视高度 ({}) 应大于有样式胶囊时 ({})",
+        viewport_without_selection.height(),
+        viewport_with_selection.height()
+    );
+
+    // 取消选中后，样式胶囊收起，controls_height 与图像可视高度恢复至工具岛高度。
+    harness.state_mut().0.editor.clear_selection();
+    harness.run_steps(3);
+    assert!(
+        harness
+            .query_by_label(&i18n::t("preview.style.bring_to_front"))
+            .is_none()
+    );
+    assert!(
+        (harness.state().0.controls_height - island_height).abs() < 0.5,
+        "取消选中后 controls_height ({}) 应收敛回工具岛高度 ({island_height})",
+        harness.state().0.controls_height
+    );
+}
+
+#[test]
+fn beautify_advanced_section_auto_expands_for_customized_saved_defaults() {
+    // 非高级参数自定义（预设/留白/圆角/比例）仍保持默认折叠。
+    let mut basic_only = StoredSettings::default();
+    basic_only.export.beautify.preset = "slate".into();
+    basic_only.export.beautify.padding = 48;
+    basic_only.export.beautify.radius = 24;
+    basic_only.export.beautify.aspect_ratio = crate::beautify::BeautifyAspectRatio::Ratio16x9;
+    let basic_view = PreviewView::with_frame(&basic_only, frame(200, 120), Vec::new());
+    assert!(
+        !basic_view.beautify_advanced_open,
+        "仅自定义基础美化参数时高级区应保持默认折叠"
+    );
+
+    // 各类高级参数自定义均应在 new() 与 load() 后自动展开高级外观区。
+    type BeautifyMutator = fn(&mut crate::beautify::BeautifyOptions);
+    let cases: [(&str, BeautifyMutator); 7] = [
+        ("inset", |b| b.inset = 12),
+        ("border_width", |b| b.border_width = 2.0),
+        ("frame_style", |b| {
+            b.frame_style = crate::beautify::BeautifyFrameStyle::MacTitlebar;
+        }),
+        ("shadow_off", |b| b.shadow = false),
+        ("shadow_strength", |b| b.shadow_strength = 0.65),
+        ("shadow_blur", |b| b.shadow_blur = 1.5),
+        ("watermark", |b| b.watermark.enabled = true),
+    ];
+    for (name, mutate) in cases {
+        let mut settings = StoredSettings::default();
+        mutate(&mut settings.export.beautify);
+        let mut view = PreviewView::new(&settings);
+        assert!(
+            view.beautify_advanced_open,
+            "{name}: new() 应自动展开已自定义的高级外观区"
+        );
+        view.beautify_advanced_open = false;
+        view.load(PreviewInput {
+            frame: frame(200, 120),
+            annotations: Vec::new(),
+            writeback: None,
+            mode: CaptureMode::Region,
+            long_capture: false,
+            copy_state: 0,
+            generation: 1,
+        });
+        assert!(
+            view.beautify_advanced_open,
+            "{name}: load() 应根据已保存默认值自动展开高级外观区"
+        );
+    }
+
+    // 渲染校验：带已自定义高级默认值打开美化检视器时无需二次点击即可见到高级控件。
+    let mut customized = StoredSettings::default();
+    customized.export.beautify.watermark.enabled = true;
+    let mut view = PreviewView::with_frame(&customized, frame(200, 120), Vec::new());
+    view.show_beautify();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1000.0, 900.0))
+        .with_step_dt(0.05)
+        .with_context_setup(|context| context.set_fonts(test_fonts()))
+        .build_ui_state(
+            |ui, state: &mut TestState| {
+                let outcome = preview_ui(ui, &mut state.0);
+                if !outcome.is_empty() {
+                    state.1.push(outcome);
+                }
+            },
+            (view, Vec::new()),
+        );
+    harness.run_steps(2);
+    harness.check_accessibility();
+    assert!(harness
+        .query_by_role_and_label(
+            egui::accesskit::Role::CheckBox,
+            &i18n::t("preview.beautify.watermark"),
+        )
+        .is_some());
+}

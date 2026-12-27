@@ -486,7 +486,7 @@ impl PreviewView {
             zoom: ZoomMode::Fit,
             pan: Vec2::ZERO,
             note: None,
-            beautify_advanced_open: false,
+            beautify_advanced_open: beautify_has_custom_advanced(&settings.export.beautify),
             focused: None,
             canvas_rect: Rect::NOTHING,
             size: (0, 0),
@@ -696,7 +696,7 @@ impl PreviewView {
         self.transform_history.clear();
         self.transform_position = 0;
         self.inspector = None;
-        self.beautify_advanced_open = false;
+        self.beautify_advanced_open = beautify_has_custom_advanced(&self.export.beautify);
         self.beautify_options_dirty = false;
         self.tool_island_rect = Rect::NOTHING;
         self.ocr.reset();
@@ -3793,6 +3793,16 @@ fn beautify_inspector_body(
         });
 }
 
+fn beautify_has_custom_advanced(options: &crate::beautify::BeautifyOptions) -> bool {
+    options.inset > 0
+        || options.border_width > 0.0
+        || options.frame_style != crate::beautify::BeautifyFrameStyle::None
+        || !options.shadow
+        || (options.shadow_strength - crate::beautify::DEFAULT_SHADOW_STRENGTH).abs() > 1e-4
+        || (options.shadow_blur - crate::beautify::DEFAULT_SHADOW_BLUR).abs() > 1e-4
+        || options.watermark.enabled
+}
+
 fn active_status_notice(ui: &Ui, view: &mut PreviewView) -> Option<(String, bool)> {
     if let Some(until) = view.note.as_ref().and_then(|notice| notice.until) {
         let now = Instant::now();
@@ -4415,7 +4425,9 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         view.controls_height = rect.bottom() - top;
     } else {
         floating_annotation_island(ui, view, rect, commands);
-        if view.ocr.open || view.qr.open {
+        let has_style_capsule =
+            view.editor.selected_annotation().is_some() || view.editor.tool != ToolId::Select;
+        if view.ocr.open || view.qr.open || !has_style_capsule {
             view.controls_height = rect.bottom() - view.tool_island_rect.top();
         } else if view.editor.text.is_none() && !view.editor.more_open {
             let top = floating_style_capsule(ui, view, rect, commands);
