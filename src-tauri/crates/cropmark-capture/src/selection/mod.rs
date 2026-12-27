@@ -3682,8 +3682,12 @@ impl SelectionEngine {
             // 「更多」面板 → 工具选中 → 取消截图。
             LogicalKey::Escape => {
                 if self.eyedropper_active {
-                    self.eyedropper_active = false;
-                    EngineOutcome::Redraw
+                    if self.flags.start_eyedropper {
+                        EngineOutcome::Action(SelectionAction::Cancel)
+                    } else {
+                        self.eyedropper_active = false;
+                        EngineOutcome::Redraw
+                    }
                 } else if self.ruler_active {
                     self.ruler_active = false;
                     self.ruler_line = None;
@@ -5632,7 +5636,8 @@ mod tests {
             Some(PhysicalRect { x: 200, y: 120, width: 300, height: 200 })
         );
 
-        // R6: 独立屏幕取色模式（start_eyedropper = true）启动即处于取色态，左键点击即发出 CopyColor。
+        // R6: 独立屏幕取色模式（start_eyedropper = true）启动即处于取色态，
+        // 左键点击即发出 CopyColor，首次按 Esc 直接退出取色浮层而非落入选区 Idle。
         let mut picker = SelectionEngine::new(
             400,
             300,
@@ -5645,5 +5650,25 @@ mod tests {
         picker.handle_event(InputEvent::PointerMove { x: 120, y: 90 });
         let click_outcome = picker.handle_event(InputEvent::LeftDown { x: 120, y: 90 });
         assert_eq!(click_outcome, EngineOutcome::Action(SelectionAction::CopyColor));
+        let esc_outcome = picker.handle_event(InputEvent::Key {
+            key: LogicalKey::Escape,
+            shift: false,
+        });
+        assert_eq!(esc_outcome, EngineOutcome::Action(SelectionAction::Cancel));
+
+        // 对比：普通区域选区中通过 D 键进入取色态时，首次按 Esc 仅退出取色态回到选区。
+        let mut normal = SelectionEngine::new(400, 300, FeatureFlags::default());
+        assert!(!normal.eyedropper_active());
+        normal.handle_event(InputEvent::Key {
+            key: LogicalKey::ToggleEyedropper,
+            shift: false,
+        });
+        assert!(normal.eyedropper_active());
+        let normal_esc = normal.handle_event(InputEvent::Key {
+            key: LogicalKey::Escape,
+            shift: false,
+        });
+        assert_eq!(normal_esc, EngineOutcome::Redraw);
+        assert!(!normal.eyedropper_active());
     }
 }

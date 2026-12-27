@@ -1348,6 +1348,8 @@ pub struct VideoView {
     source_quality: ExportQuality,
     target_format: Option<RecordFormat>,
     dragging_trim: Option<TrimDragHandle>,
+    /// 上一帧按实际宽度与控件状态实测的非视频区总高度 `(width, is_trimmed, has_error, height)`。
+    measured_controls: Option<(f32, bool, bool, f32)>,
 }
 
 impl VideoView {
@@ -1367,6 +1369,7 @@ impl VideoView {
             source_quality: default_quality,
             target_format: None,
             dragging_trim: None,
+            measured_controls: None,
         })
     }
 
@@ -1445,10 +1448,41 @@ impl VideoView {
             }
         }
         let palette = Palette::from_ui(ui);
+        ui.spacing_mut().item_spacing.y = 6.0;
         let size = ui.available_size();
-        // R9: 解除旧 84..148px 窄条钳制，在独立宽屏剪辑窗内充分展示录屏舞台。
-        let controls = 136.0;
-        let image_height = (size.y - controls).max(160.0);
+        let is_mp4 = self.playback.format() == VideoFormat::Mp4;
+        let is_trimmed = self.playback.is_trimmed();
+        let has_error = self.playback.error().is_some();
+        // R9: 动态按实际控件高度计算视频舞台高度（优先复用同宽/同状态实测值，
+        // 首帧或窗口缩放时按宽幅与 MP4 跨格式换行预估，确保在 880×620 与 640×440 均零溢出）。
+        let estimated_controls = {
+            let options_rows = if is_mp4 {
+                if size.x < 700.0 {
+                    84.0
+                } else if size.x < 1040.0 {
+                    56.0
+                } else {
+                    28.0
+                }
+            } else if size.x < 680.0 {
+                56.0
+            } else {
+                28.0
+            };
+            let hint_h = if size.x < 560.0 { 34.0 } else { 20.0 };
+            let error_h = if has_error { 22.0 } else { 0.0 };
+            // 视频框内边距(12) + 裁剪轨(22) + 播放行(32) + 各行间紧凑间距与缓冲
+            12.0 + 22.0 + 32.0 + options_rows + hint_h + error_h + 34.0
+        };
+        let controls = self
+            .measured_controls
+            .filter(|&(w, trimmed, err, _)| {
+                (w - size.x).abs() <= 2.0 && trimmed == is_trimmed && err == has_error
+            })
+            .map(|(_, _, _, h)| h)
+            .unwrap_or(estimated_controls);
+        let image_height = (size.y - controls).max(64.0);
+        let start_y = ui.cursor().top();
         let mut toggle = false;
 
         // R9: 播放器快捷键：Space 播放/暂停、←/→ 单帧步进、I/O 设定裁剪首尾。
@@ -1661,6 +1695,20 @@ impl VideoView {
         }
         if let Some(error) = self.playback.error() {
             ui.label(RichText::new(error).small().color(palette.danger));
+        }
+        let actual_controls = (ui.cursor().top() - start_y - image_height).max(0.0);
+        let needs_remeasure = match self.measured_controls {
+            Some((w, trimmed, err, prev_h)) => {
+                (w - size.x).abs() > 2.0
+                    || trimmed != is_trimmed
+                    || err != has_error
+                    || (prev_h - actual_controls).abs() > 1.0
+            }
+            None => (controls - actual_controls).abs() > 1.0,
+        };
+        self.measured_controls = Some((size.x, is_trimmed, has_error, actual_controls));
+        if needs_remeasure {
+            ui.ctx().request_repaint();
         }
         self.playback.is_playing() || self.playback.is_decoding()
     }

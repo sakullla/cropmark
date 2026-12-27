@@ -21,6 +21,7 @@ pub const GUIDE: &str = "guide";
 pub const HUB: &str = "hub";
 pub const TOAST: &str = "toast";
 pub const QUICK_ACCESS: &str = "quick-access";
+pub const RECORD_PREVIEW: &str = "record-preview";
 
 pub(crate) const TOAST_WIDTH: f64 = 320.0;
 // 三行结果句。两行会把长截图失败提示的后半句操作说明裁掉。
@@ -251,8 +252,8 @@ pub struct DelayPayload {
     pub mode: CaptureMode,
 }
 
-pub fn product_window_labels() -> [&'static str; 5] {
-    [PREVIEW, HUB, SETTINGS, HISTORY, GUIDE]
+pub fn product_window_labels() -> [&'static str; 6] {
+    [PREVIEW, HUB, SETTINGS, HISTORY, GUIDE, RECORD_PREVIEW]
 }
 
 pub fn session_window_labels() -> [&'static str; 3] {

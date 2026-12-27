@@ -1780,6 +1780,7 @@ impl NativeApp {
             WindowKey::Settings,
             WindowKey::History,
             WindowKey::Preview,
+            WindowKey::RecordPreview,
             WindowKey::Guide,
             WindowKey::CaptureError,
         ]
@@ -1798,6 +1799,7 @@ impl NativeApp {
                 | WindowKey::Settings
                 | WindowKey::History
                 | WindowKey::Preview
+                | WindowKey::RecordPreview
                 | WindowKey::Guide
                 | WindowKey::CaptureError
         )
@@ -2719,6 +2721,9 @@ impl NativeApp {
                 if self.record_control_needs_focus() {
                     window.focus_window();
                 }
+            }
+            if key == WindowKey::RecordPreview {
+                self.sync_record_preview_view(key);
             }
             if key == WindowKey::RecordOverlay {
                 window_effects::set_content_protected(&window, true);
@@ -3758,7 +3763,8 @@ impl NativeApp {
         });
     }
 
-    /// R9: 录屏宽屏剪辑窗复制为文件至系统剪贴板（按需裁剪/跨格式转码至临时文件）。
+    /// R9: 录屏宽屏剪辑窗复制为文件至系统剪贴板（统一物化到 `export_temp::cache_dir()`，
+    /// 免重编码时硬链/复制独立副本，确保关窗删除 `output.temp_path` 后剪贴板文件仍有效且可 24h 自动回收）。
     fn copy_record_output_file(
         &mut self,
         output: crate::record::RecordingOutput,
@@ -3768,7 +3774,6 @@ impl NativeApp {
         let opts = export_opts.unwrap_or_else(|| {
             crate::record::RecordExportOptions::untrimmed(output.duration_ms, default_quality)
         });
-        let target_format = opts.resolved_format(output.format);
         self.record_saving = true;
         self.record_export_cancel.store(false, Ordering::SeqCst);
         self.record_export_progress.store(0, Ordering::Relaxed);
@@ -3776,40 +3781,34 @@ impl NativeApp {
         let cancel = Arc::clone(&self.record_export_cancel);
         let progress_slot = Arc::clone(&self.record_export_progress);
         let proxy = self.proxy.clone();
+        let cache_dir = crate::export_temp::cache_dir();
         crate::host::spawn(async move {
             let progress_proxy = proxy.clone();
             let outcome = crate::host::spawn_blocking(move || {
-                let target = if opts.needs_reencode_for(output.format, output.duration_ms) {
-                    let temp = std::env::temp_dir().join(crate::export::default_capture_file_name(
-                        target_format.extension(),
-                    ));
-                    match crate::record::export_trimmed_recording(
-                        &output,
-                        &temp,
-                        opts,
-                        &cancel,
-                        |p| {
-                            let scaled = (p.clamp(0.0, 1.0) * 1000.0).round() as u32;
-                            progress_slot.store(scaled, Ordering::Relaxed);
-                            wake_event_loop(&progress_proxy);
-                        },
-                    ) {
-                        Ok(_) => temp,
-                        Err(crate::record::RecordExportError::Cancelled) => {
-                            return RecordJob::Cancelled {
-                                output,
-                                retry: false,
-                            };
-                        }
-                        Err(crate::record::RecordExportError::Failed(message)) => {
-                            return RecordJob::CopiedFile {
-                                kept_preview: output,
-                                error: Some(message),
-                            };
-                        }
+                let target = match materialize_record_output_in(
+                    &cache_dir,
+                    &output,
+                    opts,
+                    &cancel,
+                    |p| {
+                        let scaled = (p.clamp(0.0, 1.0) * 1000.0).round() as u32;
+                        progress_slot.store(scaled, Ordering::Relaxed);
+                        wake_event_loop(&progress_proxy);
+                    },
+                ) {
+                    Ok(path) => path,
+                    Err(crate::record::RecordExportError::Cancelled) => {
+                        return RecordJob::Cancelled {
+                            output,
+                            retry: false,
+                        };
                     }
-                } else {
-                    output.temp_path.clone()
+                    Err(crate::record::RecordExportError::Failed(message)) => {
+                        return RecordJob::CopiedFile {
+                            kept_preview: output,
+                            error: Some(message),
+                        };
+                    }
                 };
                 let error = crate::clipboard::copy_file(&target)
                     .err()
@@ -3845,7 +3844,7 @@ impl NativeApp {
         });
     }
 
-    /// R9: 录屏宽屏剪辑窗原生文件拖出（DragOut）。
+    /// R9: 录屏宽屏剪辑窗原生文件拖出（统一物化到 `export_temp::cache_dir()`）。
     fn drag_out_record_output(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -3856,22 +3855,15 @@ impl NativeApp {
         let opts = export_opts.unwrap_or_else(|| {
             crate::record::RecordExportOptions::untrimmed(output.duration_ms, default_quality)
         });
-        let target_format = opts.resolved_format(output.format);
-        let path = if opts.needs_reencode_for(output.format, output.duration_ms) {
-            let temp = std::env::temp_dir().join(crate::export::default_capture_file_name(
-                target_format.extension(),
-            ));
-            let cancel = AtomicBool::new(false);
-            match crate::record::export_trimmed_recording(&output, &temp, opts, &cancel, |_| {}) {
-                Ok(_) => temp,
-                Err(crate::record::RecordExportError::Cancelled) => return,
-                Err(crate::record::RecordExportError::Failed(message)) => {
-                    self.record_note(message, true);
-                    return;
-                }
+        let cache_dir = crate::export_temp::cache_dir();
+        let cancel = AtomicBool::new(false);
+        let path = match materialize_record_output_in(&cache_dir, &output, opts, &cancel, |_| {}) {
+            Ok(path) => path,
+            Err(crate::record::RecordExportError::Cancelled) => return,
+            Err(crate::record::RecordExportError::Failed(message)) => {
+                self.record_note(message, true);
+                return;
             }
-        } else {
-            output.temp_path
         };
         let source_key = if self.renderers.contains_key(&WindowKey::RecordPreview) {
             WindowKey::RecordPreview
@@ -7995,6 +7987,7 @@ impl NativeApp {
     fn foremost_product_window(&self) -> Option<WindowKey> {
         [
             WindowKey::Preview,
+            WindowKey::RecordPreview,
             WindowKey::Hub,
             WindowKey::Settings,
             WindowKey::History,
@@ -10471,6 +10464,57 @@ fn winit_hotkey_key_name(
     }
 }
 
+/// R9: 将录屏产物物化到 `dir`（生产路径为 `export_temp::cache_dir()`）内的独立临时文件：
+/// - 始终使用 `filename_template::unique_path` 防止同秒覆写；
+/// - 需裁剪/缩放/改画质/跨格式时流式重编码至目标路径；
+/// - 免重编码时优先硬链、跨卷失败回退复制副本，确保关闭 `RecordPreview` 删除
+///   `output.temp_path` 后剪贴板/拖出文件依然有效且可被 24h 自动回收。
+fn materialize_record_output_in<F>(
+    dir: &std::path::Path,
+    output: &crate::record::RecordingOutput,
+    opts: crate::record::RecordExportOptions,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<std::path::PathBuf, crate::record::RecordExportError>
+where
+    F: FnMut(f32),
+{
+    std::fs::create_dir_all(dir).map_err(|error| {
+        crate::record::RecordExportError::Failed(i18n::tp(
+            "error.capture.save_to_path",
+            &[
+                ("path", &dir.display().to_string()),
+                ("error", &error.to_string()),
+            ],
+        ))
+    })?;
+    let target_format = opts.resolved_format(output.format);
+    let suggested = crate::export::default_capture_file_name(target_format.extension());
+    let target = crate::filename_template::unique_path(&dir.join(suggested));
+    if opts.needs_reencode_for(output.format, output.duration_ms) {
+        crate::record::export_trimmed_recording(output, &target, opts, cancel, on_progress)?;
+        Ok(target)
+    } else {
+        if let Err(link_err) = std::fs::hard_link(&output.temp_path, &target) {
+            log::debug!(
+                "hard_link record temp {} -> {} failed ({link_err}), falling back to copy",
+                output.temp_path.display(),
+                target.display()
+            );
+            std::fs::copy(&output.temp_path, &target).map_err(|error| {
+                crate::record::RecordExportError::Failed(i18n::tp(
+                    "error.capture.save_to_path",
+                    &[
+                        ("path", &target.display().to_string()),
+                        ("error", &error.to_string()),
+                    ],
+                ))
+            })?;
+        }
+        Ok(target)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10585,5 +10629,99 @@ mod tests {
             record_shortcut(&winit::keyboard::Key::Named(winit::keyboard::NamedKey::Space), Some(crate::record::RecordingPhase::Recording)),
             Some(crate::ui::record::RecordCommand::Pause)
         );
+    }
+
+    #[test]
+    fn record_preview_lifecycle_and_temp_materialization_contract() {
+        // 1. WindowKey::RecordPreview 纳入产品窗口清单与截前隐藏列表
+        assert!(NativeApp::is_product_window(WindowKey::RecordPreview));
+        assert!(crate::capture::ui::product_window_labels().contains(&"record-preview"));
+
+        // 2. 免重编码场景：连续两次物化到 cache_dir 得到不同 unique_path，
+        //    关闭剪辑窗删除 output.temp_path 后剪贴板/拖出文件依然可读，并可被 24h 清理回收。
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::record::RecordConfig {
+            format: crate::record::RecordFormat::Mp4,
+            fps: 10,
+            quality: 80,
+            max_duration_ms: 2_000,
+            ..crate::record::RecordConfig::default()
+        };
+        let mut enc = crate::record::encoder::open(
+            &cfg,
+            crate::record::RecordRegion::new(0, 0, 64, 48),
+        )
+        .expect("open mp4");
+        let temp_path = enc.temp_path().to_path_buf();
+        let frame = crate::capture::buffer::Frame {
+            width: 64,
+            height: 48,
+            rgba: vec![120; 64 * 48 * 4],
+            scale: 1.0,
+        };
+        enc.push(&frame, 0).expect("push 0");
+        enc.push(&frame, 100).expect("push 1");
+        enc.finish(200).expect("finish");
+        let original_bytes = std::fs::read(&temp_path).unwrap();
+        let output = crate::record::RecordingOutput {
+            format: crate::record::RecordFormat::Mp4,
+            temp_path: temp_path.clone(),
+            width: 64,
+            height: 48,
+            frame_count: 2,
+            duration_ms: 200,
+            fps: 10,
+            auto_stopped: false,
+            interrupted: None,
+        };
+
+        let cancel = AtomicBool::new(false);
+        let untrimmed = crate::record::RecordExportOptions::untrimmed(
+            output.duration_ms,
+            crate::settings::ExportQuality::High,
+        );
+        let first =
+            materialize_record_output_in(dir.path(), &output, untrimmed, &cancel, |_| {})
+                .expect("materialize first untrimmed");
+        let second =
+            materialize_record_output_in(dir.path(), &output, untrimmed, &cancel, |_| {})
+                .expect("materialize second untrimmed");
+        assert_eq!(first.parent(), Some(dir.path()));
+        assert_eq!(second.parent(), Some(dir.path()));
+        assert_ne!(first, second, "unique_path must prevent same-second collision");
+        assert_ne!(first, temp_path);
+
+        // 3. 跨格式重编码场景（MP4 -> GIF）：同样输出到 cache_dir 并用 unique_path 防覆写
+        let mut cross_opts = untrimmed;
+        cross_opts.target_format = Some(crate::record::RecordFormat::Gif);
+        let gif_one =
+            materialize_record_output_in(dir.path(), &output, cross_opts, &cancel, |_| {})
+                .expect("materialize cross-format gif #1");
+        let gif_two =
+            materialize_record_output_in(dir.path(), &output, cross_opts, &cancel, |_| {})
+                .expect("materialize cross-format gif #2");
+        assert_eq!(gif_one.parent(), Some(dir.path()));
+        assert_eq!(gif_one.extension().and_then(|e| e.to_str()), Some("gif"));
+        assert_ne!(gif_one, gif_two);
+        assert!(std::fs::read(&gif_one).unwrap().starts_with(b"GIF89a"));
+
+        // 模拟关闭 RecordPreview 窗口删除原始临时文件：已物化副本仍完整有效
+        crate::record::discard_recording(&output);
+        assert!(!temp_path.exists());
+        assert!(first.is_file() && second.is_file());
+        assert_eq!(std::fs::read(&first).unwrap(), original_bytes);
+        assert_eq!(std::fs::read(&second).unwrap(), original_bytes);
+
+        // 4. 超过 24 小时后可被 export_temp::cleanup_expired_in 统一回收
+        let future = std::time::SystemTime::now()
+            + crate::export_temp::DEFAULT_MAX_AGE
+            + Duration::from_secs(60);
+        let removed = crate::export_temp::cleanup_expired_in(
+            dir.path(),
+            crate::export_temp::DEFAULT_MAX_AGE,
+            future,
+        );
+        assert_eq!(removed, 4);
+        assert!(!first.exists() && !second.exists() && !gif_one.exists() && !gif_two.exists());
     }
 }

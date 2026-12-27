@@ -3,7 +3,15 @@ use std::time::{Duration, Instant};
 use super::error::CaptureError;
 
 #[allow(dead_code)]
-pub const PRODUCT_SURFACES: [&str; 6] = ["preview", "hub", "settings", "history", "guide", "tray-popup"];
+pub const PRODUCT_SURFACES: [&str; 7] = [
+    "preview",
+    "hub",
+    "settings",
+    "history",
+    "guide",
+    "record-preview",
+    "tray-popup",
+];
 #[allow(dead_code)]
 pub const SESSION_SURFACES: [&str; 3] = ["overlay", "capture-delay", "capture-error"];
 
@@ -14,6 +22,7 @@ pub enum SurfaceKind {
     Settings,
     History,
     Guide,
+    RecordPreview,
     TrayPopup,
     Overlay,
     Delay,
@@ -29,6 +38,7 @@ impl SurfaceKind {
             Self::Settings => "settings",
             Self::History => "history",
             Self::Guide => "guide",
+            Self::RecordPreview => "record-preview",
             Self::TrayPopup => "tray-popup",
             Self::Overlay => "overlay",
             Self::Delay => "capture-delay",
@@ -43,6 +53,7 @@ impl SurfaceKind {
             "settings" => Some(Self::Settings),
             "history" => Some(Self::History),
             "guide" => Some(Self::Guide),
+            "record-preview" => Some(Self::RecordPreview),
             "tray-popup" => Some(Self::TrayPopup),
             "overlay" => Some(Self::Overlay),
             "capture-delay" => Some(Self::Delay),
@@ -59,6 +70,7 @@ impl SurfaceKind {
                 | Self::Settings
                 | Self::History
                 | Self::Guide
+                | Self::RecordPreview
                 | Self::TrayPopup
         )
     }
@@ -214,6 +226,7 @@ mod tests {
             visible("settings"),
             visible("history"),
             visible("guide"),
+            visible("record-preview"),
             RecordedSurface {
                 label: "tray-popup".into(),
                 kind: SurfaceKind::TrayPopup,
@@ -240,7 +253,17 @@ mod tests {
             .into_iter()
             .map(|s| s.label)
             .collect();
-        assert_eq!(restored, ["preview", "hub", "settings", "history", "guide"]);
+        assert_eq!(
+            restored,
+            [
+                "preview",
+                "hub",
+                "settings",
+                "history",
+                "guide",
+                "record-preview"
+            ]
+        );
 
         let immediate = plan_delay(0);
         assert!(immediate.hide_before_delay && !immediate.overlay_during_delay);

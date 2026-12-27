@@ -358,17 +358,11 @@ pub fn window_ui(root: &mut Ui, key: WindowKey, view: &mut WindowView) -> Option
                 RecordOutcome::Close => Some(ViewRequest::Close(WindowKey::RecordControl)),
             }
         }
-        WindowView::RecordPreview(view) => {
-            match egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(root, |ui| record_view::record_preview_ui(ui, view))
-                .inner
-            {
-                RecordOutcome::None => None,
-                RecordOutcome::Commands(commands) => Some(ViewRequest::Record(commands)),
-                RecordOutcome::Close => Some(ViewRequest::Close(WindowKey::RecordPreview)),
-            }
-        }
+        WindowView::RecordPreview(view) => match record_view::record_preview_ui(root, view) {
+            RecordOutcome::None => None,
+            RecordOutcome::Commands(commands) => Some(ViewRequest::Record(commands)),
+            RecordOutcome::Close => Some(ViewRequest::Close(WindowKey::RecordPreview)),
+        },
         WindowView::RecordBorder(view) => egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(root, |ui| record_border::border_ui(ui, view))

@@ -268,16 +268,17 @@ fn record_preview_widescreen_window_delivery_commands_and_scroll_speed_selector(
             .contains(&ScrollCommand::SetAutoScrollSpeed(AutoScrollSpeed::Fast)));
     }
 
-    // 2. R9: RecordPreviewView 在 880×620 独立宽屏窗下呈现快存/复制文件/拖出/另存为与快捷键
+    // 2. R9: RecordPreviewView 在默认 880×620（MP4 含跨格式胶囊）与最小 640×440 尺寸下
+    //    所有底部交付按钮均完全位于窗口视口内，且拖出按钮仅在按住拖动 >= 6px 时发射。
     let cfg = crate::record::RecordConfig {
-        format: RecordFormat::Gif,
+        format: RecordFormat::Mp4,
         fps: 10,
         quality: 80,
         max_duration_ms: 2_000,
         ..crate::record::RecordConfig::default()
     };
     let mut enc = crate::record::encoder::open(&cfg, crate::record::RecordRegion::new(0, 0, 64, 48))
-        .expect("open gif");
+        .expect("open mp4");
     let path = enc.temp_path().to_path_buf();
     let frame = CaptureFrame {
         width: 64,
@@ -289,7 +290,7 @@ fn record_preview_widescreen_window_delivery_commands_and_scroll_speed_selector(
     enc.push(&frame, 100).expect("push 1");
     enc.finish(200).expect("finish");
     let output = crate::record::RecordingOutput {
-        format: RecordFormat::Gif,
+        format: RecordFormat::Mp4,
         temp_path: path.clone(),
         width: 64,
         height: 48,
@@ -299,64 +300,156 @@ fn record_preview_widescreen_window_delivery_commands_and_scroll_speed_selector(
         auto_stopped: false,
         interrupted: None,
     };
-    let mut preview_view = RecordPreviewView::new();
-    preview_view.set_preview(preview_info(&output));
 
-    let mut preview_harness = Harness::builder()
-        .with_size(Vec2::new(880.0, 620.0))
-        .with_step_dt(0.05)
-        .with_context_setup(|ctx| ctx.set_fonts(test_fonts()))
-        .build_ui_state(
-            |ui, st: &mut (RecordPreviewView, Vec<RecordCommand>)| {
-                if let RecordOutcome::Commands(cmds) = record_preview_ui(ui, &mut st.0) {
-                    st.1.extend(cmds);
-                }
-            },
-            (preview_view, Vec::new()),
+    let delivery_keys = [
+        "record.pending.discard",
+        "record.preview.drag_out",
+        "record.preview.copy_file",
+        "record.preview.quick_save",
+        "record.bar.save",
+    ];
+    let assert_delivery_in_viewport = |harness: &Harness<'_, (RecordPreviewView, Vec<RecordCommand>)>,
+                                       viewport: Vec2| {
+        for key in delivery_keys {
+            let label = i18n::t(key);
+            let node = harness.get_by_label(&label);
+            let rect = node.rect();
+            assert!(
+                rect.width() > 0.0 && rect.height() > 0.0,
+                "button {key} ({label}) has empty rect {rect:?} in viewport {viewport:?}"
+            );
+            assert!(
+                rect.min.x >= -0.5
+                    && rect.min.y >= -0.5
+                    && rect.max.x <= viewport.x + 0.5
+                    && rect.max.y <= viewport.y + 0.5,
+                "button {key} ({label}) rect {rect:?} overflows viewport {viewport:?}"
+            );
+        }
+    };
+
+    for viewport in [Vec2::new(880.0, 620.0), Vec2::new(640.0, 440.0)] {
+        let mut preview_view = RecordPreviewView::new();
+        preview_view.set_preview(preview_info(&output));
+        let mut preview_harness = Harness::builder()
+            .with_size(viewport)
+            .with_step_dt(0.05)
+            .with_context_setup(|ctx| ctx.set_fonts(test_fonts()))
+            .build_ui_state(
+                |ui, st: &mut (RecordPreviewView, Vec<RecordCommand>)| {
+                    if let RecordOutcome::Commands(cmds) = record_preview_ui(ui, &mut st.0) {
+                        st.1.extend(cmds);
+                    }
+                },
+                (preview_view, Vec::new()),
+            );
+        preview_harness.run();
+        assert_delivery_in_viewport(&preview_harness, viewport);
+
+        // 确认 MP4 跨格式导出胶囊与 VideoView 底部快捷键提示均在视口内且不与交付栏重叠
+        assert!(preview_harness
+            .query_by_label(&i18n::t("record.preview.export_format"))
+            .is_some());
+        let hint_rect = preview_harness
+            .get_by_label(&i18n::t("record.preview.shortcuts_hint"))
+            .rect();
+        let discard_rect = preview_harness
+            .get_by_label(&i18n::t("record.pending.discard"))
+            .rect();
+        assert!(
+            hint_rect.max.y <= discard_rect.min.y + 0.5,
+            "VideoView shortcuts hint {hint_rect:?} overlaps delivery bar {discard_rect:?} in viewport {viewport:?}"
         );
-    preview_harness.run();
-    preview_harness
-        .get_by_label(&i18n::t("record.preview.quick_save"))
-        .click();
-    preview_harness.run();
-    assert!(preview_harness
-        .state()
-        .1
-        .contains(&RecordCommand::QuickSavePreview));
 
-    preview_harness
-        .get_by_label(&i18n::t("record.preview.copy_file"))
-        .click();
-    preview_harness.run();
-    assert!(preview_harness
-        .state()
-        .1
-        .contains(&RecordCommand::CopyPreviewFile));
+        if viewport.x >= 800.0 {
+            preview_harness
+                .get_by_label(&i18n::t("record.preview.quick_save"))
+                .click();
+            preview_harness.run();
+            assert!(preview_harness
+                .state()
+                .1
+                .contains(&RecordCommand::QuickSavePreview));
 
-    // Space 暂停/恢复播放
-    assert!(preview_harness
-        .state()
-        .0
-        .preview()
-        .unwrap()
-        .video
-        .as_ref()
-        .unwrap()
-        .playback()
-        .is_playing());
-    preview_harness.key_press(egui::Key::Space);
-    preview_harness.run();
-    assert!(!preview_harness
-        .state()
-        .0
-        .preview()
-        .unwrap()
-        .video
-        .as_ref()
-        .unwrap()
-        .playback()
-        .is_playing());
+            preview_harness
+                .get_by_label(&i18n::t("record.preview.copy_file"))
+                .click();
+            preview_harness.run();
+            assert!(preview_harness
+                .state()
+                .1
+                .contains(&RecordCommand::CopyPreviewFile));
 
-    drop(preview_harness);
+            // 单击松手 drag_out 不得触发 DragOutPreview
+            preview_harness.state_mut().1.clear();
+            let drag_rect = preview_harness
+                .get_by_label(&i18n::t("record.preview.drag_out"))
+                .rect();
+            preview_harness
+                .get_by_label(&i18n::t("record.preview.drag_out"))
+                .click();
+            preview_harness.run();
+            assert!(
+                !preview_harness
+                    .state()
+                    .1
+                    .contains(&RecordCommand::DragOutPreview),
+                "clicking drag_out without dragging must not emit DragOutPreview"
+            );
+
+            // 主按键按住并拖动 >= 6px 时发射 DragOutPreview
+            let start = drag_rect.center();
+            let dragged_to = egui::pos2(start.x + 12.0, start.y);
+            preview_harness.event(egui::Event::PointerMoved(start));
+            preview_harness.event(egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            preview_harness.step();
+            preview_harness.event(egui::Event::PointerMoved(dragged_to));
+            preview_harness.step();
+            assert!(
+                preview_harness
+                    .state()
+                    .1
+                    .contains(&RecordCommand::DragOutPreview),
+                "dragging drag_out >= 6px with primary button held must emit DragOutPreview"
+            );
+            preview_harness.event(egui::Event::PointerButton {
+                pos: dragged_to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            preview_harness.step();
+
+            // Space 暂停/恢复播放
+            assert!(preview_harness
+                .state()
+                .0
+                .preview()
+                .unwrap()
+                .video
+                .as_ref()
+                .unwrap()
+                .playback()
+                .is_playing());
+            preview_harness.key_press(egui::Key::Space);
+            preview_harness.run();
+            assert!(!preview_harness
+                .state()
+                .0
+                .preview()
+                .unwrap()
+                .video
+                .as_ref()
+                .unwrap()
+                .playback()
+                .is_playing());
+        }
+    }
+
     let _ = std::fs::remove_file(&path);
 }

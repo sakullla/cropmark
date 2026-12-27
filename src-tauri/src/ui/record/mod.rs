@@ -1636,20 +1636,33 @@ pub(crate) fn preview_repaint_interval(view: &RecordPreviewView) -> Option<Durat
 }
 
 /// R9: 独立宽屏录屏预览与剪辑窗渲染入口。
+///
+/// 使用固定顶栏（`Panel::top`）与固定底部交付动作栏（`Panel::bottom`），中间
+/// `CentralPanel` 独占剩余高度承载 `VideoView`，确保在默认 `880×620`（含 MP4
+/// 跨格式胶囊）与最小 `640×440` 尺寸下交付按钮永远完全位于视口内不被裁切。
 pub fn record_preview_ui(ui: &mut Ui, view: &mut RecordPreviewView) -> RecordOutcome {
+    const DRAG_OUT_THRESHOLD: f32 = 6.0;
     let mut commands = Vec::new();
     let mut close = false;
     let now = Instant::now();
     let palette = Palette::from_ui(ui);
 
-    Frame::new()
-        .fill(palette.bg)
-        .inner_margin(Margin::symmetric(18, 14))
+    // 1. 固定顶栏：窗口标题 + 录屏元信息 + 可选状态提示
+    egui::Panel::top("cropmark-record-preview-top")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(palette.bg)
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 12,
+                    bottom: 4,
+                }),
+        )
         .show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            ui.spacing_mut().item_spacing.y = 10.0;
-
-            // 顶栏：窗口标题 + 录屏元信息
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 design::panel_title(ui, "capture", i18n::t("record.preview.window_title"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1686,32 +1699,24 @@ pub fn record_preview_ui(ui: &mut Ui, view: &mut RecordPreviewView) -> RecordOut
                     );
                 }
             }
+        });
 
-            // 底部动作条高度预留
-            let footer_h = if view.pending.is_empty() { 46.0 } else { 108.0 };
-            let stage_h = (ui.available_height() - footer_h).max(220.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), stage_h),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    if let Some(preview) = view.preview.as_mut() {
-                        if let Some(video) = preview.video.as_mut() {
-                            video.ui(ui, now);
-                        } else if let Some(error) = preview.error.as_deref() {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(RichText::new(error).color(palette.danger));
-                            });
-                        }
-                    } else {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new(i18n::t("record.preview.loading"))
-                                    .color(palette.muted),
-                            );
-                        });
-                    }
-                },
-            );
+    // 2. 固定底栏：待处理失败录像（若存在） + 交付动作条
+    egui::Panel::bottom("cropmark-record-preview-bottom")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(palette.bg)
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 4,
+                    bottom: 12,
+                }),
+        )
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
 
             // 待处理失败录像（若存在）
             if !view.pending.is_empty() {
@@ -1794,7 +1799,8 @@ pub fn record_preview_ui(ui: &mut Ui, view: &mut RecordPreviewView) -> RecordOut
                         view.dirty = true;
                     }
 
-                    // 拖出文件（按住拖拽发起原生文件拖出，也支持点击触发）
+                    // 拖出文件：仅在主按键按住拖动达到阈值（>= 6px）时触发原生文件拖出，
+                    // 不响应松手后的 clicked()，遵循 macOS/Win/Linux 拖拽开始事件约束。
                     let drag_btn = ui
                         .add(
                             egui::Button::new(
@@ -1805,23 +1811,33 @@ pub fn record_preview_ui(ui: &mut Ui, view: &mut RecordPreviewView) -> RecordOut
                             .min_size(Vec2::new(82.0, 32.0))
                             .sense(egui::Sense::click_and_drag()),
                         )
-                        .on_hover_cursor(egui::CursorIcon::Grab);
-                    if drag_btn.drag_started() {
+                        .on_hover_text(i18n::t("pin.toolbar.drag_out_title"));
+                    let dragging = drag_btn.dragged_by(egui::PointerButton::Primary);
+                    let drag_btn = drag_btn.on_hover_cursor(if dragging {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
+                    if dragging {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+                    if drag_btn.drag_started_by(egui::PointerButton::Primary) {
                         view.drag_origin =
                             ui.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()));
                         view.drag_triggered = false;
                     }
-                    if drag_btn.dragged() && !view.drag_triggered {
+                    if dragging
+                        && ui.input(|i| i.pointer.primary_down())
+                        && !view.drag_triggered
+                    {
                         if let (Some(origin), Some(curr)) =
                             (view.drag_origin, ui.input(|i| i.pointer.interact_pos()))
                         {
-                            if origin.distance(curr) >= 6.0 {
+                            if origin.distance(curr) >= DRAG_OUT_THRESHOLD {
                                 view.drag_triggered = true;
                                 commands.push(RecordCommand::DragOutPreview);
                             }
                         }
-                    } else if drag_btn.clicked() && !view.drag_triggered {
-                        commands.push(RecordCommand::DragOutPreview);
                     }
                     if !ui.input(|i| i.pointer.primary_down()) {
                         view.drag_origin = None;
@@ -1862,6 +1878,36 @@ pub fn record_preview_ui(ui: &mut Ui, view: &mut RecordPreviewView) -> RecordOut
                     close = true;
                 }
             });
+        });
+
+    // 3. 中央舞台区：独占剩余高度承载视频播放器与裁剪/导出控件
+    egui::CentralPanel::default()
+        .frame(
+            Frame::new()
+                .fill(palette.bg)
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 4,
+                    bottom: 4,
+                }),
+        )
+        .show(ui, |ui| {
+            if let Some(preview) = view.preview.as_mut() {
+                if let Some(video) = preview.video.as_mut() {
+                    video.ui(ui, now);
+                } else if let Some(error) = preview.error.as_deref() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(RichText::new(error).color(palette.danger));
+                    });
+                }
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("record.preview.loading")).color(palette.muted),
+                    );
+                });
+            }
         });
 
     if let Some(target) = view.confirm.clone() {
