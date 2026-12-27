@@ -104,9 +104,11 @@ pub enum ZOrderOp {
 pub struct DraftSettings {
     pub block: u32,
     pub blur_sigma: f64,
+    pub brush_radius: f64,
     pub color: String,
     pub stroke_width: Option<f64>,
     pub rect_filled: bool,
+    pub rect_corner_radius: f64,
     pub shape_dashed: bool,
     pub arrow_bidirectional: bool,
     pub text_size: f64,
@@ -134,6 +136,8 @@ pub struct TextDraft {
     pub size: f64,
     pub color: String,
     pub background: bool,
+    pub stroke: bool,
+    pub shadow: bool,
     pub request_focus: bool,
 }
 
@@ -151,7 +155,9 @@ enum DragKind {
     Rect,
     Ellipse,
     Mosaic,
+    MosaicBrush,
     Blur,
+    BlurBrush,
     Spotlight,
     Magnifier,
     Bubble,
@@ -169,17 +175,38 @@ struct DragDraft {
     points: Vec<Point>,
 }
 
-/// 拖移已有图元的草稿：保留按下前的图元，松手时一次性写入撤销历史。
+/// 选择工具在空白处拖拽拉框多选草稿（R3）。
+#[derive(Debug, Clone)]
+struct MarqueeDraft {
+    start: (f64, f64),
+    current: (f64, f64),
+    base: Vec<usize>,
+    additive: bool,
+}
+
+impl MarqueeDraft {
+    fn rect(&self) -> (f64, f64, f64, f64) {
+        let x = self.start.0.min(self.current.0);
+        let y = self.start.1.min(self.current.1);
+        (
+            x,
+            y,
+            (self.current.0 - self.start.0).abs(),
+            (self.current.1 - self.start.1).abs(),
+        )
+    }
+}
+
+/// 拖移已有图元（支持单选与多选批量拖移）的草稿：保留按下前的图元，松手时一次性写入单步撤销。
 #[derive(Debug, Clone)]
 struct MoveDraft {
-    index: usize,
-    before: Annotation,
+    items: Vec<(usize, Annotation)>,
     grab: (f64, f64),
     moved: bool,
     /// 是否由 Alt/Option+拖拽临时创建的副本（提交前不入撤销栈，取消或未拖动则回滚移除）。
     cloned: bool,
     /// 克隆前的原图元索引（取消或未拖动时恢复选中）。
-    source_index: Option<usize>,
+    source_indices: Vec<usize>,
     /// 克隆序号标注前的 `next_number`（取消或未拖动时恢复）。
     previous_next_number: Option<u32>,
 }
@@ -237,6 +264,8 @@ pub struct AnnotationEditor {
     ops: Vec<Annotation>,
     undo: Vec<Vec<Annotation>>,
     redo: Vec<Vec<Annotation>>,
+    /// 记录自上次消费以来每次 `snapshot()` 的修改前图元快照，供 `PreviewView` 统一线性撤销栈同步。
+    committed_before: Vec<Vec<Annotation>>,
     pub tool: ToolId,
     pub mode: ToolMode,
     pub style: AnnotationStyle,
@@ -248,10 +277,14 @@ pub struct AnnotationEditor {
     pub erase_fill: Option<String>,
     pub block: u32,
     pub blur_sigma: f64,
+    pub brush_radius: f64,
     pub rect_filled: bool,
+    pub rect_corner_radius: f64,
     pub shape_dashed: bool,
     pub arrow_bidirectional: bool,
     pub text_background: bool,
+    pub text_stroke: bool,
+    pub text_shadow: bool,
     pub custom_color_open: bool,
     pub custom_color_dragging: bool,
     pub custom_color_input: String,
@@ -262,11 +295,12 @@ pub struct AnnotationEditor {
     /// 悬浮工具岛的「更多工具」弹层是否展开。
     pub more_open: bool,
     drag: Option<DragDraft>,
+    marquee: Option<MarqueeDraft>,
     move_state: Option<MoveDraft>,
     resize_state: Option<ResizeDraft>,
-    /// 选中图元通过滑块连续调节时的拖拽前快照，松手时一次性推入单步撤销。
-    style_draft: Option<(usize, Annotation)>,
-    selected: Option<usize>,
+    /// 选中图元（单选或多选）通过滑块/拾色器连续调节时的拖拽前快照，松手时一次性推入单步撤销。
+    style_draft: Option<Vec<(usize, Annotation)>>,
+    selected: Vec<usize>,
     next_number: u32,
     frame: (f64, f64),
     /// 冻帧的 DPI 缩放：贴纸/文字基准尺寸按 `max(scale, 长边/1920)` 放大。
@@ -291,6 +325,7 @@ impl AnnotationEditor {
             ops: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            committed_before: Vec::new(),
             tool: ToolId::Arrow,
             mode: ToolMode::Arrow,
             spotlight_dim: crate::annotate::DEFAULT_SPOTLIGHT_DIM,
@@ -300,10 +335,14 @@ impl AnnotationEditor {
             erase_fill: None,
             block: 12,
             blur_sigma: 12.0,
+            brush_radius: crate::annotate::DEFAULT_BRUSH_RADIUS,
             rect_filled: false,
+            rect_corner_radius: 0.0,
             shape_dashed: false,
             arrow_bidirectional: false,
             text_background: false,
+            text_stroke: false,
+            text_shadow: false,
             custom_color_open: false,
             custom_color_dragging: false,
             custom_color_input: style.color.clone(),
@@ -313,10 +352,11 @@ impl AnnotationEditor {
             more_open: false,
             style,
             drag: None,
+            marquee: None,
             move_state: None,
             resize_state: None,
             style_draft: None,
-            selected: None,
+            selected: Vec::new(),
             next_number: registry::MIN_NUMBER_START,
             frame: (1.0, 1.0),
             frame_scale: 1.0,
@@ -384,9 +424,9 @@ impl AnnotationEditor {
         self.ops.is_empty()
     }
 
-    /// 替换整份图元列表（载入会话/重基/撤销变换）：历史栈清空。
-    pub fn set_annotations(&mut self, ops: Vec<Annotation>) {
-        self.next_number = ops
+    fn recompute_next_number(&mut self) {
+        self.next_number = self
+            .ops
             .iter()
             .filter_map(|op| match op {
                 Annotation::Number { value, .. } => Some(*value),
@@ -403,14 +443,53 @@ impl AnnotationEditor {
                     .number_start
                     .clamp(registry::MIN_NUMBER_START, registry::MAX_NUMBER_START)
             });
+    }
+
+    fn normalize_selection(&mut self) {
+        let len = self.ops.len();
+        self.selected.retain(|&idx| idx < len);
+        self.selected.sort_unstable();
+        self.selected.dedup();
+    }
+
+    /// 是否存在尚未被 `PreviewView` 统一时间轴消费的编辑快照。
+    pub fn has_committed_before(&self) -> bool {
+        !self.committed_before.is_empty()
+    }
+
+    /// 消费自上次同步以来产生的编辑前快照（供 `PreviewView` 统一线性撤销栈记录）。
+    pub fn take_committed_before(&mut self) -> Vec<Vec<Annotation>> {
+        std::mem::take(&mut self.committed_before)
+    }
+
+    /// 静默替换整份图元列表（由 `PreviewView` 统一时间轴撤销/重做或几何变换调用，不清空历史且不产生新快照）。
+    pub fn replace_annotations_silently(&mut self, ops: Vec<Annotation>) {
         self.ops = ops;
-        self.undo.clear();
-        self.redo.clear();
+        self.recompute_next_number();
         self.drag = None;
+        self.marquee = None;
         self.move_state = None;
         self.resize_state = None;
         self.style_draft = None;
-        self.selected = None;
+        self.selected.clear();
+        self.text = None;
+        self.text_focus = false;
+        self.dirty = true;
+    }
+
+    /// 替换整份图元列表（载入会话/重基/撤销变换）：历史栈清空。
+    pub fn set_annotations(&mut self, ops: Vec<Annotation>) {
+        self.ops = ops;
+        self.recompute_next_number();
+        self.undo.clear();
+        self.redo.clear();
+        self.committed_before.clear();
+        self.drag = None;
+        self.marquee = None;
+        self.move_state = None;
+        self.resize_state = None;
+        self.style_draft = None;
+        self.selected.clear();
         self.more_open = false;
         self.custom_color_open = false;
         self.custom_color_dragging = false;
@@ -438,10 +517,11 @@ impl AnnotationEditor {
         };
         self.redo.push(std::mem::replace(&mut self.ops, previous));
         self.drag = None;
+        self.marquee = None;
         self.move_state = None;
         self.resize_state = None;
         self.style_draft = None;
-        self.selected = None;
+        self.selected.clear();
         self.dirty = true;
         true
     }
@@ -457,16 +537,18 @@ impl AnnotationEditor {
         };
         self.undo.push(std::mem::replace(&mut self.ops, next));
         self.drag = None;
+        self.marquee = None;
         self.move_state = None;
         self.resize_state = None;
         self.style_draft = None;
-        self.selected = None;
+        self.selected.clear();
         self.dirty = true;
         true
     }
 
     /// 回滚未提交的缩放/拖移（含 Alt 克隆副本）草稿，避免残留幽灵副本或篡改未提交状态。
     fn revert_active_drafts(&mut self) {
+        self.marquee = None;
         if let Some(state) = self.resize_state.take() {
             if state.index < self.ops.len() {
                 self.ops[state.index] = state.before;
@@ -474,26 +556,44 @@ impl AnnotationEditor {
         }
         if let Some(state) = self.move_state.take() {
             if state.cloned {
-                if state.index < self.ops.len() {
-                    self.ops.remove(state.index);
+                let mut indices: Vec<usize> = state.items.iter().map(|(idx, _)| *idx).collect();
+                indices.sort_unstable();
+                for idx in indices.into_iter().rev() {
+                    if idx < self.ops.len() {
+                        self.ops.remove(idx);
+                    }
                 }
                 if let Some(prev) = state.previous_next_number {
                     self.next_number = prev;
                 }
-                self.selected = state.source_index.filter(|idx| *idx < self.ops.len());
-            } else if state.index < self.ops.len() {
-                self.ops[state.index] = state.before;
+                self.selected = state
+                    .source_indices
+                    .into_iter()
+                    .filter(|&idx| idx < self.ops.len())
+                    .collect();
+                self.normalize_selection();
+            } else {
+                for (idx, before) in state.items {
+                    if idx < self.ops.len() {
+                        self.ops[idx] = before;
+                    }
+                }
             }
         }
     }
 
     fn snapshot(&mut self) {
-        self.undo.push(self.ops.clone());
+        let before = self.ops.clone();
+        self.undo.push(before.clone());
+        self.committed_before.push(before);
         self.redo.clear();
         // 历史上限与旧前端一致：足够回到本次编辑开始。
         const UNDO_LIMIT: usize = 200;
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
+        }
+        if self.committed_before.len() > UNDO_LIMIT {
+            self.committed_before.remove(0);
         }
     }
 
@@ -503,7 +603,7 @@ impl AnnotationEditor {
         }
         self.snapshot();
         self.ops.push(op);
-        self.selected = None;
+        self.selected.clear();
         self.dirty = true;
         true
     }
@@ -519,7 +619,7 @@ impl AnnotationEditor {
         self.snapshot();
         let count = valid.len();
         self.ops.extend(valid);
-        self.selected = None;
+        self.selected.clear();
         self.dirty = true;
         count
     }
@@ -531,69 +631,89 @@ impl AnnotationEditor {
         }
         self.snapshot();
         self.ops.pop();
-        self.selected = None;
+        self.selected.clear();
         self.dirty = true;
         true
     }
 
-    /// 删除当前选中的图元；没有选中时返回 `false`。
+    /// 删除当前选中的图元（支持单选与多选批量删除，单步撤销）；没有选中时返回 `false`。
     pub fn delete_selected(&mut self) -> bool {
         self.commit_style_draft();
-        let Some(index) = self.selected else {
-            return false;
-        };
-        if index >= self.ops.len() {
-            self.selected = None;
+        self.normalize_selection();
+        if self.selected.is_empty() {
             return false;
         }
+        let indices = std::mem::take(&mut self.selected);
         self.snapshot();
-        self.ops.remove(index);
-        self.selected = None;
+        for index in indices.into_iter().rev() {
+            if index < self.ops.len() {
+                self.ops.remove(index);
+            }
+        }
         self.dirty = true;
         true
     }
 
-    /// 键盘方向键微调选中图元位置（帧坐标），并推入单步撤销。
+    /// 键盘方向键微调选中图元位置（支持单选与多选批量微调，单步撤销）。
     pub fn nudge_selected(&mut self, dx: f64, dy: f64) -> bool {
         if (dx == 0.0 && dy == 0.0) || !dx.is_finite() || !dy.is_finite() {
             return false;
         }
         self.commit_style_draft();
-        let Some(index) = self.selected else {
+        self.normalize_selection();
+        if self.selected.is_empty() {
             return false;
-        };
-        let Some(current) = self.ops.get(index) else {
-            self.selected = None;
+        }
+        let moved_items: Vec<(usize, Annotation)> = self
+            .selected
+            .iter()
+            .filter_map(|&index| {
+                self.ops
+                    .get(index)
+                    .map(|current| (index, translate_op(current, dx, dy)))
+            })
+            .collect();
+        if moved_items.is_empty() {
+            self.selected.clear();
             return false;
-        };
-        let moved = translate_op(current, dx, dy);
-        if let Some((bx, by, bw, bh)) = bounds_of(&moved) {
-            // 防止图元被完全推到画布外不可见。
+        }
+        if let Some((bx, by, bw, bh)) = union_bounds_of(moved_items.iter().map(|(_, op)| op)) {
+            // 防止图元组被完全推到画布外不可见。
             if bx + bw < 4.0 || by + bh < 4.0 || bx > self.frame.0 - 4.0 || by > self.frame.1 - 4.0
             {
                 return false;
             }
         }
         self.snapshot();
-        self.ops[index] = moved;
-        self.selected = Some(index);
+        for (index, moved) in moved_items {
+            self.ops[index] = moved;
+        }
         self.dirty = true;
         true
     }
 
-    /// 复制一份选中图元并向右下偏移（Cmd/Ctrl+D），选中新副本并推入撤销历史。
+    /// 复制选中图元（支持多选批量复制，Cmd/Ctrl+D），向右下偏移并选中新副本，推入单步撤销历史。
     pub fn duplicate_selected(&mut self) -> bool {
         self.commit_style_draft();
-        let Some(index) = self.selected else {
+        self.normalize_selection();
+        if self.selected.is_empty() {
             return false;
-        };
-        let Some(source) = self.ops.get(index).cloned() else {
-            self.selected = None;
+        }
+        let sources: Vec<Annotation> = self
+            .selected
+            .iter()
+            .filter_map(|&index| self.ops.get(index).cloned())
+            .collect();
+        if sources.is_empty() {
+            self.selected.clear();
             return false;
-        };
+        }
         let offset = (16.0 * self.frame_scale).clamp(12.0, 48.0);
-        let mut copy = translate_op(&source, offset, offset);
-        if let Some((bx, by, bw, bh)) = bounds_of(&copy) {
+        let mut copies: Vec<Annotation> = sources
+            .iter()
+            .map(|src| translate_op(src, offset, offset))
+            .collect();
+        if let Some((bx, by, bw, bh)) = union_bounds_of(copies.iter()) {
             let clamp_dx = if bx + bw > self.frame.0 {
                 (self.frame.0 - (bx + bw)).min(0.0)
             } else {
@@ -605,18 +725,25 @@ impl AnnotationEditor {
                 0.0
             };
             if clamp_dx != 0.0 || clamp_dy != 0.0 {
-                copy = translate_op(&copy, clamp_dx, clamp_dy);
+                copies = copies
+                    .iter()
+                    .map(|copy| translate_op(copy, clamp_dx, clamp_dy))
+                    .collect();
             }
         }
         // 复制序号图元时自动递增编号，符合教程步骤标注习惯。
-        if let Annotation::Number { value, .. } = &mut copy {
-            let next = self.next_number;
-            self.next_number = next_number(self.next_number);
-            *value = next;
+        for copy in &mut copies {
+            if let Annotation::Number { value, .. } = copy {
+                let next = self.next_number;
+                self.next_number = next_number(self.next_number);
+                *value = next;
+            }
         }
         self.snapshot();
-        self.ops.push(copy);
-        self.selected = Some(self.ops.len() - 1);
+        let start_idx = self.ops.len();
+        let count = copies.len();
+        self.ops.extend(copies);
+        self.selected = (start_idx..start_idx + count).collect();
         self.dirty = true;
         true
     }
@@ -643,7 +770,7 @@ impl AnnotationEditor {
         self.snapshot();
         let item = self.ops.remove(index);
         self.ops.insert(target, item);
-        self.selected = Some(target);
+        self.selected = vec![target];
         self.dirty = true;
         true
     }
@@ -672,11 +799,19 @@ impl AnnotationEditor {
         };
         self.snapshot();
         self.ops.remove(index);
-        self.selected = match self.selected {
-            Some(selected) if selected == index => None,
-            Some(selected) if selected > index => Some(selected - 1),
-            other => other,
-        };
+        self.selected = self
+            .selected
+            .iter()
+            .filter_map(|&selected| {
+                if selected == index {
+                    None
+                } else if selected > index {
+                    Some(selected - 1)
+                } else {
+                    Some(selected)
+                }
+            })
+            .collect();
         self.dirty = true;
         true
     }
@@ -802,6 +937,13 @@ impl AnnotationEditor {
                     let len = polyline_span(points).max(1.0);
                     (dist <= tol).then_some((index, len * tol))
                 }
+                Annotation::MosaicBrush { points, radius, .. }
+                | Annotation::BlurBrush { points, radius, .. } => {
+                    let tol = radius.abs().max(4.0) + 6.0;
+                    let dist = point_polyline_distance((x, y), points)?;
+                    let len = polyline_span(points).max(1.0);
+                    (dist <= tol).then_some((index, len * tol))
+                }
                 _ => {
                     let (bx, by, width, height) = bounds_of(op)?;
                     let inside = x >= bx && x <= bx + width && y >= by && y <= by + height;
@@ -851,30 +993,75 @@ impl AnnotationEditor {
         if let Some(mode) = tool.default_mode() {
             self.mode = mode;
         }
-        self.selected = None;
+        self.selected.clear();
         self.drag = None;
+        self.marquee = None;
         self.more_open = false;
         self.custom_color_open = false;
         self.dirty = true;
     }
 
-    /// 当前选中的图元下标。
+    /// 当前单选图元下标；多选或未选时返回 `None`。
     pub fn selected_index(&self) -> Option<usize> {
-        self.selected.filter(|index| *index < self.ops.len())
+        (self.selected.len() == 1)
+            .then(|| self.selected[0])
+            .filter(|index| *index < self.ops.len())
     }
 
-    /// 当前正在拖拽移动或缩放的已提交图元索引（供预览像素烘焙增量缓存复用，R9）。
+    /// 当前所有选中的图元下标（升序、无重复）。
+    pub fn selected_indices(&self) -> &[usize] {
+        &self.selected
+    }
+
+    /// 是否存在任意选中图元（单选或多选）。
+    pub fn has_selection(&self) -> bool {
+        self.selected.iter().any(|&index| index < self.ops.len())
+    }
+
+    /// 选中图元数量。
+    pub fn selection_count(&self) -> usize {
+        self.selected
+            .iter()
+            .filter(|&&index| index < self.ops.len())
+            .count()
+    }
+
+    /// 指定图元是否在当前选中集合中。
+    pub fn is_selected(&self, index: usize) -> bool {
+        self.selected.contains(&index)
+    }
+
+    /// 当前正在拉框多选的矩形（帧坐标）。
+    pub fn marquee_rect(&self) -> Option<(f64, f64, f64, f64)> {
+        self.marquee.as_ref().map(MarqueeDraft::rect)
+    }
+
+    /// 当前正在拖拽移动或缩放的单个已提交图元索引（供预览像素烘焙增量缓存复用，R9）。
+    /// 多选批量拖移时返回 `None`，走全量前缀烘焙以保证多像素图元同时正确重绘。
     pub fn active_edit_index(&self) -> Option<usize> {
         self.resize_state
             .as_ref()
             .map(|state| state.index)
-            .or_else(|| self.move_state.as_ref().map(|state| state.index))
+            .or_else(|| {
+                self.move_state
+                    .as_ref()
+                    .filter(|state| state.items.len() == 1)
+                    .map(|state| state.items[0].0)
+            })
             .filter(|&index| index < self.ops.len())
     }
 
-    /// 当前选中的图元引用。
+    /// 当前单选图元引用。
     pub fn selected_annotation(&self) -> Option<&Annotation> {
         self.selected_index().and_then(|index| self.ops.get(index))
+    }
+
+    /// 当前所有选中图元引用列表。
+    pub fn selected_annotations(&self) -> Vec<&Annotation> {
+        self.selected
+            .iter()
+            .filter_map(|&index| self.ops.get(index))
+            .collect()
     }
 
     /// 选中图元对应的逻辑工具类型（用于按需渲染上下文样式胶囊）。
@@ -899,14 +1086,21 @@ impl AnnotationEditor {
         })
     }
 
-    /// 选中图元的近似包围盒（帧坐标）。
+    /// 选中图元的近似包围盒（帧坐标）；多选时返回联合包围盒。
     pub fn selected_bounds(&self) -> Option<(f64, f64, f64, f64)> {
-        self.selected_index()
-            .and_then(|index| self.ops.get(index))
-            .and_then(bounds_of)
+        self.selected_union_bounds()
     }
 
-    /// 选中的是否为可双击再编辑的文字/气泡。
+    /// 当前选中集合（单选或多选）的联合包围盒（帧坐标）。
+    pub fn selected_union_bounds(&self) -> Option<(f64, f64, f64, f64)> {
+        union_bounds_of(
+            self.selected
+                .iter()
+                .filter_map(|&index| self.ops.get(index)),
+        )
+    }
+
+    /// 选中的是否为可双击再编辑的文字/气泡（单选时）。
     pub fn selected_textual(&self) -> bool {
         matches!(
             self.selected_index().and_then(|index| self.ops.get(index)),
@@ -914,10 +1108,23 @@ impl AnnotationEditor {
         )
     }
 
+    /// 全选所有标注图元（Cmd/Ctrl+A）。
+    pub fn select_all(&mut self) -> bool {
+        self.commit_style_draft();
+        self.revert_active_drafts();
+        if self.ops.is_empty() {
+            return false;
+        }
+        self.selected = (0..self.ops.len()).collect();
+        self.dirty = true;
+        true
+    }
+
     pub fn clear_selection(&mut self) {
         self.commit_style_draft();
         self.revert_active_drafts();
-        if self.selected.take().is_some() {
+        if !self.selected.is_empty() {
+            self.selected.clear();
             self.dirty = true;
         }
     }
@@ -927,7 +1134,7 @@ impl AnnotationEditor {
         self.commit_style_draft();
         match self.hit(x, y) {
             Some(index) => {
-                self.selected = Some(index);
+                self.selected = vec![index];
                 self.dirty = true;
                 true
             }
@@ -938,27 +1145,35 @@ impl AnnotationEditor {
         }
     }
 
-    /// 将选中图元的离散样式变更推入单步撤销，并保留当前选中态。
-    fn mutate_selected<F>(&mut self, mutate: F) -> bool
+    /// 将选中图元集合（单选或多选）的离散样式变更合并推入单步撤销，并保留当前选中态。
+    fn mutate_selected<F>(&mut self, mut mutate: F) -> bool
     where
-        F: FnOnce(&mut Annotation) -> bool,
+        F: FnMut(&mut Annotation) -> bool,
     {
         self.commit_style_draft();
-        let Some(index) = self.selected_index() else {
+        self.normalize_selection();
+        if self.selected.is_empty() {
             return false;
-        };
-        let mut next = self.ops[index].clone();
-        if !mutate(&mut next) || next == self.ops[index] {
+        }
+        let mut updates: Vec<(usize, Annotation)> = Vec::new();
+        for &index in &self.selected {
+            let mut next = self.ops[index].clone();
+            if mutate(&mut next) && next != self.ops[index] {
+                updates.push((index, next));
+            }
+        }
+        if updates.is_empty() {
             return false;
         }
         self.snapshot();
-        self.ops[index] = next;
-        self.selected = Some(index);
+        for (index, next) in updates {
+            self.ops[index] = next;
+        }
         self.dirty = true;
         true
     }
 
-    /// 就地修改选中图元的颜色并推入单步撤销。
+    /// 就地修改选中图元的颜色并推入单步撤销（支持单选与多选，支持 `#rrggbbaa` 透明度）。
     pub fn set_selected_color(&mut self, next_color: &str) -> bool {
         self.mutate_selected(|op| set_annotation_color(op, next_color))
     }
@@ -986,6 +1201,48 @@ impl AnnotationEditor {
                     false
                 } else {
                     *stroke_width = Some(next_width);
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地修改选中图元颜色的不透明度（0.05..=1.0），供多选/单选批量改透明度。
+    pub fn set_selected_opacity(&mut self, opacity: f64) -> bool {
+        let alpha = (opacity.clamp(0.05, 1.0) * 255.0).round() as u8;
+        self.mutate_selected(|op| set_annotation_alpha(op, alpha))
+    }
+
+    /// 就地修改选中矩形的圆角半径并推入单步撤销。
+    pub fn set_selected_corner_radius(&mut self, radius: f64) -> bool {
+        let clamped = radius.clamp(0.0, crate::annotate::MAX_RECT_CORNER_RADIUS);
+        self.mutate_selected(|op| match op {
+            Annotation::Rect { corner_radius, .. } => {
+                if (*corner_radius - clamped).abs() < f64::EPSILON {
+                    false
+                } else {
+                    *corner_radius = clamped;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地修改选中自由画笔打码（马赛克/模糊画笔）的画笔半径并推入单步撤销。
+    pub fn set_selected_brush_radius(&mut self, radius: f64) -> bool {
+        let clamped = radius.clamp(
+            crate::annotate::MIN_BRUSH_RADIUS,
+            crate::annotate::MAX_BRUSH_RADIUS,
+        );
+        self.mutate_selected(|op| match op {
+            Annotation::MosaicBrush { radius: cur, .. }
+            | Annotation::BlurBrush { radius: cur, .. } => {
+                if (*cur - clamped).abs() < f64::EPSILON {
+                    false
+                } else {
+                    *cur = clamped;
                     true
                 }
             }
@@ -1093,6 +1350,36 @@ impl AnnotationEditor {
         })
     }
 
+    /// 就地切换选中文字的高对比外描边并推入单步撤销。
+    pub fn set_selected_text_stroke(&mut self, next_stroke: bool) -> bool {
+        self.mutate_selected(|op| match op {
+            Annotation::Text { stroke, .. } => {
+                if *stroke == next_stroke {
+                    false
+                } else {
+                    *stroke = next_stroke;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// 就地切换选中文字的柔和投影并推入单步撤销。
+    pub fn set_selected_text_shadow(&mut self, next_shadow: bool) -> bool {
+        self.mutate_selected(|op| match op {
+            Annotation::Text { shadow, .. } => {
+                if *shadow == next_shadow {
+                    false
+                } else {
+                    *shadow = next_shadow;
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
     /// 就地修改选中擦除图元的填充模式（自动取样或固定色）并推入单步撤销。
     pub fn set_selected_erase_fill(&mut self, fill: Option<String>) -> bool {
         self.mutate_selected(|op| match op {
@@ -1105,7 +1392,7 @@ impl AnnotationEditor {
                 if same {
                     false
                 } else {
-                    *color = fill;
+                    *color = fill.clone();
                     true
                 }
             }
@@ -1163,11 +1450,12 @@ impl AnnotationEditor {
         })
     }
 
-    /// 就地修改选中马赛克块大小并推入单步撤销。
+    /// 就地修改选中马赛克（含画笔马赛克）块大小并推入单步撤销。
     pub fn set_selected_mosaic_block(&mut self, block: u32) -> bool {
         let clamped = block.clamp(2, 48);
         self.mutate_selected(|op| match op {
-            Annotation::Mosaic { block: cur, .. } => {
+            Annotation::Mosaic { block: cur, .. }
+            | Annotation::MosaicBrush { block: cur, .. } => {
                 if *cur == clamped {
                     false
                 } else {
@@ -1179,14 +1467,14 @@ impl AnnotationEditor {
         })
     }
 
-    /// 就地修改选中模糊强度并推入单步撤销。
+    /// 就地修改选中模糊（含画笔模糊）强度并推入单步撤销。
     pub fn set_selected_blur_sigma(&mut self, sigma: f64) -> bool {
         let clamped = sigma.clamp(
             crate::annotate::MIN_BLUR_SIGMA,
             crate::annotate::MAX_BLUR_SIGMA,
         );
         self.mutate_selected(|op| match op {
-            Annotation::Blur { sigma: cur, .. } => {
+            Annotation::Blur { sigma: cur, .. } | Annotation::BlurBrush { sigma: cur, .. } => {
                 if (*cur - clamped).abs() < f64::EPSILON {
                     false
                 } else {
@@ -1198,36 +1486,46 @@ impl AnnotationEditor {
         })
     }
 
-    /// 滑块连续调节选中图元属性：拖拽过程中实时预览，松手或单次点击提交单步撤销。
+    /// 滑块连续调节选中图元属性（支持单选与多选批量实时预览）：拖拽过程中实时预览，松手或单次点击提交单步撤销。
     pub fn edit_selected_slider<F>(
         &mut self,
         changed: bool,
         dragged: bool,
         drag_stopped: bool,
-        mutate: F,
+        mut mutate: F,
     ) -> bool
     where
-        F: FnOnce(&mut Annotation) -> bool,
+        F: FnMut(&mut Annotation) -> bool,
     {
-        let Some(index) = self.selected_index() else {
+        self.normalize_selection();
+        if self.selected.is_empty() {
             self.style_draft = None;
             return false;
-        };
+        }
         let mut applied = false;
         if changed {
             if dragged || drag_stopped {
-                if self
-                    .style_draft
-                    .as_ref()
-                    .is_none_or(|(draft_idx, _)| *draft_idx != index)
-                {
+                let matches_draft = self.style_draft.as_ref().is_some_and(|draft| {
+                    draft.len() == self.selected.len()
+                        && draft
+                            .iter()
+                            .zip(self.selected.iter())
+                            .all(|((d_idx, _), s_idx)| d_idx == s_idx)
+                });
+                if !matches_draft {
                     self.commit_style_draft();
-                    self.style_draft = Some((index, self.ops[index].clone()));
+                    let snapshot: Vec<(usize, Annotation)> = self
+                        .selected
+                        .iter()
+                        .map(|&idx| (idx, self.ops[idx].clone()))
+                        .collect();
+                    self.style_draft = Some(snapshot);
                 }
-                if mutate(&mut self.ops[index]) {
-                    self.selected = Some(index);
-                    self.dirty = true;
-                    applied = true;
+                for &index in &self.selected {
+                    if mutate(&mut self.ops[index]) {
+                        self.dirty = true;
+                        applied = true;
+                    }
                 }
             } else {
                 return self.mutate_selected(mutate);
@@ -1240,17 +1538,33 @@ impl AnnotationEditor {
     }
 
     pub fn commit_style_draft(&mut self) -> bool {
-        let Some((index, before)) = self.style_draft.take() else {
+        let Some(before_items) = self.style_draft.take() else {
             return false;
         };
-        if index >= self.ops.len() || self.ops[index] == before {
+        let mut changed_any = false;
+        let mut after_items = Vec::with_capacity(before_items.len());
+        for &(index, ref before) in &before_items {
+            if index < self.ops.len() {
+                if &self.ops[index] != before {
+                    changed_any = true;
+                }
+                after_items.push((index, self.ops[index].clone()));
+            }
+        }
+        if !changed_any {
             return false;
         }
-        let after = self.ops[index].clone();
-        self.ops[index] = before;
+        for (index, before) in before_items {
+            if index < self.ops.len() {
+                self.ops[index] = before;
+            }
+        }
         self.snapshot();
-        self.ops[index] = after;
-        self.selected = Some(index);
+        for (index, after) in after_items {
+            if index < self.ops.len() {
+                self.ops[index] = after;
+            }
+        }
         self.dirty = true;
         true
     }
@@ -1271,7 +1585,7 @@ impl AnnotationEditor {
         if self.text.is_some() {
             return crate::i18n::t("preview.note.text_editing");
         }
-        if self.selected_index().is_some() {
+        if self.has_selection() {
             return crate::i18n::t(if self.selected_textual() {
                 "preview.note.selection_text_hint"
             } else {
@@ -1292,9 +1606,16 @@ impl AnnotationEditor {
             blur_sigma: self
                 .blur_sigma
                 .clamp(crate::annotate::MIN_BLUR_SIGMA, crate::annotate::MAX_BLUR_SIGMA),
+            brush_radius: self.brush_radius.clamp(
+                crate::annotate::MIN_BRUSH_RADIUS,
+                crate::annotate::MAX_BRUSH_RADIUS,
+            ),
             color: self.style.color.clone(),
             stroke_width: self.style.width_value(),
             rect_filled: self.rect_filled,
+            rect_corner_radius: self
+                .rect_corner_radius
+                .clamp(0.0, crate::annotate::MAX_RECT_CORNER_RADIUS),
             shape_dashed: self.shape_dashed,
             arrow_bidirectional: self.arrow_bidirectional,
             text_size: self.resolved_text_size(),
@@ -1316,7 +1637,9 @@ impl AnnotationEditor {
             ToolId::Ellipse => DragKind::Ellipse,
             ToolId::Highlighter if self.mode == ToolMode::Pen => DragKind::Pen,
             ToolId::Highlighter => DragKind::Highlighter,
+            ToolId::Mosaic if self.mode == ToolMode::MosaicBrush => DragKind::MosaicBrush,
             ToolId::Mosaic if self.mode == ToolMode::Blur => DragKind::Blur,
+            ToolId::Mosaic if self.mode == ToolMode::BlurBrush => DragKind::BlurBrush,
             ToolId::Mosaic => DragKind::Mosaic,
             ToolId::Spotlight => DragKind::Spotlight,
             ToolId::Magnifier => DragKind::Magnifier,
@@ -1345,25 +1668,38 @@ impl AnnotationEditor {
 
     /// 指针按下（默认画布缩放 1.0）。
     pub fn pointer_down(&mut self, x: f64, y: f64) -> PointerFlow {
-        self.pointer_down_ex(x, y, 1.0, false)
+        self.pointer_down_with_modifiers(x, y, 1.0, false, false)
     }
 
     /// 指针按下（无 Alt 修饰）。
     pub fn pointer_down_with_scale(&mut self, x: f64, y: f64, view_scale: f32) -> PointerFlow {
-        self.pointer_down_ex(x, y, view_scale, false)
+        self.pointer_down_with_modifiers(x, y, view_scale, false, false)
     }
 
-    /// 指针按下：
-    /// - 优先命中选中图元的缩放/尾尖/曲线手柄；
-    /// - 命中已有图元时：若按住 `Alt/Option` 则立即克隆副本（序号自增）并拖动副本；否则选中并拖移；
-    /// - `Select` 工具点击空白处只清空选中不创建新图元；`Eyedropper` 由画布处理取色；
-    /// - 文字工具点击已有文字/气泡先选中，点击空白处新建文本框。
+    /// 指针按下（无 Shift 修饰）。
     pub fn pointer_down_ex(
         &mut self,
         x: f64,
         y: f64,
         view_scale: f32,
         alt: bool,
+    ) -> PointerFlow {
+        self.pointer_down_with_modifiers(x, y, view_scale, alt, false)
+    }
+
+    /// 指针按下（支持单选/多选、`Shift+点击` 加减选、`Select` 空白拉框多选与 `Alt` 克隆拖移）：
+    /// - 优先命中单选图元的缩放/尾尖/曲线手柄；
+    /// - `Shift+点击` 已有图元切换其选中状态；
+    /// - 命中已有图元时：若按住 `Alt/Option` 则立即克隆选中集副本并拖动；否则选中（或保留多选集）并整体拖移；
+    /// - `Select` 工具点击多选联合包围盒内部直接拖移整组，点击空白处开始拉框多选；
+    /// - 文字工具点击已有文字/气泡先选中，点击空白处新建文本框。
+    pub fn pointer_down_with_modifiers(
+        &mut self,
+        x: f64,
+        y: f64,
+        view_scale: f32,
+        alt: bool,
+        shift: bool,
     ) -> PointerFlow {
         if !self.is_editable() {
             return PointerFlow::Ignored;
@@ -1373,72 +1709,138 @@ impl AnnotationEditor {
         }
         self.commit_style_draft();
         self.revert_active_drafts();
+        self.normalize_selection();
         self.more_open = false;
         let (x, y) = self.clamp_point(x, y);
         let handle_tol = 10.0 / f64::from(view_scale.max(0.1));
-        if let (Some(index), Some(handle)) =
-            (self.selected_index(), self.hit_handle(x, y, handle_tol))
-        {
-            self.drag = None;
-            self.move_state = None;
-            self.resize_state = Some(ResizeDraft {
-                index,
-                handle,
-                before: self.ops[index].clone(),
-                resized: false,
-            });
-            self.dirty = true;
-            return PointerFlow::Drafting;
+        if !shift {
+            if let (Some(index), Some(handle)) =
+                (self.selected_index(), self.hit_handle(x, y, handle_tol))
+            {
+                self.drag = None;
+                self.marquee = None;
+                self.move_state = None;
+                self.resize_state = Some(ResizeDraft {
+                    index,
+                    handle,
+                    before: self.ops[index].clone(),
+                    resized: false,
+                });
+                self.dirty = true;
+                return PointerFlow::Drafting;
+            }
         }
-        let begin_move_or_alt_clone = |this: &mut Self, index: usize| -> PointerFlow {
+
+        let begin_move_group = |this: &mut Self, indices: Vec<usize>| -> PointerFlow {
+            if indices.is_empty() {
+                return PointerFlow::Ignored;
+            }
             if alt {
-                let mut copy = this.ops[index].clone();
                 let mut previous_next_number = None;
-                if let Annotation::Number { value, .. } = &mut copy {
-                    let next = this.next_number;
-                    previous_next_number = Some(next);
-                    this.next_number = next_number(this.next_number);
-                    *value = next;
+                let mut new_items = Vec::with_capacity(indices.len());
+                let mut new_selected = Vec::with_capacity(indices.len());
+                for &src_idx in &indices {
+                    if let Some(mut copy) = this.ops.get(src_idx).cloned() {
+                        if let Annotation::Number { value, .. } = &mut copy {
+                            if previous_next_number.is_none() {
+                                previous_next_number = Some(this.next_number);
+                            }
+                            let next = this.next_number;
+                            this.next_number = next_number(this.next_number);
+                            *value = next;
+                        }
+                        this.ops.push(copy.clone());
+                        let new_idx = this.ops.len() - 1;
+                        new_items.push((new_idx, copy));
+                        new_selected.push(new_idx);
+                    }
                 }
-                this.ops.push(copy.clone());
-                let new_idx = this.ops.len() - 1;
-                this.selected = Some(new_idx);
+                this.selected = new_selected;
                 this.drag = None;
+                this.marquee = None;
                 this.resize_state = None;
                 this.move_state = Some(MoveDraft {
-                    index: new_idx,
-                    before: copy,
+                    items: new_items,
                     grab: (x, y),
                     moved: false,
                     cloned: true,
-                    source_index: Some(index),
+                    source_indices: indices,
                     previous_next_number,
                 });
                 this.dirty = true;
                 return PointerFlow::Drafting;
             }
-            this.selected = Some(index);
+            let items: Vec<(usize, Annotation)> = indices
+                .iter()
+                .filter_map(|&idx| this.ops.get(idx).cloned().map(|op| (idx, op)))
+                .collect();
+            this.selected = indices;
+            this.normalize_selection();
             this.drag = None;
+            this.marquee = None;
             this.resize_state = None;
             this.move_state = Some(MoveDraft {
-                index,
-                before: this.ops[index].clone(),
+                items,
                 grab: (x, y),
                 moved: false,
                 cloned: false,
-                source_index: None,
+                source_indices: Vec::new(),
                 previous_next_number: None,
             });
             this.dirty = true;
             PointerFlow::Drafting
         };
 
+        let handle_hit = |this: &mut Self, index: usize| -> PointerFlow {
+            if shift {
+                if let Some(pos) = this.selected.iter().position(|&idx| idx == index) {
+                    this.selected.remove(pos);
+                    this.dirty = true;
+                    return PointerFlow::Ignored;
+                }
+                this.selected.push(index);
+                this.normalize_selection();
+                this.dirty = true;
+                return PointerFlow::Ignored;
+            }
+            let group = if this.selected.len() > 1 && this.selected.contains(&index) {
+                this.selected.clone()
+            } else {
+                vec![index]
+            };
+            begin_move_group(this, group)
+        };
+
         if self.tool.kind() == ToolKind::Select {
             if let Some(index) = self.hit(x, y) {
-                return begin_move_or_alt_clone(self, index);
+                return handle_hit(self, index);
             }
-            self.clear_selection();
-            return PointerFlow::Ignored;
+            if !shift && self.selected.len() > 1 {
+                if let Some((bx, by, bw, bh)) = self.selected_union_bounds() {
+                    if x >= bx && x <= bx + bw && y >= by && y <= by + bh {
+                        let group = self.selected.clone();
+                        return begin_move_group(self, group);
+                    }
+                }
+            }
+            // Select 工具空白处按下：启动拉框多选（Shift 叠加既有选集）。
+            let base = if shift {
+                self.selected.clone()
+            } else {
+                self.selected.clear();
+                Vec::new()
+            };
+            self.drag = None;
+            self.move_state = None;
+            self.resize_state = None;
+            self.marquee = Some(MarqueeDraft {
+                start: (x, y),
+                current: (x, y),
+                base,
+                additive: shift,
+            });
+            self.dirty = true;
+            return PointerFlow::Drafting;
         }
         if self.tool.kind() == ToolKind::Text {
             if let Some(index) = self.hit(x, y) {
@@ -1446,16 +1848,16 @@ impl AnnotationEditor {
                     self.ops.get(index),
                     Some(Annotation::Text { .. } | Annotation::Bubble { .. })
                 ) {
-                    return begin_move_or_alt_clone(self, index);
+                    return handle_hit(self, index);
                 }
             }
             self.begin_text(x, y);
             return PointerFlow::Text;
         }
         if let Some(index) = self.hit(x, y) {
-            return begin_move_or_alt_clone(self, index);
+            return handle_hit(self, index);
         }
-        self.selected = None;
+        self.selected.clear();
         match self.tool.kind() {
             ToolKind::Select | ToolKind::Eyedropper => PointerFlow::Ignored,
             ToolKind::Text => {
@@ -1514,13 +1916,36 @@ impl AnnotationEditor {
         self.pointer_move_with_shift(x, y, false);
     }
 
-    /// 拖拽中的指针移动：支持缩放手柄拖拽、选中图元平移与 `Shift` 几何约束
+    /// 拖拽中的指针移动：支持拉框多选、缩放手柄拖拽、单/多选图元平移与 `Shift` 几何约束
     ///（矩形/椭圆锁定 1:1，箭头/直线 45° 步进吸附）。
     pub fn pointer_move_with_shift(&mut self, x: f64, y: f64, shift: bool) {
         let (x, y) = self.clamp_point(x, y);
+        if let Some(mut marquee) = self.marquee.take() {
+            marquee.current = (x, y);
+            let rect = marquee.rect();
+            let mut next_selected = if marquee.additive {
+                marquee.base.clone()
+            } else {
+                Vec::new()
+            };
+            if rect.2 >= 2.0 || rect.3 >= 2.0 {
+                for (idx, op) in self.ops.iter().enumerate() {
+                    if let Some(op_bounds) = bounds_of(op) {
+                        if rects_intersect(rect, op_bounds) {
+                            next_selected.push(idx);
+                        }
+                    }
+                }
+            }
+            self.selected = next_selected;
+            self.normalize_selection();
+            self.marquee = Some(marquee);
+            self.dirty = true;
+            return;
+        }
         if let Some(mut state) = self.resize_state.take() {
             if state.index >= self.ops.len() {
-                self.selected = None;
+                self.selected.clear();
                 return;
             }
             if let Some(updated) = resize_op(&state.before, state.handle, (x, y), shift, self.frame)
@@ -1535,12 +1960,14 @@ impl AnnotationEditor {
             return;
         }
         if let Some(mut state) = self.move_state.take() {
-            if state.index >= self.ops.len() {
-                self.selected = None;
+            if state.items.iter().any(|(idx, _)| *idx >= self.ops.len()) {
+                self.selected.clear();
                 return;
             }
             let (mut dx, mut dy) = (x - state.grab.0, y - state.grab.1);
-            if let Some((bx, by, width, height)) = bounds_of(&state.before) {
+            if let Some((bx, by, width, height)) =
+                union_bounds_of(state.items.iter().map(|(_, op)| op))
+            {
                 let min_x = -bx;
                 let max_x = self.frame.0 - (bx + width);
                 let min_y = -by;
@@ -1559,7 +1986,9 @@ impl AnnotationEditor {
             if dx != 0.0 || dy != 0.0 {
                 state.moved = true;
             }
-            self.ops[state.index] = translate_op(&state.before, dx, dy);
+            for (idx, before) in &state.items {
+                self.ops[*idx] = translate_op(before, dx, dy);
+            }
             self.move_state = Some(state);
             self.dirty = true;
             return;
@@ -1573,11 +2002,13 @@ impl AnnotationEditor {
             (x, y)
         };
         drag.current = target;
-        if matches!(drag.kind, DragKind::Highlighter | DragKind::Pen)
-            && drag
-                .points
-                .last()
-                .is_none_or(|last| (last.x - target.0).hypot(last.y - target.1) >= 1.0)
+        if matches!(
+            drag.kind,
+            DragKind::Highlighter | DragKind::Pen | DragKind::MosaicBrush | DragKind::BlurBrush
+        ) && drag
+            .points
+            .last()
+            .is_none_or(|last| (last.x - target.0).hypot(last.y - target.1) >= 1.0)
         {
             drag.points.push(Point {
                 x: target.0,
@@ -1587,15 +2018,19 @@ impl AnnotationEditor {
         self.dirty = true;
     }
 
-    /// 指针抬起：完成缩放、拖移或拖拽并发图元。返回是否改变了图元列表。
+    /// 指针抬起：完成拉框多选、缩放、拖移或拖拽并发图元。返回是否改变了图元列表。
     pub fn pointer_up(&mut self) -> bool {
+        if self.marquee.take().is_some() {
+            self.dirty = true;
+            return false;
+        }
         if let Some(state) = self.resize_state.take() {
             if state.resized && state.index < self.ops.len() {
                 let after = self.ops[state.index].clone();
                 self.ops[state.index] = state.before;
                 self.snapshot();
                 self.ops[state.index] = after;
-                self.selected = Some(state.index);
+                self.selected = vec![state.index];
                 self.dirty = true;
                 return true;
             }
@@ -1604,32 +2039,55 @@ impl AnnotationEditor {
         }
         if let Some(state) = self.move_state.take() {
             if state.cloned {
-                if state.moved && state.index < self.ops.len() {
-                    let cloned_op = self.ops.remove(state.index);
-                    // 仅压入一次克隆前快照，确保单步 Ctrl+Z 即可完整撤销 Alt+拖拽副本。
+                let mut indices: Vec<usize> = state.items.iter().map(|(idx, _)| *idx).collect();
+                indices.sort_unstable();
+                if state.moved && indices.iter().all(|&idx| idx < self.ops.len()) {
+                    let mut cloned_ops = Vec::with_capacity(indices.len());
+                    for &idx in indices.iter().rev() {
+                        cloned_ops.push(self.ops.remove(idx));
+                    }
+                    cloned_ops.reverse();
+                    // 仅压入一次克隆前快照，确保单步 Ctrl+Z 即可完整撤销 Alt+拖拽副本组。
                     self.snapshot();
-                    self.ops.push(cloned_op);
-                    self.selected = Some(self.ops.len() - 1);
+                    let start_idx = self.ops.len();
+                    let count = cloned_ops.len();
+                    self.ops.extend(cloned_ops);
+                    self.selected = (start_idx..start_idx + count).collect();
                     self.dirty = true;
                     return true;
                 }
                 // 未发生有效拖动（如 Alt+单击或拖回原点）：回滚临时副本并恢复序号与原选中。
-                if state.index < self.ops.len() {
-                    self.ops.remove(state.index);
+                for idx in indices.into_iter().rev() {
+                    if idx < self.ops.len() {
+                        self.ops.remove(idx);
+                    }
                 }
                 if let Some(prev) = state.previous_next_number {
                     self.next_number = prev;
                 }
-                self.selected = state.source_index.filter(|idx| *idx < self.ops.len());
+                self.selected = state
+                    .source_indices
+                    .into_iter()
+                    .filter(|&idx| idx < self.ops.len())
+                    .collect();
+                self.normalize_selection();
                 self.dirty = true;
                 return false;
             }
-            if state.moved && state.index < self.ops.len() {
-                let after = self.ops[state.index].clone();
-                // 撤销栈记录按下前状态：先临时还原再快照，随后写回拖移结果。
-                self.ops[state.index] = state.before;
+            if state.moved && state.items.iter().all(|(idx, _)| *idx < self.ops.len()) {
+                let after_items: Vec<(usize, Annotation)> = state
+                    .items
+                    .iter()
+                    .map(|(idx, _)| (*idx, self.ops[*idx].clone()))
+                    .collect();
+                // 撤销栈记录按下前状态：先临时还原全部项再快照，随后写回整组拖移结果（单步撤销）。
+                for (idx, before) in state.items {
+                    self.ops[idx] = before;
+                }
                 self.snapshot();
-                self.ops[state.index] = after;
+                for (idx, after) in after_items {
+                    self.ops[idx] = after;
+                }
                 self.dirty = true;
                 return true;
             }
@@ -1656,6 +2114,7 @@ impl AnnotationEditor {
         self.commit_style_draft();
         self.revert_active_drafts();
         self.drag = None;
+        self.marquee = None;
         self.more_open = false;
         self.custom_color_dragging = false;
         self.dirty = true;
@@ -1708,7 +2167,7 @@ impl AnnotationEditor {
                 stroke_width: settings.stroke_width,
                 filled: settings.rect_filled,
                 dashed: settings.shape_dashed,
-                corner_radius: 0.0,
+                corner_radius: settings.rect_corner_radius,
             },
             DragKind::Ellipse => Annotation::Ellipse {
                 x,
@@ -1727,6 +2186,23 @@ impl AnnotationEditor {
                 height,
                 block: settings.block,
             },
+            DragKind::MosaicBrush => {
+                let mut points = drag.points.clone();
+                if points
+                    .last()
+                    .is_none_or(|last| last.x != drag.current.0 || last.y != drag.current.1)
+                {
+                    points.push(Point {
+                        x: drag.current.0,
+                        y: drag.current.1,
+                    });
+                }
+                Annotation::MosaicBrush {
+                    points,
+                    radius: settings.brush_radius,
+                    block: settings.block,
+                }
+            }
             DragKind::Blur => Annotation::Blur {
                 x,
                 y,
@@ -1734,6 +2210,23 @@ impl AnnotationEditor {
                 height,
                 sigma: settings.blur_sigma,
             },
+            DragKind::BlurBrush => {
+                let mut points = drag.points.clone();
+                if points
+                    .last()
+                    .is_none_or(|last| last.x != drag.current.0 || last.y != drag.current.1)
+                {
+                    points.push(Point {
+                        x: drag.current.0,
+                        y: drag.current.1,
+                    });
+                }
+                Annotation::BlurBrush {
+                    points,
+                    radius: settings.brush_radius,
+                    sigma: settings.blur_sigma,
+                }
+            }
             DragKind::Spotlight => Annotation::Spotlight {
                 x,
                 y,
@@ -1819,7 +2312,7 @@ impl AnnotationEditor {
     pub fn begin_text(&mut self, x: f64, y: f64) {
         self.commit_style_draft();
         self.revert_active_drafts();
-        self.selected = None;
+        self.selected.clear();
         self.more_open = false;
         self.text_focus = false;
         self.text = Some(TextDraft {
@@ -1830,6 +2323,8 @@ impl AnnotationEditor {
             size: self.resolved_text_size(),
             color: self.style.color.clone(),
             background: self.text_background,
+            stroke: self.text_stroke,
+            shadow: self.text_shadow,
             request_focus: true,
         });
         self.dirty = true;
@@ -1842,7 +2337,7 @@ impl AnnotationEditor {
         let Some(op) = self.ops.get(index) else {
             return false;
         };
-        let (target, x, y, text, size, color, background) = match op {
+        let (target, x, y, text, size, color, background, stroke, shadow) = match op {
             Annotation::Text {
                 x,
                 y,
@@ -1850,7 +2345,8 @@ impl AnnotationEditor {
                 size,
                 color,
                 background,
-                ..
+                stroke,
+                shadow,
             } => (
                 TextTarget::Text(index),
                 *x,
@@ -1859,6 +2355,8 @@ impl AnnotationEditor {
                 *size,
                 color.clone(),
                 *background,
+                *stroke,
+                *shadow,
             ),
             Annotation::Bubble {
                 x,
@@ -1875,13 +2373,16 @@ impl AnnotationEditor {
                 *size,
                 color.clone(),
                 false,
+                false,
+                false,
             ),
             _ => return false,
         };
-        self.selected = None;
+        self.selected.clear();
         self.move_state = None;
         self.resize_state = None;
         self.drag = None;
+        self.marquee = None;
         self.text_focus = false;
         self.text = Some(TextDraft {
             target,
@@ -1891,6 +2392,8 @@ impl AnnotationEditor {
             size,
             color,
             background,
+            stroke,
+            shadow,
             request_focus: true,
         });
         self.dirty = true;
@@ -1917,8 +2420,8 @@ impl AnnotationEditor {
                     size: text.size,
                     color: text.color,
                     background: text.background,
-                    stroke: false,
-                    shadow: false,
+                    stroke: text.stroke,
+                    shadow: text.shadow,
                 };
                 if self.push(op) {
                     self.dirty = true;
@@ -1938,7 +2441,7 @@ impl AnnotationEditor {
                     // 旧编辑器把清空的既有文字视为删除。
                     self.snapshot();
                     self.ops.remove(index);
-                    self.selected = None;
+                    self.selected.clear();
                     self.dirty = true;
                     return true;
                 }
@@ -1950,7 +2453,7 @@ impl AnnotationEditor {
                 if let Some(Annotation::Text { text, .. }) = self.ops.get_mut(index) {
                     *text = trimmed;
                 }
-                self.selected = None;
+                self.selected.clear();
                 self.dirty = true;
                 true
             }
@@ -1970,7 +2473,7 @@ impl AnnotationEditor {
                 if let Some(Annotation::Bubble { text, .. }) = self.ops.get_mut(index) {
                     *text = trimmed;
                 }
-                self.selected = None;
+                self.selected.clear();
                 self.dirty = true;
                 true
             }
@@ -2841,6 +3344,32 @@ pub fn bounds_of(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
+fn union_bounds_of<'a>(
+    ops: impl IntoIterator<Item = &'a Annotation>,
+) -> Option<(f64, f64, f64, f64)> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for op in ops {
+        if let Some((x, y, w, h)) = bounds_of(op) {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x + w);
+            max_y = max_y.max(y + h);
+        }
+    }
+    if min_x.is_finite() && min_y.is_finite() && max_x >= min_x && max_y >= min_y {
+        Some((min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0)))
+    } else {
+        None
+    }
+}
+
+fn rects_intersect(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    a.0 <= b.0 + b.2 && a.0 + a.2 >= b.0 && a.1 <= b.1 + b.3 && a.1 + a.3 >= b.1
+}
+
 fn set_annotation_color(op: &mut Annotation, next_color: &str) -> bool {
     match op {
         Annotation::Arrow { color, .. }
@@ -2862,6 +3391,33 @@ fn set_annotation_color(op: &mut Annotation, next_color: &str) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+fn set_annotation_alpha(op: &mut Annotation, alpha: u8) -> bool {
+    let color = match op {
+        Annotation::Arrow { color, .. }
+        | Annotation::Line { color, .. }
+        | Annotation::Rect { color, .. }
+        | Annotation::Ellipse { color, .. }
+        | Annotation::Highlighter { color, .. }
+        | Annotation::Pen { color, .. }
+        | Annotation::Text { color, .. }
+        | Annotation::Number { color, .. }
+        | Annotation::Bubble { color, .. }
+        | Annotation::Magnifier { color, .. }
+        | Annotation::Ruler { color, .. } => color,
+        _ => return false,
+    };
+    let Some([r, g, b, _]) = crate::annotate::parse_hex_color(color.trim()) else {
+        return false;
+    };
+    let next = crate::ui::color_picker::format_hex([r, g, b, alpha], true);
+    if color.eq_ignore_ascii_case(&next) {
+        false
+    } else {
+        *color = next;
+        true
     }
 }
 
@@ -2946,6 +3502,146 @@ mod tests {
         assert!(matches!(
             legacy_text,
             Annotation::Text { stroke: false, shadow: false, .. }
+        ));
+    }
+
+    #[test]
+    fn multi_select_marquee_shift_click_batch_move_recolor_delete_and_single_undo() {
+        let mut editor = AnnotationEditor::default();
+        editor.set_frame_size(600, 400);
+
+        // Draw 3 different types: Rect, Arrow, Ellipse
+        editor.select_tool(ToolId::Rect);
+        editor.pointer_down(20.0, 20.0);
+        editor.pointer_move(80.0, 70.0);
+        assert!(editor.pointer_up());
+
+        editor.select_tool(ToolId::Arrow);
+        editor.pointer_down(120.0, 30.0);
+        editor.pointer_move(180.0, 80.0);
+        assert!(editor.pointer_up());
+
+        editor.select_tool(ToolId::Ellipse);
+        editor.pointer_down(220.0, 20.0);
+        editor.pointer_move(280.0, 80.0);
+        assert!(editor.pointer_up());
+        assert_eq!(editor.len(), 3);
+
+        // Marquee select all 3 with Select tool
+        editor.select_tool(ToolId::Select);
+        assert_eq!(editor.pointer_down(5.0, 5.0), PointerFlow::Drafting);
+        editor.pointer_move(300.0, 100.0);
+        assert!(!editor.pointer_up());
+        assert_eq!(editor.selected_indices(), &[0, 1, 2]);
+
+        // Shift+click item 2 to remove it, then Shift+click again to add back
+        editor.pointer_down_with_modifiers(220.0, 50.0, 1.0, false, true);
+        assert_eq!(editor.selected_indices(), &[0, 1]);
+        editor.pointer_down_with_modifiers(220.0, 50.0, 1.0, false, true);
+        assert_eq!(editor.selected_indices(), &[0, 1, 2]);
+
+        // Batch drag move by +50px x, +30px y
+        assert_eq!(editor.pointer_down(150.0, 50.0), PointerFlow::Drafting);
+        editor.pointer_move(200.0, 80.0);
+        assert!(editor.pointer_up());
+        match &editor.ops[0] {
+            Annotation::Rect { x, y, .. } => {
+                assert!((*x - 70.0).abs() < 1e-6 && (*y - 50.0).abs() < 1e-6);
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+        match &editor.ops[1] {
+            Annotation::Arrow { from, .. } => {
+                assert!((from.x - 170.0).abs() < 1e-6 && (from.y - 60.0).abs() < 1e-6);
+            }
+            other => panic!("expected arrow, got {other:?}"),
+        }
+
+        // Batch recolor all 3 to semi-transparent blue in ONE undo step
+        assert!(editor.set_selected_color("#2563eb80"));
+        for op in &editor.ops {
+            match op {
+                Annotation::Rect { color, .. }
+                | Annotation::Arrow { color, .. }
+                | Annotation::Ellipse { color, .. } => assert_eq!(color, "#2563eb80"),
+                other => panic!("unexpected op {other:?}"),
+            }
+        }
+        // Single undo reverts recolor of all 3
+        assert!(editor.undo());
+        for op in &editor.ops {
+            match op {
+                Annotation::Rect { color, .. }
+                | Annotation::Arrow { color, .. }
+                | Annotation::Ellipse { color, .. } => assert_ne!(color, "#2563eb80"),
+                other => panic!("unexpected op {other:?}"),
+            }
+        }
+        // Single undo reverts move of all 3
+        assert!(editor.undo());
+        match &editor.ops[0] {
+            Annotation::Rect { x, y, .. } => {
+                assert!((*x - 20.0).abs() < 1e-6 && (*y - 20.0).abs() < 1e-6);
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+
+        // select_all + batch delete in single undo step
+        assert!(editor.select_all());
+        assert_eq!(editor.selection_count(), 3);
+        assert!(editor.delete_selected());
+        assert!(editor.is_empty());
+        assert!(editor.undo());
+        assert_eq!(editor.len(), 3);
+    }
+
+    #[test]
+    fn freehand_brush_rect_corner_radius_and_text_stroke_shadow() {
+        let mut editor = AnnotationEditor::default();
+        editor.set_frame_size(400, 300);
+
+        // MosaicBrush & BlurBrush
+        editor.select_tool(ToolId::Mosaic);
+        editor.set_mode(ToolMode::MosaicBrush);
+        editor.brush_radius = 20.0;
+        assert_eq!(editor.pointer_down(10.0, 10.0), PointerFlow::Drafting);
+        editor.pointer_move(40.0, 25.0);
+        editor.pointer_move(70.0, 40.0);
+        assert!(editor.pointer_up());
+        assert!(matches!(
+            editor.ops.last(),
+            Some(Annotation::MosaicBrush { points, radius, .. }) if points.len() >= 3 && (*radius - 20.0).abs() < 1e-6
+        ));
+        assert_eq!(editor.hit(40.0, 25.0), Some(0));
+
+        editor.set_mode(ToolMode::BlurBrush);
+        editor.pointer_down(100.0, 100.0);
+        editor.pointer_move(140.0, 120.0);
+        assert!(editor.pointer_up());
+        assert!(matches!(editor.ops.last(), Some(Annotation::BlurBrush { .. })));
+
+        // Rounded rect
+        editor.select_tool(ToolId::Rect);
+        editor.rect_corner_radius = 12.0;
+        editor.pointer_down(200.0, 20.0);
+        editor.pointer_move(300.0, 90.0);
+        assert!(editor.pointer_up());
+        assert!(matches!(
+            editor.ops.last(),
+            Some(Annotation::Rect { corner_radius, .. }) if (*corner_radius - 12.0).abs() < 1e-6
+        ));
+
+        // Text with stroke + shadow + continuous size
+        editor.select_tool(ToolId::Text);
+        editor.style.text_size = Some(27.0);
+        editor.text_stroke = true;
+        editor.text_shadow = true;
+        assert_eq!(editor.pointer_down(50.0, 200.0), PointerFlow::Text);
+        editor.text.as_mut().unwrap().text = "Hello".into();
+        assert!(editor.commit_text());
+        assert!(matches!(
+            editor.ops.last(),
+            Some(Annotation::Text { size, stroke: true, shadow: true, .. }) if (*size - 27.0).abs() < 1e-6
         ));
     }
 }

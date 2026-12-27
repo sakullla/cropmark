@@ -163,6 +163,10 @@ pub struct OcrPanel {
     pub sensitive_scanned: bool,
     /// 一键敏感信息打码样式（马赛克 / 模糊）。
     pub redact_style: RedactStyle,
+    /// R5: 右侧全文框是否处于「编辑纠错」模式。
+    pub editing: bool,
+    /// R5: 用户在行内编辑模式下修订后的全文（清空/重识别时重置，退出编辑态保留供复制）。
+    pub edited_text: Option<String>,
     pub focus_search: bool,
     scroll_to_match: bool,
     dirty: bool,
@@ -218,6 +222,8 @@ impl OcrPanel {
         self.marquee = None;
         self.sensitive_hits.clear();
         self.sensitive_scanned = false;
+        self.editing = false;
+        self.edited_text = None;
         self.scroll_to_match = false;
         self.dirty = true;
     }
@@ -295,6 +301,8 @@ impl OcrPanel {
         self.marquee = None;
         self.sensitive_hits.clear();
         self.sensitive_scanned = false;
+        self.editing = false;
+        self.edited_text = None;
         self.run_search();
         self.dirty = true;
     }
@@ -309,7 +317,26 @@ impl OcrPanel {
         self.marquee = None;
         self.sensitive_hits.clear();
         self.sensitive_scanned = false;
+        self.editing = false;
+        self.edited_text = None;
         self.scroll_to_match = false;
+        self.dirty = true;
+    }
+
+    /// 切换「编辑纠错」模式（R5）：进入时从当前全文初始化可编辑副本，退出后保留已修订文本。
+    pub fn set_editing(&mut self, editing: bool) {
+        if editing && self.edited_text.is_none() {
+            self.edited_text = Some(self.full_text());
+        }
+        self.editing = editing;
+        self.dirty = true;
+    }
+
+    /// 编程式更新行内纠错后的文本（同步重跑关键词搜索，供 UI 与测试复用）。
+    pub fn set_edited_text(&mut self, text: String) {
+        self.edited_text = Some(text);
+        self.panel_selection = None;
+        self.run_search();
         self.dirty = true;
     }
 
@@ -368,13 +395,20 @@ impl OcrPanel {
         if self.merge_paragraphs != merge {
             self.merge_paragraphs = merge;
             self.panel_selection = None;
+            self.edited_text = None;
+            if self.editing {
+                self.edited_text = Some(self.full_text());
+            }
             self.run_search();
             self.dirty = true;
         }
     }
 
-    /// 面板全文；启用合并段落时按段落重排输出，否则保留原始视觉换行。
+    /// 面板全文；存在行内编辑纠错文本时优先返回修订结果，否则按段落/原始换行输出。
     pub fn full_text(&self) -> String {
+        if let Some(edited) = self.edited_text.as_ref() {
+            return edited.clone();
+        }
         let Some(document) = self.document.as_ref() else {
             return String::new();
         };
@@ -711,15 +745,16 @@ impl OcrPanel {
             .map(span_center)
     }
 
-    /// 命中高亮的文本块下标（查询命中 + 当前选中/框选）。
+    /// 命中高亮的文本块下标（全 Unicode 大小写不敏感查询命中 + 当前选中/框选）。
     pub fn highlighted(&self) -> Vec<usize> {
         let Some(document) = self.document.as_ref() else {
             return Vec::new();
         };
-        let query = self.query.trim().to_lowercase();
+        let query = self.query.trim();
         let mut indices = Vec::new();
         for (index, span) in document.spans.iter().enumerate() {
-            let matches_query = !query.is_empty() && span.text.to_lowercase().contains(&query);
+            let matches_query =
+                !query.is_empty() && !hit::find_keyword_matches(&span.text, query).is_empty();
             if matches_query
                 || self.selected == Some(index)
                 || self.selected_spans.contains(&index)
@@ -1129,7 +1164,22 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
         {
             outcome = OcrOutcome::CopySelected;
         }
+        let edit_label = i18n::t(if panel.editing {
+            "preview.ocr_panel.edit_done"
+        } else {
+            "preview.ocr_panel.edit_mode"
+        });
+        if design::pill_filter(ui, &edit_label, panel.editing, None).clicked() {
+            panel.set_editing(!panel.editing);
+        }
     });
+    if panel.editing {
+        ui.label(
+            RichText::new(i18n::t("preview.ocr_panel.edit_hint"))
+                .size(11.5)
+                .color(palette.muted),
+        );
+    }
 
     // R6: 保留原始换行 / 合并断行（智能段落重排）切换 + 离线敏感信息一键检测入口。
     ui.horizontal_wrapped(|ui| {
@@ -1282,7 +1332,7 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
             });
     }
 
-    // 统一无框浅底只读全文区：支持自由拖选复制、单行点击定位画布与搜索高亮居中。
+    // 统一无框浅底全文区：支持切换「编辑纠错」直接修改文本后复制，或在只读态自由拖选复制与行定位。
     let full_text = panel.full_text();
     let should_scroll_to_match = std::mem::take(&mut panel.scroll_to_match);
     let active_match_start = panel
@@ -1297,7 +1347,11 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
 
     EguiFrame::new()
         .fill(palette.panel)
-        .stroke(Stroke::NONE)
+        .stroke(if panel.editing {
+            Stroke::new(1.25, palette.accent)
+        } else {
+            Stroke::NONE
+        })
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
@@ -1306,6 +1360,43 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
                 .id_salt("ocr-full-text-scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if panel.editing {
+                        let buf = panel.edited_text.get_or_insert_with(|| full_text.clone());
+                        let output = egui::TextEdit::multiline(buf)
+                            .id(ui.make_persistent_id("ocr-full-text-edit"))
+                            .frame(EguiFrame::NONE)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(6)
+                            .hint_text(i18n::t("preview.ocr_panel.text"))
+                            .show(ui);
+                        let current_buf = buf.clone();
+                        if output.response.changed() {
+                            panel.panel_selection = None;
+                            panel.run_search();
+                            panel.dirty = true;
+                        }
+                        if let Some(range) = output.cursor_range {
+                            let chars = range.as_sorted_char_range();
+                            let start: usize = chars.start.into();
+                            let end: usize = chars.end.into();
+                            if start < end {
+                                let picked: String = current_buf
+                                    .chars()
+                                    .skip(start)
+                                    .take(end - start)
+                                    .collect();
+                                if !picked.trim().is_empty()
+                                    && panel.panel_selection.as_deref() != Some(picked.as_str())
+                                {
+                                    panel.panel_selection = Some(picked);
+                                    panel.dirty = true;
+                                }
+                            } else if panel.panel_selection.take().is_some() {
+                                panel.dirty = true;
+                            }
+                        }
+                        return;
+                    }
                     let mut read_only = full_text.as_str();
                     let output = egui::TextEdit::multiline(&mut read_only)
                         .id(ui.make_persistent_id("ocr-full-text"))

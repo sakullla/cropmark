@@ -123,12 +123,66 @@ impl QrPanel {
     }
 
     /// 旋转/裁剪后旧内容与矩形都已过期，清空缓存等下一次识别。
+    #[allow(dead_code)]
     pub fn invalidate(&mut self) {
         self.state = QrState::Idle;
         self.codes.clear();
         self.failure = None;
         self.selected = 0;
         self.confirm_open_url = None;
+        runtime().store_contents(None);
+        self.dirty = true;
+    }
+
+    /// R7: 旋转、翻转或裁剪后按 `FrameTransform` 重映射已有二维码定位框，
+    /// 裁剪到框外则移除该码，并同步更新运行时允许复制的二维码内容白名单。
+    pub fn remap(
+        &mut self,
+        transform: crate::annotate::FrameTransform,
+        new_width: u32,
+        new_height: u32,
+    ) {
+        if self.state != QrState::Ready || self.codes.is_empty() {
+            return;
+        }
+        let remapped = core::remap_codes(&self.codes, transform, new_width, new_height);
+        self.codes = remapped;
+        self.confirm_open_url = None;
+        if self.codes.is_empty() {
+            self.selected = 0;
+            self.failure = Some(core::QrError::NoCode.user_message());
+            runtime().store_contents(None);
+        } else {
+            self.selected = self.selected.min(self.codes.len() - 1);
+            self.failure = None;
+            let contents: Vec<String> = self.codes.iter().map(|code| code.text.clone()).collect();
+            runtime().store_contents(Some(contents));
+        }
+        self.dirty = true;
+    }
+
+    /// 保存当前二维码识别状态快照（供预览统一撤销栈无损还原）。
+    pub fn snapshot(&self) -> (QrState, Vec<QrCode>, Option<String>) {
+        (self.state, self.codes.clone(), self.failure.clone())
+    }
+
+    /// 从统一撤销栈快照还原二维码识别状态与复制白名单。
+    pub fn restore(&mut self, state: QrState, codes: Vec<QrCode>, failure: Option<String>) {
+        self.state = state;
+        self.codes = codes;
+        self.failure = failure;
+        self.selected = if self.codes.is_empty() {
+            0
+        } else {
+            self.selected.min(self.codes.len() - 1)
+        };
+        self.confirm_open_url = None;
+        if self.state == QrState::Ready && !self.codes.is_empty() {
+            let contents: Vec<String> = self.codes.iter().map(|code| code.text.clone()).collect();
+            runtime().store_contents(Some(contents));
+        } else {
+            runtime().store_contents(None);
+        }
         self.dirty = true;
     }
 

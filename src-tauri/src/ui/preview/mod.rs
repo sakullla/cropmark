@@ -8,6 +8,7 @@
 //! 画布上的标注是 egui 即时绘制，导出仍调用 `crate::annotate::rasterize`，
 //! 因此复制/保存与所见同源。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,8 @@ use crate::capture::buffer::Frame;
 use crate::hotkeys::CaptureMode;
 use crate::i18n;
 use crate::settings::{
-    AnnotationDefaults, ExportQuality, ExportSettings, RegionTools, StoredSettings,
+    AnnotationDefaults, ExportQuality, ExportSettings, PreviewWheelMode, RegionTools,
+    StoredSettings,
 };
 use crate::ui::design::{self, BadgeTone, BEAUTIFY_PRESETS};
 use crate::ui::theme::Palette;
@@ -40,6 +42,12 @@ mod tests;
 pub const ZOOM_STEPS: [f32; 11] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
 /// 与 Rust `session::MIN_CROP_EDGE` 一致的最小裁剪边长（物理像素）。
 pub const MIN_CROP_EDGE: u32 = 8;
+/// R2/ADR-2: 单画布叠图数量上限，避免多张大图叠加导致显存/内存峰值失控。
+pub const MAX_OVERLAY_IMAGES: usize = 8;
+/// R2/ADR-2: 单张叠图最长边分辨率上限，超限时等比降采样。
+pub const MAX_OVERLAY_EDGE: u32 = 4096;
+/// R2/ADR-2: 统一线性撤销/重做时间轴步数上限。
+const PREVIEW_HISTORY_LIMIT: usize = 128;
 const STATUS_HIDE: Duration = Duration::from_millis(3_600);
 /// 右侧统一可折叠检视器宽度（美化 / OCR / 二维码）。
 pub const INSPECTOR_WIDTH: f32 = 320.0;
@@ -308,8 +316,261 @@ fn crop_square_point(anchor: (f64, f64), target: (f64, f64), frame: (f64, f64)) 
     (anchor.0 + sx * side, anchor.1 + sy * side)
 }
 
+/// R2: 预览画布叠图对象（粘贴/导入第二张图片作为可拖动缩放叠层，导出时合成到主图）。
+#[derive(Debug, Clone)]
+pub struct OverlayImage {
+    pub id: u64,
+    pub frame: Arc<Frame>,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl PartialEq for OverlayImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && (self.x - other.x).abs() < 1e-6
+            && (self.y - other.y).abs() < 1e-6
+            && (self.width - other.width).abs() < 1e-6
+            && (self.height - other.height).abs() < 1e-6
+            && (Arc::ptr_eq(&self.frame, &other.frame)
+                || (self.frame.width == other.frame.width
+                    && self.frame.height == other.frame.height
+                    && self.frame.rgba == other.frame.rgba))
+    }
+}
+
+impl OverlayImage {
+    fn handle_points(&self) -> [(OverlayHandle, (f64, f64)); 4] {
+        [
+            (OverlayHandle::Nw, (self.x, self.y)),
+            (OverlayHandle::Ne, (self.x + self.width, self.y)),
+            (
+                OverlayHandle::Se,
+                (self.x + self.width, self.y + self.height),
+            ),
+            (OverlayHandle::Sw, (self.x, self.y + self.height)),
+        ]
+    }
+
+    fn hit_handle(&self, x: f64, y: f64, tol: f64) -> Option<OverlayHandle> {
+        let tol = tol.max(6.0);
+        self.handle_points()
+            .into_iter()
+            .filter_map(|(h, (hx, hy))| {
+                let d = (x - hx).hypot(y - hy);
+                (d <= tol).then_some((h, d))
+            })
+            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(h, _)| h)
+    }
+
+    fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x <= self.x + self.width && y >= self.y && y <= self.y + self.height
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayHandle {
+    Nw,
+    Ne,
+    Se,
+    Sw,
+}
+
+#[derive(Debug, Clone)]
+enum OverlayDragMode {
+    Move {
+        index: usize,
+        grab: (f64, f64),
+        before: Vec<OverlayImage>,
+        orig_pos: (f64, f64),
+        moved: bool,
+    },
+    Resize {
+        index: usize,
+        handle: OverlayHandle,
+        before: Vec<OverlayImage>,
+        orig: (f64, f64, f64, f64),
+        resized: bool,
+    },
+}
+
+/// R2: 将预览画布叠图按顺序源上覆（source-over）合成到主图帧，供复制/保存/贴图/拖出共用。
+pub fn composite_overlays(base: &Frame, overlays: &[OverlayImage]) -> Frame {
+    if overlays.is_empty() || base.width == 0 || base.height == 0 {
+        return base.clone();
+    }
+    let mut out = base.clone();
+    let bw = out.width as i64;
+    let bh = out.height as i64;
+    for overlay in overlays {
+        let target_w = overlay.width.round().clamp(1.0, MAX_OVERLAY_EDGE as f64) as u32;
+        let target_h = overlay.height.round().clamp(1.0, MAX_OVERLAY_EDGE as f64) as u32;
+        let Some(src_img) = image::RgbaImage::from_raw(
+            overlay.frame.width,
+            overlay.frame.height,
+            overlay.frame.rgba.clone(),
+        ) else {
+            continue;
+        };
+        let resized = if target_w == overlay.frame.width && target_h == overlay.frame.height {
+            src_img
+        } else {
+            let filter = if target_w < overlay.frame.width || target_h < overlay.frame.height {
+                image::imageops::FilterType::Lanczos3
+            } else {
+                image::imageops::FilterType::Triangle
+            };
+            image::imageops::resize(&src_img, target_w, target_h, filter)
+        };
+        let ox = overlay.x.round() as i64;
+        let oy = overlay.y.round() as i64;
+        let src_raw = resized.as_raw();
+        let x0 = ox.max(0);
+        let y0 = oy.max(0);
+        let x1 = (ox + i64::from(target_w)).min(bw);
+        let y1 = (oy + i64::from(target_h)).min(bh);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for dy in y0..y1 {
+            let sy = (dy - oy) as usize;
+            let dst_row = (dy as usize) * (out.width as usize) * 4;
+            let src_row = sy * (target_w as usize) * 4;
+            for dx in x0..x1 {
+                let sx = (dx - ox) as usize;
+                let s_idx = src_row + sx * 4;
+                let sa = src_raw[s_idx + 3];
+                if sa == 0 {
+                    continue;
+                }
+                let d_idx = dst_row + (dx as usize) * 4;
+                if sa == 255 {
+                    out.rgba[d_idx..d_idx + 4].copy_from_slice(&src_raw[s_idx..s_idx + 4]);
+                } else {
+                    let a = f32::from(sa) / 255.0;
+                    let inv = 1.0 - a;
+                    for c in 0..3 {
+                        let blended =
+                            f32::from(src_raw[s_idx + c]) * a + f32::from(out.rgba[d_idx + c]) * inv;
+                        out.rgba[d_idx + c] = blended.round().clamp(0.0, 255.0) as u8;
+                    }
+                    let da = f32::from(out.rgba[d_idx + 3]) / 255.0;
+                    let out_a = (a + da * inv).clamp(0.0, 1.0);
+                    out.rgba[d_idx + 3] = (out_a * 255.0).round() as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn clamp_overlay_frame(frame: Frame) -> Frame {
+    let max_dim = frame.width.max(frame.height);
+    if max_dim <= MAX_OVERLAY_EDGE || frame.width == 0 || frame.height == 0 {
+        return frame;
+    }
+    let ratio = f64::from(MAX_OVERLAY_EDGE) / f64::from(max_dim);
+    let tw = ((f64::from(frame.width) * ratio).round() as u32).max(1);
+    let th = ((f64::from(frame.height) * ratio).round() as u32).max(1);
+    let Some(img) = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
+    else {
+        return frame;
+    };
+    let resized = image::imageops::resize(&img, tw, th, image::imageops::FilterType::Lanczos3);
+    Frame {
+        width: tw,
+        height: th,
+        rgba: resized.into_raw(),
+        scale: frame.scale,
+    }
+}
+
+fn transform_overlays(
+    overlays: &[OverlayImage],
+    transform: FrameTransform,
+    new_w: u32,
+    new_h: u32,
+) -> Vec<OverlayImage> {
+    let max_w = f64::from(new_w);
+    let max_h = f64::from(new_h);
+    let is_crop = matches!(transform, FrameTransform::Crop { .. });
+    let mut out = Vec::with_capacity(overlays.len());
+    for item in overlays {
+        let (nx, ny, nw, nh) = transform.map_bounds(item.x, item.y, item.width, item.height);
+        if is_crop && (nx + nw <= 0.0 || ny + nh <= 0.0 || nx >= max_w || ny >= max_h) {
+            continue;
+        }
+        let next_frame = match transform {
+            FrameTransform::RotateCw { .. } => {
+                Arc::new(crate::capture::buffer::rotate_frame_cw(&item.frame))
+            }
+            FrameTransform::RotateCcw { .. } => {
+                Arc::new(crate::capture::buffer::rotate_frame_ccw(&item.frame))
+            }
+            FrameTransform::FlipHorizontal { .. } => {
+                Arc::new(crate::capture::buffer::flip_frame_horizontal(&item.frame))
+            }
+            FrameTransform::FlipVertical { .. } => {
+                Arc::new(crate::capture::buffer::flip_frame_vertical(&item.frame))
+            }
+            FrameTransform::Crop { .. } => Arc::clone(&item.frame),
+        };
+        out.push(OverlayImage {
+            id: item.id,
+            frame: next_frame,
+            x: nx,
+            y: ny,
+            width: nw.max(1.0),
+            height: nh.max(1.0),
+        });
+    }
+    out
+}
+
+/// R2/ADR-2: 预览统一线性撤销/重做条目，涵盖标注、叠图与几何变换（旋转/翻转/裁剪）。
+#[derive(Debug, Clone)]
+enum PreviewHistoryEntry {
+    Annotations {
+        before: Vec<Annotation>,
+        after: Vec<Annotation>,
+    },
+    Overlays {
+        before: Vec<OverlayImage>,
+        after: Vec<OverlayImage>,
+    },
+    Transform(Box<TransformHistorySnapshot>),
+}
+
+#[derive(Debug, Clone)]
+struct TransformHistorySnapshot {
+    forward: FrameTransform,
+    inverse: FrameTransform,
+    frame_before: Arc<Frame>,
+    frame_after: Arc<Frame>,
+    annotations_before: Vec<Annotation>,
+    annotations_after: Vec<Annotation>,
+    overlays_before: Vec<OverlayImage>,
+    overlays_after: Vec<OverlayImage>,
+    ocr_before: Option<crate::ocr::OcrDocument>,
+    ocr_sensitive_before: Vec<crate::ocr::redact::SensitiveHit>,
+    qr_before: (QrState, Vec<crate::qr::QrCode>, Option<String>),
+    ocr_after: Option<crate::ocr::OcrDocument>,
+    ocr_sensitive_after: Vec<crate::ocr::redact::SensitiveHit>,
+    qr_after: (QrState, Vec<crate::qr::QrCode>, Option<String>),
+}
+
+#[derive(Debug, Clone)]
+enum UndoStepResult {
+    Nothing,
+    Applied,
+    AppliedFrame(Arc<Frame>),
+}
+
 /// 视图发给运行时的副作用。运行时负责会话、剪贴板、导出与贴图。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum PreviewCommand {
     Close,
     Copy,
@@ -327,6 +588,10 @@ pub enum PreviewCommand {
     CaptureAgain,
     RotateLeft,
     RotateRight,
+    /// R2: 水平翻转预览图像。
+    FlipHorizontal,
+    /// R2: 垂直翻转预览图像。
+    FlipVertical,
     Crop {
         x: u32,
         y: u32,
@@ -335,6 +600,14 @@ pub enum PreviewCommand {
     },
     UndoTransform,
     RedoTransform,
+    /// R2: 统一时间轴撤销/重做穿越几何变换后，将还原帧同步回 `CaptureRuntime`。
+    SyncSessionFrame(Arc<Frame>),
+    /// R2: 切换预览窗口置顶状态。
+    SetAlwaysOnTop(bool),
+    /// R2: 从剪贴板贴入图片作为画布叠图。
+    PasteOverlay,
+    /// R2: 弹出文件选择器导入本地图片作为画布叠图。
+    ImportOverlay,
     RecognizeOcr,
     CancelOcr,
     RecognizeQr,
@@ -362,6 +635,85 @@ pub enum PreviewCommand {
     PickBeautifyImage,
     /// 载入失败后的重试：重新读取当前会话。
     Reload,
+}
+
+impl PartialEq for PreviewCommand {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Close, Self::Close)
+            | (Self::Copy, Self::Copy)
+            | (Self::CopyAndClose, Self::CopyAndClose)
+            | (Self::CopyFile, Self::CopyFile)
+            | (Self::DragOut, Self::DragOut)
+            | (Self::Save, Self::Save)
+            | (Self::QuickSave, Self::QuickSave)
+            | (Self::Pin, Self::Pin)
+            | (Self::UpdatePin, Self::UpdatePin)
+            | (Self::CaptureAgain, Self::CaptureAgain)
+            | (Self::RotateLeft, Self::RotateLeft)
+            | (Self::RotateRight, Self::RotateRight)
+            | (Self::FlipHorizontal, Self::FlipHorizontal)
+            | (Self::FlipVertical, Self::FlipVertical)
+            | (Self::UndoTransform, Self::UndoTransform)
+            | (Self::RedoTransform, Self::RedoTransform)
+            | (Self::PasteOverlay, Self::PasteOverlay)
+            | (Self::ImportOverlay, Self::ImportOverlay)
+            | (Self::RecognizeOcr, Self::RecognizeOcr)
+            | (Self::CancelOcr, Self::CancelOcr)
+            | (Self::RecognizeQr, Self::RecognizeQr)
+            | (Self::CopyOcrAll, Self::CopyOcrAll)
+            | (Self::CopyOcrSelected, Self::CopyOcrSelected)
+            | (Self::PickBeautifyImage, Self::PickBeautifyImage)
+            | (Self::Reload, Self::Reload) => true,
+            (
+                Self::Crop {
+                    x: ax,
+                    y: ay,
+                    width: aw,
+                    height: ah,
+                },
+                Self::Crop {
+                    x: bx,
+                    y: by,
+                    width: bw,
+                    height: bh,
+                },
+            ) => ax == bx && ay == by && aw == bw && ah == bh,
+            (Self::SyncSessionFrame(a), Self::SyncSessionFrame(b)) => {
+                Arc::ptr_eq(a, b) || (a.width == b.width && a.height == b.height && a.rgba == b.rgba)
+            }
+            (Self::SetAlwaysOnTop(a), Self::SetAlwaysOnTop(b)) => a == b,
+            (Self::CopyOcrFragment(a), Self::CopyOcrFragment(b)) => a == b,
+            (Self::CopyQr(a), Self::CopyQr(b)) => a == b,
+            (Self::OpenQrUrl(a), Self::OpenQrUrl(b)) => a == b,
+            (
+                Self::CopyText {
+                    text: at,
+                    note_key: ak,
+                },
+                Self::CopyText {
+                    text: bt,
+                    note_key: bk,
+                },
+            ) => at == bt && ak == bk,
+            (Self::SaveAnnotationDefaults(a), Self::SaveAnnotationDefaults(b)) => a == b,
+            (Self::SetQuality(a), Self::SetQuality(b)) => a == b,
+            (Self::SetBeautify(a), Self::SetBeautify(b)) => a == b,
+            (Self::SetBeautifyPreset(a), Self::SetBeautifyPreset(b)) => a == b,
+            (Self::SetBeautifyOptions(a), Self::SetBeautifyOptions(b)) => a == b,
+            (
+                Self::SaveBeautifyDefaults {
+                    apply_beautify: aa,
+                    options: ao,
+                },
+                Self::SaveBeautifyDefaults {
+                    apply_beautify: ba,
+                    options: bo,
+                },
+            ) => aa == ba && ao == bo,
+            _ => false,
+        }
+    }
 }
 
 /// 一次预览几何变换的来源：新操作、撤销或重做。视图据此维护自己的取字
@@ -401,6 +753,10 @@ pub struct PreviewView {
     pub inspector: Option<InspectorTab>,
     pub export: ExportSettings,
     pub tools: RegionTools,
+    /// R2: 画布滚轮默认行为（平移优先 / 缩放优先），随设置同步。
+    pub wheel_mode: PreviewWheelMode,
+    /// R2: 预览窗口始终置顶开关（默认 `true`，对齐 `WindowSpec::always_on_top`）。
+    pub always_on_top: bool,
     pub writeback: Option<String>,
     pub mode: CaptureMode,
     pub long_capture: bool,
@@ -421,8 +777,19 @@ pub struct PreviewView {
     texture: Option<egui::TextureHandle>,
     /// 保留当前预览原始帧，用于按需在克隆缓冲上烘焙马赛克/模糊/放大镜/擦除真实像素预览；
     /// 窗口销毁时随视图自动释放。
-    source_frame: Option<Frame>,
+    source_frame: Option<Arc<Frame>>,
     frame_rev: u64,
+    /// R2: 粘贴/导入到画布上的可移动/缩放叠图列表（上限 `MAX_OVERLAY_IMAGES`）。
+    overlays: Vec<OverlayImage>,
+    selected_overlay: Option<usize>,
+    overlay_drag: Option<OverlayDragMode>,
+    overlay_textures: HashMap<(u64, usize), egui::TextureHandle>,
+    next_overlay_id: u64,
+    /// R2/ADR-2: 统一线性撤销/重做时间轴（标注 + 叠图 + 旋转/翻转/裁剪）。
+    history: Vec<PreviewHistoryEntry>,
+    history_pos: usize,
+    /// 长截图首次 Fit 或复位适应时将视口对齐图像顶部，方便从头向下滚动阅读。
+    align_top_on_fit: bool,
     /// 已确认前缀标注的底图缓存（R9）：拖拽绘制或缩放/移动像素标注期间直接复用，避免 4K 全图重烘。
     pre_draft_key: Option<(u64, Vec<Annotation>)>,
     pre_draft_rgba: Option<Arc<Vec<u8>>>,
@@ -477,6 +844,8 @@ impl PreviewView {
             inspector: None,
             export: settings.export.clone(),
             tools: settings.region_tools,
+            wheel_mode: settings.preview.wheel_mode,
+            always_on_top: true,
             writeback: None,
             mode: CaptureMode::Region,
             long_capture: false,
@@ -496,6 +865,14 @@ impl PreviewView {
             texture: None,
             source_frame: None,
             frame_rev: 0,
+            overlays: Vec::new(),
+            selected_overlay: None,
+            overlay_drag: None,
+            overlay_textures: HashMap::new(),
+            next_overlay_id: 1,
+            history: Vec::new(),
+            history_pos: 0,
+            align_top_on_fit: true,
             pre_draft_key: None,
             pre_draft_rgba: None,
             working_rgba: Vec::new(),
@@ -552,6 +929,7 @@ impl PreviewView {
     pub fn sync(&mut self, settings: &StoredSettings) {
         self.default_apply_beautify = settings.export.apply_beautify;
         self.default_beautify = settings.export.beautify.clone();
+        self.wheel_mode = settings.preview.wheel_mode;
         let preserved = self
             .beautify_options_dirty
             .then_some((self.export.apply_beautify, self.export.beautify.clone()));
@@ -578,6 +956,300 @@ impl PreviewView {
             }
         }
         self.dirty = true;
+    }
+
+    /// 当前预览帧的逻辑缩放倍率（1.0 / 2.0 / 3.0）。
+    pub fn frame_scale(&self) -> f64 {
+        self.source_frame
+            .as_ref()
+            .map(|f| f.scale)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0)
+    }
+
+    /// 当前画布上的全部叠图快照（用于复制/保存/贴图/拖出合成导出）。
+    pub fn overlays(&self) -> Vec<OverlayImage> {
+        self.overlays.clone()
+    }
+
+    /// 统一时间轴是否可撤销（涵盖标注、叠图与旋转/翻转/裁剪）。
+    pub fn can_undo(&self) -> bool {
+        self.history_pos > 0 || self.editor.has_committed_before() || self.transform_can_undo
+    }
+
+    /// 统一时间轴是否可重做。
+    pub fn can_redo(&self) -> bool {
+        self.history_pos < self.history.len() || self.transform_can_redo
+    }
+
+    fn push_history_entry(&mut self, entry: PreviewHistoryEntry) {
+        self.history.truncate(self.history_pos);
+        self.history.push(entry);
+        self.history_pos = self.history.len();
+        if self.history.len() > PREVIEW_HISTORY_LIMIT {
+            self.history.remove(0);
+            self.history_pos = self.history_pos.saturating_sub(1);
+        }
+        self.transform_can_undo = self.history_pos > 0;
+        self.transform_can_redo = self.history_pos < self.history.len();
+    }
+
+    /// 将 `AnnotationEditor` 新产生的已提交快照同步并入统一线性撤销栈。
+    pub fn sync_editor_history(&mut self) {
+        let snapshots = self.editor.take_committed_before();
+        if snapshots.is_empty() {
+            return;
+        }
+        let current_ops = self.editor.annotations();
+        let mut iter = snapshots.into_iter().peekable();
+        while let Some(before) = iter.next() {
+            let after = iter.peek().cloned().unwrap_or_else(|| current_ops.clone());
+            self.push_history_entry(PreviewHistoryEntry::Annotations { before, after });
+        }
+    }
+
+    /// 添加一张叠图到当前画布（默认居中、过大时缩放到画布 60% 内），记入统一撤销栈。
+    pub fn add_overlay(&mut self, frame: Frame) -> bool {
+        if self.overlays.len() >= MAX_OVERLAY_IMAGES {
+            self.set_note_key_params(
+                "preview.overlay.limit_reached",
+                &[("max", &MAX_OVERLAY_IMAGES.to_string())],
+            );
+            return false;
+        }
+        if frame.width == 0 || frame.height == 0 || self.size.0 == 0 || self.size.1 == 0 {
+            return false;
+        }
+        self.editor.commit_text();
+        self.editor.commit_style_draft();
+        self.sync_editor_history();
+        let clamped = clamp_overlay_frame(frame);
+        let fw = f64::from(self.size.0);
+        let fh = f64::from(self.size.1);
+        let mut w = f64::from(clamped.width);
+        let mut h = f64::from(clamped.height);
+        let max_w = (fw * 0.65).max(32.0);
+        let max_h = (fh * 0.65).max(32.0);
+        if w > max_w || h > max_h {
+            let ratio = (max_w / w).min(max_h / h);
+            w = (w * ratio).max(16.0);
+            h = (h * ratio).max(16.0);
+        }
+        let offset = (self.overlays.len() as f64) * 18.0;
+        let x = ((fw - w) * 0.5 + offset).clamp(0.0, (fw - w).max(0.0));
+        let y = ((fh - h) * 0.5 + offset).clamp(0.0, (fh - h).max(0.0));
+        let id = self.next_overlay_id;
+        self.next_overlay_id = self.next_overlay_id.wrapping_add(1);
+        let before = self.overlays.clone();
+        self.overlays.push(OverlayImage {
+            id,
+            frame: Arc::new(clamped),
+            x,
+            y,
+            width: w,
+            height: h,
+        });
+        let after = self.overlays.clone();
+        self.push_history_entry(PreviewHistoryEntry::Overlays { before, after });
+        self.editor.clear_selection();
+        self.selected_overlay = Some(self.overlays.len() - 1);
+        self.set_note_key("preview.note.overlay_added");
+        self.dirty = true;
+        true
+    }
+
+    /// 删除当前选中的叠图（记入统一撤销栈）。
+    pub fn delete_selected_overlay(&mut self) -> bool {
+        let Some(index) = self.selected_overlay else {
+            return false;
+        };
+        if index >= self.overlays.len() {
+            self.selected_overlay = None;
+            return false;
+        }
+        self.editor.commit_style_draft();
+        self.sync_editor_history();
+        let before = self.overlays.clone();
+        self.overlays.remove(index);
+        let after = self.overlays.clone();
+        self.push_history_entry(PreviewHistoryEntry::Overlays { before, after });
+        self.selected_overlay = None;
+        self.overlay_drag = None;
+        self.set_note_key("preview.note.overlay_removed");
+        self.dirty = true;
+        true
+    }
+
+    /// 键盘方向键微调选中叠图位置（记入统一撤销栈）。
+    pub fn nudge_selected_overlay(&mut self, dx: f64, dy: f64) -> bool {
+        let Some(index) = self.selected_overlay else {
+            return false;
+        };
+        if index >= self.overlays.len() {
+            self.selected_overlay = None;
+            return false;
+        }
+        self.editor.commit_style_draft();
+        self.sync_editor_history();
+        let before = self.overlays.clone();
+        let fw = f64::from(self.size.0);
+        let fh = f64::from(self.size.1);
+        let item = &mut self.overlays[index];
+        let nx = (item.x + dx).clamp(-item.width + 8.0, (fw - 8.0).max(0.0));
+        let ny = (item.y + dy).clamp(-item.height + 8.0, (fh - 8.0).max(0.0));
+        if (nx - item.x).abs() < 1e-6 && (ny - item.y).abs() < 1e-6 {
+            return false;
+        }
+        item.x = nx;
+        item.y = ny;
+        let after = self.overlays.clone();
+        self.push_history_entry(PreviewHistoryEntry::Overlays { before, after });
+        self.dirty = true;
+        true
+    }
+
+    /// 统一线性时间轴撤销：无缝回退标注、叠图与几何变换（旋转/翻转/裁剪），同步还原 OCR 与 QR 坐标。
+    fn undo_unified(&mut self) -> UndoStepResult {
+        if self.editor.text.is_some() {
+            return UndoStepResult::Nothing;
+        }
+        self.editor.commit_style_draft();
+        self.sync_editor_history();
+        if self.history_pos == 0 {
+            return UndoStepResult::Nothing;
+        }
+        self.history_pos -= 1;
+        let entry = self.history[self.history_pos].clone();
+        self.transform_can_undo = self.history_pos > 0;
+        self.transform_can_redo = self.history_pos < self.history.len();
+        self.selected_overlay = None;
+        self.overlay_drag = None;
+        match entry {
+            PreviewHistoryEntry::Annotations { before, .. } => {
+                self.editor.replace_annotations_silently(before);
+                self.dirty = true;
+                UndoStepResult::Applied
+            }
+            PreviewHistoryEntry::Overlays { before, .. } => {
+                self.overlays = before;
+                self.dirty = true;
+                UndoStepResult::Applied
+            }
+            PreviewHistoryEntry::Transform(snap) => {
+                let TransformHistorySnapshot {
+                    inverse,
+                    frame_before,
+                    annotations_before,
+                    overlays_before,
+                    ocr_before,
+                    ocr_sensitive_before,
+                    qr_before,
+                    ..
+                } = *snap;
+                self.size = (frame_before.width, frame_before.height);
+                self.editor.set_frame_size(frame_before.width, frame_before.height);
+                self.editor.set_frame_scale(frame_before.scale);
+                self.editor.replace_annotations_silently(annotations_before);
+                self.overlays = overlays_before;
+                self.source_frame = Some(Arc::clone(&frame_before));
+                self.frame_rev = self.frame_rev.wrapping_add(1);
+                self.clear_pixel_bake_cache();
+                self.upload_pending = true;
+                if let Some(doc) = ocr_before {
+                    self.ocr.document = Some(doc);
+                    self.ocr.sensitive_hits = ocr_sensitive_before;
+                    self.ocr.state = OcrState::Ready;
+                    self.ocr.run_search();
+                } else if self.ocr.document.is_some() {
+                    self.ocr.remap(inverse);
+                }
+                if qr_before.0 != QrState::Idle {
+                    self.qr.restore(qr_before.0, qr_before.1, qr_before.2);
+                } else if self.qr.state == QrState::Ready {
+                    self.qr.remap(inverse, frame_before.width, frame_before.height);
+                }
+                self.crop = None;
+                self.zoom = ZoomMode::Fit;
+                self.pan = Vec2::ZERO;
+                self.pan_target = None;
+                self.align_top_on_fit = true;
+                self.set_note_key("preview.note.transform_undone");
+                self.dirty = true;
+                UndoStepResult::AppliedFrame(frame_before)
+            }
+        }
+    }
+
+    /// 统一线性时间轴重做：按序恢复标注、叠图与几何变换，同步还原 OCR 与 QR 坐标。
+    fn redo_unified(&mut self) -> UndoStepResult {
+        if self.editor.text.is_some() {
+            return UndoStepResult::Nothing;
+        }
+        self.editor.commit_style_draft();
+        self.sync_editor_history();
+        if self.history_pos >= self.history.len() {
+            return UndoStepResult::Nothing;
+        }
+        let entry = self.history[self.history_pos].clone();
+        self.history_pos += 1;
+        self.transform_can_undo = self.history_pos > 0;
+        self.transform_can_redo = self.history_pos < self.history.len();
+        self.selected_overlay = None;
+        self.overlay_drag = None;
+        match entry {
+            PreviewHistoryEntry::Annotations { after, .. } => {
+                self.editor.replace_annotations_silently(after);
+                self.dirty = true;
+                UndoStepResult::Applied
+            }
+            PreviewHistoryEntry::Overlays { after, .. } => {
+                self.overlays = after;
+                self.dirty = true;
+                UndoStepResult::Applied
+            }
+            PreviewHistoryEntry::Transform(snap) => {
+                let TransformHistorySnapshot {
+                    forward,
+                    frame_after,
+                    annotations_after,
+                    overlays_after,
+                    ocr_after,
+                    ocr_sensitive_after,
+                    qr_after,
+                    ..
+                } = *snap;
+                self.size = (frame_after.width, frame_after.height);
+                self.editor.set_frame_size(frame_after.width, frame_after.height);
+                self.editor.set_frame_scale(frame_after.scale);
+                self.editor.replace_annotations_silently(annotations_after);
+                self.overlays = overlays_after;
+                self.source_frame = Some(Arc::clone(&frame_after));
+                self.frame_rev = self.frame_rev.wrapping_add(1);
+                self.clear_pixel_bake_cache();
+                self.upload_pending = true;
+                if let Some(doc) = ocr_after {
+                    self.ocr.document = Some(doc);
+                    self.ocr.sensitive_hits = ocr_sensitive_after;
+                    self.ocr.state = OcrState::Ready;
+                    self.ocr.run_search();
+                } else if self.ocr.document.is_some() {
+                    self.ocr.remap(forward);
+                }
+                if qr_after.0 != QrState::Idle {
+                    self.qr.restore(qr_after.0, qr_after.1, qr_after.2);
+                } else if self.qr.state == QrState::Ready {
+                    self.qr.remap(forward, frame_after.width, frame_after.height);
+                }
+                self.crop = None;
+                self.zoom = ZoomMode::Fit;
+                self.pan = Vec2::ZERO;
+                self.pan_target = None;
+                self.align_top_on_fit = true;
+                self.set_note_key("preview.note.transform_redone");
+                self.dirty = true;
+                UndoStepResult::AppliedFrame(frame_after)
+            }
+        }
     }
 
     /// 已载入的会话代际；运行时同一代际重复唤出直接跳过重载。
@@ -672,8 +1344,15 @@ impl PreviewView {
         self.size = (frame.width, frame.height);
         self.editor.set_frame_size(self.size.0, self.size.1);
         self.editor.set_frame_scale(frame.scale);
-        self.source_frame = Some(frame);
+        self.source_frame = Some(Arc::new(frame));
         self.frame_rev = self.frame_rev.wrapping_add(1);
+        self.overlays.clear();
+        self.selected_overlay = None;
+        self.overlay_drag = None;
+        self.overlay_textures.clear();
+        self.history.clear();
+        self.history_pos = 0;
+        self.align_top_on_fit = true;
         self.clear_pixel_bake_cache();
         self.bg_image_key = None;
         self.bg_image_texture = None;
@@ -715,6 +1394,12 @@ impl PreviewView {
         self.load_error = Some(message.into());
         self.upload_pending = false;
         self.source_frame = None;
+        self.overlays.clear();
+        self.selected_overlay = None;
+        self.overlay_drag = None;
+        self.overlay_textures.clear();
+        self.history.clear();
+        self.history_pos = 0;
         self.clear_pixel_bake_cache();
         self.texture = None;
         self.pan_target = None;
@@ -729,7 +1414,7 @@ impl PreviewView {
         }
         self.editor.set_frame_scale(frame.scale);
         self.size = (frame.width, frame.height);
-        self.source_frame = Some(frame);
+        self.source_frame = Some(Arc::new(frame));
         self.frame_rev = self.frame_rev.wrapping_add(1);
         self.clear_pixel_bake_cache();
         self.upload_pending = true;
@@ -737,7 +1422,100 @@ impl PreviewView {
         self.dirty = true;
     }
 
-    /// 应用一次旋转/裁剪结果：图元与取字结果按同一仿射变换重映射。
+    /// R2/R7: 应用一次旋转/翻转/裁剪结果（带新帧），纳入统一线性撤销时间轴，
+    /// 不清空既有标注历史，并同步按 `FrameTransform` 重映射标注、叠图、OCR 与 QR 定位框。
+    pub fn apply_transform_with_frame(
+        &mut self,
+        outcome: crate::capture::session::PreviewTransformOutcome,
+        frame: Frame,
+        direction: TransformDirection,
+        note_key: &str,
+    ) {
+        self.editor.commit_style_draft();
+        self.sync_editor_history();
+        let frame_after = Arc::new(frame);
+        match direction {
+            TransformDirection::Apply(forward) => {
+                let frame_before = self
+                    .source_frame
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(&frame_after));
+                let annotations_before = self.editor.annotations();
+                let overlays_before = self.overlays.clone();
+                let ocr_before = self.ocr.document.clone();
+                let ocr_sensitive_before = self.ocr.sensitive_hits.clone();
+                let qr_before = self.qr.snapshot();
+
+                let inverse = inverse_transform(forward, outcome.width, outcome.height);
+                self.transform_history.truncate(self.transform_position);
+                self.transform_history
+                    .push(TransformRecord { forward, inverse });
+                self.transform_position = self.transform_history.len();
+
+                let overlays_after = transform_overlays(
+                    &overlays_before,
+                    forward,
+                    outcome.width,
+                    outcome.height,
+                );
+                self.ocr.remap(forward);
+                self.qr.remap(forward, outcome.width, outcome.height);
+                let ocr_after = self.ocr.document.clone();
+                let ocr_sensitive_after = self.ocr.sensitive_hits.clone();
+                let qr_after = self.qr.snapshot();
+
+                let annotations_after = outcome.annotations;
+                self.size = (outcome.width, outcome.height);
+                self.editor.set_frame_size(outcome.width, outcome.height);
+                self.editor.set_frame_scale(frame_after.scale);
+                self.editor
+                    .replace_annotations_silently(annotations_after.clone());
+                self.overlays = overlays_after.clone();
+                self.selected_overlay = None;
+                self.overlay_drag = None;
+                self.source_frame = Some(Arc::clone(&frame_after));
+                self.frame_rev = self.frame_rev.wrapping_add(1);
+                self.clear_pixel_bake_cache();
+                self.upload_pending = true;
+
+                self.push_history_entry(PreviewHistoryEntry::Transform(Box::new(
+                    TransformHistorySnapshot {
+                        forward,
+                        inverse,
+                        frame_before,
+                        frame_after,
+                        annotations_before,
+                        annotations_after,
+                        overlays_before,
+                        overlays_after,
+                        ocr_before,
+                        ocr_sensitive_before,
+                        qr_before,
+                        ocr_after,
+                        ocr_sensitive_after,
+                        qr_after,
+                    },
+                )));
+            }
+            TransformDirection::Undo | TransformDirection::Redo => {
+                self.apply_transform(outcome, direction, note_key);
+                self.source_frame = Some(frame_after);
+                self.frame_rev = self.frame_rev.wrapping_add(1);
+                self.clear_pixel_bake_cache();
+                self.upload_pending = true;
+                return;
+            }
+        }
+        self.crop = None;
+        self.zoom = ZoomMode::Fit;
+        self.pan = Vec2::ZERO;
+        self.pan_target = None;
+        self.align_top_on_fit = true;
+        self.busy = false;
+        self.set_note_key(note_key);
+    }
+
+    /// 兼容入口：应用一次旋转/翻转/裁剪结果（图元、OCR 与 QR 按同一仿射变换重映射）。
     pub fn apply_transform(
         &mut self,
         outcome: crate::capture::session::PreviewTransformOutcome,
@@ -771,16 +1549,20 @@ impl PreviewView {
         };
         self.size = (outcome.width, outcome.height);
         self.editor.set_frame_size(outcome.width, outcome.height);
-        self.editor.set_annotations(outcome.annotations);
-        self.transform_can_undo = outcome.can_undo;
-        self.transform_can_redo = outcome.can_redo;
+        self.editor.replace_annotations_silently(outcome.annotations);
+        self.transform_can_undo = outcome.can_undo || self.history_pos > 0;
+        self.transform_can_redo = outcome.can_redo || self.history_pos < self.history.len();
         if let Some(transform) = remap {
+            self.overlays =
+                transform_overlays(&self.overlays, transform, outcome.width, outcome.height);
             self.ocr.remap(transform);
+            self.qr.remap(transform, outcome.width, outcome.height);
         }
-        self.qr.invalidate();
         self.crop = None;
         self.zoom = ZoomMode::Fit;
         self.pan = Vec2::ZERO;
+        self.pan_target = None;
+        self.align_top_on_fit = true;
         self.busy = false;
         self.set_note_key(note_key);
     }
@@ -1088,12 +1870,15 @@ impl PreviewView {
             dirty
         };
 
-        // 3. 按需全量或局部 `set_partial` 上传纹理。
-        if need_full_upload {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [source.width as usize, source.height as usize],
-                &self.working_rgba,
-            );
+        let max_side = ctx.input(|i| i.max_texture_side).max(1024) as u32;
+        let image = color_image_clamped_to_max_side(
+            source.width,
+            source.height,
+            &self.working_rgba,
+            max_side,
+        );
+        // 3. 按需全量或局部 `set_partial` 上传纹理（超 GPU 纹理上限时降采样全量上传防 panic）。
+        if need_full_upload || source.width > max_side || source.height > max_side {
             if let Some(handle) = self.baked_texture.as_mut() {
                 handle.set(image, egui::TextureOptions::LINEAR);
             } else {
@@ -1106,13 +1891,13 @@ impl PreviewView {
         } else if let (Some(handle), Some(dirty)) = (self.baked_texture.as_mut(), upload_dirty) {
             if dirty.width > 0 && dirty.height > 0 {
                 let patch = extract_rgba_patch(&self.working_rgba, source.width, dirty);
-                let image = egui::ColorImage::from_rgba_unmultiplied(
+                let patch_image = egui::ColorImage::from_rgba_unmultiplied(
                     [dirty.width as usize, dirty.height as usize],
                     &patch,
                 );
                 handle.set_partial(
                     [dirty.x as usize, dirty.y as usize],
-                    image,
+                    patch_image,
                     egui::TextureOptions::LINEAR,
                 );
             }
@@ -1162,13 +1947,16 @@ impl PreviewView {
             (output_w.max(2), output_h.max(2))
         };
         let blur_q = (blur.clamp(0.0, crate::beautify::MAX_BG_IMAGE_BLUR) * 10.0).round() as u32;
-        let key = (trimmed.to_string(), blur_q, *fit, tw, th);
+        let scale_q = (crate::beautify::effective_scale(self.frame_scale()) * 100.0).round() as u32;
+        let key = (trimmed.to_string(), blur_q.wrapping_mul(1000).wrapping_add(scale_q), *fit, tw, th);
         if self.bg_image_key.as_ref() != Some(&key) {
             let (fallback_rgb, _) = crate::beautify::preset_colors(&options.preset);
+            let beautify_s = crate::beautify::effective_scale(self.frame_scale());
+            let phys_blur = (*blur * beautify_s).min(crate::beautify::MAX_BG_IMAGE_BLUR * 2.0);
             let scaled_blur = if max_dim > max_preview_edge {
-                blur * (tw.max(th) as f32 / max_dim as f32)
+                phys_blur * (tw.max(th) as f32 / max_dim as f32)
             } else {
-                *blur
+                phys_blur
             };
             match crate::beautify::load_background_image_rgba(
                 trimmed,
@@ -1216,10 +2004,9 @@ impl PreviewView {
             self.loaded = false;
             return;
         }
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [frame.width as usize, frame.height as usize],
-            &frame.rgba,
-        );
+        let max_side = ctx.input(|i| i.max_texture_side).max(1024) as u32;
+        let image =
+            color_image_clamped_to_max_side(frame.width, frame.height, &frame.rgba, max_side);
         self.texture = Some(ctx.load_texture("preview-image", image, egui::TextureOptions::LINEAR));
         self.loaded = true;
         self.load_error = None;
@@ -1244,10 +2031,15 @@ impl PreviewView {
     }
 
     /// 返回指定缩放倍率下的画布显示尺寸与原图在美化画布中的左上偏移。
-    /// 美化开启时使用 `beautify::layout` 的真实输出宽高，保证缩放/拖移/聚焦与渲染严格同源。
+    /// 美化开启时使用 `beautify::layout_for_scale` 按 `frame.scale` 计算真实输出宽高，保证 1×/2×/3× 与导出比例一致。
     fn display_geometry_for_scale(&self, scale: f32) -> (Vec2, Vec2) {
         if self.export.apply_beautify {
-            let layout = crate::beautify::layout(self.size.0, self.size.1, &self.export.beautify);
+            let layout = crate::beautify::layout_for_scale(
+                self.size.0,
+                self.size.1,
+                &self.export.beautify,
+                self.frame_scale(),
+            );
             (
                 Vec2::new(layout.output_width as f32, layout.output_height as f32) * scale,
                 Vec2::new(layout.origin_x as f32, layout.origin_y as f32) * scale,
@@ -1255,6 +2047,15 @@ impl PreviewView {
         } else {
             (self.image_size() * scale, Vec2::ZERO)
         }
+    }
+
+    fn is_tall_scrollable(&self, rect: Rect) -> bool {
+        let (output, _) = self.display_geometry_for_scale(1.0);
+        let viewport = self.image_viewport(rect);
+        output.x > 0.0
+            && output.y > 0.0
+            && viewport.height() > 0.0
+            && (self.long_capture || (output.y > output.x * 2.2 && output.y > viewport.height()))
     }
 
     fn scale_for(&self, rect: Rect) -> f32 {
@@ -1266,9 +2067,14 @@ impl PreviewView {
             ZoomMode::Manual(scale) => scale.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]),
             ZoomMode::Fit => {
                 let (output, _) = self.display_geometry_for_scale(1.0);
-                let rect = self.image_viewport(rect);
-                let margin = (rect.width().min(rect.height()) * 0.04).min(16.0);
-                (rect.shrink(margin).size() / output).min_elem().min(1.0)
+                let viewport = self.image_viewport(rect);
+                let margin = (viewport.width().min(viewport.height()) * 0.04).min(16.0);
+                let avail = viewport.shrink(margin).size();
+                if self.is_tall_scrollable(rect) {
+                    (avail.x / output.x).min(1.0)
+                } else {
+                    (avail / output).min_elem().min(1.0)
+                }
             }
         }
     }
@@ -1280,6 +2086,20 @@ impl PreviewView {
         let pan = clamped_pan_with(self.pan, rect, display);
         let origin = rect.center() - display / 2.0 + pan + frame_offset;
         FrameView { origin, scale }
+    }
+
+    fn ensure_tall_top_alignment(&mut self, rect: Rect) {
+        if !self.align_top_on_fit || !rect.is_positive() {
+            return;
+        }
+        self.align_top_on_fit = false;
+        if self.zoom == ZoomMode::Fit && self.is_tall_scrollable(rect) {
+            let scale = self.scale_for(rect);
+            let viewport = self.image_viewport(rect);
+            let (display, _) = self.display_geometry_for_scale(scale);
+            let max_y = ((display.y - viewport.height()) / 2.0).max(0.0);
+            self.pan = Vec2::new(0.0, max_y);
+        }
     }
 
     fn is_fit(&self) -> bool {
@@ -1332,6 +2152,8 @@ impl PreviewView {
             self.zoom = ZoomMode::Fit;
             self.pan = Vec2::ZERO;
             self.pan_target = None;
+            self.align_top_on_fit = true;
+            self.ensure_tall_top_alignment(rect);
         }
         self.dirty = true;
     }
@@ -1340,6 +2162,7 @@ impl PreviewView {
         self.zoom = ZoomMode::Fit;
         self.pan = Vec2::ZERO;
         self.pan_target = None;
+        self.align_top_on_fit = true;
         self.dirty = true;
     }
 
@@ -1371,6 +2194,32 @@ impl PreviewView {
             self.dirty = true;
         }
     }
+}
+
+fn color_image_clamped_to_max_side(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_side: u32,
+) -> egui::ColorImage {
+    let longest = width.max(height);
+    if longest <= max_side || max_side == 0 {
+        return egui::ColorImage::from_rgba_unmultiplied(
+            [width as usize, height as usize],
+            rgba,
+        );
+    }
+    let ratio = f64::from(max_side) / f64::from(longest);
+    let tw = ((f64::from(width) * ratio).floor() as u32).clamp(1, max_side);
+    let th = ((f64::from(height) * ratio).floor() as u32).clamp(1, max_side);
+    if let Some(src) = image::RgbaImage::from_raw(width, height, rgba.to_vec()) {
+        let resized = image::imageops::resize(&src, tw, th, image::imageops::FilterType::Triangle);
+        return egui::ColorImage::from_rgba_unmultiplied(
+            [tw as usize, th as usize],
+            resized.as_raw(),
+        );
+    }
+    egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1483,13 +2332,26 @@ fn pixel_bake_plan_ex(
     if force_bake_all && (!ops.is_empty() || draft.is_some()) {
         return Some((ops.len(), draft.is_some()));
     }
-    if let Some(draft_op) = draft {
-        if is_pixel_effect(draft_op) {
-            return Some((ops.len(), true));
-        }
+    let draft_is_pixel = draft.is_some_and(is_pixel_effect);
+    let draft_is_spotlight = draft.is_some_and(|op| matches!(op, Annotation::Spotlight { .. }));
+    if draft_is_pixel {
+        return Some((ops.len(), true));
     }
     let last_pixel = ops.iter().rposition(is_pixel_effect)?;
-    Some((last_pixel + 1, false))
+    let prefix = last_pixel + 1;
+    // 若前缀已含聚光灯且其后仍有聚光灯（或聚光灯草稿），统一纳入烘焙确保多聚光灯按并集计算不互相压暗。
+    let spotlight_in_prefix = ops[..prefix]
+        .iter()
+        .any(|op| matches!(op, Annotation::Spotlight { .. }));
+    if spotlight_in_prefix {
+        let spotlight_after = ops[prefix..]
+            .iter()
+            .any(|op| matches!(op, Annotation::Spotlight { .. }));
+        if spotlight_after || draft_is_spotlight {
+            return Some((ops.len(), draft_is_spotlight));
+        }
+    }
+    Some((prefix, false))
 }
 
 fn render_committed_bake_rgba(source: &Frame, committed_ops: &[Annotation]) -> Vec<u8> {
@@ -2026,6 +2888,7 @@ pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
         }
     }
 
+    view.sync_editor_history();
     view.focused = root.ctx().memory(|memory| memory.focused());
 
     if close {
@@ -2074,7 +2937,11 @@ fn keyboard(
             view.editor.custom_color_dragging = false;
             view.editor.commit_style_draft();
             view.dirty = true;
-        } else if view.editor.selected_index().is_some() {
+        } else if view.selected_overlay.is_some() {
+            view.selected_overlay = None;
+            view.overlay_drag = None;
+            view.dirty = true;
+        } else if view.editor.has_selection() {
             view.editor.clear_selection();
             view.dirty = true;
         } else if view.inspector.is_some() || view.ocr.open || view.qr.open {
@@ -2130,26 +2997,60 @@ fn keyboard(
     if duplicate_pressed && view.editor.duplicate_selected() {
         view.dirty = true;
     }
+    // R3: Cmd/Ctrl+A 全选画布标注图元（未开启 OCR/QR 时）
+    let select_all_pressed = !typing
+        && !view.busy
+        && !view.ocr.open
+        && !view.qr.open
+        && root.input_mut(|input| input.consume_key(command, Key::A));
+    if select_all_pressed && view.editor.select_all() {
+        view.selected_overlay = None;
+        view.dirty = true;
+    }
+    // R2: Cmd/Ctrl+V 从剪贴板粘贴图片作为画布叠图
+    let paste_pressed =
+        !typing && !view.busy && root.input_mut(|input| input.consume_key(command, Key::V));
+    if paste_pressed {
+        commands.push(PreviewCommand::PasteOverlay);
+    }
     let redo_pressed = !typing
         && !view.busy
         && (root.input_mut(|input| input.consume_key(command | Modifiers::SHIFT, Key::Z))
             || root.input_mut(|input| input.consume_key(command, Key::Y)));
-    if redo_pressed && !view.editor.redo() && view.transform_can_redo {
-        commands.push(PreviewCommand::RedoTransform);
+    if redo_pressed {
+        match view.redo_unified() {
+            UndoStepResult::AppliedFrame(frame) => {
+                commands.push(PreviewCommand::SyncSessionFrame(frame));
+            }
+            UndoStepResult::Applied => {}
+            UndoStepResult::Nothing if view.transform_can_redo => {
+                commands.push(PreviewCommand::RedoTransform);
+            }
+            UndoStepResult::Nothing => {}
+        }
     }
     let undo_pressed =
         !typing && !view.busy && root.input_mut(|input| input.consume_key(command, Key::Z));
-    if undo_pressed && !view.editor.undo() && view.transform_can_undo {
-        commands.push(PreviewCommand::UndoTransform);
+    if undo_pressed {
+        match view.undo_unified() {
+            UndoStepResult::AppliedFrame(frame) => {
+                commands.push(PreviewCommand::SyncSessionFrame(frame));
+            }
+            UndoStepResult::Applied => {}
+            UndoStepResult::Nothing if view.transform_can_undo => {
+                commands.push(PreviewCommand::UndoTransform);
+            }
+            UndoStepResult::Nothing => {}
+        }
     }
     let delete_pressed = !typing
         && !view.busy
         && (root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete))
             || root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Backspace)));
-    if delete_pressed && view.editor.delete_selected() {
+    if delete_pressed && (view.delete_selected_overlay() || view.editor.delete_selected()) {
         view.dirty = true;
     }
-    if !typing && !view.busy && view.editor.selected_index().is_some() {
+    if !typing && !view.busy && (view.selected_overlay.is_some() || view.editor.has_selection()) {
         let shift = root.input(|input| input.modifiers.shift);
         let step = if shift { 10.0 } else { 1.0 };
         let nudge = if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowLeft))
@@ -2172,7 +3073,11 @@ fn keyboard(
             None
         };
         if let Some((dx, dy)) = nudge {
-            if view.editor.nudge_selected(dx, dy) {
+            if view.selected_overlay.is_some() {
+                if view.nudge_selected_overlay(dx, dy) {
+                    view.dirty = true;
+                }
+            } else if view.editor.nudge_selected(dx, dy) {
                 view.dirty = true;
             }
         }
@@ -2187,6 +3092,13 @@ fn keyboard(
         } else {
             view.enter_crop();
         }
+    }
+    // R2: Shift+H 水平翻转，Shift+V 垂直翻转
+    if !recording && root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::H)) {
+        commands.push(PreviewCommand::FlipHorizontal);
+    }
+    if !recording && root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::V)) {
+        commands.push(PreviewCommand::FlipVertical);
     }
     // 叠放层级快捷键：] / [ 上下移一层，Shift+] / Shift+[ 置顶/置底。
     if view.editor.selected_index().is_some() {
@@ -2377,7 +3289,7 @@ fn top_bar(
     let label_cost = |key: &str| text_width(&i18n::t(key)) + 42.0 - 30.0;
     let extra =
         view.writeback.is_some() || (view.mode == CaptureMode::LongCapture && view.long_capture);
-    let fixed = 360.0 + text_width(&i18n::t("preview.action.copy")) + 42.0;
+    let fixed = 496.0 + text_width(&i18n::t("preview.action.copy")) + 42.0;
     let hidden_tools = usize::from(!view.tools.qr) + usize::from(!view.tools.ocr);
     let room = avail - fixed + hidden_tools as f32 * 34.0 - if extra { 116.0 } else { 0.0 };
     let files = label_cost("preview.action.pin") + label_cost("preview.action.save");
@@ -2394,7 +3306,7 @@ fn top_bar(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = if room >= 0.0 { 4.0 } else { 2.0 };
 
-        // 几何变换操作（裁剪 / 旋转），录制模式或忙碌时禁用。
+        // 几何变换操作（裁剪 / 旋转 / 水平与垂直翻转 / 导入叠图），录制模式或忙碌时禁用。
         let crop_tip = if recording {
             i18n::t("preview.action.recording_disabled")
         } else {
@@ -2455,6 +3367,58 @@ fn top_bar(
             .clicked()
         {
             commands.push(PreviewCommand::RotateRight);
+        }
+        let flip_h_tip = if recording {
+            i18n::t("preview.action.recording_disabled")
+        } else {
+            i18n::t("preview.action.flip_h_title")
+        };
+        if ui
+            .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
+                top_icon_button(
+                    ui,
+                    "flip-x",
+                    &i18n::t("preview.action.flip_h"),
+                    &flip_h_tip,
+                    false,
+                )
+            })
+            .clicked()
+        {
+            commands.push(PreviewCommand::FlipHorizontal);
+        }
+        let flip_v_tip = if recording {
+            i18n::t("preview.action.recording_disabled")
+        } else {
+            i18n::t("preview.action.flip_v_title")
+        };
+        if ui
+            .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
+                top_icon_button(
+                    ui,
+                    "flip-y",
+                    &i18n::t("preview.action.flip_v"),
+                    &flip_v_tip,
+                    false,
+                )
+            })
+            .clicked()
+        {
+            commands.push(PreviewCommand::FlipVertical);
+        }
+        if ui
+            .add_enabled(!view.busy && !recording, |ui: &mut Ui| {
+                top_icon_button(
+                    ui,
+                    "plus",
+                    &i18n::t("preview.action.import_overlay"),
+                    &i18n::t("preview.action.import_overlay_title"),
+                    !view.overlays.is_empty(),
+                )
+            })
+            .clicked()
+        {
+            commands.push(PreviewCommand::ImportOverlay);
         }
 
         bar_divider(ui);
@@ -2525,11 +3489,24 @@ fn top_bar(
             }
         }
 
-        // 右侧聚焦核心交付：条件按钮 + 贴图 + 保存 + 更多导出菜单 + 复制（主按钮）+ 关闭。
+        // 右侧聚焦核心交付：条件按钮 + 贴图 + 保存 + 更多导出菜单 + 复制（主按钮）+ 置顶开关 + 关闭。
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = if room >= 0.0 { 5.0 } else { 2.0 };
             if design::icon_button(ui, "close", &i18n::t("preview.close")).clicked() {
                 *close = true;
+            }
+            if top_icon_button(
+                ui,
+                "up",
+                &i18n::t("preview.action.always_on_top"),
+                &i18n::t("preview.action.always_on_top_title"),
+                view.always_on_top,
+            )
+            .clicked()
+            {
+                view.always_on_top = !view.always_on_top;
+                view.dirty = true;
+                commands.push(PreviewCommand::SetAlwaysOnTop(view.always_on_top));
             }
             ui.add_space(2.0);
             if ui
@@ -2892,6 +3869,8 @@ fn paint_color_chip_row(
     ui: &mut Ui,
     current_hex: &mut String,
     id_prefix: &str,
+    picker_title: &str,
+    allow_alpha: bool,
 ) -> bool {
     let palette = Palette::from_ui(ui);
     let mut changed = false;
@@ -2926,17 +3905,14 @@ fn paint_color_chip_row(
                 changed = true;
             }
         }
-        let hex_resp = ui.add(
-            egui::TextEdit::singleline(current_hex)
-                .id(Id::unique(id_prefix))
-                .desired_width(72.0)
-                .char_limit(9)
-                .font(egui::FontId::monospace(11.5)),
-        );
-        ui.ctx().accesskit_node_builder(hex_resp.id, |node| {
-            node.set_label(id_prefix.to_string());
-        });
-        if hex_resp.changed() && crate::annotate::parse_hex_color(current_hex.trim()).is_some() {
+        if let Some(next_hex) = crate::ui::color_picker::color_swatch_button(
+            ui,
+            Id::unique(("preview-beautify-color", id_prefix)),
+            current_hex,
+            picker_title,
+            allow_alpha,
+        ) {
+            *current_hex = next_hex;
             changed = true;
         }
     });
@@ -3117,12 +4093,9 @@ fn beautify_inspector_body(
                     }
                 }
                 crate::beautify::BeautifyBackgroundMode::Solid { color } => {
-                    ui.label(
-                        RichText::new(i18n::t("preview.beautify.solid_color"))
-                            .size(12.5)
-                            .color(palette.muted),
-                    );
-                    if paint_color_chip_row(ui, color, "solid-bg") {
+                    let title = i18n::t("preview.beautify.solid_color");
+                    ui.label(RichText::new(&title).size(12.5).color(palette.muted));
+                    if paint_color_chip_row(ui, color, "solid-bg", &title, false) {
                         view.export.apply_beautify = true;
                         view.beautify_options_dirty = true;
                         view.dirty = true;
@@ -3133,22 +4106,16 @@ fn beautify_inspector_body(
                     end,
                     angle_deg,
                 } => {
-                    ui.label(
-                        RichText::new(i18n::t("preview.beautify.gradient_start"))
-                            .size(12.5)
-                            .color(palette.muted),
-                    );
-                    if paint_color_chip_row(ui, start, "grad-start") {
+                    let start_title = i18n::t("preview.beautify.gradient_start");
+                    ui.label(RichText::new(&start_title).size(12.5).color(palette.muted));
+                    if paint_color_chip_row(ui, start, "grad-start", &start_title, false) {
                         view.export.apply_beautify = true;
                         view.beautify_options_dirty = true;
                         view.dirty = true;
                     }
-                    ui.label(
-                        RichText::new(i18n::t("preview.beautify.gradient_end"))
-                            .size(12.5)
-                            .color(palette.muted),
-                    );
-                    if paint_color_chip_row(ui, end, "grad-end") {
+                    let end_title = i18n::t("preview.beautify.gradient_end");
+                    ui.label(RichText::new(&end_title).size(12.5).color(palette.muted));
+                    if paint_color_chip_row(ui, end, "grad-end", &end_title, false) {
                         view.export.apply_beautify = true;
                         view.beautify_options_dirty = true;
                         view.dirty = true;
@@ -3488,6 +4455,25 @@ fn beautify_inspector_body(
                     view.dirty = true;
                 }
 
+                // R4: 内框描边颜色（公共 HSV+Alpha 拾色器）
+                let border_color_title = i18n::t("preview.beautify.border_color");
+                ui.label(
+                    RichText::new(&border_color_title)
+                        .size(12.5)
+                        .color(palette.muted),
+                );
+                if paint_color_chip_row(
+                    ui,
+                    &mut view.export.beautify.border_color,
+                    "border-color",
+                    &border_color_title,
+                    true,
+                ) {
+                    view.export.apply_beautify = true;
+                    view.beautify_options_dirty = true;
+                    view.dirty = true;
+                }
+
                 // 窗口样机
                 ui.label(
                     RichText::new(i18n::t("preview.beautify.frame"))
@@ -3752,6 +4738,25 @@ fn beautify_inspector_body(
                         .accesskit_node_builder(op_slider.id, |node| node.set_label(op_label));
                     if op_slider.changed() {
                         view.export.beautify.watermark.opacity = op;
+                        view.export.apply_beautify = true;
+                        view.beautify_options_dirty = true;
+                        view.dirty = true;
+                    }
+
+                    // R4: 水印文字颜色（公共 HSV 拾色器）
+                    let wm_color_title = i18n::t("preview.beautify.watermark_color");
+                    ui.label(
+                        RichText::new(&wm_color_title)
+                            .size(12.5)
+                            .color(palette.muted),
+                    );
+                    if paint_color_chip_row(
+                        ui,
+                        &mut view.export.beautify.watermark.color,
+                        "watermark-color",
+                        &wm_color_title,
+                        false,
+                    ) {
                         view.export.apply_beautify = true;
                         view.beautify_options_dirty = true;
                         view.dirty = true;
@@ -4028,17 +5033,21 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         return;
     }
 
+    view.ensure_tall_top_alignment(rect);
     let view_transform = view.frame_view(rect);
     let display = view.image_size() * view_transform.scale;
     let image_rect = Rect::from_min_size(view_transform.origin, display);
 
-    // 美化预览与 `beautify::layout` / `beautify::apply` 同源几何与配色。
+    // 美化预览与 `beautify::layout_for_scale` / `beautify::apply` 同源几何与配色（R4 HiDPI 一致）。
+    let frame_scale_f64 = view.frame_scale();
+    let beautify_scale = crate::beautify::effective_scale(frame_scale_f64);
     let mut image_corner_radius = CornerRadius::ZERO;
     let mut clip_annotations_to_radius = false;
     let mut beautify_overlay: Option<(crate::beautify::BeautifyOptions, crate::beautify::BeautifyLayout, Rect, Rect)> = None;
     if view.export.apply_beautify {
         let options = view.export.beautify.clone().sanitized();
-        let layout = crate::beautify::layout(view.size.0, view.size.1, &options);
+        let layout =
+            crate::beautify::layout_for_scale(view.size.0, view.size.1, &options, frame_scale_f64);
         let scale = view_transform.scale;
         let backdrop_min =
             image_rect.min - Vec2::new(layout.origin_x as f32 * scale, layout.origin_y as f32 * scale);
@@ -4138,7 +5147,7 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         if layout.inset > 0 || layout.titlebar_height > 0 {
             let edge_rgb = view
                 .source_frame
-                .as_ref()
+                .as_deref()
                 .map(crate::beautify::sample_edge_color)
                 .unwrap_or([0xF8, 0xFA, 0xFC]);
             let (bar_rgb, sep_rgb) = crate::beautify::titlebar_colors(edge_rgb);
@@ -4278,7 +5287,7 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
                 card_rect,
                 CornerRadius::same(card_r),
                 Stroke::new(
-                    (options.border_width * scale).max(1.0),
+                    (options.border_width * beautify_scale * scale).max(1.0),
                     Color32::from_rgba_unmultiplied(b[0], b[1], b[2], b[3]),
                 ),
                 StrokeKind::Inside,
@@ -4286,7 +5295,15 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         }
         if options.watermark.is_active() {
             let text = options.watermark.text.trim();
-            let font_size = (options.watermark.font_size * scale).clamp(8.0, 96.0);
+            let phys_font_size = options
+                .watermark
+                .font_size
+                .clamp(
+                    crate::beautify::MIN_WATERMARK_SIZE,
+                    crate::beautify::MAX_WATERMARK_SIZE,
+                )
+                * beautify_scale;
+            let font_size = (phys_font_size * scale).clamp(8.0, 128.0);
             let font_id = egui::FontId::proportional(font_size);
             let rgb = crate::beautify::parse_rgb_hex(&options.watermark.color, [255, 255, 255]);
             let fg_alpha = (options.watermark.opacity * 255.0).round().clamp(1.0, 255.0) as u8;
@@ -4295,17 +5312,20 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
             let fg_color = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], fg_alpha);
             let sh_color = Color32::from_rgba_unmultiplied(0, 0, 0, sh_alpha);
             let galley = painter.layout_no_wrap(text.to_string(), font_id.clone(), fg_color);
-            let (wx, wy) = crate::beautify::watermark_origin(
-                backdrop_rect.width(),
-                backdrop_rect.height(),
-                galley.size().x,
-                galley.size().y,
-                font_size,
+            let inv_scale = 1.0 / scale.max(f32::EPSILON);
+            let (phys_wx, phys_wy) = crate::beautify::watermark_origin_for_scale(
+                layout.output_width as f32,
+                layout.output_height as f32,
+                galley.size().x * inv_scale,
+                galley.size().y * inv_scale,
+                phys_font_size,
                 options.watermark.position,
+                frame_scale_f64,
             );
-            let pos = backdrop_rect.min + Vec2::new(wx, wy);
+            let pos = backdrop_rect.min + Vec2::new(phys_wx * scale, phys_wy * scale);
+            let sh_off = (beautify_scale * scale).max(1.0);
             let sh_galley = painter.layout_no_wrap(text.to_string(), font_id, sh_color);
-            painter.galley(pos + Vec2::splat(1.0), sh_galley, sh_color);
+            painter.galley(pos + Vec2::splat(sh_off), sh_galley, sh_color);
             painter.galley(pos, galley, fg_color);
         }
     } else {
@@ -4315,6 +5335,62 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
             Stroke::new(1.0, palette.line),
             StrokeKind::Outside,
         );
+    }
+
+    // R2: 渲染叠图对象（位于主图之上、标注之下，选中时绘制虚线框与四角缩放手柄）。
+    if !view.overlays.is_empty() {
+        let active_keys: std::collections::HashSet<(u64, usize)> = view
+            .overlays
+            .iter()
+            .map(|o| (o.id, Arc::as_ptr(&o.frame) as usize))
+            .collect();
+        view.overlay_textures.retain(|k, _| active_keys.contains(k));
+        let clipped_image_painter = painter.with_clip_rect(image_rect.intersect(rect));
+        let max_side = ui.ctx().input(|i| i.max_texture_side).max(1024) as u32;
+        for (idx, overlay) in view.overlays.iter().enumerate() {
+            let key = (overlay.id, Arc::as_ptr(&overlay.frame) as usize);
+            let tex_id = view
+                .overlay_textures
+                .entry(key)
+                .or_insert_with(|| {
+                    let img = color_image_clamped_to_max_side(
+                        overlay.frame.width,
+                        overlay.frame.height,
+                        &overlay.frame.rgba,
+                        max_side,
+                    );
+                    ui.ctx().load_texture(
+                        format!("preview-overlay-{}", overlay.id),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    )
+                })
+                .id();
+            let orect = view_transform.rect(overlay.x, overlay.y, overlay.width, overlay.height);
+            clipped_image_painter.image(
+                tex_id,
+                orect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            if view.selected_overlay == Some(idx) && view.crop.is_none() {
+                let stroke = Stroke::new(1.5, palette.accent);
+                for edge in [
+                    [orect.left_top(), orect.right_top()],
+                    [orect.right_top(), orect.right_bottom()],
+                    [orect.right_bottom(), orect.left_bottom()],
+                    [orect.left_bottom(), orect.left_top()],
+                ] {
+                    painter.extend(egui::Shape::dashed_line(&edge, stroke, 5.0, 3.5));
+                }
+                for (_, (hx, hy)) in overlay.handle_points() {
+                    let hp = view_transform.to_screen(hx, hy);
+                    painter.circle(hp, 4.5, Color32::WHITE, Stroke::new(1.5, palette.accent));
+                }
+            }
+        }
+    } else if !view.overlay_textures.is_empty() {
+        view.overlay_textures.clear();
     }
 
     // 裁剪层。
@@ -4363,12 +5439,51 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         frame_scale,
         pixel_bake.map_or((0, false), |bake| (bake.baked_prefix, bake.draft_baked)),
     );
+    // R3: 多选联合包围盒 + 单项轻框 + Select 空白拉框多选矩形
+    if view.editor.selected_indices().len() > 1 {
+        let sub_stroke = Stroke::new(1.0, palette.accent.gamma_multiply(0.55));
+        for &idx in view.editor.selected_indices() {
+            if let Some(op) = annotations.get(idx) {
+                if let Some((bx, by, bw, bh)) = super::annotation::bounds_of(op) {
+                    let srect = view_transform.rect(bx, by, bw, bh);
+                    painter.rect_stroke(srect, 0.0, sub_stroke, StrokeKind::Outside);
+                }
+            }
+        }
+        if let Some((ux, uy, uw, uh)) = view.editor.selected_union_bounds() {
+            let urect = view_transform.rect(ux, uy, uw, uh).expand(3.0);
+            let ustroke = Stroke::new(1.5, palette.accent);
+            for edge in [
+                [urect.left_top(), urect.right_top()],
+                [urect.right_top(), urect.right_bottom()],
+                [urect.right_bottom(), urect.left_bottom()],
+                [urect.left_bottom(), urect.left_top()],
+            ] {
+                painter.extend(egui::Shape::dashed_line(&edge, ustroke, 6.0, 3.5));
+            }
+        }
+    }
+    if let Some((mx, my, mw, mh)) = view.editor.marquee_rect() {
+        if mw >= 2.0 || mh >= 2.0 {
+            let mrect = view_transform.rect(mx, my, mw, mh);
+            painter.rect_filled(mrect, 2.0, palette.accent.gamma_multiply(0.14));
+            painter.rect_stroke(
+                mrect,
+                2.0,
+                Stroke::new(1.25, palette.accent),
+                StrokeKind::Inside,
+            );
+        }
+    }
     if view.ocr.open {
         super::ocr::paint_highlights(&painter, view_transform, &view.ocr, palette.accent);
     }
     if view.qr.open {
         super::qr::paint_highlights(&painter, view_transform, &view.qr, palette.accent);
     }
+
+    // R2: 画布超出视口时绘制轻量滚动位置指示条（长截图浏览直观反馈当前阅读进度）。
+    paint_scroll_indicators(&painter, view, rect, view_transform.scale, palette);
 
     interaction(ui, view, &response, rect, view_transform, commands);
 
@@ -4393,8 +5508,9 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
         view.controls_height = rect.bottom() - top;
     } else {
         floating_annotation_island(ui, view, rect, commands);
-        let has_style_capsule =
-            view.editor.selected_annotation().is_some() || view.editor.tool != ToolId::Select;
+        let has_style_capsule = view.selected_overlay.is_some()
+            || view.editor.has_selection()
+            || view.editor.tool != ToolId::Select;
         if view.ocr.open || view.qr.open || !has_style_capsule {
             view.controls_height = rect.bottom() - view.tool_island_rect.top();
         } else if view.editor.text.is_none() && !view.editor.more_open {
@@ -4517,12 +5633,58 @@ fn floating_zoom_pill(ui: &mut Ui, view: &mut PreviewView, canvas_rect: Rect) {
         });
 }
 
+fn paint_scroll_indicators(
+    painter: &egui::Painter,
+    view: &PreviewView,
+    canvas_rect: Rect,
+    scale: f32,
+    palette: Palette,
+) {
+    let viewport = view.image_viewport(canvas_rect);
+    let (display, _) = view.display_geometry_for_scale(scale);
+    let pan = clamped_pan_with(view.pan, viewport, display);
+    let thumb_color = palette.muted.gamma_multiply(0.55);
+    let track_color = palette.line.gamma_multiply(0.35);
+
+    if display.y > viewport.height() + 2.0 {
+        let track_top = viewport.top() + 8.0;
+        let track_bottom = (viewport.bottom() - 8.0).max(track_top + 24.0);
+        let track_h = track_bottom - track_top;
+        let ratio = (viewport.height() / display.y).clamp(0.08, 1.0);
+        let thumb_h = (track_h * ratio).clamp(24.0, track_h);
+        let max_y = ((display.y - viewport.height()) * 0.5).max(1.0);
+        let progress = (0.5 - pan.y / (2.0 * max_y)).clamp(0.0, 1.0);
+        let y0 = track_top + (track_h - thumb_h) * progress;
+        let x0 = canvas_rect.right() - 9.0;
+        let track = Rect::from_min_max(Pos2::new(x0, track_top), Pos2::new(x0 + 5.0, track_bottom));
+        let thumb = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + 5.0, y0 + thumb_h));
+        painter.rect_filled(track, CornerRadius::same(3), track_color);
+        painter.rect_filled(thumb, CornerRadius::same(3), thumb_color);
+    }
+
+    if display.x > viewport.width() + 2.0 {
+        let track_left = canvas_rect.left() + 12.0;
+        let track_right = (canvas_rect.right() - 18.0).max(track_left + 24.0);
+        let track_w = track_right - track_left;
+        let ratio = (viewport.width() / display.x).clamp(0.08, 1.0);
+        let thumb_w = (track_w * ratio).clamp(24.0, track_w);
+        let max_x = ((display.x - viewport.width()) * 0.5).max(1.0);
+        let progress = (0.5 - pan.x / (2.0 * max_x)).clamp(0.0, 1.0);
+        let x0 = track_left + (track_w - thumb_w) * progress;
+        let y0 = viewport.bottom() - 7.0;
+        let track = Rect::from_min_max(Pos2::new(track_left, y0), Pos2::new(track_right, y0 + 5.0));
+        let thumb = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + thumb_w, y0 + 5.0));
+        painter.rect_filled(track, CornerRadius::same(3), track_color);
+        painter.rect_filled(thumb, CornerRadius::same(3), thumb_color);
+    }
+}
+
 fn annotation_island_actions(
     ui: &mut Ui,
     view: &mut PreviewView,
     commands: &mut Vec<PreviewCommand>,
 ) {
-    let undo_enabled = !view.busy && (view.editor.can_undo() || view.transform_can_undo);
+    let undo_enabled = !view.busy && view.can_undo();
     if ui
         .add_enabled(undo_enabled, |ui: &mut Ui| {
             design::icon_button_with_tip(
@@ -4534,12 +5696,19 @@ fn annotation_island_actions(
         })
         .clicked()
     {
-        if !view.editor.undo() && view.transform_can_undo {
-            commands.push(PreviewCommand::UndoTransform);
+        match view.undo_unified() {
+            UndoStepResult::AppliedFrame(frame) => {
+                commands.push(PreviewCommand::SyncSessionFrame(frame));
+            }
+            UndoStepResult::Applied => {}
+            UndoStepResult::Nothing if view.transform_can_undo => {
+                commands.push(PreviewCommand::UndoTransform);
+            }
+            UndoStepResult::Nothing => {}
         }
         view.dirty = true;
     }
-    let redo_enabled = !view.busy && (view.editor.can_redo() || view.transform_can_redo);
+    let redo_enabled = !view.busy && view.can_redo();
     if ui
         .add_enabled(redo_enabled, |ui: &mut Ui| {
             design::icon_button_with_tip(
@@ -4551,12 +5720,20 @@ fn annotation_island_actions(
         })
         .clicked()
     {
-        if !view.editor.redo() && view.transform_can_redo {
-            commands.push(PreviewCommand::RedoTransform);
+        match view.redo_unified() {
+            UndoStepResult::AppliedFrame(frame) => {
+                commands.push(PreviewCommand::SyncSessionFrame(frame));
+            }
+            UndoStepResult::Applied => {}
+            UndoStepResult::Nothing if view.transform_can_redo => {
+                commands.push(PreviewCommand::RedoTransform);
+            }
+            UndoStepResult::Nothing => {}
         }
         view.dirty = true;
     }
-    let delete_enabled = !view.busy && view.editor.selected_index().is_some();
+    let delete_enabled =
+        !view.busy && (view.selected_overlay.is_some() || view.editor.has_selection());
     if ui
         .add_enabled(delete_enabled, |ui: &mut Ui| {
             design::icon_button_with_tip(
@@ -4567,7 +5744,7 @@ fn annotation_island_actions(
             )
         })
         .clicked()
-        && view.editor.delete_selected()
+        && (view.delete_selected_overlay() || view.editor.delete_selected())
     {
         view.dirty = true;
     }
@@ -4690,7 +5867,23 @@ fn floating_style_capsule(
                 .inner_margin(egui::Margin::symmetric(margin_x, 5))
                 .show(ui, |ui| {
                     ui.set_max_width(max_inner_width);
-                    let editing_selected = view.editor.selected_annotation().is_some();
+                    if view.selected_overlay.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if design::choice(
+                                ui,
+                                &i18n::t("preview.overlay.delete"),
+                                false,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                view.delete_selected_overlay();
+                            }
+                        });
+                        return;
+                    }
+                    let editing_selected = view.editor.has_selection();
                     let before_defaults = view.editor.style.to_defaults();
                     if !editing_selected && view.editor.tool == ToolId::Eyedropper {
                         let palette = Palette::from_ui(ui);
@@ -4852,20 +6045,45 @@ fn interaction(
     let hovered = response.hovered();
     let space = ui.input(|input| input.key_down(Key::Space));
 
-    // 滚轮缩放（光标为锚点）。
+    // R2: 滚轮/双指交互：默认平移画布，Cmd/Ctrl+滚轮或捏合手势以光标为锚点缩放；
+    // 设置切换为 `PreviewWheelMode::Zoom` 后恢复滚轮直接缩放习惯。
     if hovered {
-        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+        let smooth_scroll = ui.input(|input| input.smooth_scroll_delta);
         let zoom_delta = ui.input(|input| input.zoom_delta());
-        if scroll != 0.0 || (zoom_delta - 1.0).abs() > 0.001 {
-            let factor = if scroll != 0.0 {
-                (scroll * 0.0015).exp()
-            } else {
-                zoom_delta
-            };
+        let cmd_or_ctrl =
+            ui.input(|input| input.modifiers.command || input.modifiers.ctrl);
+        if (zoom_delta - 1.0).abs() > 0.001 {
             let current = view.scale_for(rect);
-            let next = (current * factor).clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
-            let anchor = pointer.hover_pos();
-            view.set_scale(rect, next, anchor);
+            let next =
+                (current * zoom_delta).clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
+            view.set_scale(rect, next, pointer.hover_pos());
+        } else if smooth_scroll != Vec2::ZERO {
+            let should_zoom = cmd_or_ctrl || view.wheel_mode == PreviewWheelMode::Zoom;
+            if should_zoom {
+                if smooth_scroll.y != 0.0 {
+                    let factor = (smooth_scroll.y * 0.0015).exp();
+                    let current = view.scale_for(rect);
+                    let next =
+                        (current * factor).clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
+                    view.set_scale(rect, next, pointer.hover_pos());
+                }
+            } else {
+                let scale = view.scale_for(rect);
+                let (display, _) = view.display_geometry_for_scale(scale);
+                let viewport = view.image_viewport(rect);
+                let shift = ui.input(|input| input.modifiers.shift);
+                let delta = if shift && smooth_scroll.x.abs() < 0.01 && smooth_scroll.y != 0.0 {
+                    Vec2::new(smooth_scroll.y, 0.0)
+                } else {
+                    smooth_scroll
+                };
+                let next_pan = clamped_pan_with(view.pan + delta, viewport, display);
+                if (next_pan - view.pan).length_sq() > 1e-4 {
+                    view.pan = next_pan;
+                    view.pan_target = None;
+                    view.dirty = true;
+                }
+            }
         }
     }
 
@@ -5100,15 +6318,204 @@ fn interaction(
         }
     }
 
+    // R2: 叠图命中、拖动移动与四角缩放交互（置于标注编辑前，选中叠图或使用 Select 工具点中叠图时优先响应）。
+    if !view.overlays.is_empty() && view.editor.tool != ToolId::Eyedropper {
+        if hovered {
+            if let Some(pos) = pointer.hover_pos() {
+                let (fx, fy) = view_transform.to_frame(pos);
+                if let Some(sel_idx) = view.selected_overlay {
+                    if let Some(ov) = view.overlays.get(sel_idx) {
+                        if let Some(handle) = ov.hit_handle(fx, fy, handle_tol) {
+                            let icon = match handle {
+                                OverlayHandle::Nw | OverlayHandle::Se => CursorIcon::ResizeNwSe,
+                                OverlayHandle::Ne | OverlayHandle::Sw => CursorIcon::ResizeNeSw,
+                            };
+                            ui.ctx().set_cursor_icon(icon);
+                        }
+                    }
+                }
+            }
+        }
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(origin) = press_origin {
+                let (fx, fy) = view_transform.to_frame(origin);
+                if let Some(sel_idx) = view.selected_overlay {
+                    if let Some(ov) = view.overlays.get(sel_idx) {
+                        if let Some(handle) = ov.hit_handle(fx, fy, handle_tol) {
+                            let orig = (ov.x, ov.y, ov.width, ov.height);
+                            view.overlay_drag = Some(OverlayDragMode::Resize {
+                                index: sel_idx,
+                                handle,
+                                before: view.overlays.clone(),
+                                orig,
+                                resized: false,
+                            });
+                            view.dirty = true;
+                            return;
+                        }
+                    }
+                }
+                let hit_overlay = view
+                    .overlays
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, ov)| ov.contains(fx, fy))
+                    .map(|(idx, _)| idx);
+                if let Some(ov_idx) = hit_overlay {
+                    let allow_grab = view.selected_overlay == Some(ov_idx)
+                        || view.editor.tool == ToolId::Select;
+                    if allow_grab && view.editor.hit(fx, fy).is_none() {
+                        view.editor.clear_selection();
+                        view.selected_overlay = Some(ov_idx);
+                        let orig_pos = (view.overlays[ov_idx].x, view.overlays[ov_idx].y);
+                        view.overlay_drag = Some(OverlayDragMode::Move {
+                            index: ov_idx,
+                            grab: (fx, fy),
+                            before: view.overlays.clone(),
+                            orig_pos,
+                            moved: false,
+                        });
+                        view.dirty = true;
+                        return;
+                    }
+                }
+            }
+        }
+        if view.overlay_drag.is_some() {
+            if response.dragged_by(egui::PointerButton::Primary) {
+                if let Some(position) = current_pos {
+                    let (fx, fy) = view_transform.to_frame(position);
+                    let fw = f64::from(view.size.0);
+                    let fh = f64::from(view.size.1);
+                    match view.overlay_drag.as_mut() {
+                        Some(OverlayDragMode::Move {
+                            index,
+                            grab,
+                            orig_pos,
+                            moved,
+                            ..
+                        }) => {
+                            if let Some(ov) = view.overlays.get_mut(*index) {
+                                let nx = (orig_pos.0 + (fx - grab.0))
+                                    .clamp(-ov.width + 8.0, (fw - 8.0).max(0.0));
+                                let ny = (orig_pos.1 + (fy - grab.1))
+                                    .clamp(-ov.height + 8.0, (fh - 8.0).max(0.0));
+                                if (nx - ov.x).abs() > 1e-4 || (ny - ov.y).abs() > 1e-4 {
+                                    *moved = true;
+                                }
+                                ov.x = nx;
+                                ov.y = ny;
+                                view.dirty = true;
+                            }
+                        }
+                        Some(OverlayDragMode::Resize {
+                            index,
+                            handle,
+                            orig,
+                            resized,
+                            ..
+                        }) => {
+                            if let Some(ov) = view.overlays.get_mut(*index) {
+                                let (ox, oy, ow, oh) = *orig;
+                                let aspect = (ow / oh.max(1.0)).max(0.05);
+                                let anchor = match *handle {
+                                    OverlayHandle::Nw => (ox + ow, oy + oh),
+                                    OverlayHandle::Ne => (ox, oy + oh),
+                                    OverlayHandle::Se => (ox, oy),
+                                    OverlayHandle::Sw => (ox + ow, oy),
+                                };
+                                let mut nw = (fx - anchor.0).abs().max(16.0);
+                                let mut nh = (fy - anchor.1).abs().max(16.0);
+                                if !shift {
+                                    // 默认等比缩放，按住 Shift 允许自由拉伸
+                                    if nw / aspect > nh {
+                                        nh = (nw / aspect).max(16.0);
+                                    } else {
+                                        nw = (nh * aspect).max(16.0);
+                                    }
+                                }
+                                let nx = if matches!(handle, OverlayHandle::Nw | OverlayHandle::Sw) {
+                                    anchor.0 - nw
+                                } else {
+                                    anchor.0
+                                };
+                                let ny = if matches!(handle, OverlayHandle::Nw | OverlayHandle::Ne) {
+                                    anchor.1 - nh
+                                } else {
+                                    anchor.1
+                                };
+                                ov.x = nx;
+                                ov.y = ny;
+                                ov.width = nw;
+                                ov.height = nh;
+                                *resized = true;
+                                view.dirty = true;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if response.drag_stopped_by(egui::PointerButton::Primary) {
+                if let Some(drag) = view.overlay_drag.take() {
+                    let (changed, before) = match drag {
+                        OverlayDragMode::Move { before, moved, .. } => (moved, before),
+                        OverlayDragMode::Resize {
+                            before, resized, ..
+                        } => (resized, before),
+                    };
+                    if changed {
+                        let after = view.overlays.clone();
+                        view.editor.commit_style_draft();
+                        view.sync_editor_history();
+                        view.push_history_entry(PreviewHistoryEntry::Overlays { before, after });
+                    }
+                    view.dirty = true;
+                }
+            }
+            return;
+        }
+        if response.clicked() {
+            if let Some(position) = pointer.interact_pos() {
+                let (fx, fy) = view_transform.to_frame(position);
+                if view.editor.hit(fx, fy).is_none() {
+                    let hit_overlay = view
+                        .overlays
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, ov)| ov.contains(fx, fy))
+                        .map(|(idx, _)| idx);
+                    if let Some(ov_idx) = hit_overlay {
+                        if view.editor.tool == ToolId::Select
+                            || view.selected_overlay == Some(ov_idx)
+                        {
+                            view.editor.clear_selection();
+                            view.selected_overlay = Some(ov_idx);
+                            view.dirty = true;
+                            return;
+                        }
+                    } else if view.selected_overlay.take().is_some() {
+                        view.dirty = true;
+                    }
+                } else if view.selected_overlay.take().is_some() {
+                    view.dirty = true;
+                }
+            }
+        }
+    }
+
     let alt = ui.input(|input| input.modifiers.alt);
 
-    // 标注拖拽与手柄缩放（支持 Alt+拖拽克隆副本）。
+    // 标注拖拽与手柄缩放（支持 Shift+点击加减选、Select 拉框多选、Alt+拖拽克隆副本）。
     if response.drag_started_by(egui::PointerButton::Primary) {
         if let Some(origin) = press_origin {
             let (x, y) = view_transform.to_frame(origin);
+            view.selected_overlay = None;
             if view
                 .editor
-                .pointer_down_ex(x, y, view_transform.scale, alt)
+                .pointer_down_with_modifiers(x, y, view_transform.scale, alt, shift)
                 == PointerFlow::Drafting
             {
                 view.dirty = true;
@@ -5152,7 +6559,7 @@ fn interaction(
             } else {
                 match view
                     .editor
-                    .pointer_down_ex(x, y, view_transform.scale, alt)
+                    .pointer_down_with_modifiers(x, y, view_transform.scale, alt, shift)
                 {
                     PointerFlow::Drafting => {
                         view.editor.pointer_up();

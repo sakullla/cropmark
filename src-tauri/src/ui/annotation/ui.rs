@@ -55,7 +55,7 @@ pub fn color(hex: &str) -> Color32 {
 }
 
 fn faint(color: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    crate::ui::color_picker::multiply_alpha(color, alpha)
 }
 
 fn stroke_width(value: Option<f64>, frame_scale: f32, view_scale: f32) -> f32 {
@@ -84,6 +84,87 @@ pub fn paint_annotations(
     );
 }
 
+/// 计算矩形补集 `clip \ (⋃ spotlights)` 的不重叠水平条带矩形列表（R3/ADR-3），
+/// 保证多个聚光灯区域内部均保持原始亮度、互不压暗，且外部区域仅压暗一次。
+fn spotlight_dim_rects(clip: Rect, spotlights: &[Rect]) -> Vec<Rect> {
+    if !clip.is_positive() {
+        return Vec::new();
+    }
+    let clamped: Vec<Rect> = spotlights
+        .iter()
+        .map(|r| r.intersect(clip))
+        .filter(|r| r.is_positive())
+        .collect();
+    if clamped.is_empty() {
+        return vec![clip];
+    }
+    let mut xs = Vec::with_capacity(clamped.len() * 2 + 2);
+    let mut ys = Vec::with_capacity(clamped.len() * 2 + 2);
+    xs.push(clip.left());
+    xs.push(clip.right());
+    ys.push(clip.top());
+    ys.push(clip.bottom());
+    for r in &clamped {
+        xs.push(r.left());
+        xs.push(r.right());
+        ys.push(r.top());
+        ys.push(r.bottom());
+    }
+    xs.sort_by(|a, b| a.total_cmp(b));
+    ys.sort_by(|a, b| a.total_cmp(b));
+    xs.dedup_by(|a, b| (*a - *b).abs() < 0.25);
+    ys.dedup_by(|a, b| (*a - *b).abs() < 0.25);
+
+    let mut out = Vec::new();
+    for y_pair in ys.windows(2) {
+        let (y0, y1) = (y_pair[0], y_pair[1]);
+        if y1 - y0 < 0.25 {
+            continue;
+        }
+        let cy = (y0 + y1) * 0.5;
+        let mut run_start: Option<f32> = None;
+        let mut run_end: f32 = 0.0;
+        for x_pair in xs.windows(2) {
+            let (x0, x1) = (x_pair[0], x_pair[1]);
+            if x1 - x0 < 0.25 {
+                continue;
+            }
+            let cx = (x0 + x1) * 0.5;
+            let covered = clamped
+                .iter()
+                .any(|r| cx >= r.left() && cx <= r.right() && cy >= r.top() && cy <= r.bottom());
+            if !covered {
+                if run_start.is_none() {
+                    run_start = Some(x0);
+                }
+                run_end = x1;
+            } else if let Some(start) = run_start.take() {
+                out.push(Rect::from_min_max(Pos2::new(start, y0), Pos2::new(run_end, y1)));
+            }
+        }
+        if let Some(start) = run_start {
+            out.push(Rect::from_min_max(Pos2::new(start, y0), Pos2::new(run_end, y1)));
+        }
+    }
+    out
+}
+
+fn paint_spotlights_union(painter: &Painter, spotlights: &[Rect], max_dim: f64) {
+    if spotlights.is_empty() || max_dim <= 0.0 {
+        return;
+    }
+    let clip = painter.clip_rect();
+    let dim_alpha = (max_dim.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let dim = Color32::from_rgba_unmultiplied(2, 6, 23, dim_alpha);
+    for rect in spotlight_dim_rects(clip, spotlights) {
+        painter.rect_filled(rect, 0.0, dim);
+    }
+    let border = Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 130));
+    for &focus in spotlights {
+        painter.rect_stroke(focus, 0.0, border, StrokeKind::Inside);
+    }
+}
+
 /// 分层绘制图元列表：`baked = (baked_prefix, skip_draft_pixel_fill)` 指定
 /// `ops[..baked_prefix]` 已按原始 Z-order 由 `annotate::raster` 烘焙进底图纹理，
 /// 此处仅绘制其后的非像素图元；当 `skip_draft_pixel_fill` 为真时像素类草稿仅绘制轻量边框参考线，
@@ -101,19 +182,69 @@ pub fn paint_annotations_with_options(
 ) {
     let (baked_prefix, skip_draft_pixel_fill) = baked;
     let start = baked_prefix.min(ops.len());
+
+    // R3/ADR-3: 汇总未烘焙的全部聚光灯（含当前草稿），按并集一次性压暗外部区域。
+    let mut spotlight_rects: Vec<Rect> = Vec::new();
+    let mut max_spotlight_dim = 0.0f64;
+    let mut has_committed_spotlight = false;
     for op in &ops[start..] {
+        if let Annotation::Spotlight {
+            x,
+            y,
+            width,
+            height,
+            dim,
+        } = op
+        {
+            if op.is_exportable() {
+                spotlight_rects.push(view.rect(*x, *y, *width, *height));
+                max_spotlight_dim = max_spotlight_dim.max(*dim);
+                has_committed_spotlight = true;
+            }
+        }
+    }
+    if !skip_draft_pixel_fill {
+        if let Some(Annotation::Spotlight {
+            x,
+            y,
+            width,
+            height,
+            dim,
+        }) = draft
+        {
+            let factor = if has_committed_spotlight { 1.0 } else { 0.6 };
+            spotlight_rects.push(view.rect(*x, *y, *width, *height));
+            max_spotlight_dim = max_spotlight_dim.max(*dim * factor);
+        }
+    }
+    let mut spotlights_painted = false;
+
+    for op in &ops[start..] {
+        if matches!(op, Annotation::Spotlight { .. }) {
+            if !spotlights_painted && !spotlight_rects.is_empty() {
+                paint_spotlights_union(painter, &spotlight_rects, max_spotlight_dim);
+                spotlights_painted = true;
+            }
+            continue;
+        }
         paint_annotation_ex(painter, view, op, scale, frame_scale, false, false);
     }
     if let Some(draft) = draft {
-        paint_annotation_ex(
-            painter,
-            view,
-            draft,
-            scale,
-            frame_scale,
-            true,
-            skip_draft_pixel_fill,
-        );
+        if matches!(draft, Annotation::Spotlight { .. }) {
+            if !skip_draft_pixel_fill && !spotlights_painted && !spotlight_rects.is_empty() {
+                paint_spotlights_union(painter, &spotlight_rects, max_spotlight_dim);
+            }
+        } else {
+            paint_annotation_ex(
+                painter,
+                view,
+                draft,
+                scale,
+                frame_scale,
+                true,
+                skip_draft_pixel_fill,
+            );
+        }
     }
     if let Some((index, color)) = selection {
         if let Some(op) = ops.get(index) {
@@ -813,18 +944,20 @@ fn paint_annotation_ex(
             size,
             color: hex,
             background,
-            ..
+            stroke,
+            shadow,
         } => {
             let base_color = color(hex);
             let tint = faint(base_color, alpha);
             let px_size = (*size as f32 * scale).clamp(8.0, 128.0);
             let font = FontId::proportional(px_size);
             let start = view.to_screen(*x, *y);
-            let mut galleys = Vec::new();
+            let lines: Vec<&str> = text.split('\n').collect();
+            let mut galleys = Vec::with_capacity(lines.len());
             let mut max_w = 0.0f32;
             let mut total_h = 0.0f32;
-            for line in text.split('\n') {
-                let galley = painter.layout_no_wrap(line.to_owned(), font.clone(), tint);
+            for line in &lines {
+                let galley = painter.layout_no_wrap((*line).to_owned(), font.clone(), tint);
                 max_w = max_w.max(galley.size().x);
                 total_h += galley.size().y;
                 galleys.push(galley);
@@ -846,6 +979,50 @@ fn paint_annotation_ex(
                     Vec2::new(max_w.max(px_size * 0.5) + pad_x * 2.0, total_h + pad_y * 2.0),
                 );
                 painter.rect_filled(bg_rect, radius, bg_color);
+            }
+            if *shadow && !text.trim().is_empty() {
+                let dx = (px_size * 0.06).clamp(1.2, 4.0);
+                let dy = (px_size * 0.08).clamp(1.5, 5.0);
+                let sh_alpha =
+                    ((f32::from(tint.a()) / 255.0) * 150.0).round().clamp(1.0, 255.0) as u8;
+                let sh_col = Color32::from_rgba_unmultiplied(0, 0, 0, sh_alpha);
+                let mut pos = start + Vec2::new(dx, dy);
+                for line in &lines {
+                    let g = painter.layout_no_wrap((*line).to_owned(), font.clone(), sh_col);
+                    let h = g.size().y;
+                    painter.galley(pos, g, sh_col);
+                    pos.y += h;
+                }
+            }
+            if *stroke && !text.trim().is_empty() {
+                let r = (px_size * 0.075).clamp(1.0, 3.5);
+                let sc = crate::annotate::text_stroke_color([
+                    base_color.r(),
+                    base_color.g(),
+                    base_color.b(),
+                    tint.a(),
+                ]);
+                let stroke_col = Color32::from_rgba_unmultiplied(sc[0], sc[1], sc[2], sc[3]);
+                let diag = r * std::f32::consts::FRAC_1_SQRT_2;
+                let offsets = [
+                    Vec2::new(r, 0.0),
+                    Vec2::new(-r, 0.0),
+                    Vec2::new(0.0, r),
+                    Vec2::new(0.0, -r),
+                    Vec2::new(diag, diag),
+                    Vec2::new(-diag, diag),
+                    Vec2::new(diag, -diag),
+                    Vec2::new(-diag, -diag),
+                ];
+                let mut pos = start;
+                for line in &lines {
+                    let g = painter.layout_no_wrap((*line).to_owned(), font.clone(), stroke_col);
+                    let h = g.size().y;
+                    for off in offsets {
+                        painter.galley(pos + off, g.clone(), stroke_col);
+                    }
+                    pos.y += h;
+                }
             }
             let mut position = start;
             for galley in galleys {
@@ -1197,18 +1374,23 @@ fn custom_color_trigger(
         )
     });
     let painter = ui.painter();
-    let fill = if is_custom {
-        color(current_hex)
+    if is_custom {
+        let fill = color(current_hex);
+        let swatch = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+        crate::ui::color_picker::paint_color_swatch(
+            painter,
+            swatch,
+            fill,
+            CornerRadius::same(7),
+            Stroke::new(1.0, palette.line_strong),
+        );
     } else {
-        palette.panel
-    };
-    painter.circle_filled(rect.center(), 7.5, fill);
-    painter.circle_stroke(
-        rect.center(),
-        7.5,
-        Stroke::new(1.0, palette.line_strong),
-    );
-    if !is_custom {
+        painter.circle_filled(rect.center(), 7.5, palette.panel);
+        painter.circle_stroke(
+            rect.center(),
+            7.5,
+            Stroke::new(1.0, palette.line_strong),
+        );
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -1232,146 +1414,6 @@ fn custom_color_trigger(
         .on_hover_text(label)
 }
 
-#[derive(Debug, Default)]
-struct CustomColorUpdate {
-    color: Option<String>,
-    dragging: bool,
-    committed: bool,
-}
-
-fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
-    let rf = f32::from(r) / 255.0;
-    let gf = f32::from(g) / 255.0;
-    let bf = f32::from(b) / 255.0;
-    let max = rf.max(gf).max(bf);
-    let min = rf.min(gf).min(bf);
-    let delta = max - min;
-    let h = if delta <= f32::EPSILON {
-        0.0
-    } else if (max - rf).abs() <= f32::EPSILON {
-        (((gf - bf) / delta).rem_euclid(6.0)) / 6.0
-    } else if (max - gf).abs() <= f32::EPSILON {
-        ((bf - rf) / delta + 2.0) / 6.0
-    } else {
-        ((rf - gf) / delta + 4.0) / 6.0
-    };
-    let s = if max <= f32::EPSILON { 0.0 } else { delta / max };
-    (h.clamp(0.0, 1.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
-}
-
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
-    let h = h.rem_euclid(1.0) * 6.0;
-    let s = s.clamp(0.0, 1.0);
-    let v = v.clamp(0.0, 1.0);
-    let c = v * s;
-    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
-    let m = v - c;
-    let (rf, gf, bf) = match h.floor() as i32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    [
-        ((rf + m) * 255.0).round().clamp(0.0, 255.0) as u8,
-        ((gf + m) * 255.0).round().clamp(0.0, 255.0) as u8,
-        ((bf + m) * 255.0).round().clamp(0.0, 255.0) as u8,
-    ]
-}
-
-fn paint_sv_square(ui: &mut Ui, hue: f32, sat: &mut f32, val: &mut f32) -> Response {
-    let palette = Palette::from_ui(ui);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(190.0, 108.0), Sense::click_and_drag());
-    let mut mesh = egui::Mesh::default();
-    const STEPS: usize = 8;
-    for iy in 0..=STEPS {
-        let vy = 1.0 - iy as f32 / STEPS as f32;
-        let y = egui::lerp(rect.top()..=rect.bottom(), iy as f32 / STEPS as f32);
-        for ix in 0..=STEPS {
-            let sx = ix as f32 / STEPS as f32;
-            let x = egui::lerp(rect.left()..=rect.right(), sx);
-            let [r, g, b] = hsv_to_rgb(hue, sx, vy);
-            mesh.colored_vertex(Pos2::new(x, y), Color32::from_rgb(r, g, b));
-        }
-    }
-    let stride = STEPS + 1;
-    for iy in 0..STEPS {
-        for ix in 0..STEPS {
-            let i00 = (iy * stride + ix) as u32;
-            let i10 = i00 + 1;
-            let i01 = i00 + stride as u32;
-            let i11 = i01 + 1;
-            mesh.add_triangle(i00, i10, i11);
-            mesh.add_triangle(i00, i11, i01);
-        }
-    }
-    ui.painter().add(mesh);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, palette.line_strong),
-        StrokeKind::Inside,
-    );
-    if response.clicked() || response.dragged() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            *sat = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-            *val = (1.0 - (pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
-        }
-    }
-    let handle = Pos2::new(
-        rect.left() + *sat * rect.width(),
-        rect.top() + (1.0 - *val) * rect.height(),
-    );
-    ui.painter().circle_stroke(handle, 5.5, Stroke::new(2.0, Color32::WHITE));
-    ui.painter()
-        .circle_stroke(handle, 6.8, Stroke::new(1.0, Color32::from_black_alpha(150)));
-    response.on_hover_cursor(egui::CursorIcon::Crosshair)
-}
-
-fn paint_hue_bar(ui: &mut Ui, hue: &mut f32) -> Response {
-    let palette = Palette::from_ui(ui);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(190.0, 14.0), Sense::click_and_drag());
-    let mut mesh = egui::Mesh::default();
-    const STOPS: usize = 6;
-    for i in 0..=STOPS {
-        let t = i as f32 / STOPS as f32;
-        let x = egui::lerp(rect.left()..=rect.right(), t);
-        let [r, g, b] = hsv_to_rgb(t, 1.0, 1.0);
-        let c = Color32::from_rgb(r, g, b);
-        mesh.colored_vertex(Pos2::new(x, rect.top()), c);
-        mesh.colored_vertex(Pos2::new(x, rect.bottom()), c);
-    }
-    for i in 0..STOPS {
-        let base = (i * 2) as u32;
-        mesh.add_triangle(base, base + 2, base + 3);
-        mesh.add_triangle(base, base + 3, base + 1);
-    }
-    ui.painter().add(mesh);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, palette.line_strong),
-        StrokeKind::Inside,
-    );
-    if response.clicked() || response.dragged() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            *hue = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        }
-    }
-    let hx = rect.left() + *hue * rect.width();
-    let thumb = Rect::from_center_size(Pos2::new(hx, rect.center().y), Vec2::new(8.0, 16.0));
-    ui.painter().rect(
-        thumb,
-        CornerRadius::same(3),
-        Color32::WHITE,
-        Stroke::new(1.0, Color32::from_black_alpha(150)),
-        StrokeKind::Inside,
-    );
-    response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-}
-
 fn custom_color_popover(
     ui: &mut Ui,
     anchor: Rect,
@@ -1379,129 +1421,21 @@ fn custom_color_popover(
     draft_hex: &mut String,
     open: &mut bool,
     was_dragging: bool,
-) -> CustomColorUpdate {
-    if !*open {
-        return CustomColorUpdate {
-            color: None,
-            dragging: false,
-            committed: was_dragging,
-        };
-    }
-    let mut update = CustomColorUpdate::default();
-    let palette = Palette::from_ui(ui);
-    let srgb = match crate::annotate::parse_hex_color(current_hex) {
-        Some([r, g, b, _]) => [r, g, b],
-        None => [0xe1, 0x1d, 0x48],
-    };
-    let (derived_h, mut sat, mut val) = rgb_to_hsv(srgb[0], srgb[1], srgb[2]);
-    let hue_id = egui::Id::unique("preview-custom-color-hue");
-    let mut hue = if sat <= 0.001 || val <= 0.001 {
-        ui.ctx()
-            .data(|data| data.get_temp::<f32>(hue_id))
-            .unwrap_or(derived_h)
-    } else {
-        derived_h
-    };
-    egui::Area::new(egui::Id::unique("preview-custom-color-popover"))
-        .pivot(Align2::CENTER_BOTTOM)
-        .fixed_pos(Pos2::new(anchor.center().x, anchor.top() - 10.0))
-        .constrain_to(ui.ctx().content_rect().shrink(8.0))
-        .order(egui::Order::Foreground)
-        .show(ui.ctx(), |ui| {
-            design::floating_island(ui)
-                .corner_radius(CornerRadius::same(11))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_width(194.0);
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(crate::i18n::t("preview.style.custom_color"))
-                                .strong()
-                                .size(12.5)
-                                .color(palette.ink),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if design::icon_button(ui, "close", &crate::i18n::t("preview.close"))
-                                .clicked()
-                            {
-                                *open = false;
-                                update.committed = true;
-                            }
-                        });
-                    });
-                    let prev = (hue, sat, val);
-                    let sv_resp = paint_sv_square(ui, hue, &mut sat, &mut val);
-                    let hue_resp = paint_hue_bar(ui, &mut hue);
-                    ui.ctx().data_mut(|data| data.insert_temp(hue_id, hue));
-                    let pointer_down = ui.input(|input| input.pointer.primary_down());
-                    let picker_dragging = sv_resp.dragged() || hue_resp.dragged();
-                    let picker_stopped = sv_resp.drag_stopped() || hue_resp.drag_stopped();
-                    let picker_interacted =
-                        sv_resp.clicked() || hue_resp.clicked() || picker_dragging;
-                    if picker_interacted
-                        && ((hue - prev.0).abs() > 1e-4
-                            || (sat - prev.1).abs() > 1e-4
-                            || (val - prev.2).abs() > 1e-4)
-                    {
-                        let [r, g, b] = hsv_to_rgb(hue, sat, val);
-                        let hex = format!("#{r:02x}{g:02x}{b:02x}");
-                        *draft_hex = hex.clone();
-                        update.color = Some(hex);
-                    }
-                    if picker_dragging || (was_dragging && pointer_down) {
-                        update.dragging = true;
-                    } else if picker_stopped
-                        || (was_dragging && !pointer_down)
-                        || sv_resp.clicked()
-                        || hue_resp.clicked()
-                    {
-                        update.committed = true;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (swatch_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                        let live_color = color(draft_hex.trim());
-                        ui.painter().circle_filled(swatch_rect.center(), 8.0, live_color);
-                        ui.painter().circle_stroke(
-                            swatch_rect.center(),
-                            8.0,
-                            Stroke::new(1.0, palette.line_strong),
-                        );
-                        let input = ui.add(
-                            egui::TextEdit::singleline(draft_hex)
-                                .desired_width(88.0)
-                                .hint_text("#rrggbb")
-                                .font(egui::TextStyle::Monospace),
-                        );
-                        if input.changed() {
-                            if let Some([r, g, b, _]) =
-                                crate::annotate::parse_hex_color(draft_hex.trim())
-                            {
-                                update.color = Some(format!("#{r:02x}{g:02x}{b:02x}"));
-                                update.dragging = false;
-                                update.committed = true;
-                            }
-                        }
-                        if ui.button(crate::i18n::t("preview.crop.confirm")).clicked() {
-                            if let Some([r, g, b, _]) =
-                                crate::annotate::parse_hex_color(draft_hex.trim())
-                            {
-                                update.color = Some(format!("#{r:02x}{g:02x}{b:02x}"));
-                            }
-                            update.dragging = false;
-                            update.committed = true;
-                            *open = false;
-                        }
-                    });
-                });
-        });
-    if !*open {
-        update.dragging = false;
-        update.committed = true;
-    }
-    update
+) -> crate::ui::color_picker::ColorPickerUpdate {
+    let title = crate::i18n::t("preview.style.custom_color");
+    crate::ui::color_picker::color_picker_popover(
+        ui,
+        egui::Id::unique("preview-custom-color"),
+        anchor,
+        Align2::CENTER_BOTTOM,
+        Pos2::new(anchor.center().x, anchor.top() - 10.0),
+        &title,
+        current_hex,
+        draft_hex,
+        true,
+        open,
+        was_dragging,
+    )
 }
 
 fn capsule_divider(ui: &mut Ui) {
@@ -1648,13 +1582,175 @@ pub fn annotation_toolbar_ui(
 }
 
 /// 按需浮现的上下文样式胶囊内容：
-/// - 选中画布已有图元时，就地修改该图元的颜色/线宽/字号/参数并推入单步撤销；
+/// - 多选画布已有图元时，统一展示选中数量与共有样式（颜色/透明色、线宽、字号、圆角等）的批量编辑（单步撤销）；
+/// - 单选画布已有图元时，就地修改该图元的颜色/线宽/字号/圆角/描边投影/画笔参数并推入单步撤销；
 /// - 未选中图元时，修改当前标注工具的模式与默认样式。
 pub fn style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
+    if editor.selected_indices().len() > 1 {
+        return multi_selected_style_panel_ui(ui, editor);
+    }
     if let Some(selected) = editor.selected_annotation().cloned() {
         return selected_style_panel_ui(ui, editor, &selected);
     }
     tool_style_panel_ui(ui, editor)
+}
+
+fn multi_selected_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
+    let mut changed = false;
+    let palette = Palette::from_ui(ui);
+    let selected: Vec<Annotation> = editor
+        .selected_annotations()
+        .into_iter()
+        .cloned()
+        .collect();
+    let count = selected.len();
+    let first_color = selected
+        .iter()
+        .find_map(annotation_color)
+        .map(str::to_owned);
+    let has_width = selected
+        .iter()
+        .any(|op| annotation_stroke_width(op).is_some());
+    let first_width = selected
+        .iter()
+        .find_map(annotation_stroke_width)
+        .flatten()
+        .unwrap_or(3.0);
+    let first_text_size = selected.iter().find_map(annotation_text_size);
+    let first_corner = selected.iter().find_map(|op| match op {
+        Annotation::Rect { corner_radius, .. } => Some(*corner_radius),
+        _ => None,
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        ui.label(
+            RichText::new(crate::i18n::tp(
+                "preview.selection.count",
+                &[("count", &count.to_string())],
+            ))
+            .strong()
+            .size(12.0)
+            .color(palette.accent),
+        );
+
+        if let Some(current_color) = first_color.as_deref() {
+            capsule_divider(ui);
+            let color_prefix = crate::i18n::t("preview.style.color");
+            for preset in registry::STYLE_COLORS {
+                let active = current_color.eq_ignore_ascii_case(preset);
+                if color_swatch(ui, preset, active, &color_prefix).clicked()
+                    && editor.set_selected_color(preset)
+                {
+                    editor.custom_color_open = false;
+                    editor.custom_color_dragging = false;
+                    changed = true;
+                }
+            }
+            let trigger = custom_color_trigger(ui, current_color, editor.custom_color_open);
+            if trigger.clicked() {
+                editor.custom_color_open = !editor.custom_color_open;
+                if !editor.custom_color_open {
+                    editor.custom_color_dragging = false;
+                    editor.commit_style_draft();
+                }
+                editor.custom_color_input = current_color.to_owned();
+                editor.mark_dirty();
+            }
+            let was_open = editor.custom_color_open;
+            let update = custom_color_popover(
+                ui,
+                trigger.rect,
+                current_color,
+                &mut editor.custom_color_input,
+                &mut editor.custom_color_open,
+                editor.custom_color_dragging,
+            );
+            editor.custom_color_dragging = update.dragging;
+            if let Some(hex) = update.color {
+                if editor.edit_selected_color_live(&hex, !update.dragging) {
+                    changed = true;
+                }
+            }
+            if (update.committed || (was_open && !editor.custom_color_open))
+                && editor.commit_style_draft()
+            {
+                changed = true;
+            }
+        }
+
+        if has_width {
+            capsule_divider(ui);
+            for width in registry::STYLE_WIDTHS {
+                let active = (first_width - width).abs() < f64::EPSILON;
+                let label = width_label(width);
+                if design::line_weight(ui, &label, active, width as f32).clicked()
+                    && editor.set_selected_stroke_width(width)
+                {
+                    changed = true;
+                }
+            }
+        }
+
+        if let Some(current_size) = first_text_size {
+            capsule_divider(ui);
+            let scale = editor.text_scale_factor().max(1.0);
+            let mut logical = (current_size / scale).round().clamp(10.0, 96.0);
+            let resp = ui.add(
+                egui::DragValue::new(&mut logical)
+                    .range(10.0..=96.0)
+                    .speed(0.5)
+                    .suffix("px"),
+            );
+            let resolved = (logical * scale).round().clamp(10.0, 256.0);
+            if editor.edit_selected_slider(
+                resp.changed(),
+                resp.dragged(),
+                resp.drag_stopped(),
+                |op| match op {
+                    Annotation::Text { size, .. }
+                    | Annotation::Number { size, .. }
+                    | Annotation::Bubble { size, .. }
+                        if (*size - resolved).abs() >= f64::EPSILON =>
+                    {
+                        *size = resolved;
+                        true
+                    }
+                    _ => false,
+                },
+            ) {
+                changed = true;
+            }
+        }
+
+        if let Some(radius) = first_corner {
+            capsule_divider(ui);
+            let mut value = radius;
+            let resp = ui.add(
+                egui::Slider::new(&mut value, 0.0..=64.0)
+                    .step_by(1.0)
+                    .text(crate::i18n::t("preview.style.corner_radius")),
+            );
+            if editor.edit_selected_slider(
+                resp.changed(),
+                resp.dragged(),
+                resp.drag_stopped(),
+                |op| {
+                    if let Annotation::Rect { corner_radius, .. } = op {
+                        let next = value.clamp(0.0, crate::annotate::MAX_RECT_CORNER_RADIUS);
+                        if (*corner_radius - next).abs() >= f64::EPSILON {
+                            *corner_radius = next;
+                            return true;
+                        }
+                    }
+                    false
+                },
+            ) {
+                changed = true;
+            }
+        }
+    });
+    changed
 }
 
 fn selected_style_panel_ui(
@@ -1827,12 +1923,44 @@ fn selected_style_panel_ui(
             has_prev = true;
         }
 
-        // 字号就地修改
+        // R3: 矩形圆角半径就地调节
+        if let Annotation::Rect { corner_radius, .. } = selected {
+            if has_prev {
+                capsule_divider(ui);
+            }
+            let mut value = *corner_radius;
+            let response = ui.add(
+                egui::Slider::new(&mut value, 0.0..=64.0)
+                    .step_by(1.0)
+                    .text(crate::i18n::t("preview.style.corner_radius")),
+            );
+            if editor.edit_selected_slider(
+                response.changed(),
+                response.dragged(),
+                response.drag_stopped(),
+                |op| {
+                    if let Annotation::Rect { corner_radius, .. } = op {
+                        let next = value.clamp(0.0, crate::annotate::MAX_RECT_CORNER_RADIUS);
+                        if (*corner_radius - next).abs() >= f64::EPSILON {
+                            *corner_radius = next;
+                            return true;
+                        }
+                    }
+                    false
+                },
+            ) {
+                changed = true;
+            }
+            has_prev = true;
+        }
+
+        // 字号就地修改（快捷三档 + 连续调节，R3）
         if let Some(current_size) = annotation_text_size(selected) {
             if has_prev {
                 capsule_divider(ui);
             }
-            let logical_current = current_size / editor.text_scale_factor().max(1.0);
+            let scale = editor.text_scale_factor().max(1.0);
+            let logical_current = current_size / scale;
             for size in registry::STYLE_TEXT_SIZES {
                 let active = (logical_current - size).abs() < 1.5;
                 if design::choice(ui, &text_size_label(size), active, None).clicked()
@@ -1841,11 +1969,43 @@ fn selected_style_panel_ui(
                     changed = true;
                 }
             }
+            let mut continuous = logical_current.round().clamp(10.0, 96.0);
+            let drag = ui.add(
+                egui::DragValue::new(&mut continuous)
+                    .range(10.0..=96.0)
+                    .speed(0.5)
+                    .suffix("px"),
+            );
+            let resolved = (continuous * scale).round().clamp(10.0, 256.0);
+            if editor.edit_selected_slider(
+                drag.changed(),
+                drag.dragged(),
+                drag.drag_stopped(),
+                |op| match op {
+                    Annotation::Text { size, .. }
+                    | Annotation::Number { size, .. }
+                    | Annotation::Bubble { size, .. }
+                        if (*size - resolved).abs() >= f64::EPSILON =>
+                    {
+                        *size = resolved;
+                        true
+                    }
+                    _ => false,
+                },
+            ) {
+                changed = true;
+            }
             has_prev = true;
         }
 
-        // 文字背景底板开关
-        if let Annotation::Text { background, .. } = selected {
+        // 文字背景底板、描边与投影开关（R3）
+        if let Annotation::Text {
+            background,
+            stroke,
+            shadow,
+            ..
+        } = selected
+        {
             if has_prev {
                 capsule_divider(ui);
             }
@@ -1857,6 +2017,28 @@ fn selected_style_panel_ui(
             )
             .clicked()
                 && editor.set_selected_text_background(!*background)
+            {
+                changed = true;
+            }
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.text_stroke"),
+                *stroke,
+                None,
+            )
+            .clicked()
+                && editor.set_selected_text_stroke(!*stroke)
+            {
+                changed = true;
+            }
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.text_shadow"),
+                *shadow,
+                None,
+            )
+            .clicked()
+                && editor.set_selected_text_shadow(!*shadow)
             {
                 changed = true;
             }
@@ -1955,6 +2137,63 @@ fn selected_style_panel_ui(
                 }
                 has_prev = true;
             }
+            Annotation::MosaicBrush { block, radius, .. } => {
+                if has_prev {
+                    capsule_divider(ui);
+                }
+                let mut b_val = *block;
+                let b_resp = ui.add(
+                    egui::Slider::new(&mut b_val, 4..=36)
+                        .text(crate::i18n::t("preview.tool.mosaic")),
+                );
+                if editor.edit_selected_slider(
+                    b_resp.changed(),
+                    b_resp.dragged(),
+                    b_resp.drag_stopped(),
+                    |op| {
+                        if let Annotation::MosaicBrush { block, .. } = op {
+                            let next = b_val.clamp(2, 48);
+                            if *block != next {
+                                *block = next;
+                                return true;
+                            }
+                        }
+                        false
+                    },
+                ) {
+                    changed = true;
+                }
+                let mut r_val = *radius;
+                let r_resp = ui.add(
+                    egui::Slider::new(
+                        &mut r_val,
+                        crate::annotate::MIN_BRUSH_RADIUS..=crate::annotate::MAX_BRUSH_RADIUS,
+                    )
+                    .step_by(1.0)
+                    .text(crate::i18n::t("preview.style.brush_radius")),
+                );
+                if editor.edit_selected_slider(
+                    r_resp.changed(),
+                    r_resp.dragged(),
+                    r_resp.drag_stopped(),
+                    |op| {
+                        if let Annotation::MosaicBrush { radius, .. } = op {
+                            let next = r_val.clamp(
+                                crate::annotate::MIN_BRUSH_RADIUS,
+                                crate::annotate::MAX_BRUSH_RADIUS,
+                            );
+                            if (*radius - next).abs() >= f64::EPSILON {
+                                *radius = next;
+                                return true;
+                            }
+                        }
+                        false
+                    },
+                ) {
+                    changed = true;
+                }
+                has_prev = true;
+            }
             Annotation::Blur { sigma, .. } => {
                 if has_prev {
                     capsule_divider(ui);
@@ -1976,6 +2215,66 @@ fn selected_style_panel_ui(
                             );
                             if (*sigma - next).abs() >= f64::EPSILON {
                                 *sigma = next;
+                                return true;
+                            }
+                        }
+                        false
+                    },
+                ) {
+                    changed = true;
+                }
+                has_prev = true;
+            }
+            Annotation::BlurBrush { sigma, radius, .. } => {
+                if has_prev {
+                    capsule_divider(ui);
+                }
+                let mut s_val = *sigma;
+                let s_resp = ui.add(
+                    egui::Slider::new(&mut s_val, 3.0..=48.0)
+                        .text(crate::i18n::t("preview.tool.blur")),
+                );
+                if editor.edit_selected_slider(
+                    s_resp.changed(),
+                    s_resp.dragged(),
+                    s_resp.drag_stopped(),
+                    |op| {
+                        if let Annotation::BlurBrush { sigma, .. } = op {
+                            let next = s_val.clamp(
+                                crate::annotate::MIN_BLUR_SIGMA,
+                                crate::annotate::MAX_BLUR_SIGMA,
+                            );
+                            if (*sigma - next).abs() >= f64::EPSILON {
+                                *sigma = next;
+                                return true;
+                            }
+                        }
+                        false
+                    },
+                ) {
+                    changed = true;
+                }
+                let mut r_val = *radius;
+                let r_resp = ui.add(
+                    egui::Slider::new(
+                        &mut r_val,
+                        crate::annotate::MIN_BRUSH_RADIUS..=crate::annotate::MAX_BRUSH_RADIUS,
+                    )
+                    .step_by(1.0)
+                    .text(crate::i18n::t("preview.style.brush_radius")),
+                );
+                if editor.edit_selected_slider(
+                    r_resp.changed(),
+                    r_resp.dragged(),
+                    r_resp.drag_stopped(),
+                    |op| {
+                        if let Annotation::BlurBrush { radius, .. } = op {
+                            let next = r_val.clamp(
+                                crate::annotate::MIN_BRUSH_RADIUS,
+                                crate::annotate::MAX_BRUSH_RADIUS,
+                            );
+                            if (*radius - next).abs() >= f64::EPSILON {
+                                *radius = next;
                                 return true;
                             }
                         }
@@ -2216,6 +2515,27 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
             has_prev = true;
         }
 
+        if tool == ToolId::Rect {
+            if has_prev {
+                capsule_divider(ui);
+            }
+            let mut radius = editor.rect_corner_radius;
+            if ui
+                .add(
+                    egui::Slider::new(&mut radius, 0.0..=64.0)
+                        .step_by(1.0)
+                        .text(crate::i18n::t("preview.style.corner_radius")),
+                )
+                .changed()
+            {
+                editor.rect_corner_radius =
+                    radius.clamp(0.0, crate::annotate::MAX_RECT_CORNER_RADIUS);
+                editor.mark_dirty();
+                changed = true;
+            }
+            has_prev = true;
+        }
+
         if tool_uses_text_size(tool) {
             if has_prev {
                 capsule_divider(ui);
@@ -2227,6 +2547,20 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                     editor.mark_dirty();
                     changed = true;
                 }
+            }
+            let mut continuous = editor.style.text_size_value().round().clamp(10.0, 96.0);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut continuous)
+                        .range(10.0..=96.0)
+                        .speed(0.5)
+                        .suffix("px"),
+                )
+                .changed()
+            {
+                editor.style.text_size = Some(continuous);
+                editor.mark_dirty();
+                changed = true;
             }
             has_prev = true;
         }
@@ -2247,6 +2581,30 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                 editor.mark_dirty();
                 changed = true;
             }
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.text_stroke"),
+                editor.text_stroke,
+                None,
+            )
+            .clicked()
+            {
+                editor.text_stroke = !editor.text_stroke;
+                editor.mark_dirty();
+                changed = true;
+            }
+            if design::choice(
+                ui,
+                &crate::i18n::t("preview.style.text_shadow"),
+                editor.text_shadow,
+                None,
+            )
+            .clicked()
+            {
+                editor.text_shadow = !editor.text_shadow;
+                editor.mark_dirty();
+                changed = true;
+            }
             has_prev = true;
         }
 
@@ -2255,7 +2613,7 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                 if has_prev {
                     capsule_divider(ui);
                 }
-                if editor.mode == ToolMode::Blur {
+                if matches!(editor.mode, ToolMode::Blur | ToolMode::BlurBrush) {
                     let mut sigma = editor.blur_sigma;
                     if ui
                         .add(
@@ -2278,6 +2636,28 @@ fn tool_style_panel_ui(ui: &mut Ui, editor: &mut AnnotationEditor) -> bool {
                         .changed()
                     {
                         editor.block = block;
+                        editor.mark_dirty();
+                        changed = true;
+                    }
+                }
+                if matches!(editor.mode, ToolMode::MosaicBrush | ToolMode::BlurBrush) {
+                    let mut radius = editor.brush_radius;
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut radius,
+                                crate::annotate::MIN_BRUSH_RADIUS
+                                    ..=crate::annotate::MAX_BRUSH_RADIUS,
+                            )
+                            .step_by(1.0)
+                            .text(crate::i18n::t("preview.style.brush_radius")),
+                        )
+                        .changed()
+                    {
+                        editor.brush_radius = radius.clamp(
+                            crate::annotate::MIN_BRUSH_RADIUS,
+                            crate::annotate::MAX_BRUSH_RADIUS,
+                        );
                         editor.mark_dirty();
                         changed = true;
                     }
@@ -2472,7 +2852,9 @@ fn mode_title(mode: ToolMode) -> String {
         ToolMode::Highlighter => "preview.tool.highlighter_title",
         ToolMode::Pen => "preview.tool.pen_title",
         ToolMode::Mosaic => "preview.tool.mosaic_title",
+        ToolMode::MosaicBrush => "preview.tool.mosaic_brush",
         ToolMode::Blur => "preview.tool.blur_title",
+        ToolMode::BlurBrush => "preview.tool.blur_brush",
     })
 }
 
@@ -2507,4 +2889,44 @@ pub fn note_label(ui: &mut Ui, text: &str, error: bool) -> Response {
     let palette = Palette::from_ui(ui);
     let color = if error { palette.danger } else { palette.muted };
     ui.add(egui::Label::new(RichText::new(text).color(color)).wrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spotlight_union_complement_never_overlaps_highlights_and_covers_exterior() {
+        let clip = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200.0, 100.0));
+        let s1 = Rect::from_min_max(Pos2::new(20.0, 20.0), Pos2::new(60.0, 60.0));
+        let s2 = Rect::from_min_max(Pos2::new(120.0, 30.0), Pos2::new(170.0, 80.0));
+        let dimmed = spotlight_dim_rects(clip, &[s1, s2]);
+        assert!(!dimmed.is_empty());
+        let mut dimmed_area = 0.0f32;
+        for r in &dimmed {
+            assert!(
+                !r.intersect(s1).is_positive(),
+                "dim rect {r:?} must not overlap spotlight 1 {s1:?}"
+            );
+            assert!(
+                !r.intersect(s2).is_positive(),
+                "dim rect {r:?} must not overlap spotlight 2 {s2:?}"
+            );
+            dimmed_area += r.area();
+        }
+        let expected_area = clip.area() - s1.area() - s2.area();
+        assert!(
+            (dimmed_area - expected_area).abs() < 1.0,
+            "dimmed_area={dimmed_area} expected={expected_area}"
+        );
+    }
+
+    #[test]
+    fn faint_preserves_alpha_via_multiplicative_blend() {
+        let half_blue = color("#2563eb80");
+        assert_eq!(half_blue.a(), 0x80);
+        assert_eq!(faint(half_blue, 255).a(), 0x80);
+        let preview_blue = faint(half_blue, 190);
+        assert!(preview_blue.a() < 0x80 && preview_blue.a() > 0);
+    }
 }

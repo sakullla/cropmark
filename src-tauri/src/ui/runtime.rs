@@ -40,7 +40,7 @@ use super::window::WindowKey;
 
 use crate::annotate::FrameTransform;
 use crate::capture::session::{
-    self, PreviewSnapshot, PreviewTransformOutcome, RotationDirection,
+    self, FlipDirection, PreviewSnapshot, PreviewTransformOutcome, RotationDirection,
 };
 use crate::platform::window_effects;
 
@@ -147,6 +147,8 @@ struct PinPlacement {
 enum PreviewTransformKind {
     RotateLeft,
     RotateRight,
+    FlipHorizontal,
+    FlipVertical,
     Crop {
         x: u32,
         y: u32,
@@ -233,6 +235,7 @@ enum PreviewJob {
         result: Result<(), String>,
     },
     PickBeautifyImage(Option<String>),
+    AddOverlay(Result<crate::capture::buffer::Frame, String>),
 }
 
 /// 附带预览会话代际的后台任务回执：防止旧任务（例如保存对话框打开期间切换了新截图）
@@ -4608,6 +4611,16 @@ impl NativeApp {
                 }
             }
         }
+        let always_on_top = self
+            .preview_view()
+            .is_none_or(|view| view.always_on_top);
+        if let Some(renderer) = self.renderers.get(&WindowKey::Preview) {
+            renderer.window().set_window_level(if always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+        }
         // 壳上的「取字 / 识别二维码」标记在预览打开后消费一次。
         let start_ocr = session::take_pending_preview_ocr(&host);
         let start_qr = session::take_pending_preview_qr(&host);
@@ -4631,12 +4644,13 @@ impl NativeApp {
         wake_event_loop(proxy);
     }
 
-    /// 预览命令后台化准备：校验忙碌态、提交进行中的文字草稿并取出会话代际、标注与导出快照。
+    /// 预览命令后台化准备：校验忙碌态、提交进行中的文字草稿并取出会话代际、标注、叠图与导出快照。
     fn begin_preview_export_job(
         &mut self,
     ) -> Option<(
         u64,
         Vec<crate::annotate::Annotation>,
+        Vec<super::preview::OverlayImage>,
         crate::settings::ExportSettings,
     )> {
         let view = self.preview_view()?;
@@ -4646,17 +4660,19 @@ impl NativeApp {
         view.editor.commit_text();
         let generation = view.generation();
         let annotations = view.editor.export_list();
+        let overlays = view.overlays();
         let export = view.export.clone();
         view.set_busy(true);
         self.request_redraw(WindowKey::Preview);
-        Some((generation, annotations, export))
+        Some((generation, annotations, overlays, export))
     }
 
     fn start_preview_copy(&mut self, close_after: bool) {
-        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, overlays, export)) = self.begin_preview_export_job()
+        else {
             return;
         };
-        let annotated = !annotations.is_empty();
+        let annotated = !annotations.is_empty() || !overlays.is_empty();
         let queue = self.preview_jobs.clone();
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
@@ -4666,6 +4682,7 @@ impl NativeApp {
                     generation,
                 )
                 .map_err(|error| error.user_message())
+                .map(|frame| super::preview::composite_overlays(&frame, &overlays))
                 .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
                 .and_then(|rendered| crate::export::compose_output(rendered, &export))
                 .and_then(|output| {
@@ -4691,7 +4708,8 @@ impl NativeApp {
     }
 
     fn start_preview_copy_file(&mut self) {
-        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, overlays, export)) = self.begin_preview_export_job()
+        else {
             return;
         };
         let mode = session::current_capture_mode(&crate::capture::CaptureHost);
@@ -4704,7 +4722,8 @@ impl NativeApp {
                     generation,
                 )
                 .map_err(|error| error.user_message())?;
-                let rendered = crate::export::annotated_frame(frame, &annotations)?;
+                let composited = super::preview::composite_overlays(&frame, &overlays);
+                let rendered = crate::export::annotated_frame(composited, &annotations)?;
                 let path = crate::export_temp::materialize_frame(&rendered, &export, mode, true)?;
                 crate::clipboard::copy_file(&path).map_err(|error| error.user_message())
             })
@@ -4718,7 +4737,8 @@ impl NativeApp {
     }
 
     fn start_preview_quick_save(&mut self) {
-        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, overlays, export)) = self.begin_preview_export_job()
+        else {
             return;
         };
         let frame = match session::current_preview_frame_for_generation(
@@ -4739,7 +4759,8 @@ impl NativeApp {
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
             let result = match crate::host::spawn_blocking(move || {
-                let rendered = crate::export::annotated_frame(frame, &annotations)?;
+                let composited = super::preview::composite_overlays(&frame, &overlays);
+                let rendered = crate::export::annotated_frame(composited, &annotations)?;
                 let outcome = crate::export::quick_save_frame(rendered, &export, mode, true)?;
                 session::mark_preview_file_written_for_generation(
                     &crate::capture::CaptureHost,
@@ -4757,7 +4778,8 @@ impl NativeApp {
     }
 
     fn start_preview_drag_out(&mut self, event_loop: &ActiveEventLoop) {
-        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, overlays, export)) = self.begin_preview_export_job()
+        else {
             return;
         };
         let mode = session::current_capture_mode(&crate::capture::CaptureHost);
@@ -4766,6 +4788,7 @@ impl NativeApp {
             generation,
         )
         .map_err(|error| error.user_message())
+        .map(|frame| super::preview::composite_overlays(&frame, &overlays))
         .and_then(|frame| crate::export::annotated_frame(frame, &annotations))
         .and_then(|rendered| crate::export_temp::materialize_frame(&rendered, &export, mode, true));
         if let Some(view) = self.preview_view() {
@@ -4807,7 +4830,8 @@ impl NativeApp {
     }
 
     fn start_preview_save(&mut self) {
-        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, overlays, export)) = self.begin_preview_export_job()
+        else {
             return;
         };
         // 在异步弹出文件对话框前立即锁定当前帧快照：
@@ -4850,10 +4874,11 @@ impl NativeApp {
                 let target = file.path().to_path_buf();
                 let quality = export.quality;
                 match crate::host::spawn_blocking(move || {
-                    let rendered = crate::export::annotated_frame(frame, &annotations)?;
-                    let output = crate::export::compose_output(rendered, &export)?;
+                    let composited = super::preview::composite_overlays(&frame, &overlays);
+                    let rendered = crate::export::annotated_frame(composited, &annotations)?;
+                    let output = crate::export::prepare_export_frame(rendered, &export, true)?;
                     let (path, format) = crate::export::resolve_target(target, fallback);
-                    write_preview_export(&path, &output, format, export.quality.value())?;
+                    crate::export::write_export(&path, &output, format, export.quality.value())?;
                     session::mark_preview_file_written_for_generation(
                         &crate::capture::CaptureHost,
                         generation,
@@ -4892,7 +4917,8 @@ impl NativeApp {
         let cursor = target.cursor;
         let work = target.work;
         let physical_scale = target.physical_scale;
-        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, overlays, export)) = self.begin_preview_export_job()
+        else {
             return;
         };
         let queue = self.preview_jobs.clone();
@@ -4904,6 +4930,7 @@ impl NativeApp {
                     generation,
                 )
                 .map_err(|error| error.user_message())
+                .map(|frame| super::preview::composite_overlays(&frame, &overlays))
                 .and_then(|frame| crate::export::compose_pin_frame(frame, &annotations, &export))
                 .and_then(|rendered| crate::pin::native_open_pin(rendered, None, cursor, work))
             })
@@ -4929,7 +4956,8 @@ impl NativeApp {
             self.preview_error(i18n::t("error.pin.not_editing"));
             return;
         };
-        let Some((generation, annotations, export)) = self.begin_preview_export_job() else {
+        let Some((generation, annotations, overlays, export)) = self.begin_preview_export_job()
+        else {
             return;
         };
         let queue = self.preview_jobs.clone();
@@ -4942,6 +4970,7 @@ impl NativeApp {
                     generation,
                 )
                 .map_err(|error| error.user_message())
+                .map(|frame| super::preview::composite_overlays(&frame, &overlays))
                 .and_then(|frame| crate::export::compose_pin_frame(frame, &annotations, &export))
                 .and_then(|rendered| {
                     crate::pin::native_replace_content(&label_for_job, rendered).map(|_| ())
@@ -4971,6 +5000,7 @@ impl NativeApp {
         }
         // 变换会重映射整份图元列表；先提交进行中的文字，避免草稿随结果丢失。
         view.editor.commit_text();
+        view.sync_editor_history();
         let generation = view.generation();
         let annotations = view.editor.annotations();
         view.set_busy(true);
@@ -4992,6 +5022,18 @@ impl NativeApp {
                 }),
                 "preview.note.rotated_right",
             ),
+            PreviewTransformKind::FlipHorizontal => (
+                TransformDirection::Apply(FrameTransform::FlipHorizontal {
+                    width: f64::from(size.0),
+                }),
+                "preview.note.flipped_h",
+            ),
+            PreviewTransformKind::FlipVertical => (
+                TransformDirection::Apply(FrameTransform::FlipVertical {
+                    height: f64::from(size.1),
+                }),
+                "preview.note.flipped_v",
+            ),
             PreviewTransformKind::Crop { x, y, .. } => (
                 TransformDirection::Apply(FrameTransform::Crop {
                     dx: -f64::from(x),
@@ -5011,6 +5053,12 @@ impl NativeApp {
                 }
                 PreviewTransformKind::RotateRight => {
                     session::rotate_preview(RotationDirection::Right, annotations).await
+                }
+                PreviewTransformKind::FlipHorizontal => {
+                    session::flip_preview(FlipDirection::Horizontal, annotations).await
+                }
+                PreviewTransformKind::FlipVertical => {
+                    session::flip_preview(FlipDirection::Vertical, annotations).await
                 }
                 PreviewTransformKind::Crop {
                     x,
@@ -5220,15 +5268,21 @@ impl NativeApp {
                     note_key,
                 } => match result {
                     Ok(outcome) => {
-                        if let Some(view) = self.preview_view() {
-                            view.apply_transform(outcome, direction, note_key);
-                        }
-                        if let Ok(frame) = session::current_preview_frame_for_generation(
+                        match session::current_preview_frame_for_generation(
                             &crate::capture::CaptureHost,
                             entry.generation,
                         ) {
-                            if let Some(view) = self.preview_view() {
-                                view.set_frame_pixels(frame);
+                            Ok(frame) => {
+                                if let Some(view) = self.preview_view() {
+                                    view.apply_transform_with_frame(
+                                        outcome, frame, direction, note_key,
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(view) = self.preview_view() {
+                                    view.apply_transform(outcome, direction, note_key);
+                                }
                             }
                         }
                     }
@@ -5416,6 +5470,18 @@ impl NativeApp {
                         }
                     }
                 }
+                PreviewJob::AddOverlay(result) => match result {
+                    Ok(frame) => {
+                        if let Some(view) = self.preview_view() {
+                            let _ = view.add_overlay(frame);
+                        }
+                    }
+                    Err(message) => {
+                        if !message.trim().is_empty() {
+                            self.preview_error(message);
+                        }
+                    }
+                },
             }
         }
         if redraw_preview && self.renderers.contains_key(&WindowKey::Preview) {
@@ -5494,6 +5560,14 @@ impl NativeApp {
                 self.start_preview_transform(PreviewTransformKind::RotateRight);
                 false
             }
+            PreviewCommand::FlipHorizontal => {
+                self.start_preview_transform(PreviewTransformKind::FlipHorizontal);
+                false
+            }
+            PreviewCommand::FlipVertical => {
+                self.start_preview_transform(PreviewTransformKind::FlipVertical);
+                false
+            }
             PreviewCommand::Crop { x, y, width, height } => {
                 self.start_preview_transform(PreviewTransformKind::Crop {
                     x,
@@ -5509,6 +5583,90 @@ impl NativeApp {
             }
             PreviewCommand::RedoTransform => {
                 self.start_preview_transform(PreviewTransformKind::Redo);
+                false
+            }
+            PreviewCommand::SyncSessionFrame(frame) => {
+                let generation = self.preview_view().map_or(0, |view| view.generation());
+                let _ = session::sync_preview_frame_for_generation(
+                    &crate::capture::CaptureHost,
+                    generation,
+                    (*frame).clone(),
+                );
+                false
+            }
+            PreviewCommand::SetAlwaysOnTop(on) => {
+                if let Some(renderer) = self.renderers.get(&WindowKey::Preview) {
+                    renderer.window().set_window_level(if on {
+                        WindowLevel::AlwaysOnTop
+                    } else {
+                        WindowLevel::Normal
+                    });
+                }
+                false
+            }
+            PreviewCommand::PasteOverlay => {
+                let generation = self.preview_view().map_or(0, |view| view.generation());
+                let queue = self.preview_jobs.clone();
+                let proxy = self.proxy.clone();
+                crate::host::spawn(async move {
+                    let result = match crate::host::spawn_blocking(|| {
+                        match crate::clipboard::read::read_content()? {
+                            crate::clipboard::read::ClipboardContent::Image(frame)
+                            | crate::clipboard::read::ClipboardContent::ImageFile {
+                                frame, ..
+                            } => Ok(frame),
+                            crate::clipboard::read::ClipboardContent::Empty => {
+                                Err(i18n::t("clipboard.hint.empty"))
+                            }
+                            crate::clipboard::read::ClipboardContent::Text(_)
+                            | crate::clipboard::read::ClipboardContent::Unsupported => {
+                                Err(i18n::t("clipboard.hint.unsupported"))
+                            }
+                        }
+                    })
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(()) => Err(i18n::t("error.capture.thread_failed")),
+                    };
+                    Self::push_preview_job(
+                        &queue,
+                        &proxy,
+                        generation,
+                        PreviewJob::AddOverlay(result),
+                    );
+                });
+                false
+            }
+            PreviewCommand::ImportOverlay => {
+                let generation = self.preview_view().map_or(0, |view| view.generation());
+                let queue = self.preview_jobs.clone();
+                let proxy = self.proxy.clone();
+                crate::host::spawn(async move {
+                    let dialog = rfd::AsyncFileDialog::new()
+                        .add_filter(
+                            i18n::t("dialog.images_filter"),
+                            &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"],
+                        )
+                        .set_title(i18n::t("preview.action.import_overlay_title"));
+                    if let Some(file) = dialog.pick_file().await {
+                        let path = file.path().to_path_buf();
+                        let result = match crate::host::spawn_blocking(move || {
+                            crate::clipboard::read::load_image_file(&path).map(|(frame, _)| frame)
+                        })
+                        .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(()) => Err(i18n::t("error.capture.thread_failed")),
+                        };
+                        Self::push_preview_job(
+                            &queue,
+                            &proxy,
+                            generation,
+                            PreviewJob::AddOverlay(result),
+                        );
+                    }
+                });
                 false
             }
             PreviewCommand::RecognizeOcr => {
@@ -8019,58 +8177,6 @@ impl NativeApp {
         let settings = context.settings();
         self.apply_settings(settings, false);
     }
-}
-
-/// 预览保存的原子写盘：编码在写盘前完成，同目录临时文件改名，失败不留半成品
-/// （与 `export::write_export` 同一约定；该函数未导出给视图层）。
-fn write_preview_export(
-    path: &std::path::Path,
-    frame: &crate::capture::buffer::Frame,
-    format: crate::settings::ExportFormat,
-    quality: u8,
-) -> Result<(), String> {
-    use crate::capture::buffer as buffer;
-    let encoded = match format {
-        crate::settings::ExportFormat::Png => buffer::encode_png(frame),
-        crate::settings::ExportFormat::Jpeg => buffer::encode_jpeg(frame, quality),
-        crate::settings::ExportFormat::Webp => buffer::encode_webp(frame, quality),
-    }
-    .map_err(|error| {
-        let message = error.user_message();
-        if message.is_empty() {
-            i18n::t("error.capture.export")
-        } else {
-            message
-        }
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("cropmark");
-    let partial = path.with_file_name(format!(".{name}.{}.cropmark-part", std::process::id()));
-    std::fs::write(&partial, &encoded).map_err(|error| save_path_error(path, &error))?;
-    if let Err(error) = std::fs::rename(&partial, path) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(save_path_error(path, &error));
-    }
-    log::info!(
-        "preview save wrote format={} bytes={} size={}x{}",
-        format.extension(),
-        encoded.len(),
-        frame.width,
-        frame.height
-    );
-    Ok(())
-}
-
-fn save_path_error(path: &std::path::Path, error: &std::io::Error) -> String {
-    i18n::tp(
-        "error.capture.save_to_path",
-        &[
-            ("path", &path.display().to_string()),
-            ("error", &error.to_string()),
-        ],
-    )
 }
 
 impl ApplicationHandler<NativeEvent> for NativeApp {

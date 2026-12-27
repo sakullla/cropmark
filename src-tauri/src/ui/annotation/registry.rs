@@ -26,7 +26,7 @@ pub enum ToolId {
     Ruler,
 }
 
-/// 合并工具的等效模式：箭头→直线、荧光笔→画笔、马赛克→高斯模糊。
+/// 合并工具的等效模式：箭头→直线、荧光笔→画笔、马赛克→画笔马赛克/高斯模糊/画笔模糊。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolMode {
     Arrow,
@@ -34,7 +34,9 @@ pub enum ToolMode {
     Highlighter,
     Pen,
     Mosaic,
+    MosaicBrush,
     Blur,
+    BlurBrush,
 }
 
 impl ToolMode {
@@ -45,7 +47,9 @@ impl ToolMode {
             Self::Highlighter => "preview.tool.highlighter",
             Self::Pen => "preview.tool.pen",
             Self::Mosaic => "preview.tool.mosaic",
+            Self::MosaicBrush => "preview.tool.mosaic_brush",
             Self::Blur => "preview.tool.blur",
+            Self::BlurBrush => "preview.tool.blur_brush",
         })
     }
 
@@ -57,7 +61,9 @@ impl ToolMode {
             Self::Highlighter => "highlighter",
             Self::Pen => "pen",
             Self::Mosaic => "mosaic",
+            Self::MosaicBrush => "mosaic_brush",
             Self::Blur => "blur",
+            Self::BlurBrush => "blur_brush",
         }
     }
 }
@@ -213,7 +219,9 @@ impl ToolId {
         match self {
             Self::Arrow if mode == ToolMode::Line => "line",
             Self::Highlighter if mode == ToolMode::Pen => "pen",
+            Self::Mosaic if mode == ToolMode::MosaicBrush => "mosaic_brush",
             Self::Mosaic if mode == ToolMode::Blur => "blur",
+            Self::Mosaic if mode == ToolMode::BlurBrush => "blur_brush",
             _ => self.id(),
         }
     }
@@ -237,12 +245,18 @@ const HIGHLIGHTER_MODES: [ModeDefinition; 2] = [
     },
 ];
 
-const MOSAIC_MODES: [ModeDefinition; 2] = [
+const MOSAIC_MODES: [ModeDefinition; 4] = [
     ModeDefinition {
         mode: ToolMode::Mosaic,
     },
     ModeDefinition {
+        mode: ToolMode::MosaicBrush,
+    },
+    ModeDefinition {
         mode: ToolMode::Blur,
+    },
+    ModeDefinition {
+        mode: ToolMode::BlurBrush,
     },
 ];
 
@@ -318,7 +332,11 @@ pub static REGISTRY: [ToolDefinition; 15] = [
         hint_key: "preview.note.mosaic_hint",
         modes: &MOSAIC_MODES,
         default_mode: Some(ToolMode::Mosaic),
-        mode_hints: &[(ToolMode::Blur, "preview.note.blur_hint")],
+        mode_hints: &[
+            (ToolMode::MosaicBrush, "preview.tool.mosaic_brush_title"),
+            (ToolMode::Blur, "preview.note.blur_hint"),
+            (ToolMode::BlurBrush, "preview.tool.blur_brush_title"),
+        ],
     },
     ToolDefinition {
         id: ToolId::Text,

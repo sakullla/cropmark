@@ -7,7 +7,8 @@ use crate::host;
 use serde::{Deserialize, Serialize};
 
 use super::buffer::{
-    crop_rgba, encode_png, rotate_frame_ccw, rotate_frame_cw, validate_frame, Frame,
+    crop_rgba, encode_png, flip_frame_horizontal, flip_frame_vertical, rotate_frame_ccw,
+    rotate_frame_cw, validate_frame, Frame,
 };
 use super::error::CaptureError;
 use super::geometry::{
@@ -2519,6 +2520,26 @@ pub fn current_preview_frame_for_generation(
     current_preview_frame_core(&host.capture_host(), Some(generation))
 }
 
+/// R2: 统一线性撤销/重做穿越几何变换时，将前端还原的当前帧同步回会话，
+/// 确保后续复制、保存、贴图与 OCR/QR 读取到与画布严格一致的帧。
+pub fn sync_preview_frame_for_generation(
+    host: &impl HostArg,
+    generation: u64,
+    frame: Frame,
+) -> Result<(), CaptureError> {
+    let app = host.capture_host();
+    with_session_mut(&app, |session| {
+        let current = session
+            .as_mut()
+            .ok_or_else(|| CaptureError::api("error.capture.preview_missing"))?;
+        if current.cancelled || current.preview.is_none() || current.generation != generation {
+            return Err(CaptureError::api("error.capture.preview_missing"));
+        }
+        current.freeze = Some(frame);
+        Ok(())
+    })
+}
+
 fn current_preview_frame_core(
     app: &CaptureHost,
     expected_generation: Option<u64>,
@@ -4181,11 +4202,21 @@ pub enum RotationDirection {
     Right,
 }
 
-/// R6:一次预览几何变换。帧变换复用共享原语,坐标重映射共用同一几何。
+/// R2:预览翻转方向（水平镜像 / 垂直镜像）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlipDirection {
+    Horizontal,
+    Vertical,
+}
+
+/// R6/R2:一次预览几何变换。帧变换复用共享原语,坐标重映射共用同一几何。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewTransformOp {
     RotateCw,
     RotateCcw,
+    FlipHorizontal,
+    FlipVertical,
     Crop(PreviewCrop),
 }
 
@@ -4206,6 +4237,12 @@ impl PreviewTransformOp {
             Self::RotateCcw => FrameTransform::RotateCcw {
                 width: frame.width as f64,
             },
+            Self::FlipHorizontal => FrameTransform::FlipHorizontal {
+                width: frame.width as f64,
+            },
+            Self::FlipVertical => FrameTransform::FlipVertical {
+                height: frame.height as f64,
+            },
             Self::Crop(crop) => FrameTransform::Crop {
                 dx: -(crop.x as f64),
                 dy: -(crop.y as f64),
@@ -4217,6 +4254,8 @@ impl PreviewTransformOp {
         match self {
             Self::RotateCw => Ok(rotate_frame_cw(frame)),
             Self::RotateCcw => Ok(rotate_frame_ccw(frame)),
+            Self::FlipHorizontal => Ok(flip_frame_horizontal(frame)),
+            Self::FlipVertical => Ok(flip_frame_vertical(frame)),
             Self::Crop(crop) => crop_rgba(frame, crop.x, crop.y, crop.width, crop.height),
         }
     }
@@ -4504,6 +4543,18 @@ pub async fn rotate_preview(
     run_preview_transform(CaptureHost, op, annotations).await
 }
 
+/// R2:预览水平/垂直翻转（作用于当前冻结帧与已放置标注）。
+pub async fn flip_preview(
+    direction: FlipDirection,
+    annotations: Vec<Annotation>,
+) -> Result<PreviewTransformOutcome, CaptureError> {
+    let op = match direction {
+        FlipDirection::Horizontal => PreviewTransformOp::FlipHorizontal,
+        FlipDirection::Vertical => PreviewTransformOp::FlipVertical,
+    };
+    run_preview_transform(CaptureHost, op, annotations).await
+}
+
 /// R6:裁剪当前预览帧到拖选区域;小于最小边长或越界拒绝且无副作用。
 pub async fn crop_preview(
     x: u32,
@@ -4649,5 +4700,66 @@ mod tests {
         assert!(quiet_action_copies_clipboard(QuietAction::Pin));
         assert!(!quiet_action_copies_clipboard(QuietAction::Save));
         assert!(serde_json::from_str::<QuietAction>("\"ocr\"").is_err());
+    }
+
+    #[test]
+    fn preview_transforms_flip_horizontal_vertical_and_undo_redo() {
+        let mut rgba = vec![0u8; 4 * 2 * 4];
+        // (0,0) = red, (3,0) = green, (0,1) = blue
+        rgba[0..4].copy_from_slice(&[255, 0, 0, 255]);
+        rgba[3 * 4..4 * 4].copy_from_slice(&[0, 255, 0, 255]);
+        rgba[4 * 4..5 * 4].copy_from_slice(&[0, 0, 255, 255]);
+        let frame = Frame {
+            width: 4,
+            height: 2,
+            rgba,
+            scale: 1.0,
+        };
+        let ann = Annotation::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            color: "#e11d48".into(),
+            stroke_width: None,
+            filled: false,
+            dashed: false,
+            corner_radius: 0.0,
+        };
+        let mut transforms = PreviewTransforms::default();
+        let flipped_h = transforms
+            .push(&frame, PreviewTransformOp::FlipHorizontal, vec![ann.clone()], None)
+            .expect("flip horizontal");
+        assert_eq!(&flipped_h.frame.rgba[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&flipped_h.frame.rgba[3 * 4..4 * 4], &[255, 0, 0, 255]);
+        match &flipped_h.annotations[0] {
+            Annotation::Rect { x, y, .. } => {
+                assert!((*x - 3.0).abs() < 1e-6 && (*y - 0.0).abs() < 1e-6);
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+
+        let flipped_v = transforms
+            .push(
+                &flipped_h.frame,
+                PreviewTransformOp::FlipVertical,
+                flipped_h.annotations.clone(),
+                None,
+            )
+            .expect("flip vertical");
+        assert_eq!(&flipped_v.frame.rgba[7 * 4..8 * 4], &[255, 0, 0, 255]);
+        match &flipped_v.annotations[0] {
+            Annotation::Rect { x, y, .. } => {
+                assert!((*x - 3.0).abs() < 1e-6 && (*y - 1.0).abs() < 1e-6);
+            }
+            other => panic!("expected rect, got {other:?}"),
+        }
+
+        let undone = transforms.undo().expect("undo flip v");
+        assert_eq!(&undone.frame.rgba[0..4], &[0, 255, 0, 255]);
+        let undone2 = transforms.undo().expect("undo flip h");
+        assert_eq!(&undone2.frame.rgba[0..4], &[255, 0, 0, 255]);
+        let redone = transforms.redo().expect("redo flip h");
+        assert_eq!(&redone.frame.rgba[0..4], &[0, 255, 0, 255]);
     }
 }
