@@ -319,10 +319,9 @@ fn window_sample(
     let window_overlay = engine
         .window_overlay()
         .ok_or_else(|| NativeError("window sample did not produce a window overlay".into()))?;
-    let composer = Composer::new(&frame).map_err(|e| NativeError(format!("{e:?}")))?;
-    Ok(composer
-        .with_palette(Theme::from_settings(settings).palette(false))
-        .compose_window(&engine.scene(), &window_overlay))
+    let composer = Composer::new(&frame, Theme::from_settings(settings).core_palette(false))
+        .map_err(|e| NativeError(format!("{e:?}")))?;
+    Ok(composer.compose_window(&engine.scene(), &window_overlay))
 }
 
 fn region_sample(
@@ -401,10 +400,9 @@ fn region_sample(
             });
         }
     }
-    let composer = Composer::new(&frame).map_err(|e| NativeError(format!("{e:?}")))?;
-    Ok(composer
-        .with_palette(Theme::from_settings(settings).palette(false))
-        .compose_with_overlay(&engine.scene(), &engine.annotation_overlay()))
+    let composer = Composer::new(&frame, Theme::from_settings(settings).core_palette(false))
+        .map_err(|e| NativeError(format!("{e:?}")))?;
+    Ok(composer.compose_with_overlay(&engine.scene(), &engine.annotation_overlay()))
 }
 
 fn sample_thumb(top: [u8; 3], bottom: [u8; 3]) -> crate::capture::buffer::Frame {

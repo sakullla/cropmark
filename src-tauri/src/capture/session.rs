@@ -271,14 +271,7 @@ impl CancelOutcome {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RegionSelection {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
+pub use cropmark_capture::{QuietAction, RegionSelection};
 
 /// How a finished capture is presented: `Preview` keeps today's behavior
 /// (clipboard + preview window), `Quiet` stays silent and keeps the frame
@@ -287,19 +280,6 @@ pub struct RegionSelection {
 pub enum FinishDisposition {
     Preview,
     Quiet,
-}
-
-/// Actions a platform shell can request on a finished selection without
-/// opening a workspace (R3). R2 起「取字」不再走静默动作:它提交区域并置
-/// `pending_ocr` 打开工作区覆盖层,因此这里没有 Ocr。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum QuietAction {
-    Copy,
-    Save,
-    #[serde(alias = "quick_save")]
-    QuickSave,
-    Pin,
 }
 
 /// Retention window for the frame kept after a quiet finish.
@@ -1168,6 +1148,10 @@ async fn capture_region_native_with(
                 load_windows: load_windows_for_shell,
                 set_window_shadow: set_window_shadow_from_shell,
                 read_clipboard_text: read_clipboard_text_for_shell,
+                palette: crate::ui::theme::Theme::from_settings(&super::stored_settings())
+                    .core_palette(
+                        super::selection::composer::system_prefers_dark().unwrap_or(false),
+                    ),
             },
         );
         Ok((picked, snap_notice.after_shell))
@@ -4676,11 +4660,38 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use crate::capture::error::CaptureErrorKind;
-    use crate::capture::hide::{
-        grab_allowed, plan_delay, session_steps, HideWait, RecordedSurface, SessionStep,
-        SurfaceKind,
-    };
+    use crate::capture::hide::{grab_allowed, plan_delay, HideWait, RecordedSurface, SurfaceKind};
     use crate::i18n;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SessionStep {
+        RecordSurfaces,
+        Hide,
+        WaitPresented,
+        DelayWithoutOverlay,
+        CapturePixels,
+        ShowOverlayOnFreeze,
+        OpenPreview,
+    }
+
+    fn session_steps(region: bool, delay_ms: u64) -> Vec<SessionStep> {
+        let mut steps = vec![
+            SessionStep::RecordSurfaces,
+            SessionStep::Hide,
+            SessionStep::WaitPresented,
+        ];
+        if delay_ms > 0 {
+            steps.push(SessionStep::DelayWithoutOverlay);
+            steps.push(SessionStep::WaitPresented);
+        }
+        steps.push(SessionStep::CapturePixels);
+        if region {
+            steps.push(SessionStep::ShowOverlayOnFreeze);
+        } else {
+            steps.push(SessionStep::OpenPreview);
+        }
+        steps
+    }
 
     fn hide_before_capture_steps(mode: CaptureMode, delay_ms: u64) -> Vec<SessionStep> {
         session_steps(!matches!(mode, CaptureMode::Fullscreen), delay_ms)

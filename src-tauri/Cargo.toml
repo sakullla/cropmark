@@ -21,6 +21,7 @@ members = [
   "crates/cropmark-ocr",
   "crates/cropmark-updater",
   "crates/cropmark-media",
+  "crates/cropmark-capture",
   "xtask",
 ]
 default-members = [
@@ -30,6 +31,7 @@ default-members = [
   "crates/cropmark-ocr",
   "crates/cropmark-updater",
   "crates/cropmark-media",
+  "crates/cropmark-capture",
   "xtask",
 ]
 resolver = "2"
@@ -40,10 +42,8 @@ name = "cropmark_lib"
 crate-type = ["rlib"]
 doctest = false
 
-[build-dependencies]
-cc = "1"
-
 [dependencies]
+cropmark-capture = { path = "crates/cropmark-capture" }
 cropmark-core = { path = "crates/cropmark-core" }
 cropmark-imaging = { path = "crates/cropmark-imaging" }
 cropmark-media = { path = "crates/cropmark-media" }
@@ -186,16 +186,10 @@ objc2-foundation = { version = "0.3.2", features = [
 tray-icon = { version = "0.25.1", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
-url = "2"
 # R6:Linux 原生托盘为 StatusNotifierItem + DBusMenu，服务线程自带 D-Bus
 # 连接，不要求 GTK 主循环，也不需要 WebKitGTK/appindicator 运行库。
 ksni = { version = "0.3.8", default-features = false, features = ["blocking", "tokio"] }
-# ADR-6:Wayland layer-shell 覆盖层(compositor/shm/layer-shell + calloop 事件源)。
-# xkbcommon 关闭:键盘用原始 evdev 键码映射,不新增 pkg-config 依赖。
-smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
-# 区域选区壳(selection/shell/linux.rs):X11 override-redirect 窗 +
-# MIT-SHM/XPutImage 呈现;libc 用于共享内存段(shmget/shmat)。
+# X11 剪贴板/拖放/工作区探测与窗口效果；libc 用于单实例 flock 与 OS 调用。
 x11rb = { version = "0.13", features = ["randr", "shm", "xtest"] }
 libc = "0.2"
 

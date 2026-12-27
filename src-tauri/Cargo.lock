@@ -906,11 +906,10 @@ version = "0.6.2"
 dependencies = [
  "ab_glyph",
  "arboard",
- "ashpd",
  "base64 0.22.1",
  "block2 0.6.2",
- "cc",
  "clipboard-win",
+ "cropmark-capture",
  "cropmark-core",
  "cropmark-imaging",
  "cropmark-media",
@@ -941,16 +940,41 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "smithay-client-toolkit 0.20.0",
  "tempfile",
  "tokio",
  "tray-icon",
- "url",
  "webp",
  "wgpu",
  "windows",
  "windows-core",
  "winit",
+ "x11rb",
+]
+
+[[package]]
+name = "cropmark-capture"
+version = "0.6.2"
+dependencies = [
+ "ab_glyph",
+ "ashpd",
+ "block2 0.6.2",
+ "cc",
+ "cropmark-core",
+ "cropmark-imaging",
+ "image",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "pollster",
+ "serde",
+ "serde_json",
+ "smithay-client-toolkit 0.20.0",
+ "url",
+ "windows",
  "x11rb",
 ]
 

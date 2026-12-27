@@ -85,14 +85,7 @@ impl std::fmt::Display for WindowEffectError {
 
 impl std::error::Error for WindowEffectError {}
 
-/// Wayland 会话检测（纯函数，便于在任意平台单测）。
-///
-/// `XDG_SESSION_TYPE` 与实际 `WAYLAND_DISPLAY` 任一指向 Wayland 即视为
-/// Wayland：嵌套合成器里环境变量常常只设置其中一个。
-pub fn wayland_session(xdg_session_type: Option<&str>, wayland_display: bool) -> bool {
-    wayland_display
-        || xdg_session_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("wayland"))
-}
+pub use cropmark_core::wayland_session;
 
 /// 当前会话是否支持点击穿透。
 ///
@@ -125,15 +118,8 @@ pub fn click_through_unsupported_reason() -> Option<String> {
     }
 }
 
-/// X11 会话是否可以尝试 EWMH 任务栏隐藏。
-///
-/// 只要求 `DISPLAY` 指向 X 服务器；是否真的是 X11 窗口由 `RawWindowHandle`
-/// 判定（Wayland 窗口不会带 Xlib/Xcb 句柄）。XWayland 下若 winit 返回 X
-/// 句柄，也尝试发送 EWMH；合成器忽略时不影响窗口本身。
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn x11_skip_taskbar_available(display: Option<&str>) -> bool {
-    display.is_some_and(|value| !value.trim().is_empty())
-}
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
+pub use cropmark_core::x11_skip_taskbar_available;
 
 /// 切换窗口是否忽略指针事件。
 ///

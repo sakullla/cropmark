@@ -22,3 +22,16 @@ pub const PIN_MIN_OPACITY: f32 = 0.05;
 /// 序号标注起点允许范围（供设置层、标注编辑器与选区壳共享）。
 pub const MIN_NUMBER_START: u32 = 1;
 pub const MAX_NUMBER_START: u32 = 999;
+
+/// Wayland 会话检测（纯函数，供跨平台窗口效果与长截图覆盖层复用）。
+///
+/// `XDG_SESSION_TYPE` 与实际 `WAYLAND_DISPLAY` 任一指向 Wayland 即视为 Wayland。
+pub fn wayland_session(xdg_session_type: Option<&str>, wayland_display: bool) -> bool {
+    wayland_display
+        || xdg_session_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("wayland"))
+}
+
+/// X11 `DISPLAY` 环境变量是否非空（纯函数，供 Linux 覆盖层与窗口效果复用）。
+pub fn x11_skip_taskbar_available(display: Option<&str>) -> bool {
+    display.is_some_and(|value| !value.trim().is_empty())
+}

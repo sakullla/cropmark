@@ -36,6 +36,10 @@ impl Theme {
         Self { mode, accent }
     }
 
+    pub fn core_palette(self, system_dark: bool) -> CorePalette {
+        CorePalette::new(self.accent, self.mode.is_dark(system_dark))
+    }
+
     pub fn palette(self, system_dark: bool) -> Palette {
         Palette::new(self.accent, self.mode.is_dark(system_dark))
     }

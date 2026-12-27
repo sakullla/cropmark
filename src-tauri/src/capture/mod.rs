@@ -3,19 +3,156 @@
 //! 核心模块不含 Tauri/WebView 类型；窗口、托盘、贴图与 HUD 副作用经
 //! [`crate::host`] 投递到 native 主线程。
 
+pub use cropmark_capture::hide;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub use cropmark_capture::native_overlay;
+pub use cropmark_capture::platform;
+pub use cropmark_capture::selection;
+pub use cropmark_capture::snap;
+pub use cropmark_capture::windows_list;
 pub use cropmark_core::buffer;
 pub use cropmark_core::error;
 pub use cropmark_core::geometry;
-pub mod hide;
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-pub mod native_overlay;
-pub mod platform;
-pub mod scroll;
-pub mod selection;
 pub mod session;
-pub mod snap;
 pub mod ui;
-pub mod windows_list;
+
+/// 长截图宿主桥接：复用 `cropmark_capture::scroll`，把会话/窗口/托盘回调
+/// 注入底层状态机。
+pub mod scroll {
+    use std::sync::{Arc, OnceLock};
+
+    #[allow(unused_imports)]
+    pub use cropmark_capture::scroll::{
+        auto_finish_enabled, auto_scroll_enabled, auto_scroll_fallback_notice,
+        auto_scroll_supported, cancel_scroll_capture, finish_scroll_capture,
+        finish_scroll_capture_with, get_scroll_preview, get_scroll_preview_if_newer,
+        get_scroll_status, pause_scroll_capture, resume_scroll_capture, scroll_control_ready,
+        scroll_session_started, set_auto_finish_enabled, set_auto_scroll_enabled, set_scroll_axis,
+        start_scroll_capture, stitch_cap_height, stitch_cap_width, undo_scroll_segment,
+        CaptureAxis, ControlPlacement, ScrollFinishAction, ScrollHost, ScrollPreviewThumbnail,
+        ScrollStatus, WINDOW,
+    };
+
+    use super::buffer::Frame;
+    use super::error::CaptureError;
+    use super::geometry::MonitorGeom;
+    use super::session::{self, RegionSelection};
+    use super::{CaptureHost, HostArg};
+    use crate::annotate::Annotation;
+    use crate::host;
+
+    struct RootScrollHost;
+
+    impl ScrollHost for RootScrollHost {
+        fn emit_scroll_status(&self, status: &ScrollStatus) {
+            host::emit_scroll_status(status);
+        }
+
+        fn open_scroll_control(&self, placement: &ControlPlacement) -> Result<(), CaptureError> {
+            host::open_scroll_control(&host::ScrollControlPlacement {
+                physical_x: placement.physical_x,
+                physical_y: placement.physical_y,
+                width: placement.width,
+                height: placement.height,
+            })
+        }
+
+        fn dismiss_scroll_control(&self) {
+            host::dismiss_scroll_control();
+        }
+
+        fn demote_if_idle(&self) {
+            #[cfg(target_os = "macos")]
+            host::demote_if_idle();
+        }
+
+        fn scroll_source(&self, generation: u64) -> Result<(Frame, MonitorGeom), CaptureError> {
+            session::scroll_source(&CaptureHost, generation)
+        }
+
+        fn host_monitors(&self) -> Vec<MonitorGeom> {
+            session::host_monitors(&CaptureHost)
+        }
+
+        fn scroll_session_alive(&self, generation: u64) -> bool {
+            session::scroll_session_alive(&CaptureHost, generation)
+        }
+
+        fn cancel_scroll_session(&self, generation: u64) {
+            session::cancel_scroll_session(&CaptureHost, generation);
+        }
+
+        fn finish_scroll_frame(
+            &self,
+            frame: Frame,
+            annotations: Vec<Annotation>,
+            region: &RegionSelection,
+            generation: u64,
+        ) -> Result<(), CaptureError> {
+            session::finish_scroll_frame(&CaptureHost, frame, annotations, region, generation)
+        }
+
+        fn finish_scroll_frame_direct(
+            &self,
+            frame: Frame,
+            annotations: Vec<Annotation>,
+            region: &RegionSelection,
+            generation: u64,
+            action: ScrollFinishAction,
+        ) -> Result<(), CaptureError> {
+            session::finish_scroll_frame_direct(
+                &CaptureHost,
+                frame,
+                annotations,
+                region,
+                generation,
+                action,
+            )
+        }
+
+        fn show_toast(&self, message: &str) {
+            super::ui::show_toast(&CaptureHost, message);
+        }
+
+        fn show_toast_key(&self, key: &str) {
+            super::ui::show_toast_key(&CaptureHost, key);
+        }
+
+        fn show_toast_key_params(&self, key: &str, params: &[(&str, &str)]) {
+            super::ui::show_toast_key_params(&CaptureHost, key, params);
+        }
+    }
+
+    fn root_host() -> Arc<dyn ScrollHost> {
+        static HOST: OnceLock<Arc<dyn ScrollHost>> = OnceLock::new();
+        Arc::clone(HOST.get_or_init(|| Arc::new(RootScrollHost)))
+    }
+
+    pub(crate) fn start(
+        _app: &CaptureHost,
+        generation: u64,
+        region: RegionSelection,
+        annotations: Vec<Annotation>,
+        axis: CaptureAxis,
+    ) -> Result<(), CaptureError> {
+        cropmark_capture::scroll::start(root_host(), generation, region, annotations, axis)
+    }
+
+    pub(crate) fn interrupt(_host: &impl HostArg) {
+        cropmark_capture::scroll::install_host(root_host());
+        cropmark_capture::scroll::interrupt();
+    }
+
+    pub(crate) fn handle_window_destroyed(_host: &impl HostArg) {
+        cropmark_capture::scroll::install_host(root_host());
+        cropmark_capture::scroll::handle_window_destroyed();
+    }
+
+    pub(crate) fn shutdown(_host: &impl HostArg) {
+        cropmark_capture::scroll::install_host(root_host());
+        cropmark_capture::scroll::shutdown();
+    }
+}
 
 use crate::hotkeys::CaptureMode;
 use crate::settings::{

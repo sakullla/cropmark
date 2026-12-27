@@ -23,6 +23,16 @@ impl Rgba {
     pub const fn to_array(self) -> [u8; 4] {
         [self.r, self.g, self.b, self.a]
     }
+
+    pub fn gamma_multiply(self, factor: f32) -> Self {
+        let scale = |c: u8| -> u8 { ((f32::from(c) * factor) + 0.5).clamp(0.0, 255.0) as u8 };
+        Self {
+            r: scale(self.r),
+            g: scale(self.g),
+            b: scale(self.b),
+            a: scale(self.a),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -293,6 +303,10 @@ impl CorePalette {
         } else {
             dark_fg
         }
+    }
+
+    pub const fn knob_fill(self) -> Rgba {
+        rgb(0xff, 0xff, 0xff)
     }
 
     pub fn accent_hover(self) -> Rgba {
