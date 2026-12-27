@@ -154,7 +154,7 @@ def outputs():
         yield ASSETS / f"tile-{name}.svg", svg(name, True)
         index.append(f'    "tile-{name}",')
     index.append("}")
-    yield ROOT / "src/ui/icons/generated.rs", "\n".join(index) + "\n"
+    yield ROOT / "crates/cropmark-imaging/src/icons/generated.rs", "\n".join(index) + "\n"
 
 
 def sheet():
