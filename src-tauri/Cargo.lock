@@ -986,7 +986,6 @@ dependencies = [
  "resvg",
  "rqrr",
  "serde",
- "serde_json",
  "tempfile",
  "webp",
 ]
