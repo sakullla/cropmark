@@ -452,9 +452,9 @@ impl Palette {
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.line);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.ink);
 
-        visuals.widgets.inactive.weak_bg_fill = self.card;
+        visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         visuals.widgets.inactive.bg_fill = self.line;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.line);
+        visuals.widgets.inactive.bg_stroke = Stroke::NONE;
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.ink);
 
         visuals.widgets.hovered.weak_bg_fill = self.hover;
@@ -748,5 +748,47 @@ mod tests {
         theme.apply(&ctx, false);
         assert_eq!(Palette::from_ctx(&ctx), palette);
         assert!((ctx.style_of(ctx.theme()).animation_time - 0.15).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn inactive_default_buttons_are_borderless_while_hover_and_focus_stay_visible() {
+        for dark in [false, true] {
+            for accent in Accent::ALL {
+                let palette = Palette::new(accent, dark);
+                let visuals = palette.visuals();
+                assert_eq!(
+                    visuals.widgets.inactive.weak_bg_fill,
+                    Color32::TRANSPARENT,
+                    "{accent:?} dark={dark} inactive weak_bg_fill must be transparent"
+                );
+                assert_eq!(
+                    visuals.widgets.inactive.bg_stroke,
+                    Stroke::NONE,
+                    "{accent:?} dark={dark} inactive bg_stroke must be none"
+                );
+                assert_eq!(
+                    visuals.widgets.inactive.fg_stroke.color, palette.ink,
+                    "{accent:?} dark={dark} inactive text must remain ink"
+                );
+                assert_eq!(
+                    visuals.widgets.hovered.weak_bg_fill, palette.hover,
+                    "{accent:?} dark={dark} hover must show soft surface"
+                );
+                assert!(
+                    visuals.widgets.hovered.bg_stroke.width > 0.0,
+                    "{accent:?} dark={dark} hover stroke must remain visible"
+                );
+                assert_eq!(
+                    visuals.widgets.active.bg_stroke,
+                    Stroke::new(1.0, palette.accent),
+                    "{accent:?} dark={dark} active/focus stroke must use accent"
+                );
+                assert_eq!(
+                    visuals.selection.stroke,
+                    Stroke::new(1.0, palette.on_accent),
+                    "{accent:?} dark={dark} selection stroke must remain intact"
+                );
+            }
+        }
     }
 }

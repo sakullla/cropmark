@@ -5610,5 +5610,33 @@
   "record.input_overlay.unsupported": {
     "zh-CN": "当前平台暂不支持此功能",
     "en": "Unavailable on this platform"
+  },
+  "history.more": {
+    "zh-CN": "更多管理",
+    "en": "More options"
+  },
+  "history.detail.more": {
+    "zh-CN": "更多操作",
+    "en": "More actions"
+  },
+  "preview.action.more": {
+    "zh-CN": "更多导出",
+    "en": "More & export"
+  },
+  "preview.beautify.advanced": {
+    "zh-CN": "高级外观",
+    "en": "Advanced"
+  },
+  "quick_access.action.more": {
+    "zh-CN": "更多",
+    "en": "More"
+  },
+  "scroll.options": {
+    "zh-CN": "选项",
+    "en": "Options"
+  },
+  "record.bar.options": {
+    "zh-CN": "选项",
+    "en": "Options"
   }
 }

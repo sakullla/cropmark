@@ -24,10 +24,10 @@ pub fn sheet(ui: &Ui) -> Frame {
     let palette = Palette::from_ui(ui);
     Frame::new()
         .fill(palette.card)
-        .stroke(Stroke::new(1.0, palette.line))
+        .stroke(Stroke::NONE)
         .corner_radius(14)
-        .shadow(palette.card_shadow())
-        .inner_margin(egui::Margin::symmetric(20, 15))
+        .shadow(egui::epaint::Shadow::NONE)
+        .inner_margin(egui::Margin::symmetric(20, 16))
 }
 
 /// 现代悬浮工具岛 / 浮层胶囊容器（`elevated` 表面 + 清晰描边 + 悬浮阴影）。
@@ -435,7 +435,10 @@ pub const BEAUTIFY_PRESETS: [(&str, &str, [u8; 3], [u8; 3]); 6] = [
 
 pub fn choice(ui: &mut Ui, label: &str, selected: bool, swatch: Option<Color32>) -> Response {
     let palette = Palette::from_ui(ui);
-    let color = if selected {
+    let enabled = ui.is_enabled();
+    let color = if !enabled {
+        palette.muted.gamma_multiply(0.65)
+    } else if selected {
         palette.accent
     } else {
         palette.ink
@@ -449,22 +452,22 @@ pub fn choice(ui: &mut Ui, label: &str, selected: bool, swatch: Option<Color32>)
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::accesskit::Role::RadioButton,
-            ui.is_enabled(),
+            enabled,
             selected,
             label,
         )
     });
     let fill = if selected {
         palette.accent_soft
-    } else if response.hovered() {
+    } else if enabled && response.hovered() {
         palette.hover
     } else {
-        palette.bg
+        Color32::TRANSPARENT
     };
-    let stroke = if selected || response.has_focus() {
-        Stroke::new(1.0, palette.accent)
+    let stroke = if enabled && response.has_focus() {
+        Stroke::new(1.5, palette.accent)
     } else {
-        Stroke::new(1.0, palette.line)
+        Stroke::NONE
     };
     ui.painter().rect(r, 8, fill, stroke, StrokeKind::Inside);
     if let Some(swatch_color) = swatch {
@@ -480,7 +483,11 @@ pub fn choice(ui: &mut Ui, label: &str, selected: bool, swatch: Option<Color32>)
         galley,
         color,
     );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// 胶囊筛选 / 分段芯片；可选在右侧展示数量微标。
@@ -1282,23 +1289,14 @@ pub fn icon_button_with_tip(ui: &mut Ui, icon: &str, label: &str, tip: &str) -> 
     let active_t = ui
         .ctx()
         .animate_bool(response.id.with("icon-active"), active);
-    if active_t > 0.0 || icon == "close" {
-        let base_fill = if icon == "close" {
-            palette.panel
-        } else {
-            Color32::TRANSPARENT
-        };
-        let fill = base_fill.lerp_to_gamma(palette.accent_soft, active_t);
-        ui.painter().rect_filled(
-            if icon == "close" { r.shrink(3.0) } else { r },
-            if icon == "close" { 12 } else { 8 },
-            fill,
-        );
+    if active_t > 0.0 {
+        let fill = Color32::TRANSPARENT.lerp_to_gamma(palette.accent_soft, active_t);
+        ui.painter().rect_filled(r, 8, fill);
     }
     if enabled && response.has_focus() {
         ui.painter().rect_stroke(
             r,
-            if icon == "close" { 12 } else { 8 },
+            8,
             Stroke::new(1.5, palette.accent),
             StrokeKind::Inside,
         );
@@ -1562,19 +1560,7 @@ pub fn action_sized(ui: &mut Ui, icon: &str, label: &str, primary: bool, size: V
     } else {
         Color32::TRANSPARENT
     };
-    let border = if sized && !primary {
-        Stroke::new(
-            1.0,
-            if active {
-                palette.line_strong
-            } else {
-                palette.line
-            },
-        )
-    } else {
-        Stroke::NONE
-    };
-    ui.painter().rect(rect, 9, fill, border, StrokeKind::Inside);
+    ui.painter().rect_filled(rect, 9, fill);
     if enabled && response.has_focus() {
         ui.painter().rect_stroke(
             if primary { rect.expand(2.0) } else { rect },
@@ -1668,10 +1654,11 @@ pub fn keycaps(ui: &mut Ui, label: &str, editable: bool) -> Response {
 
 pub fn line_weight(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Response {
     let (r, response) = ui.allocate_exact_size(vec2(30.0, 31.0), Sense::click());
+    let enabled = ui.is_enabled();
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::accesskit::Role::RadioButton,
-            ui.is_enabled(),
+            enabled,
             selected,
             label,
         )
@@ -1679,29 +1666,34 @@ pub fn line_weight(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Resp
     let palette = Palette::from_ui(ui);
     let fill = if selected {
         palette.accent_soft
-    } else if response.hovered() {
+    } else if enabled && response.hovered() {
         palette.hover
     } else {
-        palette.bg
+        Color32::TRANSPARENT
     };
-    let border = if selected || response.has_focus() {
-        Stroke::new(1.0, palette.accent)
+    let border = if enabled && response.has_focus() {
+        Stroke::new(1.5, palette.accent)
     } else {
-        Stroke::new(1.0, palette.line)
+        Stroke::NONE
     };
     ui.painter().rect(r, 8, fill, border, StrokeKind::Inside);
     ui.painter().rect_filled(
         Rect::from_center_size(r.center(), vec2(16.0, width)),
         3,
-        if selected {
+        if !enabled {
+            palette.muted.gamma_multiply(0.65)
+        } else if selected {
             palette.accent
         } else {
             palette.ink
         },
     );
-    response
-        .on_hover_text(label)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let response = response.on_hover_text(label);
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 pub fn accent_choice(ui: &mut Ui, label: &str, selected: bool, color: Color32) -> Response {
@@ -1856,7 +1848,7 @@ pub fn results(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
     let palette = Palette::from_ui(ui);
     Frame::new()
         .fill(palette.panel)
-        .stroke(Stroke::new(1.0, palette.line))
+        .stroke(Stroke::NONE)
         .corner_radius(12)
         .inner_margin(10)
         .show(ui, |ui| {
@@ -2383,5 +2375,212 @@ mod tests {
                 [tile_px as usize, tile_px as usize]
             );
         }
+    }
+
+    fn collect_rect_shapes(
+        shapes: &[egui::epaint::ClippedShape],
+        out: &mut Vec<egui::epaint::RectShape>,
+    ) {
+        for clipped in shapes {
+            match &clipped.shape {
+                egui::Shape::Rect(rect) => out.push(rect.clone()),
+                egui::Shape::Vec(nested) => {
+                    for shape in nested {
+                        if let egui::Shape::Rect(rect) = shape {
+                            out.push(rect.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn sheet_is_borderless_and_shadowless_with_soft_surface() {
+        for dark in [false, true] {
+            let palette = Palette::new(Accent::Cobalt, dark);
+            let ctx = egui::Context::default();
+            Theme::with(
+                if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+                Accent::Cobalt,
+            )
+            .apply(&ctx, dark);
+            let mut captured = None;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                captured = Some(sheet(ui));
+            });
+            output.textures_delta.clear();
+            let frame = captured.expect("sheet frame");
+            assert_eq!(frame.fill, palette.card);
+            assert_eq!(frame.stroke, Stroke::NONE);
+            assert_eq!(frame.shadow, egui::epaint::Shadow::NONE);
+            assert!(frame.inner_margin.left >= 20 && frame.inner_margin.top >= 15);
+        }
+    }
+
+    #[test]
+    fn borderless_primitives_omit_resting_strokes_and_show_focus_and_selection() {
+        for dark in [false, true] {
+            let palette = Palette::new(Accent::Cobalt, dark);
+            let ctx = egui::Context::default();
+            Theme::with(
+                if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+                Accent::Cobalt,
+            )
+            .apply(&ctx, dark);
+
+            let mut choice_rect = Rect::NOTHING;
+            let mut selected_choice_rect = Rect::NOTHING;
+            let mut weight_rect = Rect::NOTHING;
+            let mut selected_weight_rect = Rect::NOTHING;
+            let mut action_rect = Rect::NOTHING;
+            let mut close_rect = Rect::NOTHING;
+            let mut results_rect = Rect::NOTHING;
+
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                choice_rect = choice(ui, "Idle", false, None).rect;
+                selected_choice_rect = choice(ui, "Picked", true, None).rect;
+                weight_rect = line_weight(ui, "2px", false, 2.0).rect;
+                selected_weight_rect = line_weight(ui, "4px", true, 4.0).rect;
+                action_rect = action_sized(ui, "copy", "Copy", false, vec2(120.0, 32.0)).rect;
+                close_rect = icon_button(ui, "close", "Close").rect;
+                let before_results = ui.next_widget_position();
+                results(ui, |ui| {
+                    ui.label("Result item");
+                });
+                results_rect = Rect::from_min_max(before_results, ui.min_rect().right_bottom());
+            });
+            let mut rects = Vec::new();
+            collect_rect_shapes(&output.shapes, &mut rects);
+            output.textures_delta.clear();
+
+            for (name, target) in [
+                ("idle choice", choice_rect),
+                ("selected choice", selected_choice_rect),
+                ("idle line_weight", weight_rect),
+                ("selected line_weight", selected_weight_rect),
+                ("non-primary action_sized", action_rect),
+                ("idle close icon_button", close_rect),
+            ] {
+                assert!(
+                    !rects
+                        .iter()
+                        .any(|r| r.rect == target && r.stroke.width > 0.0),
+                    "{name} dark={dark} must not draw a resting border"
+                );
+            }
+            assert!(
+                !rects
+                    .iter()
+                    .any(|r| r.rect.intersects(close_rect) && r.fill != Color32::TRANSPARENT),
+                "idle close icon_button dark={dark} must not draw a resting filled pill"
+            );
+            assert!(
+                rects
+                    .iter()
+                    .any(|r| r.rect == selected_choice_rect && r.fill == palette.accent_soft),
+                "selected choice dark={dark} must fill with accent_soft"
+            );
+            assert!(
+                rects
+                    .iter()
+                    .any(|r| r.rect == selected_weight_rect && r.fill == palette.accent_soft),
+                "selected line_weight dark={dark} must fill with accent_soft"
+            );
+            assert!(
+                rects.iter().any(|r| {
+                    r.fill == palette.panel
+                        && r.stroke == Stroke::NONE
+                        && r.rect.intersects(results_rect)
+                }),
+                "results container dark={dark} must use borderless panel fill"
+            );
+
+            // 验证键盘聚焦态绘制清晰的 1.5px accent 焦点环
+            let mut focus_ids = Vec::new();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                focus_ids.push(choice(ui, "FocusChoice", false, None).id);
+                focus_ids.push(line_weight(ui, "FocusWeight", false, 2.0).id);
+                focus_ids.push(
+                    action_sized(ui, "copy", "FocusAction", false, vec2(120.0, 32.0)).id,
+                );
+                focus_ids.push(icon_button(ui, "close", "FocusClose").id);
+            });
+            output.textures_delta.clear();
+
+            for (index, id) in focus_ids.into_iter().enumerate() {
+                ctx.memory_mut(|mem| mem.request_focus(id));
+                let mut focused_rect = Rect::NOTHING;
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    let r0 = choice(ui, "FocusChoice", false, None);
+                    let r1 = line_weight(ui, "FocusWeight", false, 2.0);
+                    let r2 = action_sized(ui, "copy", "FocusAction", false, vec2(120.0, 32.0));
+                    let r3 = icon_button(ui, "close", "FocusClose");
+                    focused_rect = [r0.rect, r1.rect, r2.rect, r3.rect][index];
+                });
+                let mut focus_rects = Vec::new();
+                collect_rect_shapes(&output.shapes, &mut focus_rects);
+                output.textures_delta.clear();
+                assert!(
+                    focus_rects.iter().any(|r| {
+                        r.rect == focused_rect && r.stroke == Stroke::new(1.5, palette.accent)
+                    }),
+                    "focused primitive #{index} dark={dark} must paint 1.5px accent focus ring"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn borderless_primitives_preserve_accesskit_roles_and_clicks() {
+        let picked_choice = std::cell::Cell::new(false);
+        let picked_weight = std::cell::Cell::new(false);
+        let clicked_action = std::cell::Cell::new(false);
+        let clicked_close = std::cell::Cell::new(false);
+        let mut harness = Harness::builder()
+            .with_size(vec2(360.0, 240.0))
+            .build_ui(|ui| {
+                Theme::with(ThemeMode::Light, Accent::Cobalt).apply(ui.ctx(), false);
+                sheet(ui).show(ui, |ui| {
+                    if choice(ui, "Option A", picked_choice.get(), None).clicked() {
+                        picked_choice.set(true);
+                    }
+                    if line_weight(ui, "Medium stroke", picked_weight.get(), 3.0).clicked() {
+                        picked_weight.set(true);
+                    }
+                    if action_sized(ui, "copy", "Copy item", false, vec2(120.0, 32.0)).clicked() {
+                        clicked_action.set(true);
+                    }
+                    if icon_button(ui, "close", "Close panel").clicked() {
+                        clicked_close.set(true);
+                    }
+                    results(ui, |ui| {
+                        ui.label("Result line");
+                    });
+                });
+            });
+        harness.run();
+        harness.check_accessibility();
+        harness.get_by_label("Option A").click();
+        harness.run();
+        assert!(picked_choice.get());
+        harness.get_by_label("Medium stroke").click();
+        harness.run();
+        assert!(picked_weight.get());
+        harness.get_by_label("Copy item").click();
+        harness.run();
+        assert!(clicked_action.get());
+        harness.get_by_label("Close panel").click();
+        harness.run();
+        assert!(clicked_close.get());
     }
 }
