@@ -25,6 +25,11 @@ const MOD_LABEL: &str = "Cmd";
 #[cfg(not(target_os = "macos"))]
 const MOD_LABEL: &str = "Ctrl";
 
+#[cfg(target_os = "macos")]
+const ALT_LABEL: &str = "Option";
+#[cfg(not(target_os = "macos"))]
+const ALT_LABEL: &str = "Alt";
+
 /// 暗幕保留 52% 亮度(柔和 48% 遮罩,并对齐 Windows 壳测试契约)。
 const DIM_KEEP: u16 = 52;
 
@@ -4707,6 +4712,14 @@ impl Composer {
         }
     }
 
+    /// 按当前平台修饰键标签本地化选区边缘微调提示（macOS 展示 `Cmd`/`Option`，其余平台展示 `Ctrl`/`Alt`）。
+    fn format_selection_hint_text(raw: &str, mod_label: &str, alt_label: &str) -> String {
+        let localized = raw
+            .replace("Ctrl+", &format!("{mod_label}+"))
+            .replace("Alt+", &format!("{alt_label}+"));
+        format!("{localized} · U/D/,/./F")
+    }
+
     /// R7: 选定态轻量快捷键提示条布局（提示四边微调键位与标尺/取色/历史选区/色值格式入口）。
     /// 优先停靠屏幕底边居中，若与选区/工具条相交则改停顶边居中；两者均冲突或屏宽不足时隐藏，不遮挡核心交互。
     pub(crate) fn selection_hint_bar_layout(
@@ -4723,7 +4736,11 @@ impl Composer {
             return None;
         }
         let selection = scene.selection?;
-        let text = format!("{} · U/D/,/./F", i18n::t("selection.hint.nudge_edges"));
+        let text = Self::format_selection_hint_text(
+            &i18n::t("selection.hint.nudge_edges"),
+            MOD_LABEL,
+            ALT_LABEL,
+        );
         let scale = self.metrics.scale;
         let font = (11.5 * scale).round().clamp(10.0, 28.0);
         let pad_x = (12.0 * scale).round() as i32;
@@ -7033,7 +7050,45 @@ mod tests {
         let (hint_text, hint_rect) = wide_composer
             .selection_hint_bar_layout(&wide_scene, Some(&wide_overlay))
             .expect("hint bar should be visible on desktop screen");
-        assert!(hint_text.contains("Ctrl") && hint_text.contains("Alt"));
+        assert!(
+            hint_text.contains(&format!("{MOD_LABEL}+"))
+                && hint_text.contains(&format!("{ALT_LABEL}+")),
+            "hint text should reflect platform modifiers ({MOD_LABEL}/{ALT_LABEL}): {hint_text}"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            !hint_text.contains("Ctrl+") && !hint_text.contains("Alt+"),
+            "macOS hint text must not show Ctrl+/Alt+: {hint_text}"
+        );
+        // Verify both macOS (Cmd/Option) and non-macOS (Ctrl/Alt) formatting on zh-CN and en copy.
+        let mac_zh = Composer::format_selection_hint_text(
+            "方向键移动 · Ctrl+方向调右下边 · Alt+方向调左上边",
+            "Cmd",
+            "Option",
+        );
+        assert!(
+            mac_zh.contains("Cmd+")
+                && mac_zh.contains("Option+")
+                && !mac_zh.contains("Ctrl+")
+                && !mac_zh.contains("Alt+")
+        );
+        let mac_en = Composer::format_selection_hint_text(
+            "Arrows move · Ctrl+Arrows resize right/bottom · Alt+Arrows resize top/left",
+            "Cmd",
+            "Option",
+        );
+        assert!(
+            mac_en.contains("Cmd+")
+                && mac_en.contains("Option+")
+                && !mac_en.contains("Ctrl+")
+                && !mac_en.contains("Alt+")
+        );
+        let other_en = Composer::format_selection_hint_text(
+            "Arrows move · Ctrl+Arrows resize right/bottom · Alt+Arrows resize top/left",
+            "Ctrl",
+            "Alt",
+        );
+        assert!(other_en.contains("Ctrl+") && other_en.contains("Alt+"));
         assert!(hint_rect.x >= 0 && hint_rect.right() <= 1280);
         assert!(hint_rect.y >= 0 && hint_rect.bottom() <= 720);
 

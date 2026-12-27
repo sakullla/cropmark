@@ -218,8 +218,10 @@ fn extract_rgb_subrect(rgb: &[u8], canvas_width: u32, rect: DirtyRect) -> Vec<u8
 // GIF
 // ---------------------------------------------------------------------------
 
-/// GIF 质量档位对应的量化参数（R7）：
-/// - High (>= 80): 全 256 色 NeuQuant，最高还原度；
+/// GIF 质量档位对应的量化参数（R7/R9）：
+/// - High (>= 80): 整块变化帧用全 256 色 NeuQuant，含透明复用像素的差分帧用
+///   255 变更色 + 1 独立透明索引的 5-bit 中位切分量化（避免 4 通道 NeuQuant
+///   在少透明像素 + >256 色场景把深色/黑色不透明像素误映射为透明索引）；
 /// - Medium (65..80): 64 色中位切分自适应调色板（6-bit LZW + 192B 局部色表）；
 /// - Low (< 65): 20 色中位切分自适应调色板（5-bit LZW + 60B 局部色表）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,49 +490,31 @@ impl GifEncoder {
                     let stride = canvas_w as usize * 3;
                     let mut has_unchanged = false;
 
-                    let mut frame = match self.quality_mode {
-                        GifQualityMode::High => {
-                            let mut sub_rgba = Vec::with_capacity(sub_pixels * 4);
-                            let mut sub_rgb = Vec::with_capacity(sub_pixels * 3);
-                            for row in rect.y..(rect.y + rect.height) {
-                                let row_off = row as usize * stride;
-                                for col in rect.x..(rect.x + rect.width) {
-                                    let p = row_off + col as usize * 3;
-                                    let curr_px = &rgb[p..p + 3];
-                                    if curr_px == &prev[p..p + 3] {
-                                        has_unchanged = true;
-                                        sub_rgba.extend_from_slice(&[0, 0, 0, 0]);
-                                    } else {
-                                        sub_rgba.extend_from_slice(&[
-                                            curr_px[0], curr_px[1], curr_px[2], 255,
-                                        ]);
-                                    }
-                                    sub_rgb.extend_from_slice(curr_px);
-                                }
+                    let mut sub_rgb = Vec::with_capacity(sub_pixels * 3);
+                    let mut changed_mask = Vec::with_capacity(sub_pixels);
+                    for row in rect.y..(rect.y + rect.height) {
+                        let row_off = row as usize * stride;
+                        for col in rect.x..(rect.x + rect.width) {
+                            let p = row_off + col as usize * 3;
+                            let curr_px = &rgb[p..p + 3];
+                            let changed = curr_px != &prev[p..p + 3];
+                            if !changed {
+                                has_unchanged = true;
                             }
-                            let speed = gif_neuquant_speed(sub_pixels);
-                            if has_unchanged {
-                                gif::Frame::from_rgba_speed(sub_w, sub_h, &mut sub_rgba, speed)
-                            } else {
-                                gif::Frame::from_rgb_speed(sub_w, sub_h, &sub_rgb, speed)
-                            }
+                            changed_mask.push(changed);
+                            sub_rgb.extend_from_slice(curr_px);
                         }
-                        GifQualityMode::Medium | GifQualityMode::Low => {
-                            let mut sub_rgb = Vec::with_capacity(sub_pixels * 3);
-                            let mut changed_mask = Vec::with_capacity(sub_pixels);
-                            for row in rect.y..(rect.y + rect.height) {
-                                let row_off = row as usize * stride;
-                                for col in rect.x..(rect.x + rect.width) {
-                                    let p = row_off + col as usize * 3;
-                                    let curr_px = &rgb[p..p + 3];
-                                    let changed = curr_px != &prev[p..p + 3];
-                                    if !changed {
-                                        has_unchanged = true;
-                                    }
-                                    changed_mask.push(changed);
-                                    sub_rgb.extend_from_slice(curr_px);
-                                }
-                            }
+                    }
+
+                    let mut frame = match self.quality_mode {
+                        GifQualityMode::High if !has_unchanged => {
+                            let speed = gif_neuquant_speed(sub_pixels);
+                            gif::Frame::from_rgb_speed(sub_w, sub_h, &sub_rgb, speed)
+                        }
+                        _ => {
+                            // 含未变像素时必须使用严格隔离的透明索引：4 通道 NeuQuant
+                            // (`from_rgba_speed`) 在 >256 色 + 少量未变像素时会把 `[0,0,0,0]`
+                            // 吸附到深色/黑色不透明神经元，导致大面积深色残影。
                             let (indices, palette, transparent) = quantize_rgb_median_cut_masked(
                                 &sub_rgb,
                                 has_unchanged.then_some(changed_mask.as_slice()),
@@ -1725,5 +1709,135 @@ mod tests {
             off += 8 + size + (size % 2);
         }
         assert_eq!(durations, vec![400, 100]);
+    }
+
+    #[test]
+    fn encoder_gif_high_quality_diff_preserves_black_block_with_few_unchanged_pixels() {
+        // 回归测试：默认高画质档（quality >= 80）从白底切到包含 >256 色渐变、大面积纯黑块
+        // 及极少（1/4/16 个）未变像素的帧时，黑块绝不能被误映射为透明索引导致白底残影。
+        let cases: &[(u32, u32, u32, usize, u8)] = &[
+            (400, 300, 100, 1, 90),
+            (400, 300, 100, 4, 80),
+            (128, 128, 40, 4, 90),
+            (128, 128, 40, 16, 80),
+            (128, 128, 40, 4, 72),
+            (128, 128, 40, 4, 50),
+        ];
+
+        for &(w, h, black_side, unchanged_count, quality) in cases {
+            let white = [250u8, 250, 250, 255];
+            let frame0 = solid_frame(w, h, white);
+
+            let mut rgba1 = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let p = (y as usize * w as usize + x as usize) * 4;
+                    // >256 色平滑三维色块渐变，确保超出单调色板上限
+                    let r = ((x * 255) / w.max(1)) as u8;
+                    let g = ((y * 255) / h.max(1)) as u8;
+                    let b = (((x + y) * 255) / (w + h).max(1)) as u8;
+                    // 避开与白底完全撞色，精确控制未变像素数量
+                    rgba1[p] = r.min(240);
+                    rgba1[p + 1] = g.min(240);
+                    rgba1[p + 2] = b.min(240);
+                    rgba1[p + 3] = 255;
+                }
+            }
+            // 左上区域放置纯黑 [0,0,0] 方块
+            let bx0 = 12u32;
+            let by0 = 12u32;
+            for y in by0..(by0 + black_side) {
+                for x in bx0..(bx0 + black_side) {
+                    let p = (y as usize * w as usize + x as usize) * 4;
+                    rgba1[p..p + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+            // 在右下角保留极少量未变像素，强制触发 has_unchanged == true 且脏矩形覆盖整帧
+            let mut unchanged_coords = Vec::with_capacity(unchanged_count);
+            for i in 0..unchanged_count {
+                let ux = w - 2 - (i as u32 % 8);
+                let uy = h - 2 - (i as u32 / 8);
+                let p = (uy as usize * w as usize + ux as usize) * 4;
+                rgba1[p..p + 4].copy_from_slice(&white);
+                unchanged_coords.push((ux, uy));
+            }
+            let frame1 = accept_buffer(RawBuffer::ready(w, h, rgba1)).expect("frame1");
+
+            let config = RecordConfig {
+                format: RecordFormat::Gif,
+                fps: 10,
+                quality,
+                ..RecordConfig::default()
+            };
+            let mut enc = open(&config, RecordRegion::new(0, 0, w, h)).expect("open gif");
+            let path = enc.temp_path().to_path_buf();
+            enc.push(&frame0, 0).expect("push 0");
+            enc.push(&frame1, 100).expect("push 1");
+            enc.finish(200).expect("finish");
+            let bytes = std::fs::read(&path).expect("read gif");
+            let _ = std::fs::remove_file(&path);
+
+            let mut decode_opts = gif::DecodeOptions::new();
+            decode_opts.set_color_output(gif::ColorOutput::RGBA);
+            let mut decoder = decode_opts
+                .read_info(std::io::Cursor::new(&bytes))
+                .expect("decode gif");
+            let mut canvas = vec![0u8; (w * h * 4) as usize];
+            let mut frames_decoded = 0usize;
+            while let Some(gf) = decoder.read_next_frame().expect("read frame") {
+                for row in 0..usize::from(gf.height) {
+                    for col in 0..usize::from(gf.width) {
+                        let s = (row * usize::from(gf.width) + col) * 4;
+                        if gf.buffer[s + 3] == 0 {
+                            continue;
+                        }
+                        let dst_x = usize::from(gf.left) + col;
+                        let dst_y = usize::from(gf.top) + row;
+                        let d = (dst_y * w as usize + dst_x) * 4;
+                        canvas[d..d + 4].copy_from_slice(&gf.buffer[s..s + 4]);
+                    }
+                }
+                frames_decoded += 1;
+            }
+            assert_eq!(frames_decoded, 2);
+
+            // 验证深色块所有像素均完整覆盖上一帧白底，零透明残影
+            let max_allowed = if quality >= 80 {
+                16u8
+            } else if quality >= 65 {
+                32u8
+            } else {
+                48u8
+            };
+            let mut ghost_pixels = 0usize;
+            for y in by0..(by0 + black_side) {
+                for x in bx0..(bx0 + black_side) {
+                    let p = (y as usize * w as usize + x as usize) * 4;
+                    if canvas[p] > max_allowed
+                        || canvas[p + 1] > max_allowed
+                        || canvas[p + 2] > max_allowed
+                    {
+                        ghost_pixels += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                ghost_pixels, 0,
+                "case {w}x{h} black={black_side} unchanged={unchanged_count} quality={quality}: \
+                 found {ghost_pixels} ghosted dark pixels (sample={:?})",
+                &canvas[((by0 as usize) * w as usize + bx0 as usize) * 4
+                    ..((by0 as usize) * w as usize + bx0 as usize) * 4 + 4]
+            );
+
+            // 验证未变像素确实复用了上一帧白底
+            for (ux, uy) in unchanged_coords {
+                let p = (uy as usize * w as usize + ux as usize) * 4;
+                assert!(
+                    canvas[p] >= 240 && canvas[p + 1] >= 240 && canvas[p + 2] >= 240,
+                    "unchanged pixel ({ux},{uy}) should stay white, got {:?}",
+                    &canvas[p..p + 4]
+                );
+            }
+        }
     }
 }
