@@ -315,11 +315,17 @@ pub fn hub_ui(root: &mut Ui, view: &mut HubView) -> HubOutcome {
             .frame(
                 Frame::new()
                     .fill(palette.panel)
-                    .stroke(Stroke::new(1.0, palette.line))
                     .inner_margin(egui::Margin::symmetric(16, 10)),
             )
             .show(root, |ui| {
                 top_navigation(ui, view, &mut pending_tab, &mut launch);
+                let rect = ui.max_rect();
+                let full = ui.clip_rect();
+                let y = (rect.bottom() + 9.5).min(full.bottom() - 0.5);
+                ui.painter().line_segment(
+                    [egui::pos2(full.left(), y), egui::pos2(full.right(), y)],
+                    Stroke::new(1.0, palette.line),
+                );
             });
     } else {
         egui::Panel::left("cropmark-hub-sidebar")
@@ -464,7 +470,7 @@ fn active_pins_panel_ui(ui: &mut Ui, view: &mut HubView) -> Option<HubPinAction>
 
     Frame::new()
         .fill(palette.panel)
-        .stroke(Stroke::new(1.0, palette.line))
+        .stroke(Stroke::NONE)
         .corner_radius(egui::CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -493,7 +499,7 @@ fn active_pins_panel_ui(ui: &mut Ui, view: &mut HubView) -> Option<HubPinAction>
                             .color(palette.warning),
                     )
                     .fill(palette.warning_soft)
-                    .stroke(Stroke::new(1.0, palette.warning.gamma_multiply(0.4)))
+                    .stroke(Stroke::NONE)
                     .corner_radius(8)
                     .min_size(Vec2::new(0.0, 24.0));
                     if ui.add(btn).clicked() {
@@ -509,8 +515,6 @@ fn active_pins_panel_ui(ui: &mut Ui, view: &mut HubView) -> Option<HubPinAction>
                     if ui
                         .add(
                             egui::Button::new(RichText::new(vis_label).size(12.0).color(palette.ink))
-                                .fill(palette.card)
-                                .stroke(Stroke::new(1.0, palette.line))
                                 .corner_radius(8)
                                 .min_size(Vec2::new(0.0, 24.0)),
                         )
@@ -528,7 +532,7 @@ fn active_pins_panel_ui(ui: &mut Ui, view: &mut HubView) -> Option<HubPinAction>
                                     .color(palette.accent),
                             )
                             .fill(palette.accent_soft)
-                            .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.35)))
+                            .stroke(Stroke::NONE)
                             .corner_radius(8)
                             .min_size(Vec2::new(0.0, 24.0)),
                         )
@@ -547,8 +551,6 @@ fn active_pins_panel_ui(ui: &mut Ui, view: &mut HubView) -> Option<HubPinAction>
                             egui::Button::new(
                                 RichText::new(toggle_label).size(12.0).color(palette.muted),
                             )
-                            .fill(palette.card)
-                            .stroke(Stroke::new(1.0, palette.line))
                             .corner_radius(8)
                             .min_size(Vec2::new(0.0, 24.0)),
                         )
@@ -578,16 +580,33 @@ fn active_pins_panel_ui(ui: &mut Ui, view: &mut HubView) -> Option<HubPinAction>
                                         .strip_prefix(crate::pin::PIN_LABEL_PREFIX)
                                         .map(|n| format!("#{n}"))
                                         .unwrap_or_else(|| pin.label.clone());
+                                    let mut meta = vec![
+                                        format!("{}×{}", pin.width, pin.height),
+                                        format!("{}%", pin.zoom_percent),
+                                        format!("{}%", pin.opacity_percent),
+                                    ];
+                                    if pin.grouped {
+                                        meta.push(match pin.group_number {
+                                            Some(n) => format!("G{n}"),
+                                            None => i18n::t("pin.badge.grouped"),
+                                        });
+                                    }
+                                    if pin.locked {
+                                        meta.push(i18n::t("pin.badge.locked"));
+                                    }
+                                    if pin.collapsed {
+                                        meta.push(i18n::t("hub.pins.badge_collapsed"));
+                                    }
                                     ui.label(
-                                        RichText::new(format!(
-                                            "{slot_tag}  {}×{}  {}%  {}%",
-                                            pin.width,
-                                            pin.height,
-                                            pin.zoom_percent,
-                                            pin.opacity_percent
-                                        ))
-                                        .font(egui::FontId::monospace(11.5))
-                                        .color(palette.ink),
+                                        RichText::new(slot_tag)
+                                            .font(egui::FontId::monospace(12.0))
+                                            .strong()
+                                            .color(palette.ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(meta.join(" · "))
+                                            .size(12.0)
+                                            .color(palette.muted),
                                     );
                                     if pin.click_through {
                                         design::status_badge(
@@ -602,27 +621,6 @@ fn active_pins_panel_ui(ui: &mut Ui, view: &mut HubView) -> Option<HubPinAction>
                                             &i18n::t("hub.pins.badge_hidden"),
                                             BadgeTone::Neutral,
                                         );
-                                    }
-                                    if pin.collapsed {
-                                        design::status_badge(
-                                            ui,
-                                            &i18n::t("hub.pins.badge_collapsed"),
-                                            BadgeTone::Neutral,
-                                        );
-                                    }
-                                    if pin.locked {
-                                        design::status_badge(
-                                            ui,
-                                            &i18n::t("pin.badge.locked"),
-                                            BadgeTone::Neutral,
-                                        );
-                                    }
-                                    if pin.grouped {
-                                        let g_text = match pin.group_number {
-                                            Some(n) => format!("G{n}"),
-                                            None => i18n::t("pin.badge.grouped"),
-                                        };
-                                        design::status_badge(ui, &g_text, BadgeTone::Accent);
                                     }
 
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -685,7 +683,6 @@ fn sidebar_navigation(
 
     let palette = Palette::from_ui(ui);
     let hotkey = &view.settings_snapshot.hotkeys.region;
-    let shortcut = settings::display_accelerator(hotkey);
     let label = i18n::t("tray.capture");
     let (rect, button) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), if short { 36.0 } else { 44.0 }),
@@ -717,22 +714,13 @@ fn sidebar_navigation(
         Vec2::splat(18.0),
         palette.on_accent,
     );
-    let bounds = ui.painter().text(
+    ui.painter().text(
         rect.left_center() + egui::vec2(40.0, 0.0),
         egui::Align2::LEFT_CENTER,
         i18n::t("hub.capture_region"),
         egui::FontId::proportional(14.0),
         palette.on_accent,
     );
-    let hint = ui.painter().layout_no_wrap(
-        shortcut,
-        egui::FontId::proportional(11.5),
-        palette.on_accent,
-    );
-    let pos = rect.right_center() - egui::vec2(hint.size().x + 10.0, hint.size().y / 2.0);
-    if pos.x >= bounds.right() + 5.0 {
-        ui.painter().galley(pos, hint, palette.on_accent);
-    }
     if button
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(quick_tip(&i18n::t("settings.mode.region"), hotkey))
@@ -763,45 +751,29 @@ fn sidebar_navigation(
                 .color(palette.muted),
         );
     });
-    let footer = if view.tray_available { 48.0 } else { 88.0 };
+    let footer = if view.tray_available { 8.0 } else { 72.0 };
     let row_h =
         ((ui.available_height() - footer) / 6.0 - ui.spacing().item_spacing.y).clamp(27.0, 38.0);
     quick_launch(ui, view, launch, Some(row_h));
 
-    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-        ui.spacing_mut().item_spacing.y = 8.0;
-        if !view.tray_available {
+    if !view.tray_available {
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
             let quit = egui::Button::new(
                 RichText::new(i18n::t("hub.quit"))
                     .size(13.0)
                     .color(palette.danger),
             )
             .fill(palette.danger_soft)
-            .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
+            .stroke(Stroke::NONE)
             .corner_radius(9)
             .min_size(egui::vec2(ui.available_width(), 32.0));
             if ui.add(quit).clicked() {
                 *launch = HubOutcome::Quit;
             }
             design::status_badge(ui, &i18n::t("hub.tray.unavailable"), BadgeTone::Warning);
-        } else {
-            ui.horizontal(|ui| {
-                ui.add_space(4.0);
-                let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5, palette.success);
-                ui.label(
-                    RichText::new(i18n::t("hub.tray.ready"))
-                        .small()
-                        .color(palette.muted),
-                );
-            });
-        }
-        ui.label(
-            RichText::new(format!("v{}", crate::updates::current_version()))
-                .small()
-                .color(palette.muted),
-        );
-    });
+        });
+    }
 }
 
 fn quick_tip(title: &str, shortcut: &str) -> String {
@@ -824,29 +796,7 @@ fn quick_launch(ui: &mut Ui, view: &HubView, launch: &mut HubOutcome, row_height
         let label = i18n::t(label_key);
         let tip = quick_tip(&i18n::t(title), shortcut);
         let response = if let Some(height) = row_height {
-            let key = (!shortcut.is_empty()).then(|| settings::display_accelerator(shortcut));
-            let fits = key.as_ref().is_some_and(|key| {
-                let width = |s: &str, size| {
-                    ui.painter()
-                        .layout_no_wrap(
-                            s.to_owned(),
-                            egui::FontId::proportional(size),
-                            egui::Color32::WHITE,
-                        )
-                        .size()
-                        .x
-                };
-                width(&label, 14.0) + width(key, 11.5) + 58.0 <= ui.available_width()
-            });
-            design::nav_with_shortcut(
-                ui,
-                icon,
-                &label,
-                key.as_deref().filter(|_| fits),
-                false,
-                height,
-            )
-            .on_hover_text(tip)
+            design::nav(ui, icon, &label, false, height).on_hover_text(tip)
         } else {
             design::icon_button_with_tip(ui, icon, &label, &tip)
         };
@@ -945,7 +895,7 @@ fn top_navigation(
                         .color(palette.danger),
                 )
                 .fill(palette.danger_soft)
-                .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.35)))
+                .stroke(Stroke::NONE)
                 .corner_radius(9)
                 .min_size(egui::vec2(72.0, 28.0));
                 if ui
@@ -1069,9 +1019,25 @@ mod tests {
 
     #[test]
     fn no_tray_mode_shows_warning_and_quit_button() {
+        let version = format!("v{}", crate::updates::current_version());
+
+        // 正常托盘态：侧栏底部移除托盘正常态文案与版本号。
+        let mut normal = build_harness(test_hub(HubTab::Settings, true), [1080.0, 700.0]);
+        normal.run();
+        assert!(normal.query_by_label(&i18n::t("hub.tray.ready")).is_none());
+        assert!(normal.query_by_label(&version).is_none());
+        assert!(normal.query_by_label(&i18n::t("hub.quit")).is_none());
+        normal.check_accessibility();
+
+        // 无托盘降级态：保留警告与退出入口，同样不渲染版本号。
         let mut harness = build_harness(test_hub(HubTab::Settings, false), [1080.0, 700.0]);
         harness.run();
         assert!(!harness.state().0.should_finish_onboarding());
+        assert!(harness
+            .query_by_label(&i18n::t("hub.tray.unavailable"))
+            .is_some());
+        assert!(harness.query_by_label(&version).is_none());
+        harness.check_accessibility();
         harness.get_by_label(&i18n::t("hub.quit")).click();
         harness.run();
         assert!(harness.state().1.contains(&HubOutcome::Quit));
@@ -1153,7 +1119,7 @@ mod tests {
         let mut harness = build_harness(hub_with_sample_history_entry(), [1080.0, 700.0]);
         harness.run();
 
-        // 选中条目打开详情抽屉，并点击「清空全部」弹出二次确认条。
+        // 选中条目打开详情抽屉，并通过顶栏「更多」菜单点击「清空全部」弹出二次确认条。
         harness.key_press(Key::ArrowRight);
         harness.run();
         assert_eq!(
@@ -1161,6 +1127,8 @@ mod tests {
             Some("shot-1")
         );
 
+        harness.get_by_label(&i18n::t("history.more")).click();
+        harness.run();
         harness.get_by_label(&i18n::t("history.clear")).click();
         harness.run();
 
@@ -1502,26 +1470,60 @@ mod tests {
     fn active_pins_panel_supports_focus_exit_click_through_visibility_and_restore() {
         let mut hub = test_hub(HubTab::History, true);
         hub.sync_pins(
-            vec![HubPinSummary {
-                label: "pin-1".into(),
-                width: 400,
-                height: 300,
-                opacity_percent: 50,
-                zoom_percent: 120,
-                click_through: true,
-                collapsed: false,
-                locked: true,
-                hidden: false,
-                group_number: Some(1),
-                grouped: true,
-            }],
+            vec![
+                HubPinSummary {
+                    label: "pin-1".into(),
+                    width: 400,
+                    height: 300,
+                    opacity_percent: 50,
+                    zoom_percent: 120,
+                    click_through: true,
+                    collapsed: true,
+                    locked: true,
+                    hidden: false,
+                    group_number: Some(1),
+                    grouped: true,
+                },
+                HubPinSummary {
+                    label: "pin-2".into(),
+                    width: 320,
+                    height: 240,
+                    opacity_percent: 100,
+                    zoom_percent: 100,
+                    click_through: false,
+                    collapsed: false,
+                    locked: false,
+                    hidden: true,
+                    group_number: None,
+                    grouped: false,
+                },
+            ],
             true,
         );
         let mut harness = build_harness(hub, [1080.0, 700.0]);
         harness.run();
         harness.check_accessibility();
 
-        harness.get_by_label(&i18n::t("hub.pins.focus")).click();
+        // 仅异常态（穿透/隐藏）保留独立角标，普通属性整合至摘要文本而不堆叠独立角标。
+        assert!(harness
+            .query_by_label(&i18n::t("pin.badge.click_through"))
+            .is_some());
+        assert!(harness
+            .query_by_label(&i18n::t("hub.pins.badge_hidden"))
+            .is_some());
+        assert!(harness
+            .query_by_label(&i18n::t("pin.badge.locked"))
+            .is_none());
+        assert!(harness
+            .query_by_label(&i18n::t("hub.pins.badge_collapsed"))
+            .is_none());
+        assert!(harness.query_by_label("G1").is_none());
+
+        harness
+            .get_all_by_label(&i18n::t("hub.pins.focus"))
+            .next()
+            .unwrap()
+            .click();
         harness.run();
         assert!(harness
             .state()
@@ -1536,11 +1538,27 @@ mod tests {
             HubPinAction::ExitClickThrough("pin-1".into())
         )));
 
+        harness
+            .get_by_label(&i18n::t("hub.pins.exit_all_click_through"))
+            .click();
+        harness.run();
+        assert!(harness
+            .state()
+            .1
+            .contains(&HubOutcome::PinAction(HubPinAction::ExitAllClickThrough)));
+
         harness.get_by_label(&i18n::t("hub.pins.hide")).click();
         harness.run();
         assert!(harness.state().1.contains(&HubOutcome::PinAction(
             HubPinAction::ToggleVisibility("pin-1".into())
         )));
+
+        harness.get_by_label(&i18n::t("hub.pins.hide_all")).click();
+        harness.run();
+        assert!(harness
+            .state()
+            .1
+            .contains(&HubOutcome::PinAction(HubPinAction::ToggleAllVisibility)));
 
         harness
             .get_by_label(&i18n::t("hub.pins.restore_closed"))
@@ -1550,6 +1568,17 @@ mod tests {
             .state()
             .1
             .contains(&HubOutcome::PinAction(HubPinAction::RestoreLastClosed)));
+
+        harness
+            .get_all_by_label(&i18n::t("pin.toolbar.close"))
+            .next()
+            .unwrap()
+            .click();
+        harness.run();
+        assert!(harness
+            .state()
+            .1
+            .contains(&HubOutcome::PinAction(HubPinAction::Close("pin-1".into()))));
     }
 
     #[test]

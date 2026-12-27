@@ -225,8 +225,16 @@ fn favorites_are_pinned_and_filters_compose() {
     let visible = harness.state().view.visible_entries(now);
     assert_eq!(visible[0].id, "old", "favorite must be pinned first");
 
-    let favorites_pill = format!("{} (1)", i18n::t("history.filter.favorites"));
-    harness.get_by_label(&favorites_pill).click();
+    let favorites_pill = i18n::t("history.filter.favorites");
+    assert!(
+        harness
+            .query_by_label(&format!("{favorites_pill} (1)"))
+            .is_none(),
+        "favorites filter pill must not show nested count badge"
+    );
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::RadioButton, &favorites_pill)
+        .click();
     harness.run();
     assert_eq!(
         harness.state().view.visible_entries(now).len(),
@@ -234,17 +242,30 @@ fn favorites_are_pinned_and_filters_compose() {
         "favorites-only hides non-favorites"
     );
 
-    // 再点一次「收藏」取消收藏筛选，时间筛选单独生效。
-    harness.get_by_label(&favorites_pill).click();
-    let seven_days = i18n::t("history.filter.time_7d");
-    harness.get_by_label(&seven_days).click();
+    // 再点一次「收藏」取消收藏筛选，通过紧凑时间下拉启用 7 天筛选。
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::RadioButton, &favorites_pill)
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("history.filter.time_label"))
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("history.filter.time_7d"))
+        .click();
     harness.run();
     let visible = harness.state().view.visible_entries(now);
     assert_eq!(visible.len(), 2, "40-day-old record is outside 7 days");
     assert!(visible.iter().all(|entry| entry.id != "old"));
 
-    let window = i18n::t("history.filter.mode_window");
-    harness.get_by_label(&window).click();
+    harness
+        .get_by_label(&i18n::t("history.filter.mode_label"))
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("history.filter.mode_window"))
+        .click();
     harness.run();
     let visible = harness.state().view.visible_entries(now);
     assert_eq!(visible.len(), 1);
@@ -325,7 +346,9 @@ fn hover_quick_action_bar_emits_commands_from_gallery_card() {
 
     harness.get_by_label(&i18n::t("history.copy")).click();
     harness.get_by_label(&i18n::t("history.pin")).click();
-    harness.get_by_label(&i18n::t("history.favorite")).click();
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, &i18n::t("history.favorite"))
+        .click();
     harness.run();
 
     let emitted = commands(harness.state());
@@ -433,6 +456,10 @@ fn delete_requires_confirmation_and_reports_cancel_focus() {
     harness.state_mut().view.selected = Some("a".into());
     harness.run();
 
+    harness
+        .get_by_label(&i18n::t("history.detail.more"))
+        .click();
+    harness.run();
     harness.get_by_label(&i18n::t("history.delete")).click();
     harness.run();
     assert!(harness
@@ -1140,7 +1167,7 @@ fn detail_drawer_loads_full_resolution_async_and_releases_on_switch_and_close() 
 }
 
 #[test]
-fn detail_drawer_and_hover_bar_emit_direct_ocr_and_qr_commands() {
+fn detail_drawer_more_menu_emits_direct_ocr_and_qr_commands() {
     let mut harness = harness(payload(vec![entry(
         "a",
         now(),
@@ -1151,7 +1178,21 @@ fn detail_drawer_and_hover_bar_emit_direct_ocr_and_qr_commands() {
     harness.state_mut().view.selected = Some("a".into());
     harness.run();
 
+    // 低频动作不常驻在详情抽屉 8 按钮墙中，而是收纳进「更多操作」菜单。
+    assert!(harness.query_by_label(&i18n::t("history.ocr")).is_none());
+    assert!(harness.query_by_label(&i18n::t("history.qr")).is_none());
+
+    harness
+        .get_by_label(&i18n::t("history.detail.more"))
+        .click();
+    harness.run();
     harness.get_by_label(&i18n::t("history.ocr")).click();
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("history.detail.more"))
+        .click();
+    harness.run();
     harness.get_by_label(&i18n::t("history.qr")).click();
     harness.run();
 
@@ -1324,17 +1365,33 @@ fn detail_governance_and_batch_export_pin_emit_commands() {
     harness.run();
 
     harness
+        .get_by_label(&i18n::t("history.detail.more"))
+        .click();
+    harness.run();
+    harness
         .get_by_label(&i18n::t("history.detail.open_file"))
         .click();
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("history.detail.more"))
+        .click();
+    harness.run();
     harness
         .get_by_label(&i18n::t("history.detail.reveal_file"))
         .click();
+    harness.run();
+
     harness
         .get_by_label(&i18n::t("history.batch.export"))
         .click();
     harness
         .get_by_label(&i18n::t("history.batch.pin"))
         .click();
+    harness.run();
+
+    harness.get_by_label(&i18n::t("history.more")).click();
+    harness.run();
     harness
         .get_by_label(&i18n::tp("history.cleanup_orphans_short", &[("count", "2")]))
         .click();
@@ -1353,34 +1410,43 @@ fn detail_governance_and_batch_export_pin_emit_commands() {
 }
 
 #[test]
-fn toolbar_ocr_index_menu_emits_rebuild_and_clear_commands() {
+fn toolbar_more_menu_emits_rebuild_clear_ocr_and_clear_history_commands() {
     let now = now();
     let a = entry("a", now, Some("region"), false, "alpha");
     let mut harness = harness(payload(vec![a]));
     harness.run();
     harness.check_accessibility();
 
-    harness
-        .get_by_label(&i18n::t("history.ocr_index.menu"))
-        .click();
+    harness.get_by_label(&i18n::t("history.more")).click();
     harness.run();
     harness
         .get_by_label(&i18n::t("settings.history.rebuild_ocr"))
         .click();
     harness.run();
 
-    harness
-        .get_by_label(&i18n::t("history.ocr_index.menu"))
-        .click();
+    harness.get_by_label(&i18n::t("history.more")).click();
     harness.run();
     harness
         .get_by_label(&i18n::t("settings.history.clear_ocr"))
         .click();
     harness.run();
 
+    harness.get_by_label(&i18n::t("history.more")).click();
+    harness.run();
+    harness.get_by_label(&i18n::t("history.clear")).click();
+    harness.run();
+    assert!(harness
+        .query_by_label(&i18n::t("history.confirm_clear"))
+        .is_some());
+    harness
+        .get_by_label(&i18n::t("history.confirm_clear_accept"))
+        .click();
+    harness.run();
+
     let emitted = commands(harness.state());
     assert!(emitted.contains(&HistoryCommand::RebuildOcrIndex));
     assert!(emitted.contains(&HistoryCommand::ClearOcrIndex));
+    assert!(emitted.contains(&HistoryCommand::Clear));
 }
 
 #[test]
@@ -1435,7 +1501,7 @@ fn list_mode_keeps_keyboard_selection_and_exposes_row_actions() {
 }
 
 #[test]
-fn narrow_drawer_keeps_file_actions_clear_of_the_title() {
+fn narrow_drawer_keeps_header_actions_clear_of_the_title() {
     let mut harness = harness(payload(vec![entry("a", now(), Some("window"), false, "")]));
     harness.state_mut().view.selected = Some("a".into());
     for width in [560.0, 720.0, 960.0] {
@@ -1444,9 +1510,184 @@ fn narrow_drawer_keeps_file_actions_clear_of_the_title() {
         let title = harness
             .get_by_label(&i18n::t("history.detail.title"))
             .rect();
-        let open = harness
-            .get_by_label(&i18n::t("history.detail.open_file"))
+        let fav = harness
+            .get_all_by_label(&i18n::t("history.favorite"))
+            .last()
+            .expect("detail favorite")
             .rect();
-        assert!(title.right() < open.left(), "{width}: {title:?} {open:?}");
+        let more = harness
+            .get_by_label(&i18n::t("history.detail.more"))
+            .rect();
+        assert!(title.right() < fav.left(), "{width}: {title:?} {fav:?}");
+        assert!(fav.right() <= more.left(), "{width}: {fav:?} {more:?}");
+    }
+}
+
+#[test]
+fn toolbar_omits_disk_badge_and_shortcuts_strip_and_keeps_search_inline_with_orphans() {
+    let mut harness = harness(payload(vec![entry("a", now(), Some("region"), false, "alpha")]));
+    harness.state_mut().view.disk_stats.total_bytes = 2_048_000;
+    harness.state_mut().view.disk_stats.orphan_files = 3;
+    harness.run();
+    harness.check_accessibility();
+
+    // 顶栏不再显示容量角标，也不再渲染底部常驻快捷键提示条。
+    assert!(harness
+        .query_by_label(&crate::updates::format_bytes(2_048_000))
+        .is_none());
+    #[cfg(target_os = "macos")]
+    let mod_label = "Cmd";
+    #[cfg(not(target_os = "macos"))]
+    let mod_label = "Ctrl";
+    assert!(harness
+        .query_by_label(&i18n::tp("history.shortcuts_hint", &[("mod", mod_label)]))
+        .is_none());
+
+    // 存在孤立缓存时清理项收纳进「更多」菜单，不再把搜索栏挤到第二行。
+    let title_rect = harness.get_by_label(&i18n::t("history.title")).rect();
+    let search_rect = harness
+        .get_by_label(&i18n::t("history.filter.note_label"))
+        .rect();
+    assert!(
+        (search_rect.center().y - title_rect.center().y).abs() < 16.0,
+        "search box should remain on the toolbar row when orphan files exist: title={title_rect:?}, search={search_rect:?}"
+    );
+}
+
+#[test]
+fn detail_stage_supports_click_reedit_drag_out_and_more_menu_actions() {
+    let mut item = entry("a", now(), Some("region"), true, "fav note");
+    item.ocr_text = Some("Indexed invoice #42".into());
+    item.ocr_indexed = true;
+    let mut harness = harness(payload(vec![item]));
+    harness.state_mut().view.selected = Some("a".into());
+    harness.run();
+    harness.check_accessibility();
+
+    // 移除独立拖出横条与收藏保护角标。
+    assert!(harness
+        .query_by_label(&i18n::t("history.detail.drag_out"))
+        .is_none());
+    assert!(harness
+        .query_by_label(&i18n::t("history.favorite_protected"))
+        .is_none());
+
+    // 详情抽屉「更多操作」菜单包含快存与复制为文件等低频动作。
+    harness
+        .get_by_label(&i18n::t("history.detail.more"))
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("history.detail.quick_save"))
+        .click();
+    harness.run();
+
+    harness
+        .get_by_label(&i18n::t("history.detail.more"))
+        .click();
+    harness.run();
+    harness
+        .get_by_label(&i18n::t("history.detail.copy_file"))
+        .click();
+    harness.run();
+
+    // 大图舞台单击触发再编辑，按住拖动 >=6px 触发原生拖出 DragOut。
+    let reedit_label = i18n::t("history.reedit");
+    let stage = harness
+        .get_all_by_label(&reedit_label)
+        .next()
+        .expect("detail stage button");
+    let stage_center = stage.rect().center();
+    stage.click();
+    harness.run();
+
+    harness.input_mut().events.push(egui::Event::PointerMoved(stage_center));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: stage_center,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    let drag_target = stage_center + egui::vec2(24.0, 0.0);
+    harness.input_mut().events.push(egui::Event::PointerMoved(drag_target));
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: drag_target,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+
+    let emitted = commands(harness.state());
+    assert!(emitted.contains(&HistoryCommand::QuickSave { id: "a".into() }));
+    assert!(emitted.contains(&HistoryCommand::CopyFile { id: "a".into() }));
+    assert!(emitted.contains(&HistoryCommand::Reedit { id: "a".into() }));
+    assert!(emitted.contains(&HistoryCommand::DragOut { id: "a".into() }));
+}
+
+#[test]
+fn card_hover_bar_is_trimmed_and_context_menu_exposes_all_single_entry_actions() {
+    let mut harness = harness(payload(vec![entry(
+        "a",
+        now(),
+        Some("region"),
+        false,
+        "menu target",
+    )]));
+    harness.run();
+
+    // 悬停条精简为 4 项高频（复制/贴图/再编辑/收藏），不再直接放 OCR/二维码。
+    let card = harness.get_by_label_contains("menu target");
+    let card_center = card.rect().center();
+    card.hover();
+    harness.run();
+    assert!(harness.query_by_label(&i18n::t("history.copy")).is_some());
+    assert!(harness.query_by_label(&i18n::t("history.pin")).is_some());
+    assert!(harness.query_by_label(&i18n::t("history.reedit")).is_some());
+    assert!(harness
+        .query_by_role_and_label(egui::accesskit::Role::Button, &i18n::t("history.favorite"))
+        .is_some());
+    assert!(harness.query_by_label(&i18n::t("history.ocr")).is_none());
+    assert!(harness.query_by_label(&i18n::t("history.qr")).is_none());
+
+    // 右键菜单补齐保存、复制为文件、OCR、二维码等全部单条操作。
+    let open_context_menu = |h: &mut Harness<'static, TestState>| {
+        h.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(card_center));
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: card_center,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: card_center,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+    };
+
+    for (key, expected) in [
+        ("history.detail.save", HistoryCommand::Save { id: "a".into() }),
+        (
+            "history.detail.copy_file",
+            HistoryCommand::CopyFile { id: "a".into() },
+        ),
+        ("history.ocr", HistoryCommand::Ocr { id: "a".into() }),
+        ("history.qr", HistoryCommand::Qr { id: "a".into() }),
+    ] {
+        open_context_menu(&mut harness);
+        harness.get_by_label(&i18n::t(key)).click();
+        harness.run();
+        assert!(
+            commands(harness.state()).contains(&expected),
+            "context menu action {key} should emit {expected:?}"
+        );
     }
 }
