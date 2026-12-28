@@ -1,6 +1,6 @@
 [package]
 name = "cropmark"
-version = "0.7.1"
+version = "0.7.2"
 # 唯一二进制 `cropmark`：纯 Rust winit/egui/wgpu 应用，托盘常驻。
 default-run = "cropmark"
 description = "Cropmark screenshot tool"
@@ -44,12 +44,12 @@ crate-type = ["rlib"]
 doctest = false
 
 [dependencies]
-cropmark-capture = { version = "0.7.1", path = "crates/cropmark-capture" }
-cropmark-core = { version = "0.7.1", path = "crates/cropmark-core" }
-cropmark-imaging = { version = "0.7.1", path = "crates/cropmark-imaging" }
-cropmark-media = { version = "0.7.1", path = "crates/cropmark-media" }
-cropmark-ocr = { version = "0.7.1", path = "crates/cropmark-ocr" }
-cropmark-updater = { version = "0.7.1", path = "crates/cropmark-updater" }
+cropmark-capture = { version = "0.7.2", path = "crates/cropmark-capture" }
+cropmark-core = { version = "0.7.2", path = "crates/cropmark-core" }
+cropmark-imaging = { version = "0.7.2", path = "crates/cropmark-imaging" }
+cropmark-media = { version = "0.7.2", path = "crates/cropmark-media" }
+cropmark-ocr = { version = "0.7.2", path = "crates/cropmark-ocr" }
+cropmark-updater = { version = "0.7.2", path = "crates/cropmark-updater" }
 ab_glyph = "0.2.32"
 arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 base64 = "0.22"
@@ -196,7 +196,7 @@ x11rb = { version = "0.13", features = ["randr", "shm", "xtest"] }
 libc = "0.2"
 
 [dev-dependencies]
-cropmark-core = { version = "0.7.1", path = "crates/cropmark-core", features = ["test-default-zh"] }
+cropmark-core = { version = "0.7.2", path = "crates/cropmark-core", features = ["test-default-zh"] }
 # R2/R13:普通窗口的无头交互测试(键盘焦点、AccessKit 角色与标签)。
 egui_kittest = "0.38"
 
