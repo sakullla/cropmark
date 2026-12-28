@@ -107,6 +107,8 @@ mod tests {
             "settings.export.export_1x_label",
             "settings.hotkeys.conflict_system_hint",
             "history.quicklook.title",
+            "settings.region_tools.color_format",
+            "settings.region_tools.selection_history",
         ] {
             assert!(contains(key), "missing i18n key: {key}");
             assert_ne!(lookup(Language::ZhCn, key), key);

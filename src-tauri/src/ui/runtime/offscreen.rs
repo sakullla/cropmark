@@ -355,9 +355,14 @@ fn region_sample(
     };
     let flags = FeatureFlags {
         tools: crate::capture::session::region_tools_from_settings(settings.region_tools),
+        pin_entry: settings.region_tools.pin,
         ocr_entry: settings.region_tools.ocr,
         qr_entry: settings.region_tools.qr,
         toolbar_quick_save: settings.region_tools.quick_save,
+        ruler_entry: settings.region_tools.ruler,
+        eyedropper_entry: settings.region_tools.eyedropper,
+        color_format_entry: settings.region_tools.color_format,
+        selection_history_entry: settings.region_tools.selection_history,
         long_capture: label == "region-menu",
         recording: label == "region-menu",
         ..Default::default()

@@ -674,13 +674,19 @@ fn pinned_menu_actions(flags: FeatureFlags) -> Vec<SelectionAction> {
     if flags.qr_entry && !flags.workspace_bar {
         actions.push(SelectionAction::Qr);
     }
-    // R7: 在「更多」/右键菜单中显式暴露标尺、选定态取色、色值格式与历史选区入口。
-    actions.push(SelectionAction::ToggleRuler);
-    if flags.magnifier {
-        actions.push(SelectionAction::ToggleEyedropper);
-        actions.push(SelectionAction::CycleColorFormat);
+    // R7: 在「更多」/右键菜单中按能力集开关暴露标尺、选定态取色、色值格式与历史选区入口。
+    if flags.ruler_entry {
+        actions.push(SelectionAction::ToggleRuler);
     }
-    if !flags.workspace_bar {
+    if flags.magnifier {
+        if flags.eyedropper_entry {
+            actions.push(SelectionAction::ToggleEyedropper);
+        }
+        if flags.color_format_entry {
+            actions.push(SelectionAction::CycleColorFormat);
+        }
+    }
+    if !flags.workspace_bar && flags.selection_history_entry {
         actions.push(SelectionAction::HistoryPrev);
         actions.push(SelectionAction::HistoryNext);
     }

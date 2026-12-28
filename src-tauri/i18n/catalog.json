@@ -5998,5 +5998,13 @@
   "history.quicklook.hint": {
     "zh-CN": "按 Space 或 Esc 关闭",
     "en": "Press Space or Esc to close"
+  },
+  "settings.region_tools.color_format": {
+    "zh-CN": "色值格式",
+    "en": "Color format"
+  },
+  "settings.region_tools.selection_history": {
+    "zh-CN": "历史选区",
+    "en": "Region history"
   }
 }

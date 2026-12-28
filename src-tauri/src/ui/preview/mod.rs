@@ -976,7 +976,15 @@ impl PreviewView {
         if self.editor.enabled != enabled {
             self.editor.enabled = enabled;
             if !self.editor.enabled.contains(&self.editor.tool) {
-                self.editor.select_tool(ToolId::Arrow);
+                let fallback = self
+                    .editor
+                    .enabled
+                    .iter()
+                    .copied()
+                    .find(|tool| *tool == ToolId::Arrow)
+                    .or_else(|| self.editor.enabled.first().copied())
+                    .unwrap_or(ToolId::Select);
+                self.editor.select_tool(fallback);
             }
             self.dirty = true;
         }
@@ -2908,13 +2916,13 @@ fn tool_mask(tools: &RegionTools) -> Vec<ToolId> {
         (ToolId::Bubble, tools.bubble),
         (ToolId::Sticker, tools.sticker),
         (ToolId::Erase, tools.erase),
+        (ToolId::Eyedropper, tools.eyedropper),
+        (ToolId::Ruler, tools.ruler),
     ] {
         if on {
             enabled.push(tool);
         }
     }
-    enabled.push(ToolId::Eyedropper);
-    enabled.push(ToolId::Ruler);
     enabled
 }
 

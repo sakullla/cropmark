@@ -639,4 +639,17 @@ fn preview_export_1x_override_toggle_visibility_sync_and_prepare_export_frame() 
     harness_narrow.get_by_label(&label).click();
     harness_narrow.run();
     assert!(harness_narrow.state().export_1x());
+
+    // 4. RegionTools 关闭标尺与取色后，预览工具集同步移除并安全回退当前选中工具
+    let mut masked = StoredSettings::default();
+    masked.region_tools.ruler = false;
+    masked.region_tools.eyedropper = false;
+    assert!(!tool_mask(&masked.region_tools).contains(&ToolId::Ruler));
+    assert!(!tool_mask(&masked.region_tools).contains(&ToolId::Eyedropper));
+    harness_narrow.state_mut().editor.select_tool(ToolId::Ruler);
+    assert_eq!(harness_narrow.state().editor.tool, ToolId::Ruler);
+    harness_narrow.state_mut().sync(&masked);
+    assert!(!harness_narrow.state().editor.enabled.contains(&ToolId::Ruler));
+    assert!(!harness_narrow.state().editor.enabled.contains(&ToolId::Eyedropper));
+    assert_ne!(harness_narrow.state().editor.tool, ToolId::Ruler);
 }

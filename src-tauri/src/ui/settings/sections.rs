@@ -40,7 +40,7 @@ const TEMPLATE_TOKENS: [&str; 9] = [
     "{height}",
 ];
 
-const REGION_TOOL_FIELDS: [(&str, &str, &str); 15] = [
+const REGION_TOOL_FIELDS: [(&str, &str, &str); 20] = [
     ("arrow", "arrow", "selection.tool.arrow"),
     ("rect", "rect", "selection.tool.rect"),
     ("ellipse", "ellipse", "selection.tool.ellipse"),
@@ -53,9 +53,22 @@ const REGION_TOOL_FIELDS: [(&str, &str, &str); 15] = [
     ("bubble", "bubble", "selection.tool.bubble"),
     ("sticker", "sticker", "selection.tool.sticker"),
     ("erase", "erase", "selection.tool.erase"),
+    ("ruler", "guide", "preview.tool.ruler"),
+    ("eyedropper", "eyedropper", "preview.tool.eyedropper"),
+    (
+        "color_format",
+        "magic",
+        "settings.region_tools.color_format",
+    ),
+    ("pin", "pin", "selection.action.pin"),
     ("ocr", "ocr", "selection.action.ocr"),
     ("qr", "qr", "selection.action.qr"),
     ("quick_save", "quick-save", "selection.action.quick_save"),
+    (
+        "selection_history",
+        "history",
+        "settings.region_tools.selection_history",
+    ),
 ];
 
 /// 搜索面板需要知道每个分类包含哪些行；与渲染时的判定共用同一组词条。
@@ -127,9 +140,14 @@ pub(crate) fn row_keys(section: Section) -> &'static [(&'static str, &'static st
             ("selection.tool.bubble", ""),
             ("selection.tool.sticker", ""),
             ("selection.tool.erase", ""),
+            ("preview.tool.ruler", ""),
+            ("preview.tool.eyedropper", ""),
+            ("settings.region_tools.color_format", ""),
+            ("selection.action.pin", ""),
             ("selection.action.ocr", ""),
             ("selection.action.qr", ""),
             ("selection.action.quick_save", ""),
+            ("settings.region_tools.selection_history", ""),
             (
                 "settings.region_tools.quick_save_dir_label",
                 "settings.region_tools.quick_save_dir_hint",
@@ -4722,9 +4740,14 @@ fn region_tool_get(tools: &RegionTools, field: &str) -> bool {
         "bubble" => tools.bubble,
         "sticker" => tools.sticker,
         "erase" => tools.erase,
+        "ruler" => tools.ruler,
+        "eyedropper" => tools.eyedropper,
+        "color_format" => tools.color_format,
+        "pin" => tools.pin,
         "ocr" => tools.ocr,
         "qr" => tools.qr,
         "quick_save" => tools.quick_save,
+        "selection_history" => tools.selection_history,
         _ => false,
     }
 }
@@ -4743,9 +4766,14 @@ fn region_tool_set(tools: &mut RegionTools, field: &str, value: bool) {
         "bubble" => tools.bubble = value,
         "sticker" => tools.sticker = value,
         "erase" => tools.erase = value,
+        "ruler" => tools.ruler = value,
+        "eyedropper" => tools.eyedropper = value,
+        "color_format" => tools.color_format = value,
+        "pin" => tools.pin = value,
         "ocr" => tools.ocr = value,
         "qr" => tools.qr = value,
         "quick_save" => tools.quick_save = value,
+        "selection_history" => tools.selection_history = value,
         _ => {}
     }
 }
@@ -4945,7 +4973,7 @@ mod tests {
             .query_by_label(&i18n::t("settings.export.watermark_pos_label"))
             .is_some());
 
-        // 切到 Capture 分组，验证预览滚轮模式与 OCR 离线后端设置存在
+        // 切到 Capture 分组，验证预览滚轮模式、OCR 离线后端及全部选区工具开关（含标尺/取色/色值格式/贴图/历史选区）
         harness.state_mut().section = Section::Capture;
         harness.run();
         assert!(harness
@@ -4954,5 +4982,27 @@ mod tests {
         assert!(harness
             .query_by_label(&i18n::t("settings.ocr.backend_label"))
             .is_some());
+        assert_eq!(REGION_TOOL_FIELDS.len(), 20);
+        for key in [
+            "preview.tool.ruler",
+            "preview.tool.eyedropper",
+            "settings.region_tools.color_format",
+            "selection.action.pin",
+            "settings.region_tools.selection_history",
+        ] {
+            assert!(
+                harness.query_by_label(&i18n::t(key)).is_some(),
+                "missing region tool toggle tile for {key}"
+            );
+        }
+        let mut toggled = RegionTools::default();
+        for (field, _, _) in REGION_TOOL_FIELDS {
+            let before = region_tool_get(&toggled, field);
+            region_tool_set(&mut toggled, field, !before);
+            assert_eq!(region_tool_get(&toggled, field), !before);
+            assert!(!region_tools_at_defaults(&toggled));
+            region_tool_set(&mut toggled, field, before);
+        }
+        assert!(region_tools_at_defaults(&toggled));
     }
 }

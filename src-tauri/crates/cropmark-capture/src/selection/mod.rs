@@ -623,6 +623,14 @@ pub struct FeatureFlags {
     pub mode_blur: bool,
     /// 「更多」里的识别二维码。
     pub qr_entry: bool,
+    /// 「更多」里的像素标尺与快捷键(U)。
+    pub ruler_entry: bool,
+    /// 「更多」里的选定态取色器与快捷键(D)。
+    pub eyedropper_entry: bool,
+    /// 「更多」里的色值格式切换与快捷键(F/空闲 Tab)。
+    pub color_format_entry: bool,
+    /// 「更多」里的历史选区回溯与快捷键(,/.)。
+    pub selection_history_entry: bool,
     /// R5/R19/R9:标注工具逐项开关(注册表 12 项);默认全开,关闭的工具
     /// 不进工具条/「更多」面板/快捷键,已创建标注的渲染与编辑不受影响。
     pub tools: ToolToggles,
@@ -668,6 +676,10 @@ impl Default for FeatureFlags {
             mode_line: true,
             mode_blur: true,
             qr_entry: true,
+            ruler_entry: true,
+            eyedropper_entry: true,
+            color_format_entry: true,
+            selection_history_entry: true,
             tools: ToolToggles::default(),
             record_even: false,
             record_fps: 0,
@@ -3629,7 +3641,7 @@ impl SelectionEngine {
                 }
             }
             LogicalKey::CycleColorFormat => {
-                if self.magnifier_visible() {
+                if self.flags.color_format_entry && self.magnifier_visible() {
                     self.color_format = self.color_format.next();
                 }
                 EngineOutcome::Redraw
@@ -3637,6 +3649,7 @@ impl SelectionEngine {
             LogicalKey::Tab => {
                 if self.state == EngineState::Idle
                     && self.selection.is_none()
+                    && self.flags.color_format_entry
                     && self.magnifier_visible()
                 {
                     self.color_format = self.color_format.next();
@@ -3648,18 +3661,20 @@ impl SelectionEngine {
             | LogicalKey::End
             | LogicalKey::PasteAction => EngineOutcome::Redraw,
             LogicalKey::ToggleRuler => {
-                self.ruler_active = !self.ruler_active;
-                if self.ruler_active {
-                    self.eyedropper_active = false;
-                    self.more_open = false;
-                } else {
-                    self.ruler_line = None;
-                    self.ruler_dragging = false;
+                if self.flags.ruler_entry {
+                    self.ruler_active = !self.ruler_active;
+                    if self.ruler_active {
+                        self.eyedropper_active = false;
+                        self.more_open = false;
+                    } else {
+                        self.ruler_line = None;
+                        self.ruler_dragging = false;
+                    }
                 }
                 EngineOutcome::Redraw
             }
             LogicalKey::ToggleEyedropper => {
-                if self.flags.magnifier {
+                if self.flags.magnifier && self.flags.eyedropper_entry {
                     self.eyedropper_active = !self.eyedropper_active;
                     if self.eyedropper_active {
                         self.ruler_active = false;
@@ -3671,11 +3686,15 @@ impl SelectionEngine {
                 EngineOutcome::Redraw
             }
             LogicalKey::HistoryPrev => {
-                self.step_selection_history(false);
+                if self.flags.selection_history_entry {
+                    self.step_selection_history(false);
+                }
                 EngineOutcome::Redraw
             }
             LogicalKey::HistoryNext => {
-                self.step_selection_history(true);
+                if self.flags.selection_history_entry {
+                    self.step_selection_history(true);
+                }
                 EngineOutcome::Redraw
             }
             // Esc 分层(各层均保留选区与标注):文字编辑 → 独立取色/像素标尺 → 右键菜单 →
@@ -4407,19 +4426,21 @@ impl SelectionEngine {
                 self.delete_annotation();
             }
             SelectionAction::ToggleRuler => {
-                self.ruler_active = !self.ruler_active;
-                if self.ruler_active {
-                    self.eyedropper_active = false;
-                    self.tool = None;
-                    self.draft = None;
-                } else {
-                    self.ruler_line = None;
-                    self.ruler_dragging = false;
+                if self.flags.ruler_entry {
+                    self.ruler_active = !self.ruler_active;
+                    if self.ruler_active {
+                        self.eyedropper_active = false;
+                        self.tool = None;
+                        self.draft = None;
+                    } else {
+                        self.ruler_line = None;
+                        self.ruler_dragging = false;
+                    }
                 }
                 self.more_open = false;
             }
             SelectionAction::ToggleEyedropper => {
-                if self.flags.magnifier {
+                if self.flags.magnifier && self.flags.eyedropper_entry {
                     self.eyedropper_active = !self.eyedropper_active;
                     if self.eyedropper_active {
                         self.ruler_active = false;
@@ -4432,15 +4453,21 @@ impl SelectionEngine {
                 self.more_open = false;
             }
             SelectionAction::HistoryPrev => {
-                self.step_selection_history(false);
+                if self.flags.selection_history_entry {
+                    self.step_selection_history(false);
+                }
                 self.more_open = false;
             }
             SelectionAction::HistoryNext => {
-                self.step_selection_history(true);
+                if self.flags.selection_history_entry {
+                    self.step_selection_history(true);
+                }
                 self.more_open = false;
             }
             SelectionAction::CycleColorFormat => {
-                self.color_format = self.color_format.next();
+                if self.flags.color_format_entry {
+                    self.color_format = self.color_format.next();
+                }
                 self.more_open = false;
             }
             _ => {}
@@ -5670,5 +5697,94 @@ mod tests {
         });
         assert_eq!(normal_esc, EngineOutcome::Redraw);
         assert!(!normal.eyedropper_active());
+
+        // 关闭非基础工具开关（贴图、标尺、取色、色值格式、历史选区、取字、二维码、快存）后，
+        // 工具栏与更多菜单不再暴露它们且快捷键被门控，但基础项（复制、保存、取消、撤销/重做/删除）仍保留。
+        let mut minimal = SelectionEngine::new(
+            1200,
+            800,
+            FeatureFlags {
+                pin_entry: false,
+                ocr_entry: false,
+                qr_entry: false,
+                toolbar_quick_save: false,
+                ruler_entry: false,
+                eyedropper_entry: false,
+                color_format_entry: false,
+                selection_history_entry: false,
+                ..FeatureFlags::default()
+            },
+        );
+        minimal.seed_cursor(10, 10);
+        minimal.handle_event(InputEvent::Key {
+            key: LogicalKey::CycleColorFormat,
+            shift: false,
+        });
+        assert_eq!(minimal.color_format(), ColorFormat::Hex);
+        minimal.handle_event(InputEvent::Key {
+            key: LogicalKey::Tab,
+            shift: false,
+        });
+        assert_eq!(minimal.color_format(), ColorFormat::Hex);
+        drag(&mut minimal, (40, 40), (340, 240));
+        let minimal_tb = minimal.unified_toolbar().expect("minimal toolbar");
+        let all_actions: Vec<SelectionAction> = minimal_tb
+            .buttons
+            .iter()
+            .map(|(a, _)| *a)
+            .chain(minimal_tb.menu.iter().copied())
+            .collect();
+        for hidden in [
+            SelectionAction::Pin,
+            SelectionAction::QuickSave,
+            SelectionAction::Ocr,
+            SelectionAction::Qr,
+            SelectionAction::ToggleRuler,
+            SelectionAction::ToggleEyedropper,
+            SelectionAction::CycleColorFormat,
+            SelectionAction::HistoryPrev,
+            SelectionAction::HistoryNext,
+        ] {
+            assert!(
+                !all_actions.contains(&hidden),
+                "disabled action {:?} should not appear in toolbar or menu",
+                hidden
+            );
+        }
+        for basic in [
+            SelectionAction::Copy,
+            SelectionAction::Save,
+            SelectionAction::Cancel,
+            SelectionAction::Undo,
+            SelectionAction::Redo,
+            SelectionAction::Delete,
+        ] {
+            assert!(
+                all_actions.contains(&basic),
+                "basic action {:?} must remain available",
+                basic
+            );
+        }
+        let sel_before = minimal.selection();
+        minimal.handle_event(InputEvent::Key {
+            key: LogicalKey::ToggleRuler,
+            shift: false,
+        });
+        assert!(!minimal.ruler_active());
+        minimal.handle_event(InputEvent::Key {
+            key: LogicalKey::ToggleEyedropper,
+            shift: false,
+        });
+        assert!(!minimal.eyedropper_active());
+        minimal.handle_event(InputEvent::Key {
+            key: LogicalKey::HistoryPrev,
+            shift: false,
+        });
+        assert_eq!(minimal.selection(), sel_before);
+        minimal.handle_event(InputEvent::Key {
+            key: LogicalKey::HistoryNext,
+            shift: false,
+        });
+        assert_eq!(minimal.selection(), sel_before);
     }
 }

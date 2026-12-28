@@ -805,8 +805,8 @@ pub fn import_settings_json(raw: &str) -> Result<StoredSettings, String> {
     Ok(parsed.sanitized())
 }
 
-/// 选区与预览里出现哪些标注工具。工具实现都保留;关闭的只是不放进工具条。
-/// 历史遗留的 `line`/`blur`/`pin` 字段已从结构体移除，serde 默认宽容忽略旧 JSON 里的这些键。
+/// 选区与预览里出现哪些非基础标注工具与动作。工具实现都保留;关闭的只是不放进工具条。
+/// 历史遗留的 `line`/`blur` 字段已从结构体移除，serde 默认宽容忽略旧 JSON 里的这些键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RegionTools {
@@ -822,6 +822,9 @@ pub struct RegionTools {
     pub bubble: bool,
     pub sticker: bool,
     pub erase: bool,
+    /// 选区工具栏与菜单里的贴图入口。
+    #[serde(default = "default_true")]
+    pub pin: bool,
     /// 菜单里的取字。
     pub ocr: bool,
     /// 菜单里的识别二维码。
@@ -829,6 +832,18 @@ pub struct RegionTools {
     /// 选区工具栏与菜单里的一键快速保存。
     #[serde(default = "default_true")]
     pub quick_save: bool,
+    /// 选区与预览里的像素标尺。
+    #[serde(default = "default_true")]
+    pub ruler: bool,
+    /// 选区与预览里的取色器。
+    #[serde(default = "default_true")]
+    pub eyedropper: bool,
+    /// 选区菜单里的色值格式切换（HEX / RGB / HSL）。
+    #[serde(default = "default_true")]
+    pub color_format: bool,
+    /// 选区菜单里的历史选区回溯（上一个 / 下一个选区）。
+    #[serde(default = "default_true")]
+    pub selection_history: bool,
 }
 
 impl Default for RegionTools {
@@ -846,9 +861,14 @@ impl Default for RegionTools {
             bubble: true,
             sticker: false,
             erase: true,
+            pin: true,
             ocr: true,
             qr: true,
             quick_save: true,
+            ruler: true,
+            eyedropper: true,
+            color_format: true,
+            selection_history: true,
         }
     }
 }
@@ -868,9 +888,14 @@ fn v1_default_region_tools() -> RegionTools {
         bubble: false,
         sticker: false,
         erase: false,
+        pin: true,
         ocr: true,
         qr: false,
         quick_save: true,
+        ruler: true,
+        eyedropper: true,
+        color_format: true,
+        selection_history: true,
     }
 }
 
@@ -889,14 +914,19 @@ fn legacy_region_tools() -> RegionTools {
         bubble: true,
         sticker: true,
         erase: true,
+        pin: true,
         ocr: true,
         qr: true,
         quick_save: true,
+        ruler: true,
+        eyedropper: true,
+        color_format: true,
+        selection_history: true,
     }
 }
 
 impl RegionTools {
-    /// 绘制工具、取字、二维码仍是升级前的全部打开。直线/模糊/贴图不参与判断。
+    /// 绘制工具、取字、二维码仍是升级前的全部打开。直线/模糊不参与判断。
     fn is_legacy_all_enabled(self) -> bool {
         self.arrow
             && self.rect
@@ -910,12 +940,17 @@ impl RegionTools {
             && self.bubble
             && self.sticker
             && self.erase
+            && self.pin
             && self.ocr
             && self.qr
             && self.quick_save
+            && self.ruler
+            && self.eyedropper
+            && self.color_format
+            && self.selection_history
     }
 
-    /// 修订 1 的未改动默认集合（忽略已废弃的 line/blur/pin 字段）。
+    /// 修订 1 的未改动默认集合（忽略已废弃的 line/blur 字段）。
     fn is_v1_default(self) -> bool {
         let v1 = v1_default_region_tools();
         self.arrow == v1.arrow
@@ -930,9 +965,14 @@ impl RegionTools {
             && self.bubble == v1.bubble
             && self.sticker == v1.sticker
             && self.erase == v1.erase
+            && self.pin == v1.pin
             && self.ocr == v1.ocr
             && self.qr == v1.qr
             && self.quick_save == v1.quick_save
+            && self.ruler == v1.ruler
+            && self.eyedropper == v1.eyedropper
+            && self.color_format == v1.color_format
+            && self.selection_history == v1.selection_history
     }
 }
 
@@ -1179,6 +1219,11 @@ mod tests {
         assert_eq!(fresh.preview.wheel_mode, PreviewWheelMode::Pan);
         assert_eq!(fresh.ocr.backend, crate::ocr::OcrBackendPreference::Auto);
         assert!(!fresh.export.export_1x);
+        assert!(fresh.region_tools.pin);
+        assert!(fresh.region_tools.ruler);
+        assert!(fresh.region_tools.eyedropper);
+        assert!(fresh.region_tools.color_format);
+        assert!(fresh.region_tools.selection_history);
 
         // Save and reload preserves new defaults
         save_to_path(&fresh_path, &fresh).unwrap();
@@ -1188,6 +1233,11 @@ mod tests {
         assert_eq!(reloaded.preview.wheel_mode, PreviewWheelMode::Pan);
         assert_eq!(reloaded.ocr.backend, crate::ocr::OcrBackendPreference::Auto);
         assert!(!reloaded.export.export_1x);
+        assert!(reloaded.region_tools.pin);
+        assert!(reloaded.region_tools.ruler);
+        assert!(reloaded.region_tools.eyedropper);
+        assert!(reloaded.region_tools.color_format);
+        assert!(reloaded.region_tools.selection_history);
 
         // Legacy JSON with explicit old values keeps them untouched
         let legacy_explicit_path = dir.path().join("legacy_explicit.json");
@@ -1196,6 +1246,7 @@ mod tests {
             r#"{
                 "quickAccess": { "enabled": false, "corner": "top_left", "durationSecs": 6 },
                 "capture": { "delaySeconds": 2, "directOcrMode": "preview" },
+                "regionTools": { "arrow": true, "rect": false, "ocr": true, "qr": true },
                 "chromeRevision": 2
             }"#,
         )
@@ -1207,6 +1258,12 @@ mod tests {
         assert_eq!(loaded_explicit.preview.wheel_mode, PreviewWheelMode::Pan);
         assert_eq!(loaded_explicit.ocr.backend, crate::ocr::OcrBackendPreference::Auto);
         assert!(!loaded_explicit.export.export_1x);
+        assert!(!loaded_explicit.region_tools.rect);
+        assert!(loaded_explicit.region_tools.pin);
+        assert!(loaded_explicit.region_tools.ruler);
+        assert!(loaded_explicit.region_tools.eyedropper);
+        assert!(loaded_explicit.region_tools.color_format);
+        assert!(loaded_explicit.region_tools.selection_history);
 
         // Older JSON omitting quickAccess / directOcrMode keeps pre-upgrade behavior
         let legacy_minimal_path = dir.path().join("legacy_minimal.json");
@@ -1229,10 +1286,20 @@ mod tests {
         custom.preview.wheel_mode = PreviewWheelMode::Zoom;
         custom.ocr.backend = crate::ocr::OcrBackendPreference::CpuOnnx;
         custom.export.export_1x = true;
+        custom.region_tools.pin = false;
+        custom.region_tools.ruler = false;
+        custom.region_tools.eyedropper = false;
+        custom.region_tools.color_format = false;
+        custom.region_tools.selection_history = false;
         save_to_path(&custom_path, &custom).unwrap();
         let loaded_custom = load_from_path(&custom_path);
         assert_eq!(loaded_custom.preview.wheel_mode, PreviewWheelMode::Zoom);
         assert_eq!(loaded_custom.ocr.backend, crate::ocr::OcrBackendPreference::CpuOnnx);
         assert!(loaded_custom.export.export_1x);
+        assert!(!loaded_custom.region_tools.pin);
+        assert!(!loaded_custom.region_tools.ruler);
+        assert!(!loaded_custom.region_tools.eyedropper);
+        assert!(!loaded_custom.region_tools.color_format);
+        assert!(!loaded_custom.region_tools.selection_history);
     }
 }

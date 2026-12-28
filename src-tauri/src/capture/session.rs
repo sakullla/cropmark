@@ -1112,13 +1112,17 @@ async fn capture_region_native_with(
         );
         let region_tools = super::region_tools();
         flags.tools = region_tools_from_settings(region_tools);
-        flags.ocr_entry = region_tools.ocr;
-        flags.qr_entry = region_tools.qr;
-        flags.toolbar_quick_save = flags.toolbar_save && region_tools.quick_save;
-        // 贴图固定出现(录屏/长截图壳自己关掉 toolbar_pin)。直线跟随箭头,模糊跟随马赛克。
-        if flags.toolbar_pin {
-            flags.pin_entry = true;
+        if !matches!(mode, CaptureMode::LongCapture | CaptureMode::Recording) {
+            flags.ocr_entry = region_tools.ocr;
+            flags.qr_entry = region_tools.qr;
+            flags.ruler_entry = region_tools.ruler;
+            flags.eyedropper_entry = region_tools.eyedropper;
+            flags.color_format_entry = region_tools.color_format;
+            flags.selection_history_entry = region_tools.selection_history;
         }
+        flags.toolbar_quick_save = flags.toolbar_save && region_tools.quick_save;
+        // 录屏/长截图壳已关闭 toolbar_pin；其余模式由选区工具配置控制贴图入口。
+        flags.pin_entry = flags.toolbar_pin && region_tools.pin;
         flags.mode_line = flags.tools.arrow;
         flags.mode_blur = flags.tools.mosaic;
         flags.window_shadow = super::capture_settings().window_shadow;
@@ -1127,6 +1131,8 @@ async fn capture_region_native_with(
         if color_picker {
             flags.start_eyedropper = true;
             flags.magnifier = true;
+            flags.eyedropper_entry = true;
+            flags.color_format_entry = true;
             flags.inline_annotation = false;
             flags.long_capture = false;
             flags.recording = false;
@@ -1953,22 +1959,32 @@ fn recording_selection_flags(
             long_capture: true,
             inline_annotation: false,
             ocr_entry: false,
+            qr_entry: false,
             pin_entry: false,
             toolbar_copy: false,
             toolbar_save: false,
             toolbar_quick_save: false,
             toolbar_pin: false,
+            ruler_entry: false,
+            eyedropper_entry: false,
+            color_format_entry: false,
+            selection_history_entry: false,
             ..super::selection::FeatureFlags::default()
         },
         CaptureMode::Recording => super::selection::FeatureFlags {
             recording: true,
             inline_annotation: false,
             ocr_entry: false,
+            qr_entry: false,
             pin_entry: false,
             toolbar_copy: false,
             toolbar_save: false,
             toolbar_quick_save: false,
             toolbar_pin: false,
+            ruler_entry: false,
+            eyedropper_entry: false,
+            color_format_entry: false,
+            selection_history_entry: false,
             ..super::selection::FeatureFlags::default()
         },
         _ => super::selection::FeatureFlags {
