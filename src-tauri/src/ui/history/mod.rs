@@ -113,6 +113,7 @@ pub enum HistoryCommand {
     ExportBatch { ids: Vec<String> },
     Reedit { id: String },
     Ocr { id: String },
+    CopyOcrText { text: String },
     Qr { id: String },
     SetFavorite { id: String, favorite: bool },
     SetFavoriteBatch { ids: Vec<String>, favorite: bool },
@@ -1031,7 +1032,8 @@ impl HistoryView {
 
 fn filter_time_bucket(range: TimeRange, now: u64) -> i64 {
     match range {
-        TimeRange::SevenDays | TimeRange::ThirtyDays => (now / 1_000) as i64,
+        // 按分钟分桶而非每秒分桶，避免 7/30 天视图下每秒触发整表重筛与重排。
+        TimeRange::SevenDays | TimeRange::ThirtyDays => (now / 60_000) as i64,
         TimeRange::All | TimeRange::Today => time::local_day(&time::local_from_millis(now)),
     }
 }
@@ -1672,20 +1674,22 @@ fn content(
 
     if view.quicklook_open {
         if let Some(idx) = selected_idx {
-            quicklook_overlay(ui, view, idx);
+            quicklook_overlay(ui, view, idx, commands);
         } else {
             view.close_quicklook();
         }
     }
-
-    if view.pending_undo.is_some() {
-        ui.ctx().request_repaint_after(Duration::from_millis(100));
-    }
     false
 }
 
-/// R11: Space 触发的大图快速预览浮层（复用 `detail_full` 全分辨率纹理，关闭时立即释放）。
-fn quicklook_overlay(ui: &mut Ui, view: &mut HistoryView, idx: usize) {
+/// R11: Space 触发的大图快速预览浮层（复用 `detail_full` 全分辨率纹理，关闭时立即释放），
+/// 支持顶部快捷操作（复制/贴图/编辑/上下张切换）。
+fn quicklook_overlay(
+    ui: &mut Ui,
+    view: &mut HistoryView,
+    idx: usize,
+    commands: &mut Vec<HistoryCommand>,
+) {
     let Some(entry) = view.entries.get(idx).cloned() else {
         view.close_quicklook();
         return;
@@ -1693,6 +1697,18 @@ fn quicklook_overlay(ui: &mut Ui, view: &mut HistoryView, idx: usize) {
     let palette = Palette::from_ui(ui);
     let screen = ui.ctx().content_rect();
     let mut should_close = false;
+    let visible = &view.filtered_cache.indices;
+    let pos_in_visible = visible.iter().position(|&v| v == idx);
+    let prev_id = pos_in_visible
+        .and_then(|pos| pos.checked_sub(1))
+        .and_then(|pos| visible.get(pos))
+        .and_then(|&entry_idx| view.entries.get(entry_idx))
+        .map(|item| item.id.clone());
+    let next_id = pos_in_visible
+        .and_then(|pos| visible.get(pos + 1))
+        .and_then(|&entry_idx| view.entries.get(entry_idx))
+        .map(|item| item.id.clone());
+    let mut nav_target: Option<String> = None;
 
     egui::Area::new(Id::unique("cropmark-history-quicklook"))
         .order(egui::Order::Foreground)
@@ -1730,9 +1746,35 @@ fn quicklook_overlay(ui: &mut Ui, view: &mut HistoryView, idx: usize) {
                         .font(egui::FontId::monospace(12.0))
                         .color(palette.muted),
                 );
+                if let Some(id) = prev_id.as_ref() {
+                    if design::icon_button(ui, "left", "‹").clicked() {
+                        nav_target = Some(id.clone());
+                    }
+                }
+                if let Some(id) = next_id.as_ref() {
+                    if design::icon_button(ui, "right", "›").clicked() {
+                        nav_target = Some(id.clone());
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if design::icon_button(ui, "close", &i18n::t("preview.close")).clicked() {
                         should_close = true;
+                    }
+                    if design::icon_button(ui, "edit", &i18n::t("history.reedit")).clicked() {
+                        commands.push(HistoryCommand::Reedit {
+                            id: entry.id.clone(),
+                        });
+                        should_close = true;
+                    }
+                    if design::icon_button(ui, "pin", &i18n::t("history.pin")).clicked() {
+                        commands.push(HistoryCommand::Pin {
+                            id: entry.id.clone(),
+                        });
+                    }
+                    if design::icon_button(ui, "copy", &i18n::t("history.copy")).clicked() {
+                        commands.push(HistoryCommand::Copy {
+                            id: entry.id.clone(),
+                        });
                     }
                     ui.label(
                         RichText::new(i18n::t("history.quicklook.hint"))
@@ -1766,6 +1808,10 @@ fn quicklook_overlay(ui: &mut Ui, view: &mut HistoryView, idx: usize) {
 
     if should_close {
         view.close_quicklook();
+    } else if let Some(target_id) = nav_target {
+        view.selected = Some(target_id);
+        view.detail_full = None;
+        view.dirty = true;
     }
 }
 
@@ -2314,7 +2360,7 @@ fn undo_bar(ui: &mut Ui, view: &mut HistoryView, now: u64, commands: &mut Vec<Hi
         });
     ui.add_space(8.0);
     ui.ctx()
-        .request_repaint_after(Duration::from_millis(remaining.min(200)));
+        .request_repaint_after(Duration::from_millis(remaining.min(250)));
 }
 
 fn gallery_grid(ui: &mut Ui, view: &mut HistoryView, now: u64, commands: &mut Vec<HistoryCommand>) {
@@ -3292,12 +3338,27 @@ fn detail_drawer(
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(i18n::t("history.detail.ocr_excerpt"))
-                                        .size(11.5)
-                                        .strong()
-                                        .color(palette.muted),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(i18n::t("history.detail.ocr_excerpt"))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(palette.muted),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if design::icon_button(
+                                            ui,
+                                            "copy",
+                                            &i18n::t("preview.ocr_panel.copy_all"),
+                                        )
+                                        .clicked()
+                                        {
+                                            commands.push(HistoryCommand::CopyOcrText {
+                                                text: ocr_text.to_string(),
+                                            });
+                                        }
+                                    });
+                                });
                                 ui.add_space(2.0);
                                 ui.add(
                                     egui::Label::new(

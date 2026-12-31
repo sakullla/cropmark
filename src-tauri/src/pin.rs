@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::capture::buffer::{rotate_frame_cw, Frame};
+use crate::capture::buffer::Frame;
 use crate::capture::error::CaptureError;
 use crate::clipboard::text_render::TextRenderStyle;
 use crate::i18n;
@@ -21,6 +21,10 @@ pub const PIN_LABEL_PREFIX: &str = "pin-";
 pub const PIN_THUMBNAIL_SIZE: f64 = 64.0;
 /// 最近关闭贴图恢复栈上限（会话内保留，不落盘）。
 pub const CLOSED_PIN_CAP: usize = 16;
+/// 最近关闭贴图恢复栈总内存预算（默认以快速 PNG 压缩保存，避免 16 张 4K 原图常驻数百 MB）。
+const CLOSED_PIN_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// 超过该阈值的原图在后台异步压缩为 PNG，避免关闭大图时阻塞 UI 线程。
+const CLOSED_PIN_ASYNC_COMPRESS_BYTES: usize = 1024 * 1024;
 /// 缩放上下限:与前端滚轮步进一致,越界在 Rust 侧钳制。
 pub const MIN_ZOOM: f64 = 0.2;
 pub const MAX_ZOOM: f64 = 5.0;
@@ -211,10 +215,62 @@ impl PinEntry {
     }
 }
 
+/// 已关闭贴图快照的像素存储：优先压缩为 PNG 节省 90%+ 内存，超大图先暂存原始帧并在后台异步压缩。
+#[derive(Debug, Clone)]
+enum ClosedPinPixels {
+    Raw(Frame),
+    Png { bytes: Vec<u8>, scale: f64 },
+}
+
+impl ClosedPinPixels {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Raw(frame) => frame.rgba.len(),
+            Self::Png { bytes, .. } => bytes.len(),
+        }
+    }
+
+    fn into_frame(self) -> Result<Frame, String> {
+        match self {
+            Self::Raw(frame) => Ok(frame),
+            Self::Png { bytes, scale } => {
+                let mut frame = crate::capture::buffer::decode_png(&bytes).map_err(fail)?;
+                frame.scale = scale;
+                Ok(frame)
+            }
+        }
+    }
+}
+
+fn encode_fast_png(frame: &Frame) -> Option<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let mut bytes = Vec::new();
+    let encoder = PngEncoder::new_with_quality(
+        &mut bytes,
+        CompressionType::Fast,
+        FilterType::Adaptive,
+    );
+    encoder
+        .write_image(
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(bytes)
+    }
+}
+
 /// 最近关闭贴图的会话内恢复快照（保存原像素、几何与变换，有界保留）。
 #[derive(Debug, Clone)]
 struct ClosedPinSnapshot {
-    frame: Frame,
+    snapshot_id: u64,
+    pixels: ClosedPinPixels,
     text: Option<String>,
     source_kind: PinSourceKind,
     text_theme: PinTextTheme,
@@ -233,7 +289,7 @@ struct ClosedPinSnapshot {
 }
 
 impl ClosedPinSnapshot {
-    fn from_entry(entry: &PinEntry) -> Self {
+    fn from_entry(entry: &PinEntry) -> (Self, Option<Frame>) {
         let position = if entry.collapsed {
             entry.expanded_position.unwrap_or(entry.position)
         } else {
@@ -246,24 +302,46 @@ impl ClosedPinSnapshot {
         } else {
             (entry.window_width, entry.window_height)
         };
-        Self {
-            frame: source_frame(entry),
-            text: entry.text.clone(),
-            source_kind: entry.source_kind,
-            text_theme: entry.text_theme,
-            text_size: entry.text_size,
-            logical_width: entry.logical_width,
-            logical_height: entry.logical_height,
-            position,
-            window_width,
-            window_height,
-            rotation: entry.rotation,
-            flip_h: entry.flip_h,
-            flip_v: entry.flip_v,
-            opacity: entry.opacity,
-            locked: entry.locked,
-            pixel_grid: entry.pixel_grid,
-        }
+        let frame = source_frame(entry);
+        let snapshot_id = NEXT_TOKEN.fetch_add(1, Ordering::SeqCst);
+        let (pixels, async_compress_frame) = if frame.rgba.len() <= CLOSED_PIN_ASYNC_COMPRESS_BYTES
+        {
+            match encode_fast_png(&frame) {
+                Some(bytes) => (
+                    ClosedPinPixels::Png {
+                        bytes,
+                        scale: frame.scale,
+                    },
+                    None,
+                ),
+                None => (ClosedPinPixels::Raw(frame), None),
+            }
+        } else {
+            let for_bg = frame.clone();
+            (ClosedPinPixels::Raw(frame), Some(for_bg))
+        };
+        (
+            Self {
+                snapshot_id,
+                pixels,
+                text: entry.text.clone(),
+                source_kind: entry.source_kind,
+                text_theme: entry.text_theme,
+                text_size: entry.text_size,
+                logical_width: entry.logical_width,
+                logical_height: entry.logical_height,
+                position,
+                window_width,
+                window_height,
+                rotation: entry.rotation,
+                flip_h: entry.flip_h,
+                flip_v: entry.flip_v,
+                opacity: entry.opacity,
+                locked: entry.locked,
+                pixel_grid: entry.pixel_grid,
+            },
+            async_compress_frame,
+        )
     }
 }
 
@@ -282,14 +360,40 @@ fn with_closed_pins<R>(f: impl FnOnce(&mut VecDeque<ClosedPinSnapshot>) -> R) ->
     f(&mut guard)
 }
 
+fn trim_closed_pins_budget(stack: &mut VecDeque<ClosedPinSnapshot>) {
+    let mut total: usize = stack.iter().map(|s| s.pixels.approx_bytes()).sum();
+    // 至少保留最新 1 条，避免关闭单张超大图后完全无法恢复。
+    while stack.len() > 1 && total > CLOSED_PIN_MAX_BYTES {
+        if let Some(evicted) = stack.pop_front() {
+            total = total.saturating_sub(evicted.pixels.approx_bytes());
+        }
+    }
+}
+
 fn push_closed_pin(entry: &PinEntry) {
-    let snapshot = ClosedPinSnapshot::from_entry(entry);
+    let (snapshot, async_frame) = ClosedPinSnapshot::from_entry(entry);
+    let snapshot_id = snapshot.snapshot_id;
     with_closed_pins(|stack| {
         while stack.len() >= CLOSED_PIN_CAP {
             stack.pop_front();
         }
         stack.push_back(snapshot);
+        trim_closed_pins_budget(stack);
     });
+    if let Some(frame) = async_frame {
+        crate::host::spawn(async move {
+            let scale = frame.scale;
+            let compressed = crate::host::spawn_blocking(move || encode_fast_png(&frame)).await;
+            if let Ok(Some(bytes)) = compressed {
+                with_closed_pins(|stack| {
+                    if let Some(item) = stack.iter_mut().find(|s| s.snapshot_id == snapshot_id) {
+                        item.pixels = ClosedPinPixels::Png { bytes, scale };
+                    }
+                    trim_closed_pins_budget(stack);
+                });
+            }
+        });
+    }
 }
 
 /// 是否存在可恢复的最近关闭贴图。
@@ -377,6 +481,7 @@ fn quarter_turns(rotation: u32) -> u32 {
 }
 
 /// 水平镜像:像素 (x, y) → (w-1-x, y)。
+#[cfg(test)]
 fn flip_frame_horizontal(frame: &Frame) -> Frame {
     let (width, height) = (frame.width as usize, frame.height as usize);
     if width == 0 || height == 0 {
@@ -394,6 +499,8 @@ fn flip_frame_horizontal(frame: &Frame) -> Frame {
 }
 
 /// 垂直镜像:整行逆序,像素 (x, y) → (x, h-1-y)。
+#[cfg(test)]
+#[allow(dead_code)]
 fn flip_frame_vertical(frame: &Frame) -> Frame {
     let (width, height) = (frame.width as usize, frame.height as usize);
     if width == 0 || height == 0 {
@@ -409,21 +516,49 @@ fn flip_frame_vertical(frame: &Frame) -> Frame {
     out
 }
 
-/// 当前显示内容:源图依次应用旋转、水平/垂直翻转;
+/// 当前显示内容:单趟融合旋转与水平/垂直翻转（最多 1 次整帧分配，替代原先最多 6 次中间帧拷贝）;
 /// R5:透明度由原生窗口/GPU 透明表面合成,不再通过 CPU 改写源图像素 Alpha,
 /// 从而保证复制、保存与再标注始终读取完整不透明原图。
 fn transformed_frame(entry: &PinEntry) -> Frame {
-    let mut frame = source_frame(entry);
-    for _ in 0..quarter_turns(entry.rotation) {
-        frame = rotate_frame_cw(&frame);
+    let turns = quarter_turns(entry.rotation);
+    let src_w = entry.width as usize;
+    let src_h = entry.height as usize;
+    if src_w == 0 || src_h == 0 || (turns == 0 && !entry.flip_h && !entry.flip_v) {
+        return source_frame(entry);
     }
-    if entry.flip_h {
-        frame = flip_frame_horizontal(&frame);
+    let (dst_w, dst_h) = if turns % 2 == 1 {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    let src = &entry.rgba;
+    for y in 0..src_h {
+        let row_base = y * src_w;
+        for x in 0..src_w {
+            let (mut dx, mut dy) = match turns {
+                0 => (x, y),
+                1 => (src_h - 1 - y, x),
+                2 => (src_w - 1 - x, src_h - 1 - y),
+                _ => (y, src_w - 1 - x),
+            };
+            if entry.flip_h {
+                dx = dst_w - 1 - dx;
+            }
+            if entry.flip_v {
+                dy = dst_h - 1 - dy;
+            }
+            let si = (row_base + x) * 4;
+            let di = (dy * dst_w + dx) * 4;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
     }
-    if entry.flip_v {
-        frame = flip_frame_vertical(&frame);
+    Frame {
+        width: dst_w as u32,
+        height: dst_h as u32,
+        rgba: out,
+        scale: entry.scale,
     }
-    frame
 }
 
 /// 源图(未应用任何变换);持久化与再标注回写使用。
@@ -1313,6 +1448,7 @@ pub(crate) fn native_restore_last_closed_pin(areas: &[LogicalRect]) -> Result<Na
         .ok_or_else(|| i18n::t("pin.error.no_closed"))?;
     NEXT_SLOT.store((slot + 1) % PIN_MAX, Ordering::SeqCst);
 
+    let frame = snapshot.pixels.into_frame()?;
     let size = sanitize_window_size(
         snapshot.window_width,
         snapshot.window_height,
@@ -1322,7 +1458,7 @@ pub(crate) fn native_restore_last_closed_pin(areas: &[LogicalRect]) -> Result<Na
     let pin = with_store(|slots| {
         let mut entry = PinEntry::new(
             next_token('p'),
-            snapshot.frame,
+            frame,
             snapshot.logical_width,
             snapshot.logical_height,
             position,
@@ -2069,6 +2205,7 @@ fn native_persist_worker() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::buffer::rotate_frame_cw;
 
     fn native_test_guard() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());

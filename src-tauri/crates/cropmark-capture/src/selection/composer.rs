@@ -1600,6 +1600,8 @@ pub struct Composer {
     dimmed: Vec<u8>,
     /// 即时标注的选区烘焙缓存(逐笔重绘不重复应用已确认图元)。
     annotation_cache: RefCell<Option<AnnotationCache>>,
+    /// 复用草稿/文字绘制缓冲，避免拖拽绘制时每帧重复分配选区大小的 Vec<u8>。
+    draft_scratch: RefCell<Vec<u8>>,
     /// 样式条位于主行外侧,工具切换/关闭时必须同时擦除上一帧的位置。
     previous_style_bounds: RefCell<Option<IntRect>>,
     /// 窗口模式上一帧的视觉包围盒（用于增量脏矩形擦除与跨模式切换零残影）。
@@ -1895,6 +1897,7 @@ impl Composer {
             original: frame.rgba.clone(),
             dimmed,
             annotation_cache: RefCell::new(None),
+            draft_scratch: RefCell::new(Vec::new()),
             previous_style_bounds: RefCell::new(None),
             previous_window_bounds: RefCell::new(None),
             previous_probe_active: std::cell::Cell::new(false),
@@ -3984,8 +3987,10 @@ impl Composer {
             self.blit_region(rgba, selection, &cached);
             return;
         }
-        // 只有草稿/文字编辑会修改缓存副本;普通悬停直接借用已烘焙像素。
-        let mut region = cached.to_vec();
+        // 只有草稿/文字编辑会修改缓存副本;普通悬停直接借用已烘焙像素，草稿复用常驻缓冲消除每帧堆分配。
+        let mut region = self.draft_scratch.borrow_mut();
+        region.clear();
+        region.extend_from_slice(&cached);
         if let Some(draft) = overlay.draft {
             let local =
                 cropmark_imaging::annotate::translated(draft, -(selection.x as f64), -(selection.y as f64));

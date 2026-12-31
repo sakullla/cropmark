@@ -948,6 +948,8 @@ struct NativeApp {
     pin_menu_focused: bool,
     /// R4: 贴图异步保存后台任务结果队列。
     pin_jobs: Arc<Mutex<Vec<PinJob>>>,
+    /// 各贴图在途原地 OCR 取消标志：退出取字模式或关闭贴图时主动中止后台推理。
+    pin_ocr_cancels: HashMap<String, Arc<AtomicBool>>,
     /// 预览后台任务结果队列（每项附带会话 generation 校验，避免跨会话覆写）。
     preview_jobs: Arc<Mutex<Vec<PreviewJobEntry>>>,
     /// OCR 后台识别代际与取消标志：取消或重启识别后忽略过期阶段与结果。
@@ -1073,6 +1075,7 @@ impl NativeApp {
             pin_menu_target: None,
             pin_menu_focused: false,
             pin_jobs: Arc::new(Mutex::new(Vec::new())),
+            pin_ocr_cancels: HashMap::new(),
             preview_jobs: Arc::new(Mutex::new(Vec::new())),
             ocr_job_id: 0,
             ocr_cancel: None,
@@ -1158,6 +1161,13 @@ impl NativeApp {
         if !self.renderers.is_empty() {
             return;
         }
+        if let Some(qa) = self.quick_access_queue.as_mut() {
+            qa.clear_unpinned();
+            if qa.is_empty() {
+                self.quick_access_queue = None;
+            }
+        }
+        // 清理已过期/已完成但不再需要引用的静默 OCR 原始帧，释放托盘常驻内存。
         let had_gpu = self.gpu.take().is_some();
         let had_fonts = self.fonts.take().is_some();
         // 回到托盘时与窗口资源一起释放空闲模型；在途识别由引擎引用计数保护。
@@ -2892,6 +2902,9 @@ impl NativeApp {
             self.pin_menu_focused = false;
         }
         if matches!(key, WindowKey::Pin(_)) {
+            if let Some(flag) = self.pin_ocr_cancels.remove(key.label().as_ref()) {
+                flag.store(true, Ordering::Release);
+            }
             if crate::pin::native_pin_count() == 0 {
                 self.pins_user_hidden = false;
             }
@@ -4288,6 +4301,9 @@ impl NativeApp {
                 }
                 ViewRequest::DirectOcr => {
                     self.handle_menu_command(event_loop, MenuCommand::DirectOcr);
+                }
+                ViewRequest::ColorPicker => {
+                    self.handle_menu_command(event_loop, MenuCommand::ColorPicker);
                 }
                 ViewRequest::ClipboardPin => {
                     self.handle_menu_command(event_loop, MenuCommand::ClipboardPin);
@@ -6774,6 +6790,9 @@ impl NativeApp {
             .and_then(WindowView::pin)
             .is_some_and(|view| view.ocr_active);
         if already_active {
+            if let Some(flag) = self.pin_ocr_cancels.remove(label) {
+                flag.store(true, Ordering::Release);
+            }
             if let Some(view) = self.views.get_mut(&key).and_then(WindowView::pin) {
                 view.exit_in_place_ocr();
             }
@@ -6792,6 +6811,10 @@ impl NativeApp {
         if has_cached {
             return;
         }
+        self.cancel_history_ocr_indexer();
+        if let Some(prev) = self.pin_ocr_cancels.remove(label) {
+            prev.store(true, Ordering::Release);
+        }
         let frame = match crate::pin::native_frame(label) {
             Ok(frame) => frame,
             Err(error) => {
@@ -6802,13 +6825,16 @@ impl NativeApp {
                 return;
             }
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.pin_ocr_cancels
+            .insert(label.to_owned(), Arc::clone(&cancel));
         let label_owned = label.to_owned();
         let queue = Arc::clone(&self.pin_jobs);
         let proxy = self.proxy.clone();
         crate::host::spawn(async move {
-            let cancel = AtomicBool::new(false);
+            let cancel_inner = Arc::clone(&cancel);
             let result = match crate::host::spawn_blocking(move || {
-                super::ocr::recognize_detached_with_progress(&frame, &mut |_| {}, &cancel)
+                super::ocr::recognize_detached_with_progress(&frame, &mut |_| {}, &cancel_inner)
                     .map_err(|err| err.user_message())
             })
             .await
@@ -6816,6 +6842,9 @@ impl NativeApp {
                 Ok(res) => res,
                 Err(()) => Err(crate::ocr::OcrError::Failed.user_message()),
             };
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             Self::push_pin_job(
                 &queue,
                 &proxy,
@@ -7742,6 +7771,22 @@ impl NativeApp {
                         Self::push_history_job(&jobs, &proxy, HistoryJob::OpenPreview(result));
                     });
                 }
+                HistoryCommand::CopyOcrText { text } => match crate::clipboard::copy_text(&text) {
+                    Ok(()) => self.show_toast_payload(
+                        event_loop,
+                        super::toast::ToastPayload::new(
+                            i18n::t("preview.note.copied"),
+                            super::toast::ToastTone::Success,
+                        ),
+                    ),
+                    Err(error) => self.show_toast_payload(
+                        event_loop,
+                        super::toast::ToastPayload::new(
+                            error.user_message(),
+                            super::toast::ToastTone::Danger,
+                        ),
+                    ),
+                },
                 HistoryCommand::Ocr { id } => {
                     crate::host::spawn(async move {
                         let result = match crate::host::spawn_blocking(move || {
@@ -8314,6 +8359,17 @@ impl NativeApp {
                 self.refresh_history_summary_async();
                 self.schedule_history_ocr_idle(Duration::from_secs(2));
             }
+            UiCommand::QuickAccessSaved { id, path } => {
+                if let Some(qa) = self
+                    .views
+                    .get_mut(&WindowKey::QuickAccess)
+                    .and_then(WindowView::quick_access)
+                {
+                    qa.set_card_saved_path(id, path);
+                } else if let Some(qa) = self.quick_access_queue.as_mut() {
+                    qa.set_card_saved_path(id, path);
+                }
+            }
             UiCommand::PinRetained => self.pin_retained(event_loop),
             UiCommand::PinLevel { key, on_top } => {
                 let level = if on_top {
@@ -8359,6 +8415,16 @@ impl NativeApp {
                             self.manager.created(key);
                             renderer.window().request_redraw();
                         }
+                    }
+                    // 截屏取消/结束时恢复截屏前隐藏的 QuickAccess 队列（如已钉住或未到期卡片）。
+                    if self.settings.quick_access.enabled
+                        && !self.renderers.contains_key(&WindowKey::QuickAccess)
+                        && self
+                            .quick_access_queue
+                            .as_ref()
+                            .is_some_and(|qa| !qa.is_empty())
+                    {
+                        let _ = self.open_window(event_loop, WindowKey::QuickAccess);
                     }
                 }
             }
@@ -8658,17 +8724,26 @@ impl NativeApp {
                         continue;
                     };
                     let export = self.settings.export.clone();
+                    let proxy = self.proxy.clone();
                     crate::host::spawn(async move {
                         let res = crate::host::spawn_blocking(move || {
                             crate::export::quick_save_frame(frame, &export, mode, true)
                         })
                         .await;
                         match res {
-                            Ok(Ok(outcome)) => crate::capture::ui::show_saved_toast(
-                                &crate::capture::CaptureHost,
-                                &outcome.name,
-                                outcome.path,
-                            ),
+                            Ok(Ok(outcome)) => {
+                                let _ = proxy.send_event(NativeEvent::Command(
+                                    UiCommand::QuickAccessSaved {
+                                        id,
+                                        path: outcome.path.clone(),
+                                    },
+                                ));
+                                crate::capture::ui::show_saved_toast(
+                                    &crate::capture::CaptureHost,
+                                    &outcome.name,
+                                    outcome.path,
+                                );
+                            }
                             Ok(Err(message)) => crate::capture::ui::show_toast_with_tone(
                                 &crate::capture::CaptureHost,
                                 &message,

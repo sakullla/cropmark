@@ -27,7 +27,12 @@ static ASYNC_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 fn async_runtime() -> &'static tokio::runtime::Runtime {
     ASYNC_RUNTIME.get_or_init(|| {
+        // 托盘常驻应用的大部分时间处于空闲，控制 worker/blocking 线程上限与保活时长，
+        // 避免在多核桌面机上常驻 8–32 条闲置后台线程。
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(16)
+            .thread_keep_alive(std::time::Duration::from_secs(15))
             .enable_all()
             .thread_name("cropmark-async")
             .build()

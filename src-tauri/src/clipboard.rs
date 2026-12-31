@@ -18,7 +18,8 @@ use crate::capture::error::CaptureError;
 pub fn copy_frame(frame: &Frame) -> Result<(), CaptureError> {
     #[cfg(windows)]
     {
-        let png = crate::capture::buffer::encode_png(frame)?;
+        // 与 macOS/PNG 导出保持一致，写入 pHYs 物理分辨率块，确保高分屏截图粘贴到办公/设计软件按逻辑尺寸显示。
+        let png = crate::capture::buffer::encode_png_with_scale(frame, frame.scale)?;
         windows::copy_frame_with_png(frame, &png)
     }
     #[cfg(target_os = "macos")]

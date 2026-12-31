@@ -17,6 +17,9 @@ pub const LAST_REGION_ID: &str = "capture-last-region";
 /// R8 托盘「直接区域取字（OCR）」入口的菜单 id。
 pub const DIRECT_OCR_ID: &str = "capture-direct-ocr";
 
+/// 托盘「独立屏幕取色」入口的菜单 id。
+pub const COLOR_PICKER_ID: &str = "capture-color-picker";
+
 /// R8 托盘「打开 Cropmark 主中心」入口的菜单 id。
 pub const OPEN_HUB_ID: &str = "open-hub";
 
@@ -360,6 +363,7 @@ pub fn parse_command(id: &str) -> Option<MenuCommand> {
         "history" => return Some(MenuCommand::OpenHistory),
         LAST_REGION_ID => return Some(MenuCommand::LastRegion),
         DIRECT_OCR_ID => return Some(MenuCommand::DirectOcr),
+        COLOR_PICKER_ID => return Some(MenuCommand::ColorPicker),
         EXIT_CLICK_THROUGH_ID => return Some(MenuCommand::ExitClickThrough),
         RESTORE_CLOSED_PIN_ID => return Some(MenuCommand::RestoreClosedPin),
         TOGGLE_ALL_PINS_ID => return Some(MenuCommand::ToggleAllPins),
@@ -427,6 +431,14 @@ pub fn tray_menu(state: &MenuState) -> Vec<MenuNode> {
     items.push(item(
         DIRECT_OCR_ID,
         hotkeys::menu_item_title(&i18n::t("tray.direct_ocr"), hotkeys.direct_ocr()),
+        true,
+    ));
+    items.push(item(
+        COLOR_PICKER_ID,
+        hotkeys::menu_item_title(
+            &i18n::t("settings.hotkeys.color_picker_label"),
+            hotkeys.color_picker(),
+        ),
         true,
     ));
     if state.long_capture {
@@ -550,6 +562,14 @@ pub fn dock_menu(state: &MenuState) -> Vec<MenuNode> {
         hotkeys::menu_item_title(&i18n::t("tray.direct_ocr"), hotkeys.direct_ocr()),
         true,
     ));
+    items.push(item(
+        COLOR_PICKER_ID,
+        hotkeys::menu_item_title(
+            &i18n::t("settings.hotkeys.color_picker_label"),
+            hotkeys.color_picker(),
+        ),
+        true,
+    ));
     if state.long_capture {
         items.push(item(
             LONG_CAPTURE_ID,
@@ -580,7 +600,10 @@ pub fn dock_menu(state: &MenuState) -> Vec<MenuNode> {
     if state.has_closed_pins {
         items.push(item(
             RESTORE_CLOSED_PIN_ID,
-            i18n::t("tray.restore_closed_pin"),
+            hotkeys::menu_item_title(
+                &i18n::t("tray.restore_closed_pin"),
+                hotkeys.restore_closed_pin(),
+            ),
             true,
         ));
     }
@@ -601,12 +624,19 @@ pub fn dock_menu(state: &MenuState) -> Vec<MenuNode> {
     if state.click_through {
         items.push(item(
             EXIT_CLICK_THROUGH_ID,
-            i18n::t("tray.exit_click_through"),
+            hotkeys::menu_item_title(
+                &i18n::t("tray.exit_click_through"),
+                hotkeys.exit_click_through(),
+            ),
             true,
         ));
     }
     items.push(separator());
-    items.push(item(OPEN_HUB_ID, i18n::t("tray.open_hub"), true));
+    items.push(item(
+        OPEN_HUB_ID,
+        hotkeys::menu_item_title(&i18n::t("tray.open_hub"), hotkeys.open_hub()),
+        true,
+    ));
     items.push(item("history", i18n::t("tray.history"), true));
     items.push(item("settings", i18n::t("tray.settings"), true));
     items.push(item(CHECK_UPDATES_ID, i18n::t("updates.tray_check"), true));
@@ -842,6 +872,9 @@ mod tests {
         );
 
         assert_eq!(parse_command(OPEN_HUB_ID), Some(MenuCommand::OpenHub));
+        assert_eq!(parse_command(COLOR_PICKER_ID), Some(MenuCommand::ColorPicker));
+        assert!(find(&menu, COLOR_PICKER_ID).is_some());
+        assert!(find(&dock_menu(&active), COLOR_PICKER_ID).is_some());
         assert_eq!(
             parse_command("capture-region-delay-5"),
             Some(MenuCommand::Capture { mode: CaptureMode::Region, delay: DelayChoice::Once(5000) })

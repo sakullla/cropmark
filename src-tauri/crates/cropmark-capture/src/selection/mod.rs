@@ -3532,6 +3532,7 @@ impl SelectionEngine {
             return self.window_on_right_down();
         }
         match self.state {
+            EngineState::Idle => EngineOutcome::Action(SelectionAction::Cancel),
             EngineState::Selected => {
                 self.menu_anchor = self.cursor;
                 self.menu_scroll = 0;
@@ -3539,7 +3540,7 @@ impl SelectionEngine {
                 EngineOutcome::Redraw
             }
             EngineState::Menu => {
-                // 右键再次点击关闭菜单;取消语义只属于 Esc/菜单项。
+                // 右键再次点击关闭菜单;取消语义只属于 Esc/菜单项或未框选态右键。
                 self.state = EngineState::Selected;
                 EngineOutcome::Redraw
             }
@@ -4125,9 +4126,28 @@ impl SelectionEngine {
                 x: anchor.0 as f64,
                 y: anchor.1 as f64,
             };
-            let to = Point {
-                x: cursor.0 as f64,
-                y: cursor.1 as f64,
+            let to = if self.modifiers.shift {
+                let dx = (cursor.0 - anchor.0) as f64;
+                let dy = (cursor.1 - anchor.1) as f64;
+                let len = dx.hypot(dy);
+                if len > 1e-3 {
+                    let snapped = (dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round()
+                        * std::f64::consts::FRAC_PI_4;
+                    Point {
+                        x: from.x + snapped.cos() * len,
+                        y: from.y + snapped.sin() * len,
+                    }
+                } else {
+                    Point {
+                        x: cursor.0 as f64,
+                        y: cursor.1 as f64,
+                    }
+                }
+            } else {
+                Point {
+                    x: cursor.0 as f64,
+                    y: cursor.1 as f64,
+                }
             };
             return if mode == Some(ToolMode::Line) {
                 Annotation::Line {
@@ -4148,10 +4168,26 @@ impl SelectionEngine {
                 }
             };
         }
-        let x = anchor.0.min(cursor.0) as f64;
-        let y = anchor.1.min(cursor.1) as f64;
-        let width = (cursor.0 - anchor.0).unsigned_abs() as f64;
-        let height = (cursor.1 - anchor.1).unsigned_abs() as f64;
+        let (x, y, width, height) = if self.modifiers.shift {
+            let dx = cursor.0 - anchor.0;
+            let dy = cursor.1 - anchor.1;
+            let side = dx.abs().max(dy.abs());
+            let end_x = if dx >= 0 { anchor.0 + side } else { anchor.0 - side };
+            let end_y = if dy >= 0 { anchor.1 + side } else { anchor.1 - side };
+            (
+                anchor.0.min(end_x) as f64,
+                anchor.1.min(end_y) as f64,
+                side as f64,
+                side as f64,
+            )
+        } else {
+            (
+                anchor.0.min(cursor.0) as f64,
+                anchor.1.min(cursor.1) as f64,
+                (cursor.0 - anchor.0).unsigned_abs() as f64,
+                (cursor.1 - anchor.1).unsigned_abs() as f64,
+            )
+        };
         match tool {
             AnnotationTool::Mosaic => {
                 if mode == Some(ToolMode::Blur) {

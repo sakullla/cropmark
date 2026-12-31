@@ -3333,17 +3333,13 @@ pub fn bounds_of(op: &Annotation) -> Option<(f64, f64, f64, f64)> {
         Annotation::Text {
             x, y, text, size, ..
         } => {
-            let lines = text.lines().count().max(1) as f64;
-            let widest = text
-                .lines()
-                .map(|line| line.chars().count())
-                .max()
-                .unwrap_or(1) as f64;
+            let (measured_w, measured_h) =
+                crate::annotate::raster::measure_text_bounds(text, *size as f32);
             Some((
                 *x,
                 *y,
-                (widest * size * 0.7).max(1.0),
-                (lines * size * 1.2).max(1.0),
+                f64::from(measured_w).max(1.0),
+                f64::from(measured_h).max(1.0),
             ))
         }
         Annotation::Number { x, y, size, .. } => {

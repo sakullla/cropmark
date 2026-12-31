@@ -117,6 +117,7 @@ pub enum HubOutcome {
     None,
     Capture(crate::hotkeys::CaptureMode),
     DirectOcr,
+    ColorPicker,
     ClipboardPin,
     PinAction(HubPinAction),
     Settings(Vec<SettingsCommand>),
@@ -922,6 +923,13 @@ fn quick_launch(ui: &mut Ui, view: &HubView, launch: &mut HubOutcome, row_height
         "tray.direct_ocr",
         keys.direct_ocr(),
         HubOutcome::DirectOcr,
+    );
+    item(
+        "eyedropper",
+        "settings.hotkeys.color_picker_label",
+        "settings.hotkeys.color_picker_label",
+        keys.color_picker(),
+        HubOutcome::ColorPicker,
     );
     item(
         "pin",

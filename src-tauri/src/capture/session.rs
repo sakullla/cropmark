@@ -2133,7 +2133,7 @@ async fn capture_fullscreen(app: &CaptureHost, generation: u64) -> Result<(), Ca
             FullscreenTarget::All => capture_all_monitors(&handle)?,
         };
         remember_monitor_source_meta(&handle, &monitor);
-        open_workspace_preview_on(&handle, frame, Vec::new(), Some(monitor), Some(generation))
+        deliver_fixed_frame(&handle, frame, Vec::new(), Some(monitor), Some(generation))
     })
     .await
     .map_err(|_| CaptureError::api("error.capture.thread_failed"))?

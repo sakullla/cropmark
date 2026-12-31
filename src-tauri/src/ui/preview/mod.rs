@@ -580,6 +580,22 @@ struct TransformHistorySnapshot {
     qr_after: (QrState, Vec<crate::qr::QrCode>, Option<String>),
 }
 
+/// 统计统一撤销栈中几何变换快照持有的唯一 `Arc<Frame>` 总字节数（按指针去重）。
+fn transform_history_unique_bytes(history: &[PreviewHistoryEntry]) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for entry in history {
+        if let PreviewHistoryEntry::Transform(snap) = entry {
+            for frame in [&snap.frame_before, &snap.frame_after] {
+                if seen.insert(Arc::as_ptr(frame) as usize) {
+                    total = total.saturating_add(frame.rgba.len());
+                }
+            }
+        }
+    }
+    total
+}
+
 #[derive(Debug, Clone)]
 enum UndoStepResult {
     Nothing,
@@ -762,6 +778,17 @@ impl PreviewOutcome {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BgFittedCache {
+    path: String,
+    mtime: Option<u64>,
+    fit: crate::beautify::BackgroundImageFit,
+    width: u32,
+    height: u32,
+    fallback_rgb: [u8; 3],
+    rgba: Vec<u8>,
+}
+
 /// 预览窗口的展示状态。
 pub struct PreviewView {
     pub editor: AnnotationEditor,
@@ -823,6 +850,10 @@ pub struct PreviewView {
     bg_image_key: Option<(String, u32, crate::beautify::BackgroundImageFit, u32, u32)>,
     bg_image_texture: Option<egui::TextureHandle>,
     bg_image_missing: bool,
+    /// 已解码壁纸原图缓存（按路径与文件修改时间戳键控），避免拖动模糊/留白滑块时重复读盘与解码。
+    bg_decoded_cache: Option<(String, Option<u64>, image::RgbaImage)>,
+    /// 已适配目标尺寸的未模糊壁纸缓存，拖动模糊滑块时跳过重采样。
+    bg_fitted_cache: Option<BgFittedCache>,
     /// 全局默认美化开关与参数（与当次预览会话态 `self.export` 分离，R4）。
     default_apply_beautify: bool,
     default_beautify: crate::beautify::BeautifyOptions,
@@ -909,6 +940,8 @@ impl PreviewView {
             bg_image_key: None,
             bg_image_texture: None,
             bg_image_missing: false,
+            bg_decoded_cache: None,
+            bg_fitted_cache: None,
             default_apply_beautify: settings.export.apply_beautify,
             default_beautify: settings.export.beautify.clone(),
             default_export_1x: settings.export.export_1x,
@@ -1024,10 +1057,16 @@ impl PreviewView {
     }
 
     fn push_history_entry(&mut self, entry: PreviewHistoryEntry) {
+        /// 统一撤销栈内几何变换快照的总唯一帧像素预算（192 MiB），避免在 4K/5K 图上连续变换撑爆内存。
+        const TRANSFORM_HISTORY_MAX_BYTES: usize = 192 * 1024 * 1024;
         self.history.truncate(self.history_pos);
         self.history.push(entry);
         self.history_pos = self.history.len();
         if self.history.len() > PREVIEW_HISTORY_LIMIT {
+            self.history.remove(0);
+            self.history_pos = self.history_pos.saturating_sub(1);
+        }
+        while self.history.len() > 1 && transform_history_unique_bytes(&self.history) > TRANSFORM_HISTORY_MAX_BYTES {
             self.history.remove(0);
             self.history_pos = self.history_pos.saturating_sub(1);
         }
@@ -2047,6 +2086,8 @@ impl PreviewView {
             &options.background_mode
         else {
             self.bg_image_missing = false;
+            self.bg_decoded_cache = None;
+            self.bg_fitted_cache = None;
             return None;
         };
         let trimmed = path.trim();
@@ -2054,6 +2095,8 @@ impl PreviewView {
             self.bg_image_missing = false;
             self.bg_image_key = None;
             self.bg_image_texture = None;
+            self.bg_decoded_cache = None;
+            self.bg_fitted_cache = None;
             return None;
         }
         let max_preview_edge = 1024u32;
@@ -2079,14 +2122,67 @@ impl PreviewView {
             } else {
                 phys_blur
             };
-            match crate::beautify::load_background_image_rgba(
-                trimmed,
-                tw,
-                th,
-                *fit,
-                scaled_blur,
-                fallback_rgb,
-            ) {
+            let mtime = std::fs::metadata(trimmed)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
+            let decoded_hit = self
+                .bg_decoded_cache
+                .as_ref()
+                .is_some_and(|(p, m, _)| p == trimmed && *m == mtime);
+            if !decoded_hit {
+                match crate::beautify::decode_wallpaper_file(trimmed) {
+                    Ok(img) => {
+                        self.bg_decoded_cache = Some((trimmed.to_string(), mtime, img));
+                        self.bg_fitted_cache = None;
+                    }
+                    Err(_) => {
+                        self.bg_decoded_cache = None;
+                        self.bg_fitted_cache = None;
+                        self.bg_image_missing = true;
+                        self.bg_image_texture = None;
+                        self.bg_image_key = Some(key);
+                        return None;
+                    }
+                }
+            }
+            let fitted_hit = self.bg_fitted_cache.as_ref().is_some_and(|cached| {
+                cached.path == trimmed
+                    && cached.mtime == mtime
+                    && cached.fit == *fit
+                    && cached.width == tw
+                    && cached.height == th
+                    && cached.fallback_rgb == fallback_rgb
+            });
+            if !fitted_hit {
+                if let Some((_, _, decoded)) = self.bg_decoded_cache.as_ref() {
+                    let fitted = crate::beautify::fit_decoded_wallpaper_rgba(
+                        decoded,
+                        tw,
+                        th,
+                        *fit,
+                        fallback_rgb,
+                    );
+                    self.bg_fitted_cache = Some(BgFittedCache {
+                        path: trimmed.to_string(),
+                        mtime,
+                        fit: *fit,
+                        width: tw,
+                        height: th,
+                        fallback_rgb,
+                        rgba: fitted,
+                    });
+                }
+            }
+            let rendered = self
+                .bg_fitted_cache
+                .as_ref()
+                .ok_or_else(String::new)
+                .and_then(|cached| {
+                    crate::beautify::blur_fitted_wallpaper_rgba(&cached.rgba, tw, th, scaled_blur)
+                });
+            match rendered {
                 Ok(rgba) => {
                     let image =
                         egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &rgba);
@@ -2333,7 +2429,7 @@ fn color_image_clamped_to_max_side(
     let ratio = f64::from(max_side) / f64::from(longest);
     let tw = ((f64::from(width) * ratio).floor() as u32).clamp(1, max_side);
     let th = ((f64::from(height) * ratio).floor() as u32).clamp(1, max_side);
-    if let Some(src) = image::RgbaImage::from_raw(width, height, rgba.to_vec()) {
+    if let Some(src) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(width, height, rgba) {
         let resized = image::imageops::resize(&src, tw, th, image::imageops::FilterType::Triangle);
         return egui::ColorImage::from_rgba_unmultiplied(
             [tw as usize, th as usize],
@@ -2991,8 +3087,9 @@ pub fn preview_ui(root: &mut Ui, view: &mut PreviewView) -> PreviewOutcome {
 
     if let Some(active_tab) = view.inspector {
         egui::Panel::right("preview-inspector")
-            .exact_size(INSPECTOR_WIDTH)
-            .resizable(false)
+            .default_size(INSPECTOR_WIDTH)
+            .size_range(280.0..=520.0)
+            .resizable(true)
             .frame(
                 EguiFrame::new()
                     .fill(palette.card)
@@ -3119,13 +3216,23 @@ fn keyboard(
     let copy_pressed =
         !typing && !view.busy && root.input_mut(|input| input.consume_key(command, Key::C));
     if copy_pressed {
-        commands.push(PreviewCommand::Copy);
+        // OCR 检视面板打开且在画布选中了文字时，Cmd/Ctrl+C 优先复制选中的 OCR 文本而非整张图片。
+        if view.ocr.open && view.ocr.selected_text().is_some() {
+            commands.push(PreviewCommand::CopyOcrSelected);
+        } else {
+            commands.push(PreviewCommand::Copy);
+        }
     }
-    if !view.busy
+    let inspector_typing = typing && view.editor.text.is_none();
+    if !inspector_typing
+        && !view.busy
         && root.input_mut(|input| input.consume_key(command | Modifiers::SHIFT, Key::S))
     {
         commands.push(PreviewCommand::QuickSave);
-    } else if !view.busy && root.input_mut(|input| input.consume_key(command, Key::S)) {
+    } else if !inspector_typing
+        && !view.busy
+        && root.input_mut(|input| input.consume_key(command, Key::S))
+    {
         commands.push(PreviewCommand::Save);
     }
     let duplicate_pressed =
@@ -3236,7 +3343,7 @@ fn keyboard(
     if !recording && root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::V)) {
         commands.push(PreviewCommand::FlipVertical);
     }
-    // 叠放层级快捷键：] / [ 上下移一层，Shift+] / Shift+[ 置顶/置底。
+    // 叠放层级快捷键：有选中标注时 ] / [ 调整 Z-order；无选中时 [ / ] 步进当前工具线宽/字号/马赛克强度。
     if view.editor.selected_index().is_some() {
         if root.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::CloseBracket)) {
             if view.editor.bring_selected_to_front() {
@@ -3255,6 +3362,10 @@ fn keyboard(
         {
             view.dirty = true;
         }
+    } else if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::OpenBracket)) {
+        step_active_tool_size(view, -1);
+    } else if root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::CloseBracket)) {
+        step_active_tool_size(view, 1);
     }
     if view.editor.tool == ToolId::Eyedropper
         && root.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F))
@@ -3301,6 +3412,27 @@ fn keyboard(
         };
         view.set_scale(rect, 1.0, None);
     }
+    // 数字键 1-9 快速切换核心标注工具（兼容 Snipaste/PixPin/ShareX 肌肉记忆）。
+    const NUMBER_TOOLS: [(Key, ToolId); 9] = [
+        (Key::Num1, ToolId::Select),
+        (Key::Num2, ToolId::Rect),
+        (Key::Num3, ToolId::Ellipse),
+        (Key::Num4, ToolId::Arrow),
+        (Key::Num5, ToolId::Highlighter),
+        (Key::Num6, ToolId::Mosaic),
+        (Key::Num7, ToolId::Text),
+        (Key::Num8, ToolId::Number),
+        (Key::Num9, ToolId::Spotlight),
+    ];
+    for (num_key, tool) in NUMBER_TOOLS {
+        if root.input_mut(|input| input.consume_key(Modifiers::NONE, num_key))
+            && view.editor.enabled.contains(&tool)
+        {
+            view.editor.select_tool(tool);
+            view.dismiss_recognition();
+            view.dirty = true;
+        }
+    }
     // 单键工具切换（V/A/R/E/H/M/T/N/S/G/C/K/X/D/U + L/P/B 模式）。
     for key in [
         Key::V,
@@ -3338,6 +3470,51 @@ fn keyboard(
             }
             break;
         }
+    }
+}
+
+/// `[` / `]` 在未选中图元时快速步进当前工具的线宽、字号、马赛克块或画笔半径。
+fn step_active_tool_size(view: &mut PreviewView, delta: i32) {
+    use super::annotation::registry::ToolMode;
+    match view.editor.tool {
+        ToolId::Text | ToolId::Bubble => {
+            let curr = view.editor.style.text_size_value();
+            let next = (curr + f64::from(delta) * 2.0).clamp(10.0, 96.0);
+            view.editor.style.text_size = Some(next);
+            view.defaults_dirty = true;
+            view.dirty = true;
+        }
+        ToolId::Mosaic => match view.editor.mode {
+            ToolMode::Mosaic => {
+                let next = (view.editor.block as i32 + delta * 2).clamp(4, 36) as u32;
+                view.editor.block = next;
+                view.dirty = true;
+            }
+            ToolMode::Blur => {
+                let next = (view.editor.blur_sigma + f64::from(delta) * 2.0).clamp(3.0, 48.0);
+                view.editor.blur_sigma = next;
+                view.dirty = true;
+            }
+            ToolMode::MosaicBrush | ToolMode::BlurBrush => {
+                let next = (view.editor.brush_radius + f64::from(delta) * 4.0).clamp(6.0, 96.0);
+                view.editor.brush_radius = next;
+                view.dirty = true;
+            }
+            _ => {}
+        },
+        ToolId::Arrow | ToolId::Rect | ToolId::Ellipse | ToolId::Highlighter => {
+            let curr = view.editor.style.width_value().unwrap_or(3.0);
+            let next = (curr + f64::from(delta)).clamp(1.0, 24.0);
+            view.editor.style.width = Some(next);
+            view.defaults_dirty = true;
+            view.dirty = true;
+        }
+        ToolId::Magnifier => {
+            let next = (view.editor.magnifier_zoom + f64::from(delta) * 0.5).clamp(1.5, 8.0);
+            view.editor.magnifier_zoom = next;
+            view.dirty = true;
+        }
+        _ => {}
     }
 }
 
@@ -6389,7 +6566,7 @@ fn interaction(
         return;
     }
 
-    // 双击文字/气泡原位再编辑；双击其它位置保留适应窗口切换。
+    // 双击文字/气泡原位再编辑；双击其它非文字标注图元时不意外缩放画布，仅双击空白画布切换适应窗口。
     if response.double_clicked() {
         if !view.ocr.open && !view.qr.open {
             let target = pointer.interact_pos().and_then(|position| {
@@ -6400,8 +6577,8 @@ fn interaction(
                 view.editor.cancel_text();
                 if view.editor.begin_text_target(index) {
                     view.dirty = true;
-                    return;
                 }
+                return;
             }
         }
         if view.editor.text.is_none() {

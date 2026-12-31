@@ -94,14 +94,21 @@ pub fn parse_color(text: &str) -> Option<[u8; 3]> {
 fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     let hex = hex.as_bytes();
     match hex.len() {
-        3 => {
+        3 | 4 => {
+            if hex.len() == 4 {
+                hex_nibble(hex[3])?;
+            }
             let mut out = [0u8; 3];
-            for (index, byte) in hex.iter().enumerate() {
-                out[index] = hex_nibble(*byte)? * 17;
+            for index in 0..3 {
+                out[index] = hex_nibble(hex[index])? * 17;
             }
             Some(out)
         }
-        6 => {
+        6 | 8 => {
+            if hex.len() == 8 {
+                hex_nibble(hex[6])?;
+                hex_nibble(hex[7])?;
+            }
             let mut out = [0u8; 3];
             for index in 0..3 {
                 out[index] = (hex_nibble(hex[index * 2])? << 4) | hex_nibble(hex[index * 2 + 1])?;
@@ -283,6 +290,55 @@ pub fn render_color_block(rgb: [u8; 3], scale: f64) -> Frame {
         .min(height / 2)
         .max(1);
     stroke_border(&mut rgba, width, height, thickness, border);
+    // 在左下角绘制对比度自适应的十六进制色值标签，中心区域保持纯色不变，便于一眼识别。
+    let hex_label = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+    let label_size = (13.0 * scale).clamp(11.0, 48.0);
+    let pad_x = (10.0 * scale).round();
+    let pad_y = (8.0 * scale).round();
+    let label_color = if is_light(rgb) {
+        [15, 23, 42, 220]
+    } else {
+        [248, 250, 252, 230]
+    };
+    let (tw, th) = crate::annotate::raster::measure_text_bounds(&hex_label, label_size);
+    let tw = f64::from(tw);
+    let th = f64::from(th);
+    let lx = pad_x as f64;
+    let ly = (f64::from(height) - th - pad_y as f64).max(pad_y as f64);
+    let pill_pad_x = (6.0 * scale).round() as i32;
+    let pill_pad_y = (3.0 * scale).round() as i32;
+    let pill_bg = if is_light(rgb) {
+        [255, 255, 255, 145]
+    } else {
+        [0, 0, 0, 120]
+    };
+    let x0 = (lx.floor() as i32 - pill_pad_x).max(thickness as i32);
+    let y0 = (ly.floor() as i32 - pill_pad_y).max(thickness as i32);
+    let x1 = ((lx + tw).ceil() as i32 + pill_pad_x).min((width - thickness) as i32);
+    let y1 = ((ly + th).ceil() as i32 + pill_pad_y).min((height - thickness) as i32);
+    if x1 > x0 && y1 > y0 {
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let idx = ((py as u32 * width + px as u32) * 4) as usize;
+                blend_pixel(&mut rgba, idx, pill_bg, 1.0);
+            }
+        }
+        let hex_str = format!(
+            "#{:02x}{:02x}{:02x}{:02x}",
+            label_color[0], label_color[1], label_color[2], label_color[3]
+        );
+        let op = crate::annotate::Annotation::Text {
+            x: lx,
+            y: ly,
+            text: hex_label,
+            color: hex_str,
+            size: f64::from(label_size),
+            background: false,
+            stroke: false,
+            shadow: false,
+        };
+        let _ = crate::annotate::raster::apply_annotation(&mut rgba, width, height, 1.0, &op);
+    }
     Frame {
         width,
         height,
@@ -776,7 +832,9 @@ mod tests {
     #[test]
     fn clipboard_text_render_color_wrap_bounds_and_png_metadata() {
         assert_eq!(parse_color("#f00"), Some([255, 0, 0]));
+        assert_eq!(parse_color("#f008"), Some([255, 0, 0]));
         assert_eq!(parse_color("#2563EB"), Some([0x25, 0x63, 0xEB]));
+        assert_eq!(parse_color("#2563EBCC"), Some([0x25, 0x63, 0xEB]));
         assert_eq!(parse_color("rgba(18, 52, 86, 0.5)"), Some([18, 52, 86]));
         assert_eq!(parse_color("hsl(120, 100%, 50%)"), Some([0, 255, 0]));
         assert_eq!(parse_color("rgb(256, 0, 0)"), None);

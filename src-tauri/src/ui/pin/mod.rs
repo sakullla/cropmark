@@ -784,8 +784,30 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
     }) {
         commands.push(PinCommand::RestoreLastClosed);
     }
+    if view.ocr_active
+        && root.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A))
+    {
+        if let Some(doc) = view.ocr_doc.as_ref() {
+            view.ocr_selected_indices = (0..doc.spans.len()).collect();
+            view.dirty = true;
+        }
+    }
     if root.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::C)) {
-        commands.push(PinCommand::Copy);
+        // 贴图处于原地取字模式时，Ctrl/Cmd+C 复制选中文字（未选时复制全文），不误覆盖为整张贴图。
+        if view.ocr_active {
+            if let Some(doc) = view.ocr_doc.as_ref() {
+                let text = if !view.ocr_selected_indices.is_empty() {
+                    crate::ocr::hit::join_spans(&doc.spans, &view.ocr_selected_indices)
+                } else {
+                    doc.full_text.clone()
+                };
+                if !text.trim().is_empty() {
+                    commands.push(PinCommand::CopyOcrText(text));
+                }
+            }
+        } else {
+            commands.push(PinCommand::Copy);
+        }
     }
     if root.input_mut(|input| input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
         commands.push(PinCommand::QuickSave);
@@ -1134,6 +1156,22 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                                             .size(11.5)
                                             .color(palette.ink),
                                     );
+                                    if !view.ocr_loading {
+                                        if let Some(full) = view
+                                            .ocr_doc
+                                            .as_ref()
+                                            .map(|d| d.full_text.clone())
+                                            .filter(|t| !t.trim().is_empty())
+                                        {
+                                            if ui
+                                                .small_button(i18n::t("preview.ocr_panel.copy_all"))
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                commands.push(PinCommand::CopyOcrText(full));
+                                            }
+                                        }
+                                    }
                                     if ui
                                         .small_button(i18n::t("pin.menu.ocr_exit"))
                                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -1389,7 +1427,7 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
     }
 }
 
-/// 像素清晰模式高倍率（单像素 >= 4px）下绘制克制像素网格线，便于设计师逐像素核对。
+/// 像素清晰模式高倍率（单像素 >= 4px）下绘制克制像素网格线，仅绘制可见裁切范围内的线条。
 fn paint_pixel_grid(ui: &Ui, rect: Rect, frame: &CaptureFrame, opacity: f32) {
     if frame.width == 0 || frame.height == 0 {
         return;
@@ -1399,16 +1437,24 @@ fn paint_pixel_grid(ui: &Ui, rect: Rect, frame: &CaptureFrame, opacity: f32) {
     if cell_w < 4.0 || cell_h < 4.0 {
         return;
     }
+    let vis = ui.clip_rect().intersect(rect);
+    if !vis.is_positive() {
+        return;
+    }
+    let col_start = (((vis.left() - rect.left()) / cell_w).floor() as i64).clamp(1, frame.width as i64) as u32;
+    let col_end = (((vis.right() - rect.left()) / cell_w).ceil() as i64).clamp(1, frame.width as i64) as u32;
+    let row_start = (((vis.top() - rect.top()) / cell_h).floor() as i64).clamp(1, frame.height as i64) as u32;
+    let row_end = (((vis.bottom() - rect.top()) / cell_h).ceil() as i64).clamp(1, frame.height as i64) as u32;
     let alpha = (36.0 * opacity).round().clamp(6.0, 48.0) as u8;
     let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(128, 128, 128, alpha));
-    let painter = ui.painter().with_clip_rect(rect);
-    for col in 1..frame.width {
+    let painter = ui.painter().with_clip_rect(vis);
+    for col in col_start..col_end {
         let x = rect.left() + col as f32 * cell_w;
-        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], stroke);
+        painter.line_segment([Pos2::new(x, vis.top()), Pos2::new(x, vis.bottom())], stroke);
     }
-    for row in 1..frame.height {
+    for row in row_start..row_end {
         let y = rect.top() + row as f32 * cell_h;
-        painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], stroke);
+        painter.line_segment([Pos2::new(vis.left(), y), Pos2::new(vis.right(), y)], stroke);
     }
 }
 

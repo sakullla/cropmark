@@ -376,13 +376,28 @@ fn is_cn_id_card(slice: &[char]) -> bool {
         return false;
     }
     let province: u32 = slice[0..2].iter().collect::<String>().parse().unwrap_or(0);
-    if !(11..=82).contains(&province) {
+    // 中国省级行政区划前两位有效编码表（GB/T 2260），过滤大量 18 位订单号/流水号误报。
+    const VALID_PROVINCES: [u32; 34] = [
+        11, 12, 13, 14, 15, 21, 22, 23, 31, 32, 33, 34, 35, 36, 37, 41, 42, 43, 44, 45, 46, 50,
+        51, 52, 53, 54, 61, 62, 63, 64, 65, 71, 81, 82,
+    ];
+    if !VALID_PROVINCES.contains(&province) {
         return false;
     }
     let year: u32 = slice[6..10].iter().collect::<String>().parse().unwrap_or(0);
     let month: u32 = slice[10..12].iter().collect::<String>().parse().unwrap_or(0);
     let day: u32 = slice[12..14].iter().collect::<String>().parse().unwrap_or(0);
-    (1900..=2099).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
+    if !(1900..=2099).contains(&year) || !(1..=12).contains(&month) {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
 }
 
 fn scan_bank_cards(chars: &[char], out: &mut Vec<RawMatch>) {
@@ -771,6 +786,11 @@ mod tests {
         }
         assert!(!hits.iter().any(|h| h.matched_text == "1.2.3.4"));
         assert!(!hits.iter().any(|h| h.matched_text.contains("0367")));
+        // 非法省码与不存在日期（如 02 月 31 日）不得误判为身份证号
+        assert!(!is_cn_id_card(&"990105199001011234".chars().collect::<Vec<_>>()));
+        assert!(!is_cn_id_card(&"110105199002311234".chars().collect::<Vec<_>>()));
+        assert!(is_cn_id_card(&"110105200002291234".chars().collect::<Vec<_>>()));
+        assert!(!is_cn_id_card(&"110105199902291234".chars().collect::<Vec<_>>()));
 
         hits[0].selected = false;
         let mosaic = build_redaction_annotations(&hits, RedactStyle::Mosaic, 14, 12.0);

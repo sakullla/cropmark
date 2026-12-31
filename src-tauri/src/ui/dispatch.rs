@@ -33,6 +33,11 @@ pub enum UiCommand {
     ShowToast(crate::ui::toast::ToastPayload),
     /// R2: 推送一条新截图成品到角落快捷浮窗（Quick Access Overlay）。
     PushQuickAccess(crate::ui::quick_access::QuickAccessItem),
+    /// 快捷浮窗卡片一键快存完成后回写落盘路径，供后续拖出/复制文件直接复用。
+    QuickAccessSaved {
+        id: u64,
+        path: std::path::PathBuf,
+    },
     /// 静默抓取后的「贴图」动作：在 UI 线程读取保留帧并打开贴图窗口。
     PinRetained,
     /// None 调整全部贴图，Some 仅恢复再标注的来源贴图。
@@ -63,6 +68,11 @@ impl fmt::Debug for UiCommand {
             Self::PushQuickAccess(item) => {
                 formatter.debug_tuple("PushQuickAccess").field(item).finish()
             }
+            Self::QuickAccessSaved { id, path } => formatter
+                .debug_struct("QuickAccessSaved")
+                .field("id", id)
+                .field("path", path)
+                .finish(),
             Self::PinLevel { key, on_top } => formatter
                 .debug_struct("PinLevel")
                 .field("key", key)

@@ -471,12 +471,24 @@ pub fn parse_hotkey(input: &str) -> Result<ParsedHotkey, String> {
     Ok(parsed)
 }
 
-/// PrintScreen 及 F13-F24 允许作为无修饰键的单键全局热键绑定（R8）。
+/// PrintScreen 与 F1–F24 允许作为无修饰键的单键全局热键绑定（兼容 Snipaste/PixPin 的 F1/F3 肌肉记忆）。
 fn allows_standalone_key(key: &str) -> bool {
     key.eq_ignore_ascii_case("PrintScreen")
         || matches!(
             key,
-            "F13"
+            "F1"
+                | "F2"
+                | "F3"
+                | "F4"
+                | "F5"
+                | "F6"
+                | "F7"
+                | "F8"
+                | "F9"
+                | "F10"
+                | "F11"
+                | "F12"
+                | "F13"
                 | "F14"
                 | "F15"
                 | "F16"
@@ -1004,8 +1016,11 @@ mod tests {
         for forbidden in ["Super+Shift+S", "Cmd+Shift+4", "Win+Shift+S"] {
             assert!(is_system_screenshot(&parse_hotkey(forbidden).unwrap()));
         }
-        for allowed in ["PrintScreen", "Shift+PrintScreen"] {
+        for allowed in ["PrintScreen", "Shift+PrintScreen", "F1", "F3", "F12"] {
             assert!(!is_system_screenshot(&parse_hotkey(allowed).unwrap()));
+            let parsed = parse_hotkey(allowed).unwrap();
+            assert!(parsed.has_modifier() || allows_standalone_key(&parsed.key));
+            assert!(parsed.to_hotkey().is_some());
         }
     }
 

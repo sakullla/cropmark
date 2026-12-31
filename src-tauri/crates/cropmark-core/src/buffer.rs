@@ -529,15 +529,18 @@ pub fn apply_window_shadow(frame: &Frame) -> Result<Frame, CaptureError> {
             }
         }
     }
-    let pass1 = shadow_box_blur(&mask, w, h, blur_radius);
-    let pass2 = shadow_box_blur(&pass1, w, h, blur_radius);
+    let mut scratch = vec![0.0f32; total_pixels];
+    shadow_box_blur_in_place(&mut mask, &mut scratch, w, h, blur_radius);
+    shadow_box_blur_in_place(&mut mask, &mut scratch, w, h, blur_radius);
+    drop(scratch);
 
     let mut rgba = vec![0u8; total_bytes];
     const SHADOW_OPACITY: f32 = 0.34;
-    for (i, &shade) in pass2.iter().enumerate() {
+    for (i, &shade) in mask.iter().enumerate() {
         let a = (shade * SHADOW_OPACITY * 255.0).round().clamp(0.0, 255.0) as u8;
         rgba[i * 4 + 3] = a;
     }
+    drop(mask);
 
     let ox = pad_x as usize;
     let oy = pad_top as usize;
@@ -621,37 +624,70 @@ fn sdf_round_rect_coverage(x: f32, y: f32, width: f32, height: f32, radius: f32)
     (0.5 - (outside + inside - r)).clamp(0.0, 1.0)
 }
 
-fn shadow_box_blur(src: &[f32], width: usize, height: usize, radius: usize) -> Vec<f32> {
+fn shadow_box_blur_in_place(
+    buf: &mut [f32],
+    scratch: &mut [f32],
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
     if radius == 0 || width == 0 || height == 0 {
-        return src.to_vec();
+        return;
     }
-    let mut horiz = vec![0.0f32; src.len()];
-    let mut prefix = vec![0.0f32; width.max(height) + 1];
+    // 水平通：按行滑窗写入 scratch（连续内存访问，无额外分配）。
     for y in 0..height {
         let row = y * width;
-        prefix[0] = 0.0;
-        for x in 0..width {
-            prefix[x + 1] = prefix[x] + src[row + x];
+        let src_row = &buf[row..row + width];
+        let dst_row = &mut scratch[row..row + width];
+        let init_end = radius.min(width - 1);
+        let mut sum = 0.0f32;
+        for &v in &src_row[..=init_end] {
+            sum += v;
         }
         for x in 0..width {
             let left = x.saturating_sub(radius);
             let right = (x + radius).min(width - 1);
-            horiz[row + x] = (prefix[right + 1] - prefix[left]) / (right - left + 1) as f32;
+            dst_row[x] = sum / (right - left + 1) as f32;
+            if x >= radius {
+                sum -= src_row[x - radius];
+            }
+            let next_right = x + radius + 1;
+            if next_right < width {
+                sum += src_row[next_right];
+            }
         }
     }
-    let mut out = vec![0.0f32; src.len()];
-    for x in 0..width {
-        prefix[0] = 0.0;
-        for y in 0..height {
-            prefix[y + 1] = prefix[y] + horiz[y * width + x];
-        }
-        for y in 0..height {
-            let top = y.saturating_sub(radius);
-            let bottom = (y + radius).min(height - 1);
-            out[y * width + x] = (prefix[bottom + 1] - prefix[top]) / (bottom - top + 1) as f32;
+    // 垂直通：按行推进列累加器写回 buf，消除按列跨步缓存未命中。
+    let mut col_sums = vec![0.0f32; width];
+    let init_end = radius.min(height - 1);
+    for y in 0..=init_end {
+        let src_row = &scratch[y * width..(y + 1) * width];
+        for x in 0..width {
+            col_sums[x] += src_row[x];
         }
     }
-    out
+    for y in 0..height {
+        let top = y.saturating_sub(radius);
+        let bottom = (y + radius).min(height - 1);
+        let inv_count = 1.0 / (bottom - top + 1) as f32;
+        let dst_row = &mut buf[y * width..(y + 1) * width];
+        for x in 0..width {
+            dst_row[x] = col_sums[x] * inv_count;
+        }
+        if y >= radius {
+            let remove_row = &scratch[(y - radius) * width..(y - radius + 1) * width];
+            for x in 0..width {
+                col_sums[x] -= remove_row[x];
+            }
+        }
+        let next_bottom = y + radius + 1;
+        if next_bottom < height {
+            let add_row = &scratch[next_bottom * width..(next_bottom + 1) * width];
+            for x in 0..width {
+                col_sums[x] += add_row[x];
+            }
+        }
+    }
 }
 
 pub fn decode_png(bytes: &[u8]) -> Result<Frame, CaptureError> {

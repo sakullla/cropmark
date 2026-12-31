@@ -708,19 +708,12 @@ pub fn background_image_missing(options: &BeautifyOptions) -> bool {
     }
 }
 
-/// 读取、安全降采样、适配裁剪并按需 3 遍模糊本地壁纸背景（供导出与预览缓存共用）。
-/// 超出 `MAX_WALLPAPER_EDGE` 的原图先降采样，防止高分辨率壁纸撑爆内存或显存。
-pub fn load_background_image_rgba(
-    path: &str,
-    target_w: u32,
-    target_h: u32,
-    fit: BackgroundImageFit,
-    blur: f32,
-    fallback_rgb: [u8; 3],
-) -> Result<Vec<u8>, String> {
+/// 读取、解码并按 `MAX_WALLPAPER_EDGE` 安全降采样本地壁纸原图，供预览层缓存复用，
+/// 避免拖动模糊/留白/比例滑块时在 UI 线程重复读盘与解码。
+pub fn decode_wallpaper_file(path: &str) -> Result<image::RgbaImage, String> {
     let trimmed = path.trim();
-    if trimmed.is_empty() || target_w == 0 || target_h == 0 {
-        return Err("empty background image path or target".into());
+    if trimmed.is_empty() {
+        return Err("empty background image path".into());
     }
     let bytes = std::fs::read(trimmed).map_err(|err| err.to_string())?;
     let mut decoded = decode_wallpaper_rgba(&bytes)?;
@@ -732,8 +725,31 @@ pub fn load_background_image_rgba(
         let sh = ((f64::from(decoded.height()) * scale).round() as u32).max(1);
         decoded = imageops::resize(&decoded, sw, sh, imageops::FilterType::Triangle);
     }
+    Ok(decoded)
+}
 
-    let mut out = fit_wallpaper_rgba(&decoded, target_w, target_h, fit, fallback_rgb);
+/// 将已解码的壁纸适配裁剪到目标尺寸（未模糊，便于预览缓存并在拖动模糊滑块时直接复用）。
+pub fn fit_decoded_wallpaper_rgba(
+    decoded: &image::RgbaImage,
+    target_w: u32,
+    target_h: u32,
+    fit: BackgroundImageFit,
+    fallback_rgb: [u8; 3],
+) -> Vec<u8> {
+    fit_wallpaper_rgba(decoded, target_w, target_h, fit, fallback_rgb)
+}
+
+/// 对已适配目标尺寸的壁纸缓冲按需执行 3 遍模糊（大画布按工作分辨率上限保护）。
+pub fn blur_fitted_wallpaper_rgba(
+    fitted: &[u8],
+    target_w: u32,
+    target_h: u32,
+    blur: f32,
+) -> Result<Vec<u8>, String> {
+    if target_w == 0 || target_h == 0 {
+        return Err("empty background target".into());
+    }
+    let mut out = fitted.to_vec();
     if blur.is_finite() && blur > 0.05 {
         let clamped_blur = blur.clamp(0.0, MAX_BG_IMAGE_BLUR);
         // 大画布背景模糊按工作分辨率上限保护，保持实时响应与低内存。
@@ -742,7 +758,9 @@ pub fn load_background_image_rgba(
             let scale = f64::from(max_blur_edge) / f64::from(target_w.max(target_h));
             let bw = ((f64::from(target_w) * scale).round() as u32).max(2);
             let bh = ((f64::from(target_h) * scale).round() as u32).max(2);
-            if let Some(img) = image::RgbaImage::from_raw(target_w, target_h, out) {
+            if let Some(img) =
+                image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(target_w, target_h, &out)
+            {
                 let mut small = imageops::resize(&img, bw, bh, imageops::FilterType::Triangle);
                 let small_sigma = (clamped_blur * scale as f32).max(0.5);
                 blur_rgba_buffer(small.as_mut(), bw as usize, bh as usize, small_sigma);
@@ -762,6 +780,25 @@ pub fn load_background_image_rgba(
         }
     }
     Ok(out)
+}
+
+/// 读取、安全降采样、适配裁剪并按需 3 遍模糊本地壁纸背景（供导出与预览缓存共用）。
+/// 超出 `MAX_WALLPAPER_EDGE` 的原图先降采样，防止高分辨率壁纸撑爆内存或显存。
+pub fn load_background_image_rgba(
+    path: &str,
+    target_w: u32,
+    target_h: u32,
+    fit: BackgroundImageFit,
+    blur: f32,
+    fallback_rgb: [u8; 3],
+) -> Result<Vec<u8>, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || target_w == 0 || target_h == 0 {
+        return Err("empty background image path or target".into());
+    }
+    let decoded = decode_wallpaper_file(trimmed)?;
+    let fitted = fit_decoded_wallpaper_rgba(&decoded, target_w, target_h, fit, fallback_rgb);
+    blur_fitted_wallpaper_rgba(&fitted, target_w, target_h, blur)
 }
 
 fn decode_wallpaper_rgba(bytes: &[u8]) -> Result<image::RgbaImage, String> {

@@ -209,7 +209,7 @@ impl QuickAccessView {
         &self.cards
     }
 
-    /// R1: 截屏隐藏销毁浮窗时仅释放 GPU 纹理，持久化保留卡片队列供连续截屏堆叠。
+    /// R1: 截屏隐藏销毁浮窗时仅释放 GPU 纹理，持久化保留卡片队列供连续截屏堆叠或取消后恢复。
     pub fn release_textures(&mut self) {
         for card in &mut self.cards {
             card.texture = None;
@@ -217,6 +217,14 @@ impl QuickAccessView {
         self.hovered = false;
         self.drag_origin = None;
         self.drag_triggered = false;
+    }
+
+    /// 托盘彻底空闲时淘汰所有未钉住的暂存卡片以释放原始 RGBA 像素内存。
+    pub fn clear_unpinned(&mut self) {
+        self.cards.retain(|card| card.pinned);
+        if !self.cards.is_empty() {
+            self.update_size();
+        }
     }
 
     /// 切换指定卡片的钉住状态（暂停/恢复自动消失倒计时），返回切换后的状态。
@@ -525,7 +533,7 @@ fn render_card(
             }
             design::paint(
                 ui,
-                "pin",
+                "star",
                 keep_rect.center(),
                 Vec2::splat(11.0),
                 if card.pinned {

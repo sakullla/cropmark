@@ -777,6 +777,35 @@ impl Engine {
     ) -> Result<Candidate, OcrError> {
         let rotated = rotate_rgb(rgb, orientation);
         if should_tile(rotated.width(), rotated.height()) {
+            // 4K/长图的非正置旋转重试先做一次单块缩略探针：若整图缩略后完全检不出文字，
+            // 则跳过该方向的数十块滑窗推理，避免非文本大图（及后台历史索引）卡顿数十秒。
+            if orientation != Orientation::Identity {
+                let probe = self
+                    .lite
+                    .detect(
+                        &rotated,
+                        PADDING,
+                        MAX_SIDE_LEN,
+                        BOX_SCORE_THRESH,
+                        BOX_THRESH,
+                        UN_CLIP_RATIO,
+                        angle_correction,
+                        false,
+                    )
+                    .map_err(|_| OcrError::Failed)?;
+                let has_text = probe
+                    .text_blocks
+                    .iter()
+                    .any(|block| !block.text.trim().is_empty());
+                if !has_text {
+                    return Ok(Candidate::from_scored_spans(
+                        Vec::new(),
+                        orientation,
+                        frame_width,
+                        frame_height,
+                    ));
+                }
+            }
             return self.recognize_tiled(
                 &rotated,
                 orientation,

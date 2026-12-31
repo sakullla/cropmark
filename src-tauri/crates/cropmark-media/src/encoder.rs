@@ -930,6 +930,9 @@ fn write_u24(buffer: &mut Vec<u8>, value: u32) {
 // MP4(H.264)
 // ---------------------------------------------------------------------------
 
+/// 连续完全相同帧合并为单一样本时的最大时长上限（毫秒），兼顾静态画面降耗与拖动 seek 响应度。
+const MP4_MAX_STATIC_MERGE_MS: u64 = 2_000;
+
 struct PendingMp4 {
     bytes: Vec<u8>,
     is_sync: bool,
@@ -944,6 +947,10 @@ struct Mp4Encoder {
     height: u16,
     sps: Vec<u8>,
     pps: Vec<u8>,
+    /// 复用 I420 转换缓冲，避免 30fps 录制时每帧重复分配 3–12MB 临时缓冲。
+    yuv: openh264::formats::YUVBuffer,
+    /// 上一次实际送入编码器的 RGBA 帧，用于合并静止画面跳过冗余 RGBA→YUV 与 H.264 编码。
+    last_rgba: Vec<u8>,
     /// 上一帧样本。持续时间用下一帧的录制时刻减去这一帧的时刻。
     pending: Option<PendingMp4>,
     finished: bool,
@@ -987,6 +994,8 @@ impl Mp4Encoder {
             height,
             sps: Vec::new(),
             pps: Vec::new(),
+            yuv: openh264::formats::YUVBuffer::new(usize::from(width), usize::from(height)),
+            last_rgba: Vec::new(),
             pending: None,
             finished: false,
         })
@@ -1058,15 +1067,23 @@ impl Mp4Encoder {
 impl FrameEncoder for Mp4Encoder {
     fn push(&mut self, frame: &Frame, timestamp_ms: u64) -> Result<(), RecordError> {
         check_frame(frame, u32::from(self.width), u32::from(self.height))?;
-        let yuv =
-            openh264::formats::YUVBuffer::from_rgba8_source(openh264::formats::RgbaSliceU8::new(
-                &frame.rgba,
-                (usize::from(self.width), usize::from(self.height)),
-            ));
+        if let Some(pending) = &self.pending {
+            if !self.last_rgba.is_empty()
+                && frame.rgba == self.last_rgba
+                && timestamp_ms.saturating_sub(pending.timestamp_ms) < MP4_MAX_STATIC_MERGE_MS
+            {
+                // 静止帧直接沿用待写样本，待后续帧变化或结束时以 VFR 真实时长写入。
+                return Ok(());
+            }
+        }
+        self.yuv.read_rgba8(openh264::formats::RgbaSliceU8::new(
+            &frame.rgba,
+            (usize::from(self.width), usize::from(self.height)),
+        ));
         let (nals, frame_type) = {
             let bitstream = self
                 .encoder
-                .encode(&yuv)
+                .encode(&self.yuv)
                 .map_err(|error| encode_error(error.to_string()))?;
             let mut nals: Vec<Vec<u8>> = Vec::new();
             for index in 0..bitstream.num_layers() {
@@ -1109,6 +1126,8 @@ impl FrameEncoder for Mp4Encoder {
             frame_type,
             openh264::encoder::FrameType::IDR | openh264::encoder::FrameType::I
         );
+        self.last_rgba.clear();
+        self.last_rgba.extend_from_slice(&frame.rgba);
         self.pending = Some(PendingMp4 {
             bytes: avcc_sample(&nals),
             is_sync,
@@ -1709,6 +1728,29 @@ mod tests {
             off += 8 + size + (size % 2);
         }
         assert_eq!(durations, vec![400, 100]);
+
+        // MP4: identical consecutive frames coalesce into a single encoded sample with combined VFR duration
+        let mp4_cfg = RecordConfig {
+            format: RecordFormat::Mp4,
+            fps: 10,
+            quality: 80,
+            ..RecordConfig::default()
+        };
+        let mut me = open(&mp4_cfg, RecordRegion::new(0, 0, w, h)).expect("open mp4");
+        let m_path = me.temp_path().to_path_buf();
+        me.push(&f0, 0).unwrap();
+        me.push(&f0, 100).unwrap();
+        me.push(&f0, 200).unwrap();
+        me.push(&f0, 300).unwrap();
+        me.push(&f1, 400).unwrap();
+        me.finish(500).unwrap();
+        let m_file = std::fs::File::open(&m_path).unwrap();
+        let m_len = m_file.metadata().unwrap().len();
+        let reader = mp4::Mp4Reader::read_header(std::io::BufReader::new(m_file), m_len).unwrap();
+        let track = reader.tracks().values().next().unwrap();
+        assert_eq!(track.sample_count(), 2);
+        assert_eq!(track.duration().as_millis(), 500);
+        let _ = std::fs::remove_file(&m_path);
     }
 
     #[test]
