@@ -1,6 +1,6 @@
 [package]
 name = "cropmark-updater"
-version = "0.8.0"
+version = "0.8.1"
 license = "GPL-3.0-only"
 edition = "2021"
 rust-version = "1.85"
@@ -11,7 +11,7 @@ doctest = false
 
 [dependencies]
 base64 = "0.22"
-cropmark-core = { version = "0.8.0", path = "../cropmark-core" }
+cropmark-core = { version = "0.8.1", path = "../cropmark-core" }
 log = "0.4"
 minisign-verify = "0.3"
 semver = "1"
