@@ -23,7 +23,6 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant 5.15.0 is an unmaintained transitive of zbus 5 via accesskit/ashpd. Absorbed into zbus 6's wire module; no patched release and no vulnerability." },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.3.4 is an unmaintained transitive of zbus 5 via accesskit/ashpd. Absorbed into zbus 6; no patched release and no vulnerability." },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.15.0 is an unmaintained transitive of zbus 5 via accesskit/ashpd. Absorbed into zbus 6; no patched release and no vulnerability." },
-  { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0 is a Linux-only transitive of accesskit_unix/ashpd/ksni (session D-Bus desktop client, not a system-bus service); upstream has not migrated to zbus 6.9+." },
 ]
 
 [licenses]
