@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "cropmark"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "cropmark-capture"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "ab_glyph",
  "ashpd",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "cropmark-core"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "ab_glyph",
  "image",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "cropmark-imaging"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "ab_glyph",
  "cropmark-core",
@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "cropmark-media"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cropmark-core",
  "gif",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "cropmark-ocr"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
  "cropmark-core",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "cropmark-updater"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "cropmark-core",
