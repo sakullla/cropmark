@@ -591,6 +591,8 @@ pub struct AnnotationOverlay<'a> {
     pub ruler_line: Option<((i32, i32), (i32, i32))>,
     /// R3: 选定态临时取色放大镜是否激活（不与气泡 `C` 快捷键冲突）。
     pub eyedropper_active: bool,
+    /// 覆盖层内短时复制反馈提示（避免全屏置顶选区壳盖住原生 Toast）。
+    pub flash_badge: Option<&'a str>,
 }
 
 /// 选区壳能力集(默认全开);操作条/菜单动作集由此决定。
@@ -1385,6 +1387,8 @@ pub struct SelectionEngine {
     ruler_dragging: bool,
     /// R3:选定态独立取色放大镜开关（允许在已选定状态下临时吸色且不与气泡 C 键冲突）。
     eyedropper_active: bool,
+    /// 覆盖层顶部短时反馈胶囊（取色/标尺复制时直接显示在选区顶层）。
+    flash_badge: Option<(String, std::time::Instant)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1501,6 +1505,7 @@ impl SelectionEngine {
             ruler_line: None,
             ruler_dragging: false,
             eyedropper_active: flags.start_eyedropper,
+            flash_badge: None,
         }
     }
 
@@ -1945,6 +1950,14 @@ impl SelectionEngine {
         self.color_format
     }
 
+    /// 设置选区覆盖层顶部短时反馈文案（例如复制色值或标尺读数），1.5 秒后自动淡出。
+    pub fn set_flash_badge(&mut self, text: impl Into<String>) {
+        self.flash_badge = Some((
+            text.into(),
+            std::time::Instant::now() + std::time::Duration::from_millis(1500),
+        ));
+    }
+
     /// 放大镜当前是否处于可见状态（与 `composer::magnifier_visible` 同源判定）。
     fn magnifier_visible(&self) -> bool {
         if !self.cursor_valid || !self.flags.magnifier {
@@ -1990,6 +2003,11 @@ impl SelectionEngine {
             ruler_active: self.ruler_active,
             ruler_line: self.ruler_line,
             eyedropper_active: self.eyedropper_active,
+            flash_badge: self
+                .flash_badge
+                .as_ref()
+                .filter(|(_, until)| *until > std::time::Instant::now())
+                .map(|(text, _)| text.as_str()),
         }
     }
 
@@ -3199,6 +3217,7 @@ impl SelectionEngine {
                     self.cursor,
                     (self.width as i32, self.height as i32),
                     self.modifiers.shift,
+                    self.modifiers.alt,
                 ));
             }
             EngineState::Adjusting { handle } => {
@@ -3426,6 +3445,7 @@ impl SelectionEngine {
                     self.cursor,
                     (self.width as i32, self.height as i32),
                     self.modifiers.shift,
+                    self.modifiers.alt,
                 );
                 if rect.width >= MIN_SELECTION_SIZE && rect.height >= MIN_SELECTION_SIZE {
                     self.assign_selection(rect);
@@ -4876,13 +4896,33 @@ impl SelectionEngine {
         }
     }
 
-    /// 按住 Shift 拖选时锁定 1:1 正方形（沿拖动象限伸展并钳制在屏幕内）。
+    /// 拖选约束：Shift 锁定 1:1 正方形，Alt 以起点为中心对称扩展（两者可组合，始终钳制在屏幕内）。
     fn drag_rect_constrained(
         anchor: (i32, i32),
         current: (i32, i32),
         screen: (i32, i32),
         lock_square: bool,
+        centered: bool,
     ) -> PhysicalRect {
+        if centered {
+            let max_hx = anchor.0.max(0).min((screen.0 - 1 - anchor.0).max(0));
+            let max_hy = anchor.1.max(0).min((screen.1 - 1 - anchor.1).max(0));
+            let mut hx = (current.0 - anchor.0).abs();
+            let mut hy = (current.1 - anchor.1).abs();
+            if lock_square {
+                let side = hx.max(hy).min(max_hx).min(max_hy);
+                hx = side;
+                hy = side;
+            } else {
+                hx = hx.min(max_hx);
+                hy = hy.min(max_hy);
+            }
+            return Self::drag_rect(
+                (anchor.0 - hx, anchor.1 - hy),
+                (anchor.0 + hx, anchor.1 + hy),
+                screen,
+            );
+        }
         if !lock_square {
             return Self::drag_rect(anchor, current, screen);
         }

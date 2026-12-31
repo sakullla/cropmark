@@ -199,7 +199,39 @@ impl ExportScale {
     }
 }
 
-/// 录屏裁剪/缩放/画质/跨格式导出参数（R7/R9）。
+/// 导出倍速档位（用于制作快进教程或慢动作故障复现）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExportSpeed {
+    Half,
+    #[default]
+    Normal,
+    Fast1_5,
+    Double,
+}
+
+impl ExportSpeed {
+    pub const ALL: [Self; 4] = [Self::Half, Self::Normal, Self::Fast1_5, Self::Double];
+
+    pub fn factor(self) -> f64 {
+        match self {
+            Self::Half => 0.5,
+            Self::Normal => 1.0,
+            Self::Fast1_5 => 1.5,
+            Self::Double => 2.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Half => "0.5×",
+            Self::Normal => "1×",
+            Self::Fast1_5 => "1.5×",
+            Self::Double => "2×",
+        }
+    }
+}
+
+/// 录屏裁剪/缩放/画质/倍速/降帧/跨格式导出参数（R7/R9）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordExportOptions {
     pub trim_start_ms: u64,
@@ -211,6 +243,10 @@ pub struct RecordExportOptions {
     /// 目标导出格式（R9）：`None` 或与录制源格式一致时保持原格式；
     /// 源为 MP4 时支持按当前裁剪区间与缩放比例离线跨格式导出为 GIF 或动画 WebP。
     pub target_format: Option<RecordFormat>,
+    /// 导出倍速（默认 1×；非 1× 时按比例缩放帧时间戳并重编码）。
+    pub speed: ExportSpeed,
+    /// 目标导出帧率上限（例如 30fps MP4 转 GIF/WebP 时降采样至 10/15fps 以大幅缩减体积）。
+    pub target_fps: Option<u32>,
 }
 
 impl RecordExportOptions {
@@ -222,6 +258,8 @@ impl RecordExportOptions {
             quality,
             source_quality: quality,
             target_format: None,
+            speed: ExportSpeed::Normal,
+            target_fps: None,
         }
     }
 
@@ -231,7 +269,11 @@ impl RecordExportOptions {
 
     pub fn needs_reencode(&self, total_duration_ms: u64) -> bool {
         let trimmed = self.trim_start_ms > 0 || self.trim_end_ms < total_duration_ms;
-        trimmed || self.scale != ExportScale::Original || self.quality != self.source_quality
+        trimmed
+            || self.scale != ExportScale::Original
+            || self.quality != self.source_quality
+            || self.speed != ExportSpeed::Normal
+            || self.target_fps.is_some()
     }
 
     pub fn needs_reencode_for(&self, source_format: RecordFormat, total_duration_ms: u64) -> bool {
@@ -300,7 +342,17 @@ pub fn estimate_export_bytes(
         _ => 1.0,
     };
     let quality_ratio = (dst_q / src_q) * format_ratio;
-    ((source_bytes as f64) * time_ratio * scale_ratio * quality_ratio)
+    let fps_ratio = match options.target_fps {
+        Some(dst_fps) if dst_fps > 0 && dst_fps < 30 => (f64::from(dst_fps) / 30.0).powf(0.75),
+        _ => 1.0,
+    };
+    let speed_ratio = match options.speed {
+        ExportSpeed::Half => 1.1,
+        ExportSpeed::Normal => 1.0,
+        ExportSpeed::Fast1_5 => 0.9,
+        ExportSpeed::Double => 0.85,
+    };
+    ((source_bytes as f64) * time_ratio * scale_ratio * quality_ratio * fps_ratio * speed_ratio)
         .round()
         .max(1024.0) as u64
 }
@@ -404,9 +456,14 @@ fn export_trimmed_recording_inner(
         .scale
         .scaled_dimensions(clip.width(), clip.height(), target_format);
     let reencode_region = RecordRegion::new(0, 0, out_w, out_h);
+    let effective_fps = effective
+        .target_fps
+        .filter(|&fps| fps > 0)
+        .map(|fps| fps.min(output.fps.max(1)))
+        .unwrap_or_else(|| output.fps.max(1));
     let reencode_config = RecordConfig {
         format: target_format,
-        fps: output.fps.max(1),
+        fps: effective_fps,
         quality: effective.quality.value(),
         max_duration_ms: super::MAX_RECORDING_MS,
         ..RecordConfig::default()
@@ -429,12 +486,33 @@ fn export_trimmed_recording_inner(
     on_temp_created(&temp_encoded);
     temp_cleanup.0 = Some(temp_encoded.clone());
 
+    let speed_factor = effective.speed.factor().max(0.1);
+    let min_frame_gap_ms = effective
+        .target_fps
+        .filter(|&fps| fps > 0)
+        .map(|fps| (1000.0 / f64::from(fps)).round().max(1.0) as u64);
+    let mut last_pushed_ts: Option<u64> = None;
     let mut pushed = 0u64;
     for (step, index) in (start_idx..=end_idx).enumerate() {
         if cancel.load(Ordering::Relaxed) {
             drop(enc);
             let _ = std::fs::remove_file(&temp_encoded);
             return Err(RecordExportError::Cancelled);
+        }
+        let raw_rel_ts = if step == 0 {
+            0
+        } else {
+            clip.frame_start_ms(index).saturating_sub(trim_start)
+        };
+        let rel_ts = ((raw_rel_ts as f64) / speed_factor).round() as u64;
+        // 降帧抽稀：跳过与上一已编码帧间隔不足目标帧间隔的中间帧（首帧与末帧始终保留）。
+        if index < end_idx {
+            if let (Some(min_gap), Some(prev_ts)) = (min_frame_gap_ms, last_pushed_ts) {
+                if rel_ts.saturating_sub(prev_ts) < min_gap {
+                    on_progress(((step + 1) as f32 / selected_count as f32 * 0.92).clamp(0.0, 0.92));
+                    continue;
+                }
+            }
         }
         let frame = clip
             .frame(index)
@@ -445,13 +523,13 @@ fn export_trimmed_recording_inner(
         } else {
             frame
         };
-        let rel_ts = if step == 0 {
-            0
-        } else {
-            clip.frame_start_ms(index).saturating_sub(trim_start)
+        let push_ts = match last_pushed_ts {
+            Some(prev_ts) => rel_ts.max(prev_ts.saturating_add(1)),
+            None => 0,
         };
-        enc.push(&sized, rel_ts)
+        enc.push(&sized, push_ts)
             .map_err(|err| RecordExportError::Failed(err.user_message()))?;
+        last_pushed_ts = Some(push_ts);
         pushed += 1;
         on_progress(((step + 1) as f32 / selected_count as f32 * 0.92).clamp(0.0, 0.92));
     }
@@ -462,8 +540,13 @@ fn export_trimmed_recording_inner(
         return Err(RecordExportError::Cancelled);
     }
 
-    let trimmed_duration = trim_end.saturating_sub(trim_start).max(1);
-    enc.finish(trimmed_duration)
+    let trimmed_duration = ((trim_end.saturating_sub(trim_start).max(1) as f64) / speed_factor)
+        .round()
+        .max(1.0) as u64;
+    let final_end_ms = last_pushed_ts
+        .map(|ts| trimmed_duration.max(ts.saturating_add(1)))
+        .unwrap_or(trimmed_duration);
+    enc.finish(final_end_ms)
         .map_err(|err| RecordExportError::Failed(err.user_message()))?;
 
     let move_result = copy_output_atomic_keep_temp(&temp_encoded, target);
@@ -475,7 +558,7 @@ fn export_trimmed_recording_inner(
         width: out_w,
         height: out_h,
         frame_count: pushed,
-        duration_ms: trimmed_duration,
+        duration_ms: final_end_ms,
         reencoded: true,
     })
 }
@@ -594,6 +677,8 @@ mod tests {
             quality: ExportQuality::Medium,
             source_quality: ExportQuality::High,
             target_format: Some(RecordFormat::Gif),
+            speed: ExportSpeed::Normal,
+            target_fps: None,
         };
         let gif_out =
             export_trimmed_recording(&output, &gif_path, gif_opts, &cancel, |_| {}).expect("mp4->gif");
@@ -614,6 +699,8 @@ mod tests {
             quality: ExportQuality::High,
             source_quality: ExportQuality::High,
             target_format: Some(RecordFormat::Webp),
+            speed: ExportSpeed::Double,
+            target_fps: Some(10),
         };
         let webp_out = export_trimmed_recording(&output, &webp_path, webp_opts, &cancel, |_| {})
             .expect("mp4->webp");

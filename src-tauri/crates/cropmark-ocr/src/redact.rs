@@ -20,6 +20,7 @@ pub enum SensitiveKind {
     BankCard,
     Phone,
     Ipv4,
+    SearchMatch,
 }
 
 impl SensitiveKind {
@@ -31,6 +32,7 @@ impl SensitiveKind {
             Self::BankCard => "preview.redact.kind.bank_card",
             Self::ApiKey => "preview.redact.kind.api_key",
             Self::Ipv4 => "preview.redact.kind.ipv4",
+            Self::SearchMatch => "preview.redact.kind.search",
         }
     }
 
@@ -42,6 +44,7 @@ impl SensitiveKind {
             Self::BankCard => 3,
             Self::Phone => 2,
             Self::Ipv4 => 1,
+            Self::SearchMatch => 0,
         }
     }
 }
@@ -51,6 +54,7 @@ pub enum RedactStyle {
     #[default]
     Mosaic,
     Blur,
+    Solid,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,7 +116,73 @@ pub fn detect_sensitive(spans: &[TextSpan]) -> Vec<SensitiveHit> {
     hits
 }
 
-/// 将用户勾选的敏感项转换为标准马赛克/模糊标注，可直接作为单步撤销批量插入编辑器。
+/// 按用户搜索关键词在 OCR 文本块中匹配所有出现位置（大小写不敏感）并映射到精确像素框，
+/// 便于一键对指定姓名/公司名/域名全部打码。
+pub fn detect_query_matches(spans: &[TextSpan], query: &str) -> Vec<SensitiveHit> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let needle_chars: Vec<char> = needle.to_lowercase().chars().collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    let lines = group_lines(spans);
+    let mut hits = Vec::new();
+    let mut next_id = 0usize;
+
+    for line in lines {
+        let (text, span_ranges) = line_span_char_ranges(spans, &line.span_indices);
+        if text.is_empty() {
+            continue;
+        }
+        let orig_chars: Vec<char> = text.chars().collect();
+        // 按原字符逐一映射小写序列，确保 Unicode 大小写折叠不错位。
+        let mut lower_chars = Vec::with_capacity(orig_chars.len());
+        let mut lower_to_orig = Vec::with_capacity(orig_chars.len());
+        for (orig_idx, ch) in orig_chars.iter().enumerate() {
+            for lc in ch.to_lowercase() {
+                lower_chars.push(lc);
+                lower_to_orig.push(orig_idx);
+            }
+        }
+        if lower_chars.len() < needle_chars.len() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + needle_chars.len() <= lower_chars.len() {
+            if lower_chars[i..i + needle_chars.len()] == needle_chars[..] {
+                let start_char = lower_to_orig[i];
+                let end_char = lower_to_orig[i + needle_chars.len() - 1] + 1;
+                if let Some((x, y, width, height, covered_spans)) =
+                    project_bounds(spans, &span_ranges, start_char, end_char)
+                {
+                    let matched_text: String = orig_chars[start_char..end_char].iter().collect();
+                    let masked_preview = mask_preview(&matched_text, SensitiveKind::SearchMatch);
+                    hits.push(SensitiveHit {
+                        id: next_id,
+                        kind: SensitiveKind::SearchMatch,
+                        matched_text,
+                        masked_preview,
+                        x,
+                        y,
+                        width,
+                        height,
+                        span_indices: covered_spans,
+                        selected: true,
+                    });
+                    next_id += 1;
+                }
+                i += needle_chars.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    hits
+}
+
+/// 将用户勾选的敏感项转换为标准马赛克/模糊/实心色块标注，可直接作为单步撤销批量插入编辑器。
 pub fn build_redaction_annotations(
     hits: &[SensitiveHit],
     style: RedactStyle,
@@ -141,6 +211,17 @@ pub fn build_redaction_annotations(
                 width: hit.width,
                 height: hit.height,
                 sigma,
+            },
+            RedactStyle::Solid => Annotation::Rect {
+                x: hit.x,
+                y: hit.y,
+                width: hit.width,
+                height: hit.height,
+                color: "#111827".to_string(),
+                stroke_width: Some(1.0),
+                filled: true,
+                dashed: false,
+                corner_radius: 2.0,
             },
         })
         .collect()
@@ -745,6 +826,9 @@ fn mask_preview(text: &str, kind: SensitiveKind) -> String {
                 }
             }
         }
+        SensitiveKind::SearchMatch => {
+            return text.to_string();
+        }
     }
     if len <= 4 {
         "****".to_string()
@@ -798,5 +882,12 @@ mod tests {
         assert!(matches!(mosaic[0], Annotation::Mosaic { block: 14, .. }));
         let blur = build_redaction_annotations(&hits, RedactStyle::Blur, 14, 16.0);
         assert!(matches!(blur[0], Annotation::Blur { sigma, .. } if (sigma - 16.0).abs() < 1e-6));
+        let solid = build_redaction_annotations(&hits, RedactStyle::Solid, 14, 16.0);
+        assert!(matches!(solid[0], Annotation::Rect { filled: true, .. }));
+
+        let query_hits = detect_query_matches(&spans, "ALICE.DEV");
+        assert_eq!(query_hits.len(), 1);
+        assert_eq!(query_hits[0].kind, SensitiveKind::SearchMatch);
+        assert_eq!(query_hits[0].matched_text, "alice.dev");
     }
 }

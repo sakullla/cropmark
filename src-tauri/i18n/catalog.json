@@ -6006,5 +6006,33 @@
   "settings.region_tools.selection_history": {
     "zh-CN": "历史选区",
     "en": "Region history"
+  },
+  "preview.redact.style_solid": {
+    "zh-CN": "实心",
+    "en": "Solid bar"
+  },
+  "preview.redact.kind.search": {
+    "zh-CN": "搜索匹配",
+    "en": "Match"
+  },
+  "preview.redact.from_search": {
+    "zh-CN": "打码匹配项",
+    "en": "Redact matches"
+  },
+  "preview.ocr_panel.copy_table": {
+    "zh-CN": "复制表格",
+    "en": "Copy table"
+  },
+  "preview.beautify.watermark_pos.tiled": {
+    "zh-CN": "全图重复",
+    "en": "Tiled"
+  },
+  "record.preview.export_speed": {
+    "zh-CN": "倍速",
+    "en": "Speed"
+  },
+  "record.preview.export_fps_auto": {
+    "zh-CN": "原帧率",
+    "en": "Auto fps"
   }
 }

@@ -919,7 +919,21 @@ fn copy_color_feedback(text: &str, hex: &str) {
         ui::show_toast_key_params(&CaptureHost, key, params);
     };
     match clipboard::copy_text(text) {
-        Ok(()) => toast("toast.color_copied", &[("hex", hex)]),
+        Ok(()) => {
+            let trimmed = hex.trim();
+            let is_color = trimmed.starts_with('#')
+                || trimmed.starts_with("rgb(")
+                || trimmed.starts_with("hsl(");
+            if is_color {
+                toast("toast.color_copied", &[("hex", hex)]);
+            } else {
+                ui::show_toast_with_tone(
+                    &CaptureHost,
+                    &format!("{} · {text}", crate::i18n::t("preview.note.copied")),
+                    ui::ToastTone::Success,
+                );
+            }
+        }
         Err(_) => toast("toast.color_copy_failed", &[]),
     }
     let standalone_picker = with_session(&CaptureHost, |session| {

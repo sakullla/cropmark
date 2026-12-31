@@ -364,6 +364,152 @@ pub fn join_spans(spans: &[TextSpan], indices: &[usize]) -> String {
         .join("\n")
 }
 
+/// 基于 OCR 文本块空间横坐标自动识别多列表格并导出为制表符分隔文本（TSV），
+/// 可直接粘贴进 Excel / Numbers / 飞书表格 / Notion。
+/// 仅当至少存在 2 行多列结构时返回 `Some(tsv)`，普通段落文本返回 `None`。
+pub fn format_spans_as_tsv(spans: &[TextSpan]) -> Option<String> {
+    let lines = group_lines(spans);
+    if lines.len() < 2 {
+        return None;
+    }
+
+    #[derive(Clone)]
+    struct Cell {
+        x0: f64,
+        x1: f64,
+        text: String,
+    }
+
+    let mut rows: Vec<Vec<Cell>> = Vec::with_capacity(lines.len());
+    let mut multi_col_rows = 0usize;
+    let mut total_line_height = 0.0f64;
+    let mut height_samples = 0usize;
+
+    for line in &lines {
+        let mut cells: Vec<Cell> = Vec::new();
+        for &idx in &line.span_indices {
+            let Some(span) = spans.get(idx) else {
+                continue;
+            };
+            let trimmed = span.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let h = span.height.max(8.0);
+            total_line_height += h;
+            height_samples += 1;
+
+            if let Some(last) = cells.last_mut() {
+                let gap = span.x - last.x1;
+                // 列间距阈值：大于行高的 1.15 倍或 22px 视为新列，否则归入同一单元格。
+                let col_gap = (h * 1.15).max(22.0);
+                if gap < col_gap {
+                    if needs_space(
+                        &TextSpan {
+                            text: last.text.clone(),
+                            x: last.x0,
+                            y: span.y,
+                            width: (last.x1 - last.x0).max(1.0),
+                            height: h,
+                        },
+                        span,
+                        gap,
+                    ) {
+                        last.text.push(' ');
+                    }
+                    last.text.push_str(trimmed);
+                    last.x1 = last.x1.max(span.x + span.width);
+                    continue;
+                }
+            }
+            cells.push(Cell {
+                x0: span.x,
+                x1: span.x + span.width,
+                text: trimmed.replace(['\t', '\r', '\n'], " "),
+            });
+        }
+        if !cells.is_empty() {
+            if cells.len() >= 2 {
+                multi_col_rows += 1;
+            }
+            rows.push(cells);
+        }
+    }
+
+    if multi_col_rows < 2 {
+        return None;
+    }
+
+    let avg_h = if height_samples > 0 {
+        (total_line_height / height_samples as f64).max(10.0)
+    } else {
+        16.0
+    };
+    let merge_tol = (avg_h * 1.1).max(18.0);
+
+    // 聚类列左边界锚点（容忍列内微弱偏移），用于稀疏行精确补齐空列。
+    let mut xs: Vec<f64> = rows
+        .iter()
+        .flat_map(|row| row.iter().map(|c| c.x0))
+        .collect();
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+
+    let mut anchors: Vec<f64> = Vec::new();
+    let mut cluster_sum = 0.0f64;
+    let mut cluster_count = 0usize;
+    let mut cluster_start = 0.0f64;
+    for x in xs {
+        if cluster_count == 0 {
+            cluster_start = x;
+            cluster_sum = x;
+            cluster_count = 1;
+        } else if x - cluster_start <= merge_tol {
+            cluster_sum += x;
+            cluster_count += 1;
+        } else {
+            anchors.push(cluster_sum / cluster_count as f64);
+            cluster_start = x;
+            cluster_sum = x;
+            cluster_count = 1;
+        }
+    }
+    if cluster_count > 0 {
+        anchors.push(cluster_sum / cluster_count as f64);
+    }
+    if anchors.len() < 2 {
+        return None;
+    }
+
+    let mut out_lines = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut cols = vec![String::new(); anchors.len()];
+        let mut min_col = 0usize;
+        for cell in row {
+            // 为单元格选取最近的列锚点且不回退到前一个已填充列左侧。
+            let mut best_col = min_col;
+            let mut best_dist = f64::INFINITY;
+            for (c_idx, &anchor) in anchors.iter().enumerate().skip(min_col) {
+                let dist = (cell.x0 - anchor).abs();
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_col = c_idx;
+                }
+            }
+            if !cols[best_col].is_empty() {
+                cols[best_col].push(' ');
+            }
+            cols[best_col].push_str(&cell.text);
+            min_col = best_col.min(anchors.len() - 1);
+        }
+        while cols.last().is_some_and(|c| c.is_empty()) {
+            cols.pop();
+        }
+        out_lines.push(cols.join("\t"));
+    }
+    let tsv = out_lines.join("\n");
+    (!tsv.trim().is_empty()).then_some(tsv)
+}
+
 /// 智能合并硬断行（段落重排）：依据行距、左缩进、列表前缀与句末标点将同一自然段合并，
 /// 并在中英文混排与代码片段中保持合理空格与段落结构。
 pub fn group_paragraphs_for(spans: &[TextSpan], indices: &[usize]) -> Vec<OcrLine> {
@@ -853,5 +999,31 @@ mod tests {
             .take(panel[0].end - panel[0].start)
             .collect();
         assert_eq!(matched, "ÜBER");
+    }
+
+    #[test]
+    fn format_spans_as_tsv_extracts_aligned_columns_and_ignores_prose() {
+        // Multi-column table with a sparse second row (missing middle cell)
+        let table_spans = vec![
+            TextSpan { text: "Name".into(), x: 20.0, y: 10.0, width: 40.0, height: 16.0 },
+            TextSpan { text: "Role".into(), x: 160.0, y: 10.0, width: 40.0, height: 16.0 },
+            TextSpan { text: "Score".into(), x: 300.0, y: 10.0, width: 45.0, height: 16.0 },
+            TextSpan { text: "Alice".into(), x: 22.0, y: 40.0, width: 42.0, height: 16.0 },
+            TextSpan { text: "98".into(), x: 304.0, y: 40.0, width: 20.0, height: 16.0 },
+            TextSpan { text: "Bob".into(), x: 20.0, y: 70.0, width: 32.0, height: 16.0 },
+            TextSpan { text: "Eng".into(), x: 162.0, y: 70.0, width: 32.0, height: 16.0 },
+            TextSpan { text: "95".into(), x: 302.0, y: 70.0, width: 20.0, height: 16.0 },
+        ];
+        let tsv = format_spans_as_tsv(&table_spans).expect("table detected");
+        assert_eq!(tsv, "Name\tRole\tScore\nAlice\t\t98\nBob\tEng\t95");
+
+        // Regular prose lines with small word gaps must not trigger table copy
+        let prose_spans = vec![
+            TextSpan { text: "Hello".into(), x: 10.0, y: 10.0, width: 40.0, height: 16.0 },
+            TextSpan { text: "world".into(), x: 56.0, y: 10.0, width: 40.0, height: 16.0 },
+            TextSpan { text: "Second".into(), x: 10.0, y: 34.0, width: 50.0, height: 16.0 },
+            TextSpan { text: "line".into(), x: 66.0, y: 34.0, width: 30.0, height: 16.0 },
+        ];
+        assert!(format_spans_as_tsv(&prose_spans).is_none());
     }
 }

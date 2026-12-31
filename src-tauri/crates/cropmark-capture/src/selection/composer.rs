@@ -3280,7 +3280,8 @@ impl Composer {
     ) -> IntRect {
         let screen = (self.width as i32, self.height as i32);
         let shadow_pad = panel_shadow_pad(self.metrics.scale);
-        let probe_active = overlay.ruler_active || overlay.eyedropper_active;
+        let probe_active =
+            overlay.ruler_active || overlay.eyedropper_active || overlay.flash_badge.is_some();
         let prev_probe = self.previous_probe_active.replace(probe_active);
         if probe_active || prev_probe {
             let full = IntRect {
@@ -3489,6 +3490,9 @@ impl Composer {
         if let Some(ov) = overlay {
             if ov.ruler_active && scene.cursor_valid {
                 self.draw_pixel_ruler(out, scene, ov);
+            }
+            if let Some(badge) = ov.flash_badge {
+                self.draw_flash_badge(out, w, h, badge);
             }
         }
         if !scene.more_open {
@@ -5176,6 +5180,36 @@ impl Composer {
             &label,
             font,
             self.palette.ink.to_array(),
+        );
+    }
+
+    /// 选区顶部居中短时提示胶囊（复制色值/标尺读数时直接在覆盖层可见，不被全屏选区遮挡）。
+    fn draw_flash_badge(&self, rgba: &mut [u8], w: u32, h: u32, label: &str) {
+        let metrics = self.metrics;
+        let font = metrics.menu_font;
+        let Some(text_width) = text::measure_ui_width(label, font) else {
+            return;
+        };
+        let pad_x = metrics.badge_pad_x.max(12);
+        let pad_y = metrics.badge_pad_y.max(6);
+        let width = (text_width.ceil() as i32 + pad_x * 2).min((w as i32 - 24).max(40));
+        let height = text::line_height(font).ceil() as i32 + pad_y * 2;
+        let panel = IntRect {
+            x: ((w as i32 - width) / 2).max(12),
+            y: (22.0 * metrics.scale).round() as i32,
+            width,
+            height,
+        };
+        draw_panel_chrome(rgba, w, h, panel, height / 2, self.palette, metrics.scale);
+        text::draw_ui_text(
+            rgba,
+            w,
+            h,
+            (panel.x + pad_x) as f32,
+            text::y_for_center(panel.center().1 as f32, font),
+            label,
+            font,
+            self.palette.accent.to_array(),
         );
     }
 
@@ -7000,6 +7034,7 @@ mod tests {
             ruler_active: false,
             ruler_line: None,
             eyedropper_active: false,
+            flash_badge: None,
         };
         let _ = (selection, opts);
         let opts_box: &'static AnnotationOptions = Box::leak(Box::new(AnnotationOptions::default()));

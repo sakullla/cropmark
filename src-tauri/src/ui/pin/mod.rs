@@ -1233,11 +1233,14 @@ pub fn pin_ui(root: &mut Ui, view: &mut PinView) -> PinOutcome {
                     }
                 }
             } else if !view.state.locked {
-                // 拖动窗口：等 egui 判定为拖动后再交给系统移动循环。按下即
-                // `StartDrag` 会在 Windows/macOS 吞掉 release 事件，双击动作
-                // 就再也收不到；判定拖动后交接既保留双击，也与旧壳手感一致。
+                // Alt+拖动直接向外部应用发起系统原生文件拖出（无需点开右键菜单）。
+                // 普通拖动则等 egui 判定为拖动后再交给系统移动循环，保留双击交互。
                 if !handle_claimed && response.drag_started_by(egui::PointerButton::Primary) {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    if ui.input(|input| input.modifiers.alt) {
+                        commands.push(PinCommand::DragOut);
+                    } else {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
                 }
                 if response.double_clicked() && !handle_claimed {
                     if ui.input(|input| input.modifiers.shift) {

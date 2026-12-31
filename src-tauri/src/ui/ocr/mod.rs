@@ -370,6 +370,23 @@ impl OcrPanel {
         self.dirty = true;
     }
 
+    /// 按当前搜索词生成脱敏候选清单，供用户确认后一键批量打码所有搜索命中项。
+    pub fn redact_query_matches(&mut self) {
+        self.sensitive_hits = self
+            .document
+            .as_ref()
+            .map(|doc| redact::detect_query_matches(&doc.spans, &self.query))
+            .unwrap_or_default();
+        self.sensitive_scanned = true;
+        self.dirty = true;
+    }
+
+    /// 识别当前 OCR 结果中的多列表格结构并返回 TSV（可直接粘贴到 Excel/飞书表格）。
+    pub fn table_tsv(&self) -> Option<String> {
+        let doc = self.document.as_ref()?;
+        crate::ocr::hit::format_spans_as_tsv(&doc.spans)
+    }
+
     pub fn set_all_sensitive_selected(&mut self, selected: bool) {
         for hit in &mut self.sensitive_hits {
             hit.selected = selected;
@@ -1137,7 +1154,17 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
                 ("total", &panel.matches.len().to_string()),
             ],
         );
-        ui.label(RichText::new(text).size(12.0).color(palette.accent));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(text).size(12.0).color(palette.accent));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button(i18n::t("preview.redact.from_search"))
+                    .clicked()
+                {
+                    panel.redact_query_matches();
+                }
+            });
+        });
     }
 
     ui.horizontal_wrapped(|ui| {
@@ -1154,6 +1181,14 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
             .clicked()
         {
             outcome = OcrOutcome::CopySelected;
+        }
+        if let Some(tsv) = panel.table_tsv() {
+            if ui
+                .button(i18n::t("preview.ocr_panel.copy_table"))
+                .clicked()
+            {
+                outcome = OcrOutcome::CopyFragment(tsv);
+            }
         }
         let edit_label = i18n::t(if panel.editing {
             "preview.ocr_panel.edit_done"
@@ -1294,6 +1329,17 @@ pub fn ocr_panel_body_ui(ui: &mut Ui, panel: &mut OcrPanel) -> OcrOutcome {
                         .clicked()
                         {
                             panel.redact_style = RedactStyle::Blur;
+                            panel.dirty = true;
+                        }
+                        if design::pill_filter(
+                            ui,
+                            &i18n::t("preview.redact.style_solid"),
+                            panel.redact_style == RedactStyle::Solid,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            panel.redact_style = RedactStyle::Solid;
                             panel.dirty = true;
                         }
                         let apply_label = i18n::tp(

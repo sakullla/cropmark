@@ -1150,15 +1150,23 @@ impl NativeApp {
         fonts
     }
 
+    fn any_visible_renderer(&self) -> bool {
+        self.renderers
+            .keys()
+            .any(|key| self.manager.status(*key) == Some(super::manager::WindowStatus::Created))
+    }
+
     fn schedule_idle_resource_release(&mut self) {
-        if self.renderers.is_empty() && (self.gpu.is_some() || self.fonts.is_some()) {
+        if !self.any_visible_renderer()
+            && (self.gpu.is_some() || self.fonts.is_some() || !self.renderers.is_empty())
+        {
             self.gpu_release_deadline
                 .get_or_insert_with(|| Instant::now() + GPU_RELEASE_GRACE);
         }
     }
 
     fn release_idle_resources(&mut self) {
-        if !self.renderers.is_empty() {
+        if self.any_visible_renderer() {
             return;
         }
         if let Some(qa) = self.quick_access_queue.as_mut() {
@@ -1167,9 +1175,13 @@ impl NativeApp {
                 self.quick_access_queue = None;
             }
         }
-        // 清理已过期/已完成但不再需要引用的静默 OCR 原始帧，释放托盘常驻内存。
-        let had_gpu = self.gpu.take().is_some();
-        let had_fonts = self.fonts.take().is_some();
+        // 仅在全部窗口均已销毁时释放 GPU 上下文与字体定义（若仍有用户隐藏的贴图窗口，保留交换链以秒级恢复显示），
+        // 但只要屏幕上无任何可见窗口，仍回收空闲 OCR 模型、系统 CJK 字体缓冲、图标掩码与过期临时文件。
+        let (had_gpu, had_fonts) = if self.renderers.is_empty() {
+            (self.gpu.take().is_some(), self.fonts.take().is_some())
+        } else {
+            (false, false)
+        };
         // 回到托盘时与窗口资源一起释放空闲模型；在途识别由引擎引用计数保护。
         super::ocr::runtime().unload_engine();
         let released_cjk = super::fonts::release_system_cjk();
@@ -6997,6 +7009,9 @@ impl NativeApp {
                     renderer.window().request_redraw();
                 }
             }
+        }
+        if next_hidden {
+            self.schedule_idle_resource_release();
         }
         self.sync_hub_pins();
         self.show_pin_toast(

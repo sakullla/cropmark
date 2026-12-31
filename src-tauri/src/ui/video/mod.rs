@@ -1347,6 +1347,8 @@ pub struct VideoView {
     quality: ExportQuality,
     source_quality: ExportQuality,
     target_format: Option<RecordFormat>,
+    speed: crate::record::save::ExportSpeed,
+    target_fps: Option<u32>,
     dragging_trim: Option<TrimDragHandle>,
     /// 上一帧按实际宽度与控件状态实测的非视频区总高度 `(width, is_trimmed, has_error, height)`。
     measured_controls: Option<(f32, bool, bool, f32)>,
@@ -1368,6 +1370,8 @@ impl VideoView {
             quality: default_quality,
             source_quality: default_quality,
             target_format: None,
+            speed: crate::record::save::ExportSpeed::Normal,
+            target_fps: None,
             dragging_trim: None,
             measured_controls: None,
         })
@@ -1426,6 +1430,8 @@ impl VideoView {
             quality: self.quality,
             source_quality: self.source_quality,
             target_format: self.target_format,
+            speed: self.speed,
+            target_fps: self.target_fps,
         }
     }
 
@@ -1665,6 +1671,38 @@ impl VideoView {
                         .clicked()
                     {
                         self.set_target_format(Some(candidate));
+                        // 切换到 MP4 时清空 GIF/WebP 降帧覆盖。
+                        if candidate == RecordFormat::Mp4 {
+                            self.target_fps = None;
+                        }
+                    }
+                }
+            }
+            // 倍速导出控制（0.5× / 1× / 1.5× / 2×）
+            ui.separator();
+            ui.label(
+                RichText::new(self.t("record.preview.export_speed"))
+                    .small()
+                    .color(palette.muted),
+            );
+            for candidate in crate::record::save::ExportSpeed::ALL {
+                if design::pill_filter(ui, candidate.label(), self.speed == candidate, None)
+                    .clicked()
+                {
+                    self.speed = candidate;
+                }
+            }
+            // GIF / 动画 WebP 目标帧率降采样（默认自动，或降至 10 / 15 fps 大幅缩减体积）
+            if matches!(self.target_format(), RecordFormat::Gif | RecordFormat::Webp) {
+                ui.separator();
+                let auto_label = self.t("record.preview.export_fps_auto");
+                for (fps_opt, label) in [
+                    (None, auto_label.as_str()),
+                    (Some(15u32), "15fps"),
+                    (Some(10u32), "10fps"),
+                ] {
+                    if design::pill_filter(ui, label, self.target_fps == fps_opt, None).clicked() {
+                        self.target_fps = fps_opt;
                     }
                 }
             }

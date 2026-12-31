@@ -3001,6 +3001,10 @@ impl SettingsView {
                                         WatermarkPosition::Center,
                                         "preview.beautify.watermark_pos.center",
                                     ),
+                                    (
+                                        WatermarkPosition::Tiled,
+                                        "preview.beautify.watermark_pos.tiled",
+                                    ),
                                 ] {
                                     let selected = export.beautify.watermark.position == pos;
                                     if design::pill_filter(ui, &i18n::t(key), selected, None)

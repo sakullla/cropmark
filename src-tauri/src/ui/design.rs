@@ -1147,27 +1147,52 @@ pub fn live_beautify_preview(
         let wm_rgb = crate::beautify::parse_rgb_hex(&sanitized.watermark.color, [255, 255, 255]);
         let wm_alpha = (sanitized.watermark.opacity * 220.0).round().clamp(30.0, 255.0) as u8;
         let wm_color = Color32::from_rgba_unmultiplied(wm_rgb[0], wm_rgb[1], wm_rgb[2], wm_alpha);
-        let align = match sanitized.watermark.position {
-            crate::beautify::WatermarkPosition::TopLeft => egui::Align2::LEFT_TOP,
-            crate::beautify::WatermarkPosition::TopRight => egui::Align2::RIGHT_TOP,
-            crate::beautify::WatermarkPosition::BottomLeft => egui::Align2::LEFT_BOTTOM,
-            crate::beautify::WatermarkPosition::BottomRight => egui::Align2::RIGHT_BOTTOM,
-            crate::beautify::WatermarkPosition::Center => egui::Align2::CENTER_CENTER,
-        };
-        let pos = match sanitized.watermark.position {
-            crate::beautify::WatermarkPosition::TopLeft => layout.bg_rect.left_top() + vec2(8.0, 6.0),
-            crate::beautify::WatermarkPosition::TopRight => layout.bg_rect.right_top() + vec2(-8.0, 6.0),
-            crate::beautify::WatermarkPosition::BottomLeft => layout.bg_rect.left_bottom() + vec2(8.0, -6.0),
-            crate::beautify::WatermarkPosition::BottomRight => layout.bg_rect.right_bottom() + vec2(-8.0, -6.0),
-            crate::beautify::WatermarkPosition::Center => layout.bg_rect.center(),
-        };
-        painter.text(
-            pos,
-            align,
-            sanitized.watermark.text.trim(),
-            egui::FontId::proportional(9.5),
-            wm_color,
-        );
+        if sanitized.watermark.position == crate::beautify::WatermarkPosition::Tiled {
+            let wm_painter = painter.with_clip_rect(layout.bg_rect);
+            let w = layout.bg_rect.width();
+            let h = layout.bg_rect.height();
+            for (fx, fy) in [(0.25, 0.25), (0.75, 0.25), (0.5, 0.55), (0.25, 0.82), (0.75, 0.82)] {
+                wm_painter.text(
+                    layout.bg_rect.min + vec2(w * fx, h * fy),
+                    egui::Align2::CENTER_CENTER,
+                    sanitized.watermark.text.trim(),
+                    egui::FontId::proportional(8.5),
+                    wm_color,
+                );
+            }
+        } else {
+            let align = match sanitized.watermark.position {
+                crate::beautify::WatermarkPosition::TopLeft => egui::Align2::LEFT_TOP,
+                crate::beautify::WatermarkPosition::TopRight => egui::Align2::RIGHT_TOP,
+                crate::beautify::WatermarkPosition::BottomLeft => egui::Align2::LEFT_BOTTOM,
+                crate::beautify::WatermarkPosition::BottomRight => egui::Align2::RIGHT_BOTTOM,
+                crate::beautify::WatermarkPosition::Center
+                | crate::beautify::WatermarkPosition::Tiled => egui::Align2::CENTER_CENTER,
+            };
+            let pos = match sanitized.watermark.position {
+                crate::beautify::WatermarkPosition::TopLeft => {
+                    layout.bg_rect.left_top() + vec2(8.0, 6.0)
+                }
+                crate::beautify::WatermarkPosition::TopRight => {
+                    layout.bg_rect.right_top() + vec2(-8.0, 6.0)
+                }
+                crate::beautify::WatermarkPosition::BottomLeft => {
+                    layout.bg_rect.left_bottom() + vec2(8.0, -6.0)
+                }
+                crate::beautify::WatermarkPosition::BottomRight => {
+                    layout.bg_rect.right_bottom() + vec2(-8.0, -6.0)
+                }
+                crate::beautify::WatermarkPosition::Center
+                | crate::beautify::WatermarkPosition::Tiled => layout.bg_rect.center(),
+            };
+            painter.text(
+                pos,
+                align,
+                sanitized.watermark.text.trim(),
+                egui::FontId::proportional(9.5),
+                wm_color,
+            );
+        }
     }
 
     // 外框细腻描边收尾

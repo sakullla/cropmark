@@ -2508,12 +2508,14 @@ fn copy_color_value(state: &mut ShellState) {
             state.canvas.engine.ruler_line(),
             state.canvas.engine.scale(),
         ) {
+            state.canvas.engine.set_flash_badge(format!("✓ {readout}"));
             (state.hooks.copy_color)(&readout, &readout);
         }
         return;
     }
     let pixel = state.canvas.composer.sample(cursor.0, cursor.1);
     let formatted = composer::format_color(pixel, state.canvas.engine.color_format());
+    state.canvas.engine.set_flash_badge(format!("✓ {formatted}"));
     (state.hooks.copy_color)(&formatted, &formatted);
 }
 

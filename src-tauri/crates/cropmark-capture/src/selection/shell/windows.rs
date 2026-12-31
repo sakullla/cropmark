@@ -706,7 +706,7 @@ fn quiet_action_for(action: SelectionAction) -> Option<QuietAction> {
     }
 }
 
-/// C 键取色或像素标尺复制尺寸读数:按当前模式采样并触发反馈。
+/// C 键取色或像素标尺复制尺寸读数:按当前模式采样并触发反馈（同时在覆盖层顶层显示短时确认胶囊）。
 fn copy_color_value(state: &mut ShellState) {
     let cursor = state.canvas.engine.cursor();
     if state.canvas.engine.ruler_active() {
@@ -715,12 +715,14 @@ fn copy_color_value(state: &mut ShellState) {
             state.canvas.engine.ruler_line(),
             state.canvas.engine.scale(),
         ) {
+            state.canvas.engine.set_flash_badge(format!("✓ {readout}"));
             (state.hooks.copy_color)(&readout, &readout);
         }
         return;
     }
     let pixel = state.canvas.composer.sample(cursor.0, cursor.1);
     let formatted = composer::format_color(pixel, state.canvas.engine.color_format());
+    state.canvas.engine.set_flash_badge(format!("✓ {formatted}"));
     (state.hooks.copy_color)(&formatted, &formatted);
 }
 

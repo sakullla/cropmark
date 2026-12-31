@@ -295,15 +295,18 @@ pub enum WatermarkPosition {
     #[default]
     BottomRight,
     Center,
+    /// 全画布交错平铺水印（适合内部文档与防泄密截图）。
+    Tiled,
 }
 
 impl WatermarkPosition {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::TopLeft,
         Self::TopRight,
         Self::BottomLeft,
         Self::BottomRight,
         Self::Center,
+        Self::Tiled,
     ];
 }
 
@@ -685,16 +688,55 @@ pub fn watermark_origin_for_scale(
         WatermarkPosition::TopRight | WatermarkPosition::BottomRight => {
             (canvas_w - text_w - margin).max(margin)
         }
-        WatermarkPosition::Center => ((canvas_w - text_w) * 0.5).max(0.0),
+        WatermarkPosition::Center | WatermarkPosition::Tiled => ((canvas_w - text_w) * 0.5).max(0.0),
     };
     let y = match position {
         WatermarkPosition::TopLeft | WatermarkPosition::TopRight => margin,
         WatermarkPosition::BottomLeft | WatermarkPosition::BottomRight => {
             (canvas_h - text_h - margin).max(margin)
         }
-        WatermarkPosition::Center => ((canvas_h - text_h) * 0.5).max(0.0),
+        WatermarkPosition::Center | WatermarkPosition::Tiled => ((canvas_h - text_h) * 0.5).max(0.0),
     };
     (x, y)
+}
+
+/// 生成交错平铺水印的物理像素绘制起点列表（预览与导出同源，奇数行半步错位，上限 120 个防极端尺寸过密）。
+pub fn watermark_tiled_origins(
+    canvas_w: f32,
+    canvas_h: f32,
+    text_w: f32,
+    text_h: f32,
+    font_size: f32,
+    scale: f64,
+) -> Vec<(f32, f32)> {
+    let s = effective_scale(scale);
+    let tw = text_w.max(font_size);
+    let th = text_h.max(font_size);
+    let gap_x = (tw * 0.65).max(72.0 * s);
+    let gap_y = (th * 2.4).max(76.0 * s);
+    let step_x = (tw + gap_x).max(40.0 * s);
+    let step_y = (th + gap_y).max(40.0 * s);
+    let margin = (font_size * 0.6).clamp(8.0 * s, 28.0 * s);
+
+    let mut origins = Vec::new();
+    let mut row = 0usize;
+    let mut y = margin;
+    while y < canvas_h && origins.len() < 120 {
+        let row_offset = if row % 2 == 1 { step_x * 0.5 } else { 0.0 };
+        let mut x = margin + row_offset - if row % 2 == 1 { step_x } else { 0.0 };
+        while x < canvas_w && origins.len() < 120 {
+            if x + tw > 0.0 {
+                origins.push((x, y));
+            }
+            x += step_x;
+        }
+        y += step_y;
+        row += 1;
+    }
+    if origins.is_empty() {
+        origins.push(((canvas_w - tw).max(0.0) * 0.5, (canvas_h - th).max(0.0) * 0.5));
+    }
+    origins
 }
 
 /// 检查自定义图片背景路径是否存在且可读；非图片模式或空路径视为无缺失警告。
@@ -1435,40 +1477,46 @@ fn paint_watermark(
         .opacity
         .clamp(MIN_WATERMARK_OPACITY, MAX_WATERMARK_OPACITY);
     let (tw, th) = crate::annotate::raster::measure_text_bounds(text, font_size);
-    let (wx, wy) = watermark_origin_for_scale(
-        width as f32,
-        height as f32,
-        tw,
-        th,
-        font_size,
-        watermark.position,
-        scale,
-    );
     let rgb = parse_rgb_hex(&watermark.color, [255, 255, 255]);
     let shadow_alpha = (opacity * 0.45 * 255.0).round().clamp(1.0, 255.0) as u8;
     let fg_alpha = (opacity * 255.0).round().clamp(1.0, 255.0) as u8;
-    let _ = crate::annotate::raster::draw_text_alpha(
-        rgba,
-        width,
-        height,
-        wx + s,
-        wy + s,
-        text,
-        font_size,
-        [0, 0, 0, shadow_alpha],
-        None,
-    );
-    let _ = crate::annotate::raster::draw_text_alpha(
-        rgba,
-        width,
-        height,
-        wx,
-        wy,
-        text,
-        font_size,
-        [rgb[0], rgb[1], rgb[2], fg_alpha],
-        None,
-    );
+    let origins = if watermark.position == WatermarkPosition::Tiled {
+        watermark_tiled_origins(width as f32, height as f32, tw, th, font_size, scale)
+    } else {
+        vec![watermark_origin_for_scale(
+            width as f32,
+            height as f32,
+            tw,
+            th,
+            font_size,
+            watermark.position,
+            scale,
+        )]
+    };
+    for (wx, wy) in origins {
+        let _ = crate::annotate::raster::draw_text_alpha(
+            rgba,
+            width,
+            height,
+            wx + s,
+            wy + s,
+            text,
+            font_size,
+            [0, 0, 0, shadow_alpha],
+            None,
+        );
+        let _ = crate::annotate::raster::draw_text_alpha(
+            rgba,
+            width,
+            height,
+            wx,
+            wy,
+            text,
+            font_size,
+            [rgb[0], rgb[1], rgb[2], fg_alpha],
+            None,
+        );
+    }
 }
 
 fn over(dst: [u8; 4], src: [u8; 4], coverage: f32) -> [u8; 4] {
@@ -1684,5 +1732,9 @@ mod tests {
         assert_eq!(out2.scale, 2.0);
         assert_eq!(out2.width, out1.width * 2);
         assert_eq!(out2.height, out1.height * 2);
+
+        // Tiled watermark generates multiple staggered origins across the canvas
+        let tiled = watermark_tiled_origins(800.0, 600.0, 120.0, 20.0, 18.0, 1.0);
+        assert!(tiled.len() >= 4, "expected multiple tiled watermark origins, got {}", tiled.len());
     }
 }

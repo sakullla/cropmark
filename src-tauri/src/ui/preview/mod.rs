@@ -3887,6 +3887,41 @@ fn top_bar(
             {
                 commands.push(PreviewCommand::Copy);
             }
+            // 常驻原生文件拖出手柄（对齐 CleanShot X / Shottr，无需点开更多菜单再拖出）。
+            if !view.busy {
+                let drag_btn = top_icon_button(
+                    ui,
+                    "export",
+                    &i18n::t("preview.action.drag_out"),
+                    &i18n::t("preview.action.drag_out_title"),
+                    false,
+                )
+                .interact(Sense::click_and_drag())
+                .on_hover_cursor(CursorIcon::Grab);
+                if drag_btn.drag_started() {
+                    view.drag_out_origin = ui
+                        .input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()));
+                    view.drag_out_triggered = false;
+                }
+                if drag_btn.dragged() && !view.drag_out_triggered {
+                    if let (Some(origin), Some(curr)) = (
+                        view.drag_out_origin,
+                        ui.input(|i| i.pointer.interact_pos()),
+                    ) {
+                        if origin.distance(curr) >= 6.0 {
+                            view.drag_out_triggered = true;
+                            commands.push(PreviewCommand::DragOut);
+                        }
+                    }
+                }
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    view.drag_out_origin = None;
+                    view.drag_out_triggered = false;
+                }
+                if drag_btn.clicked() && !view.drag_out_triggered {
+                    commands.push(PreviewCommand::DragOut);
+                }
+            }
             let more_menu_id = Id::unique("cropmark-preview-more-menu");
             let more_open = egui::Popup::is_id_open(ui.ctx(), more_menu_id);
             let more_label = i18n::t("preview.action.more");
@@ -5058,6 +5093,10 @@ fn beautify_inspector_body(
                                 crate::beautify::WatermarkPosition::Center,
                                 "preview.beautify.watermark_pos.center",
                             ),
+                            (
+                                crate::beautify::WatermarkPosition::Tiled,
+                                "preview.beautify.watermark_pos.tiled",
+                            ),
                         ] {
                             let selected = view.export.beautify.watermark.position == pos;
                             if design::pill_filter(ui, &i18n::t(key), selected, None).clicked() {
@@ -5756,20 +5795,38 @@ fn canvas(ui: &mut Ui, view: &mut PreviewView, commands: &mut Vec<PreviewCommand
             let sh_color = Color32::from_rgba_unmultiplied(0, 0, 0, sh_alpha);
             let galley = painter.layout_no_wrap(text.to_string(), font_id.clone(), fg_color);
             let inv_scale = 1.0 / scale.max(f32::EPSILON);
-            let (phys_wx, phys_wy) = crate::beautify::watermark_origin_for_scale(
-                layout.output_width as f32,
-                layout.output_height as f32,
-                galley.size().x * inv_scale,
-                galley.size().y * inv_scale,
-                phys_font_size,
-                options.watermark.position,
-                frame_scale_f64,
-            );
-            let pos = backdrop_rect.min + Vec2::new(phys_wx * scale, phys_wy * scale);
             let sh_off = (beautify_scale * scale).max(1.0);
-            let sh_galley = painter.layout_no_wrap(text.to_string(), font_id, sh_color);
-            painter.galley(pos + Vec2::splat(sh_off), sh_galley, sh_color);
-            painter.galley(pos, galley, fg_color);
+            if options.watermark.position == crate::beautify::WatermarkPosition::Tiled {
+                let wm_painter = painter.with_clip_rect(backdrop_rect.intersect(rect));
+                let origins = crate::beautify::watermark_tiled_origins(
+                    layout.output_width as f32,
+                    layout.output_height as f32,
+                    galley.size().x * inv_scale,
+                    galley.size().y * inv_scale,
+                    phys_font_size,
+                    frame_scale_f64,
+                );
+                let sh_galley = painter.layout_no_wrap(text.to_string(), font_id, sh_color);
+                for (phys_wx, phys_wy) in origins {
+                    let pos = backdrop_rect.min + Vec2::new(phys_wx * scale, phys_wy * scale);
+                    wm_painter.galley(pos + Vec2::splat(sh_off), sh_galley.clone(), sh_color);
+                    wm_painter.galley(pos, galley.clone(), fg_color);
+                }
+            } else {
+                let (phys_wx, phys_wy) = crate::beautify::watermark_origin_for_scale(
+                    layout.output_width as f32,
+                    layout.output_height as f32,
+                    galley.size().x * inv_scale,
+                    galley.size().y * inv_scale,
+                    phys_font_size,
+                    options.watermark.position,
+                    frame_scale_f64,
+                );
+                let pos = backdrop_rect.min + Vec2::new(phys_wx * scale, phys_wy * scale);
+                let sh_galley = painter.layout_no_wrap(text.to_string(), font_id, sh_color);
+                painter.galley(pos + Vec2::splat(sh_off), sh_galley, sh_color);
+                painter.galley(pos, galley, fg_color);
+            }
         }
     } else {
         painter.rect_stroke(
@@ -6405,6 +6462,33 @@ fn floating_crop_bar(
                                 .size(12.5)
                                 .color(palette.muted),
                         );
+                        // 常用裁剪宽高比预设（居中内接当前帧，一键切换 1:1 / 16:9 / 4:3 / 9:16）。
+                        let (fw, fh) = (f64::from(view.size.0), f64::from(view.size.1));
+                        for (label, rw, rh) in [
+                            ("1:1", 1.0, 1.0),
+                            ("16:9", 16.0, 9.0),
+                            ("4:3", 4.0, 3.0),
+                            ("9:16", 9.0, 16.0),
+                        ] {
+                            if ui.small_button(label).clicked() && fw >= f64::from(MIN_CROP_EDGE) && fh >= f64::from(MIN_CROP_EDGE) {
+                                let target_ratio = rw / rh;
+                                let (nw, nh) = if fw / fh >= target_ratio {
+                                    (fh * target_ratio, fh)
+                                } else {
+                                    (fw, fw / target_ratio)
+                                };
+                                let nw = nw.clamp(f64::from(MIN_CROP_EDGE), fw);
+                                let nh = nh.clamp(f64::from(MIN_CROP_EDGE), fh);
+                                if let Some(crop) = view.crop.as_mut() {
+                                    crop.x = ((fw - nw) * 0.5).max(0.0);
+                                    crop.y = ((fh - nh) * 0.5).max(0.0);
+                                    crop.width = nw;
+                                    crop.height = nh;
+                                    crop.drag = None;
+                                    view.dirty = true;
+                                }
+                            }
+                        }
                         if ui
                             .add(
                                 design::primary(ui, i18n::t("preview.crop.confirm"))
